@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::path::Path;
 
 use super::ScriptEngine;
+use super::lookup::list_rhai;
 use crate::doc::Span;
 use crate::error::{Error, ErrorKind};
 use crate::script::ScriptError;
@@ -74,17 +75,6 @@ impl ScriptEngine {
             })?;
         Ok((module.into(), src))
     }
-}
-
-pub(crate) fn list_rhai(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file() && path.extension().is_some_and(|e| e == "rhai") {
-            files.push(path);
-        }
-    }
-    Ok(files)
 }
 
 #[cfg(test)]

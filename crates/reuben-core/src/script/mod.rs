@@ -3,8 +3,10 @@
 pub mod collection;
 pub(crate) mod helpers;
 mod includes;
+pub(crate) mod lookup;
+pub(crate) mod modules;
 
-pub(crate) use includes::list_rhai;
+pub(crate) use lookup::list_rhai;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -177,7 +179,10 @@ impl ScriptEngine {
         engine.set_max_array_size(100_000);
         engine.set_max_map_size(100_000);
         engine.disable_symbol("eval");
-        engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+        engine.set_module_resolver(modules::ModuleRegistry::new(lookup::Roots {
+            site: site_root.to_path_buf(),
+            theme: None,
+        }));
         engine.on_print(|text| {
             CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
         });
@@ -658,12 +663,23 @@ mod tests {
         assert!(!err.message.contains("visible in the site's files"));
     }
     #[test]
-    fn import_is_disabled() {
+    fn import_of_an_absolute_path_is_refused() {
         use assert_fs::prelude::*;
         let dir = assert_fs::TempDir::new().unwrap();
         dir.child("m.rhai").write_str("fn f() { 1 }").unwrap();
         let module = dir.path().join("m");
         let src = format!("import {:?} as m; m::f()", module.to_str().unwrap());
         assert!(eval(&src).is_err());
+    }
+    #[test]
+    fn a_block_imports_a_site_module() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/price.rhai")
+            .write_str("fn double(x) { x * 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let out = eval_in(&engine, "{ import \"price\" as p; p::double(21) }");
+        assert_eq!(out, Output::Text("42".into()));
     }
 }

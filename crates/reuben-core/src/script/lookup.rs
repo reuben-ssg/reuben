@@ -1,0 +1,367 @@
+//! Turns a module or include name, plus the file that wrote it, into a file path.
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Module,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "include() looks names up with this from Task 6")
+    )]
+    Include,
+}
+
+impl Kind {
+    fn folder(self) -> &'static str {
+        match self {
+            Kind::Module => "modules",
+            Kind::Include => "includes",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Kind::Module => "module",
+            Kind::Include => "include",
+        }
+    }
+
+    /// A module name may leave off `.rhai`; an include name is always the whole file name.
+    fn file_name(self, name: &str) -> String {
+        match self {
+            Kind::Module if !name.ends_with(".rhai") => format!("{name}.rhai"),
+            _ => name.to_string(),
+        }
+    }
+}
+
+/// Where bare names are looked up: the site's folder, then the theme's.
+#[derive(Debug, Clone)]
+pub(crate) struct Roots {
+    pub site: PathBuf,
+    pub theme: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LookupError(pub String);
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The canonical path of the file `name` refers to.
+/// A name starting with `./` or `../` is relative to `from`, the file that wrote it; any other name is looked up in
+/// the site's `modules/` or `includes/`, then the theme's.
+pub(crate) fn find(
+    roots: &Roots,
+    kind: Kind,
+    name: &str,
+    from: Option<&Path>,
+) -> Result<PathBuf, LookupError> {
+    if name.starts_with("./") || name.starts_with("../") {
+        find_relative(roots, kind, name, from)
+    } else {
+        find_bare(roots, kind, name)
+    }
+}
+
+fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupError> {
+    let (noun, folder) = (kind.noun(), kind.folder());
+    // Only plain components, so joining can't replace the folder (an absolute name) or climb out of it.
+    if name.is_empty()
+        || !Path::new(name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(LookupError(format!(
+            "`{name}` isn't a {noun} name: name a file in `{folder}/` (like `shop/price`), or start with `./` or `../` for a file beside this one"
+        )));
+    }
+    let file = kind.file_name(name);
+    let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
+        .chain(roots.theme.as_ref())
+        .map(|root| root.join(folder))
+        .collect();
+    if let Some(path) = dirs.iter().map(|d| d.join(&file)).find(|p| p.is_file()) {
+        return canonical(&path);
+    }
+    if dirs.iter().any(|d| d.join(name).is_dir()) {
+        return Err(is_a_folder(kind, name));
+    }
+    let looked = dirs
+        .iter()
+        .map(|d| format!("`{}/`", d.display()))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    Err(LookupError(format!(
+        "no {noun} `{name}`: looked for `{file}` in {looked}"
+    )))
+}
+
+fn find_relative(
+    roots: &Roots,
+    kind: Kind,
+    name: &str,
+    from: Option<&Path>,
+) -> Result<PathBuf, LookupError> {
+    let noun = kind.noun();
+    let Some(from) = from else {
+        return Err(LookupError(format!(
+            "`{name}` is relative, but nothing names a file it's relative to here; name a file in `{}/` instead",
+            kind.folder()
+        )));
+    };
+    let root = canonical(&roots.site)?;
+    let from = roots.site.join(from);
+    let base = from.parent().unwrap_or(&from);
+    let base = base.canonicalize().unwrap_or_else(|_| {
+        let base = normalize(base);
+        match base.strip_prefix(normalize(&roots.site)) {
+            Ok(rest) => root.join(rest),
+            Err(_) => base,
+        }
+    });
+    let leaves = || {
+        LookupError(format!(
+            "`{name}` leaves the site: a {noun} named with `./` or `../` must be inside `{}`",
+            roots.site.display()
+        ))
+    };
+    let path = normalize(&base.join(kind.file_name(name)));
+    if !path.starts_with(&root) {
+        return Err(leaves());
+    }
+    if !path.is_file() {
+        if normalize(&base.join(name)).is_dir() {
+            return Err(is_a_folder(kind, name));
+        }
+        return Err(LookupError(format!(
+            "no {noun} `{name}`: looked for `{}`",
+            path.display()
+        )));
+    }
+    // A symlink inside the site may still point outside it.
+    let real = canonical(&path)?;
+    if !real.starts_with(&root) {
+        return Err(leaves());
+    }
+    Ok(real)
+}
+
+fn is_a_folder(kind: Kind, name: &str) -> LookupError {
+    LookupError(format!(
+        "`{name}` is a folder, not a {}; name a file inside it, like `{name}/<name>`",
+        kind.noun()
+    ))
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, LookupError> {
+    path.canonicalize()
+        .map_err(|e| LookupError(format!("{}: {e}", path.display())))
+}
+
+/// Resolves `.` and `..` without touching the file system, so a path that doesn't exist can still be checked.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The `.rhai` files directly in `dir`, in no particular order.
+pub(crate) fn list_rhai(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "rhai") {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use assert_fs::TempDir;
+    use assert_fs::prelude::*;
+
+    use super::*;
+
+    fn site() -> (TempDir, Roots) {
+        let dir = TempDir::new().unwrap();
+        let roots = Roots {
+            site: dir.path().join("site"),
+            theme: Some(dir.path().join("theme")),
+        };
+        std::fs::create_dir_all(&roots.site).unwrap();
+        (dir, roots)
+    }
+
+    fn canonical(path: PathBuf) -> PathBuf {
+        path.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn bare_name_prefers_site_over_theme() {
+        let (dir, roots) = site();
+        dir.child("site/modules/price.rhai").touch().unwrap();
+        dir.child("theme/modules/price.rhai").touch().unwrap();
+        let found = find(&roots, Kind::Module, "price", None).unwrap();
+        assert_eq!(found, canonical(roots.site.join("modules/price.rhai")));
+    }
+
+    #[test]
+    fn bare_name_falls_back_to_the_theme() {
+        let (dir, roots) = site();
+        dir.child("theme/modules/price.rhai").touch().unwrap();
+        let found = find(&roots, Kind::Module, "price", None).unwrap();
+        assert_eq!(
+            found,
+            canonical(dir.path().join("theme/modules/price.rhai"))
+        );
+    }
+
+    #[test]
+    fn module_name_may_omit_rhai_and_nest() {
+        let (dir, roots) = site();
+        dir.child("site/modules/shop/price.rhai").touch().unwrap();
+        dir.child("site/includes/warning.md").touch().unwrap();
+        assert_eq!(
+            find(&roots, Kind::Module, "shop/price", None).unwrap(),
+            canonical(roots.site.join("modules/shop/price.rhai"))
+        );
+        assert_eq!(
+            find(&roots, Kind::Module, "shop/price.rhai", None).unwrap(),
+            canonical(roots.site.join("modules/shop/price.rhai"))
+        );
+        assert_eq!(
+            find(&roots, Kind::Include, "warning.md", None).unwrap(),
+            canonical(roots.site.join("includes/warning.md"))
+        );
+        assert!(find(&roots, Kind::Include, "warning", None).is_err());
+    }
+
+    #[test]
+    fn relative_name_resolves_against_the_naming_file() {
+        let (dir, roots) = site();
+        dir.child("site/content/shop/_dir.toml").touch().unwrap();
+        dir.child("site/content/shop/discounts.rhai")
+            .touch()
+            .unwrap();
+        let from = roots.site.join("content/shop/_dir.toml");
+        assert_eq!(
+            find(&roots, Kind::Module, "./discounts.rhai", Some(&from)).unwrap(),
+            canonical(roots.site.join("content/shop/discounts.rhai"))
+        );
+        let deeper = roots.site.join("content/shop/deep/page.md");
+        dir.child("site/content/shop/deep/page.md").touch().unwrap();
+        assert_eq!(
+            find(&roots, Kind::Module, "../discounts", Some(&deeper)).unwrap(),
+            canonical(roots.site.join("content/shop/discounts.rhai"))
+        );
+    }
+
+    #[test]
+    fn relative_from_is_taken_from_the_site_root() {
+        let (dir, roots) = site();
+        dir.child("site/content/discounts.rhai").touch().unwrap();
+        assert_eq!(
+            find(
+                &roots,
+                Kind::Module,
+                "./discounts",
+                Some(Path::new("content/page.md"))
+            )
+            .unwrap(),
+            canonical(roots.site.join("content/discounts.rhai"))
+        );
+    }
+
+    #[test]
+    fn relative_name_may_not_leave_the_site_root() {
+        let (dir, roots) = site();
+        dir.child("site/content/page.md").touch().unwrap();
+        dir.child("outside/x.rhai").touch().unwrap();
+        let from = roots.site.join("content/page.md");
+        let err = find(&roots, Kind::Module, "../../../etc/x.rhai", Some(&from)).unwrap_err();
+        assert!(err.0.contains("leaves the site"), "{}", err.0);
+        let err = find(&roots, Kind::Module, "../../outside/x", Some(&from)).unwrap_err();
+        assert!(err.0.contains("leaves the site"), "{}", err.0);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.path().join("outside/x.rhai"),
+                roots.site.join("content/link.rhai"),
+            )
+            .unwrap();
+            let err = find(&roots, Kind::Module, "./link", Some(&from)).unwrap_err();
+            assert!(err.0.contains("leaves the site"), "{}", err.0);
+        }
+    }
+
+    #[test]
+    fn bare_name_may_not_climb_or_be_absolute() {
+        let (dir, roots) = site();
+        dir.child("site/x.rhai").touch().unwrap();
+        assert!(find(&roots, Kind::Module, "shop/../../x", None).is_err());
+        let absolute = roots.site.join("x");
+        assert!(find(&roots, Kind::Module, absolute.to_str().unwrap(), None).is_err());
+    }
+
+    #[test]
+    fn relative_name_without_a_naming_file_is_an_error() {
+        let (dir, roots) = site();
+        dir.child("site/x.rhai").touch().unwrap();
+        let err = find(&roots, Kind::Module, "./x", None).unwrap_err();
+        assert!(err.0.contains("relative"), "{}", err.0);
+    }
+
+    #[test]
+    fn a_directory_is_not_a_module() {
+        let (dir, roots) = site();
+        dir.child("site/modules/shop/price.rhai").touch().unwrap();
+        let err = find(&roots, Kind::Module, "shop", None).unwrap_err();
+        assert!(err.0.contains("folder"), "{}", err.0);
+        dir.child("site/includes/notes.md/x.md").touch().unwrap();
+        assert!(find(&roots, Kind::Include, "notes.md", None).is_err());
+    }
+
+    #[test]
+    fn missing_name_lists_where_it_looked() {
+        let (_dir, roots) = site();
+        let err = find(&roots, Kind::Module, "price", None).unwrap_err();
+        let site_modules = roots.site.join("modules").display().to_string();
+        let theme_modules = roots
+            .theme
+            .as_ref()
+            .unwrap()
+            .join("modules")
+            .display()
+            .to_string();
+        assert!(err.0.contains(&site_modules), "{}", err.0);
+        assert!(err.0.contains(&theme_modules), "{}", err.0);
+        assert!(err.0.contains("`price`"), "{}", err.0);
+    }
+
+    #[test]
+    fn list_rhai_lists_only_rhai_files() {
+        let (dir, roots) = site();
+        dir.child("site/modules/a.rhai").touch().unwrap();
+        dir.child("site/modules/b.md").touch().unwrap();
+        dir.child("site/modules/sub/c.rhai").touch().unwrap();
+        let files = list_rhai(&roots.site.join("modules")).unwrap();
+        assert_eq!(files, [roots.site.join("modules/a.rhai")]);
+    }
+}
