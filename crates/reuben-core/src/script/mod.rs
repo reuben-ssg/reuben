@@ -79,6 +79,8 @@ thread_local! {
     static CURRENT_FILE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// Where the code being evaluated starts in `CURRENT_FILE`, so a position within it maps to a file position.
     static CURRENT_START: std::cell::Cell<Span> = const { std::cell::Cell::new(Span { line: 1, column: 1 }) };
+    /// How many characters of imports `eval_block` put before the block's first line.
+    static CURRENT_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
     static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -116,13 +118,8 @@ fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, mis
         Some(source) => (PathBuf::from(source), file_span(pos)),
         None => {
             let start = CURRENT_START.with(std::cell::Cell::get);
-            let location = pos.line().map(|line| Span {
-                line: start.line + line - 1,
-                column: match (line, pos.position().unwrap_or(1)) {
-                    (1, col) => start.column + col - 1,
-                    (_, col) => col,
-                },
-            });
+            let prefix = CURRENT_PREFIX.with(std::cell::Cell::get);
+            let location = in_file(start, prefix, pos);
             (CURRENT_FILE.with(|f| PathBuf::from(&*f.borrow())), location)
         }
     };
@@ -133,6 +130,55 @@ fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, mis
             location,
         });
     });
+}
+
+/// Where `pos`, in code that starts at `start` in its file, is in the file. `prefix` characters were put before the
+/// code's first line, so a position there is counted from after them.
+fn in_file(start: Span, prefix: usize, pos: rhai::Position) -> Option<Span> {
+    let (line, col) = (pos.line()?, pos.position().unwrap_or(1));
+    Some(Span {
+        line: start.line + line - 1,
+        column: if line == 1 {
+            // A position inside the prefix (a failing import) is reported at the block's start.
+            start.column + col.saturating_sub(prefix).max(1) - 1
+        } else {
+            col
+        },
+    })
+}
+
+/// The name the page's [`bindings::ModuleSet`] has in its scope. It isn't a Rhai name, so no script can read or
+/// shadow it.
+pub(crate) const MODULES_VAR: &str = "<modules>";
+
+/// Puts `set` in `scope`, so blocks evaluated in it can call the bound modules by namespace.
+/// An empty set adds nothing, so a page without bindings pays nothing.
+pub(crate) fn push_modules(scope: &mut rhai::Scope<'static>, set: &bindings::ModuleSet) {
+    if !set.is_empty() {
+        scope.push_constant(MODULES_VAR, set.clone());
+    }
+}
+
+/// The imports to put before `source`: one for each binding in `scope` whose `alias::` appears in it.
+fn imports_for(scope: &rhai::Scope<'static>, source: &str) -> String {
+    let mut out = String::new();
+    let Some(set) = scope
+        .get(MODULES_VAR)
+        .and_then(rhai::Dynamic::read_lock::<bindings::ModuleSet>)
+    else {
+        return out;
+    };
+    for binding in set.iter() {
+        let alias = binding.alias.as_str();
+        let named = source
+            .match_indices(alias)
+            .any(|(i, _)| source[i + alias.len()..].starts_with("::"));
+        if named {
+            let key = modules::string_literal(&binding.key.to_string_lossy());
+            out.push_str(&format!("import {key} as {alias}; "));
+        }
+    }
+    out
 }
 
 /// The `asset()` misses since the last call, in call order. Drains this thread's list.
@@ -277,27 +323,22 @@ impl ScriptEngine {
         escape: Escape,
     ) -> Result<Output, ScriptError> {
         let file_str = file.display().to_string();
+        let imports = imports_for(scope, &block.source);
+        let prefix = imports.chars().count();
+        let source = if imports.is_empty() {
+            std::borrow::Cow::Borrowed(block.source.as_str())
+        } else {
+            std::borrow::Cow::Owned(imports + block.source.as_str())
+        };
         CURRENT_FILE.with(|f| f.borrow_mut().clone_from(&file_str));
         CURRENT_START.with(|s| s.set(block.span));
-        let map_pos = |pos: rhai::Position| {
-            let (line, col) = (pos.line()?, pos.position().unwrap_or(1));
-            Some(Span {
-                line: block.span.line + line - 1,
-                column: if line == 1 {
-                    block.span.column + col - 1
-                } else {
-                    col
-                },
-            })
-        };
-        let mut ast = self
-            .engine
-            .compile(&block.source)
-            .map_err(|e| ScriptError {
-                message: parse_message(&e),
-                location: map_pos(e.position()),
-                stack: Vec::new(),
-            })?;
+        CURRENT_PREFIX.with(|p| p.set(prefix));
+        let map_pos = |pos: rhai::Position| in_file(block.span, prefix, pos);
+        let mut ast = self.engine.compile(&*source).map_err(|e| ScriptError {
+            message: parse_message(&e),
+            location: map_pos(e.position()),
+            stack: Vec::new(),
+        })?;
         ast.set_source(file_str);
         let runtime_err = |e: Box<rhai::EvalAltResult>| runtime_error(*e, map_pos);
         match block.kind {
@@ -348,6 +389,7 @@ impl ScriptEngine {
         let path_str = path.display().to_string();
         CURRENT_FILE.with(|f| f.borrow_mut().clone_from(&path_str));
         CURRENT_START.with(|s| s.set(Span { line: 1, column: 1 }));
+        CURRENT_PREFIX.with(|p| p.set(0));
         let plain = |message: String, pos: rhai::Position| ScriptError {
             message,
             location: file_span(pos),
@@ -875,6 +917,113 @@ mod tests {
         let src = format!("import {:?} as m; m::f()", module.to_str().unwrap());
         assert!(eval(&src).is_err());
     }
+    /// A scope holding a page's module set, binding each `(alias, name)` to the module `name` finds.
+    fn bound_scope(engine: &ScriptEngine, bindings: &[(&str, &str)]) -> rhai::Scope<'static> {
+        let set = bindings
+            .iter()
+            .map(|(alias, name)| bindings::Binding {
+                alias: (*alias).to_string(),
+                key: engine.module_registry().key_for(name, None).unwrap(),
+            })
+            .collect();
+        let mut scope = rhai::Scope::new();
+        push_modules(&mut scope, &set);
+        scope
+    }
+
+    fn eval_bound(
+        engine: &ScriptEngine,
+        scope: &mut rhai::Scope<'static>,
+        src: &str,
+    ) -> Result<Output, ScriptError> {
+        let block = Block {
+            kind: BlockKind::Output,
+            source: src.into(),
+            span: Span {
+                line: 10,
+                column: 4,
+            },
+        };
+        engine.eval_block(scope, &block, Path::new("page.md"), Escape::Html)
+    }
+
+    #[test]
+    fn unbound_namespace_is_not_imported() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/bad.rhai")
+            .write_str("throw \"bad top level\";\nfn f() { 1 }")
+            .unwrap();
+        dir.child("modules/price.rhai")
+            .write_str("fn f() { 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let mut scope = bound_scope(&engine, &[("bad", "bad"), ("price", "price")]);
+        assert_eq!(
+            eval_bound(&engine, &mut scope, "price::f()").unwrap(),
+            Output::Text("2".into())
+        );
+        let err = eval_bound(&engine, &mut scope, "bad::f()").unwrap_err();
+        assert!(err.message.contains("bad top level"), "{}", err.message);
+    }
+
+    #[test]
+    fn first_line_columns_skip_a_non_ascii_prefix() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/café/price.rhai")
+            .write_str("fn f() { 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let mut scope = bound_scope(&engine, &[("price", "café/price")]);
+        let err = eval_bound(&engine, &mut scope, " price::nope()").unwrap_err();
+        assert_eq!(
+            err.location,
+            Some(Span {
+                line: 10,
+                column: 12
+            })
+        );
+        let err = eval_bound(&engine, &mut scope, "price::f() +\n  nope()").unwrap_err();
+        assert_eq!(
+            err.location,
+            Some(Span {
+                line: 11,
+                column: 3
+            })
+        );
+    }
+
+    #[test]
+    fn asset_miss_columns_skip_the_prefix() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/price.rhai")
+            .write_str("fn f() { 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let mut scope = bound_scope(&engine, &[("price", "price")]);
+        take_asset_misses();
+        let ctx = LinkContext {
+            index: Arc::default(),
+            page_rel: PathBuf::from("page.md"),
+            base_path: String::new(),
+            markdown: MarkdownConfig::default(),
+            assets: Arc::new(AssetMap::new(false, "")),
+        };
+        with_link_context(ctx, || {
+            eval_bound(&engine, &mut scope, "[price::f(), asset(\"nope.png\")]").unwrap()
+        });
+        let misses = take_asset_misses();
+        assert_eq!(
+            misses[0].location,
+            Some(Span {
+                line: 10,
+                column: 17
+            })
+        );
+    }
+
     #[test]
     fn a_block_imports_a_site_module() {
         use assert_fs::prelude::*;

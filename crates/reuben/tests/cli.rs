@@ -262,10 +262,8 @@ fn asset_miss_in_a_layout_prints_line_and_column() {
 #[test]
 fn asset_miss_in_a_module_prints_line_and_column() {
     let stderr = failing_build(&[
-        (
-            "content/index.md",
-            "---\ntitle: H\n---\n{{ import \"logo\" as l; l::logo() }}",
-        ),
+        ("content/_dir.toml", "modules = [\"logo\"]\n"),
+        ("content/index.md", "---\ntitle: H\n---\n{{ logo::logo() }}"),
         (
             "modules/logo.rhai",
             "// logo\nfn logo() {\n    asset(\"img/nope.png\")\n}\n",

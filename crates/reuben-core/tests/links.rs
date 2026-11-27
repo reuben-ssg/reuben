@@ -366,15 +366,10 @@ fn url_for_in_a_layout() {
 fn url_for_relative_follows_the_page() {
     let tmp = site_of(&[
         ("modules/card.rhai", "fn card() { url_for(\"c.md\") }\n"),
-        (
-            "content/a/b.md",
-            &page("[{{ import \"card\" as c; c::card() }}]()"),
-        ),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
+        ("content/a/b.md", &page("[{{ card::card() }}]()")),
         ("content/a/c.md", &page("c")),
-        (
-            "content/x.md",
-            &page("[{{ import \"card\" as c; c::card() }}]()"),
-        ),
+        ("content/x.md", &page("[{{ card::card() }}]()")),
         ("content/c.md", &page("c")),
     ]);
     build(&tmp).unwrap();

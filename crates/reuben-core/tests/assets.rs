@@ -587,14 +587,9 @@ fn module_asset_miss_is_reported_at_the_module() {
             "modules/logo.rhai",
             "// logo\nfn logo() {\n    asset(\"img/nope.png\")\n}\n",
         ),
-        (
-            "content/a.md",
-            "---\ntitle: A\n---\n{{ import \"logo\" as l; l::logo() }}",
-        ),
-        (
-            "content/b.md",
-            "---\ntitle: B\n---\n{{ import \"logo\" as l; l::logo() }}",
-        ),
+        ("content/_dir.toml", "modules = [\"logo\"]\n"),
+        ("content/a.md", "---\ntitle: A\n---\n{{ logo::logo() }}"),
+        ("content/b.md", "---\ntitle: B\n---\n{{ logo::logo() }}"),
     ]);
     let failure = build(&tmp).unwrap_err();
     assert_eq!(

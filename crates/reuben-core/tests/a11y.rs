@@ -146,14 +146,9 @@ fn include_finding_names_both() {
             "modules/card.rhai",
             "// a card\nfn card() { raw(\"<a href='/a/'>read more</a>\") }\n",
         ),
-        (
-            "content/a.md",
-            "---\ntitle: A\n---\n{{ import \"card\" as c; c::card() }}\n",
-        ),
-        (
-            "content/b.md",
-            "---\ntitle: B\n---\n\n{{ import \"card\" as c; c::card() }}\n",
-        ),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
+        ("content/a.md", "---\ntitle: A\n---\n{{ card::card() }}\n"),
+        ("content/b.md", "---\ntitle: B\n---\n\n{{ card::card() }}\n"),
     ]);
     let all = findings(&tmp);
     let hits = with_rule(&all, Rule::LinkText);
@@ -187,12 +182,13 @@ fn include_output_inside_an_html_block_is_located_at_its_call() {
             "modules/card.rhai",
             "// a card\nfn card(name) {\n    raw(\"<div>\\n<a href='/\" + name + \"/'>read more</a>\\n</div>\")\n}\n",
         ),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
         (
             "content/index.md",
             "---\ntitle: Home\n---\n# Home\n\n\
              <div class=\"grid\">\n\
-             {{ import \"card\" as c; c::card(\"a\") }}\n\
-             {{ import \"card\" as c; c::card(\"b\") }}\n\
+             {{ card::card(\"a\") }}\n\
+             {{ card::card(\"b\") }}\n\
              <a href=\"/x/\">here</a>\n\
              </div>\n",
         ),
@@ -219,9 +215,10 @@ fn include_calling_include_names_the_inner_one() {
             "modules/md.rhai",
             "fn md() {\n    markdown(\"[more](/)\")\n}\n",
         ),
+        ("content/_dir.toml", "modules = [\"outer\", \"md\"]\n"),
         (
             "content/index.md",
-            "---\ntitle: Home\n---\n# Home\n\n{{ import \"outer\" as o; o::outer() }}\n\n<div>\n{{ import \"md\" as m; m::md() }}\n</div>\n",
+            "---\ntitle: Home\n---\n# Home\n\n{{ outer::outer() }}\n\n<div>\n{{ md::md() }}\n</div>\n",
         ),
     ]);
     assert_eq!(

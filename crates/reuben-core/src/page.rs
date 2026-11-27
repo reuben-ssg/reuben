@@ -195,6 +195,7 @@ fn scope_with_toc(
     scope.push_constant("site", scopes.site.clone());
     scope.push_constant("data", scopes.data.clone());
     scope.push_constant("collections", scopes.collections.clone());
+    crate::script::push_modules(&mut scope, &page.modules);
 
     if let Some(sidecar) = &page.sidecar {
         engine

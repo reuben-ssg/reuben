@@ -135,6 +135,30 @@ impl ModuleRegistry {
         lookup::find(&self.0.roots, Kind::Module, name, from)
     }
 
+    /// `path` when it's a key as this registry gives them, which is how a block imports the modules its page binds:
+    /// one already asked for, or a canonical `.rhai` file that a `./` name could reach in the site or a bare name
+    /// could reach in the theme's `modules/`.
+    /// `None` sends anything else, other absolute paths included, through the normal lookup, which refuses them.
+    fn known_key(&self, path: &str) -> Option<PathBuf> {
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            return None;
+        }
+        if self.lock().cells.contains_key(path) {
+            return Some(path.to_path_buf());
+        }
+        let roots = &self.0.roots;
+        let real = path.canonicalize().ok()?;
+        let fits = real == path
+            && real.is_file()
+            && real.extension().is_some_and(|e| e == "rhai")
+            && std::iter::once(roots.site.clone())
+                .chain(roots.theme.as_ref().map(|t| t.join("modules")))
+                .filter_map(|dir| dir.canonicalize().ok())
+                .any(|dir| real.starts_with(dir));
+        fits.then_some(real)
+    }
+
     /// The module compiled from `key`, compiling it on first use.
     /// The first thread to ask compiles it; the others wait for that result.
     pub(crate) fn get(&self, engine: &Engine, key: &Path) -> Compiled {
@@ -313,9 +337,29 @@ impl rhai::ModuleResolver for ModuleRegistry {
             ))
         };
         let from = source.filter(|s| !s.is_empty()).map(Path::new);
-        let key = self.key_for(path, from).map_err(|e| in_module(e.0))?;
+        let key = match self.known_key(path) {
+            Some(key) => key,
+            None => self.key_for(path, from).map_err(|e| in_module(e.0))?,
+        };
         self.get(engine, &key).map_err(|e| in_module(e.to_string()))
     }
+}
+
+/// `text` as a Rhai string literal.
+pub(crate) fn string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -366,6 +410,53 @@ mod tests {
             .eval::<i64>(r#"import "price" as p; p::double(2)"#)
             .unwrap();
         assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn import_of_a_key_inside_the_roots_resolves() {
+        let (_dir, registry, engine) = site(&[
+            ("modules/price.rhai", "fn double(x) { x * 2 }"),
+            ("content/shop/disc.rhai", "fn half(x) { x / 2 }"),
+        ]);
+        let price = registry.key_for("price", None).unwrap();
+        registry.get(&engine, &price).unwrap();
+        let src = format!(
+            "import {} as p; p::double(2)",
+            string_literal(&price.to_string_lossy())
+        );
+        assert_eq!(engine.eval::<i64>(&src).unwrap(), 4);
+
+        let from = registry.0.roots.site.join("content/shop/page.md");
+        let disc = registry.key_for("./disc", Some(&from)).unwrap();
+        let src = format!(
+            "import {} as d; d::half(8)",
+            string_literal(&disc.to_string_lossy())
+        );
+        assert_eq!(engine.eval::<i64>(&src).unwrap(), 4);
+    }
+
+    #[test]
+    fn import_of_an_absolute_path_outside_the_roots_is_refused() {
+        let (_dir, _registry, engine) = site(&[]);
+        let outside = TempDir::new().unwrap();
+        outside.child("m.rhai").write_str("fn f() { 1 }").unwrap();
+        let file = outside.path().join("m.rhai").canonicalize().unwrap();
+        for path in [file.clone(), file.with_extension("")] {
+            let src = format!(
+                "import {} as m; m::f()",
+                string_literal(&path.to_string_lossy())
+            );
+            let err = engine.eval::<i64>(&src).unwrap_err().to_string();
+            assert!(err.contains("isn't a module name"), "{err}");
+        }
+    }
+
+    #[test]
+    fn string_literal_escapes_quotes_and_backslashes() {
+        let src = string_literal("a\\b\"c\nd");
+        assert_eq!(src, r#""a\\b\"c\nd""#);
+        let n = rhai::Engine::new().eval::<String>(&src).unwrap();
+        assert_eq!(n, "a\\b\"c\nd");
     }
 
     #[test]

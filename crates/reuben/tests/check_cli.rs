@@ -87,9 +87,10 @@ fn module_note_is_printed() {
             "modules/card.rhai",
             "// a card\nfn card() { raw(\"<a href='/a/'>read more</a>\") }\n",
         ),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
         (
             "content/a.md",
-            "---\ntitle: A\n---\n# A\n\n{{ import \"card\" as c; c::card() }}\n",
+            "---\ntitle: A\n---\n# A\n\n{{ card::card() }}\n",
         ),
     ]);
     check(&tmp).code(1).stderr(predicates::str::contains(
@@ -105,9 +106,10 @@ fn diagnostics_name_files_relative_to_the_root() {
             "// a card\nfn card() { raw(\"<a href='/a/'>read more</a>\") }\n",
         ),
         ("modules/fail.rhai", "fn fail() {\n    throw \"boom\";\n}\n"),
+        ("content/_dir.toml", "modules = [\"card\", \"fail\"]\n"),
         (
             "content/a.md",
-            "---\ntitle: A\n---\n# A\n\n{{ import \"card\" as c; c::card() }}\n",
+            "---\ntitle: A\n---\n# A\n\n{{ card::card() }}\n",
         ),
         (
             "content/b.md",
@@ -115,7 +117,7 @@ fn diagnostics_name_files_relative_to_the_root() {
         ),
         (
             "content/c.md",
-            "---\ntitle: C\n---\n# C\n\n{{ import \"fail\" as f; f::fail() }}\n",
+            "---\ntitle: C\n---\n# C\n\n{{ fail::fail() }}\n",
         ),
         ("content/d.md", "---\ndraft: false\n---\n# D\n"),
     ]);

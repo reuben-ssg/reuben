@@ -16,7 +16,7 @@ use crate::layout::Layouts;
 use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
-use crate::script::{helpers, list_rhai_tree, with_link_context};
+use crate::script::{MODULES_VAR, helpers, list_rhai_tree, with_link_context};
 use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
@@ -274,9 +274,14 @@ impl Site {
         let Some(file) = &page.sidecar else {
             return;
         };
-        // The scope starts with `page`, `site`, `data` and `collections`. A name declared twice keeps its last value.
+        // The scope starts with `page`, `site`, `data`, `collections` and maybe the module set. A name declared twice
+        // keeps its last value.
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
-        for (name, _, value) in scope.iter().skip(4) {
+        let sidecar = scope
+            .iter()
+            .skip(4)
+            .filter(|(name, ..)| *name != MODULES_VAR);
+        for (name, _, value) in sidecar {
             variables.retain(|(earlier, _)| *earlier != name);
             variables.push((name, value));
         }

@@ -7,8 +7,8 @@ use std::path::Path;
 
 const COLLECTIONS: [&str; 4] = ["guides", "notes", "posts", "refs"];
 
-/// Writes a site with `pages` Markdown pages spread over four collections, plus config, a layout, an include,
-/// a data file and a stylesheet that imports a partial. Identical input always yields identical files.
+/// Writes a site with `pages` Markdown pages spread over four collections, plus config, a layout, a module every
+/// page binds, a data file and a stylesheet that imports a partial. Identical input always yields identical files.
 pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
     let write = |rel: &str, text: &str| -> io::Result<()> {
         let path = dir.join(rel);
@@ -38,7 +38,9 @@ pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
     for name in COLLECTIONS {
         write(
             &format!("content/{name}/_dir.toml"),
-            &format!("layout = \"default.html\"\n\n[params]\nsection = \"{name}\"\n"),
+            &format!(
+                "layout = \"default.html\"\nmodules = [\"card\"]\n\n[params]\nsection = \"{name}\"\n"
+            ),
         )?;
     }
     for i in 0..pages {
@@ -55,7 +57,7 @@ pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
         write!(
             body,
             "Inline math $x^{{{i}}} + y$ and a note.[^1]\n\n\
-             {{{{ import \"card\" as c; c::card(page.title, \"/{name}/p{i:05}/\") }}}}\n\n\
+             {{{{ card::card(page.title, \"/{name}/p{i:05}/\") }}}}\n\n\
              {{{{ data.info.name }}}}\n\n\
              Section: {{{{ page.params.section }}}}\n\n\
              ```rust\nfn main() {{\n    let n = {i};\n    println!(\"{{}}\", n);\n}}\n```\n\n\

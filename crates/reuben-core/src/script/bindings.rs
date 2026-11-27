@@ -41,6 +41,21 @@ impl ModuleSet {
             self.bind(binding.clone());
         }
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Later bindings of an alias replace earlier ones.
+impl FromIterator<Binding> for ModuleSet {
+    fn from_iter<I: IntoIterator<Item = Binding>>(iter: I) -> Self {
+        let mut set = ModuleSet::default();
+        for binding in iter {
+            set.bind(binding);
+        }
+        set
+    }
 }
 
 /// The modules bound by `layers` (each a `_dir.toml`'s values and file, outermost first) and then by the page's own

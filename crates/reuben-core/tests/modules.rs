@@ -91,9 +91,10 @@ fn theme_module_is_overridden_by_site_module_of_the_same_path() {
         ),
         ("t/modules/tax.rhai", "fn rate() { \"theme tax\" }"),
         ("modules/shop/price.rhai", "fn label() { \"site\" }"),
+        ("content/_dir.toml", "modules = [\"shop/price\", \"tax\"]\n"),
         (
             "content/index.md",
-            "---\ntitle: Home\n---\n{{ { import \"shop/price\" as p; p::label() } }} {{ { import \"tax\" as t; t::rate() } }}\n",
+            "---\ntitle: Home\n---\n{{ price::label() }} {{ tax::rate() }}\n",
         ),
     ]);
     let html = render(&tmp).unwrap();
@@ -206,4 +207,114 @@ fn broken_module_in_modules_folder_is_not_reported_again_when_bound() {
     let site = Site::load(tmp.path()).unwrap();
     assert_eq!(site.load_errors.len(), 1, "{:#?}", site.load_errors);
     assert!(site.load_errors[0].path.ends_with("modules/bad.rhai"));
+}
+
+#[test]
+fn page_calls_a_bound_module_function() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ price::format(3) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("$3.00"), "{html}");
+}
+
+fn script_span(err: &Error) -> Option<(usize, usize)> {
+    match &err.kind {
+        ErrorKind::Script(e) => e.location.map(|l| (l.line, l.column)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn error_columns_are_unchanged_by_the_prefix() {
+    let tmp = site(&[
+        (
+            "modules/price.rhai",
+            "fn boom() { throw \"price exploded\" }\nfn format(x) { x }",
+        ),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\nab {{ price::boom() }} {{ price::format(1 +) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    let thrown = errors
+        .iter()
+        .any(|e| e.kind.to_string().contains("price exploded"));
+    assert!(thrown, "{errors:#?}");
+    let mut spans: Vec<_> = errors.iter().map(script_span).collect();
+    spans.sort();
+    // `boom` is at column 14 and the stray `)` at column 44, counted in the page's own text.
+    assert_eq!(spans, [Some((4, 14)), Some((4, 44))], "{errors:#?}");
+}
+
+#[test]
+fn layout_uses_the_pages_module_set() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main><footer>{{ price::format(9) }}</footer>",
+        ),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<footer>$9.00</footer>"), "{html}");
+}
+
+#[test]
+fn template_page_calls_a_bound_module_function() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.html",
+            "---\ntitle: Home\n---\n<p>{{ price::format(5) }}</p>\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<p>$5.00</p>"), "{html}");
+}
+
+#[test]
+fn sidecar_variables_stay_flat() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        ("content/index.rhai", "let total = 7;\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ total }} {{ price::format(total) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("7 $7.00"), "{html}");
+}
+
+/// A sidecar's functions don't reach the page's blocks today, so it can't alias a shared function for them.
+#[test]
+fn sidecar_functions_are_not_visible_to_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.rhai",
+            "fn format_price(x) { price::format(x) }\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ format_price(2) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
 }

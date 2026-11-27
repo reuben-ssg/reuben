@@ -7,6 +7,6 @@ tags: [a, b]
 {% let shown = page.tags.len(); %}
 Tags: {{ shown }}
 
-{{ import "card" as c; c::card("About", "/about/") }}
+{{ card::card("About", "/about/") }}
 
 `{{ not code }}`

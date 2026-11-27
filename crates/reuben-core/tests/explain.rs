@@ -189,6 +189,23 @@ fn sidecar_and_include_origins() {
 }
 
 #[test]
+fn bound_module_set_is_not_a_sidecar_variable() {
+    let tmp = site(&[
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
+        ("content/blog/post.md", POST),
+        ("content/blog/post.rhai", "let a = 1;\n"),
+        ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
+    ]);
+    let ex = explain(&tmp, "content/blog/post.md");
+    assert_eq!(entry(&ex, "a").value, "1");
+    assert!(
+        ex.entries.iter().all(|e| !e.name.contains('<')),
+        "{:?}",
+        ex.entries
+    );
+}
+
+#[test]
 fn lookup_by_path_or_url() {
     let tmp = site(&[("content/blog/post.md", POST)]);
     let site = Site::load(tmp.path()).unwrap();
