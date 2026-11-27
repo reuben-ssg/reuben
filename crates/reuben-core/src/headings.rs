@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::blocks::strip_placeholders;
 use crate::doc::{Document, Node, NodeKind};
+use crate::script::{Html, IncludedHeading};
+use crate::splice::{Markup, Output};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocEntry {
@@ -45,16 +47,31 @@ struct Ids {
 }
 
 impl Ids {
-    /// A `-n` suffix can collide with a heading literally named that way, so candidates are probed until one is free.
+    /// A page's own duplicate headings are numbered from `-1`.
     fn claim(&mut self, base: &str) -> String {
+        self.claim_from(base, 1)
+    }
+
+    /// A `-n` suffix can collide with a heading literally named that way, so candidates are probed until one is free.
+    fn claim_from(&mut self, base: &str, first: usize) -> String {
         let mut candidate = base.to_string();
         while self.used.contains(&candidate) {
-            let n = self.next.entry(base.to_string()).or_insert(1);
+            let n = self.next.entry(base.to_string()).or_insert(first);
             candidate = format!("{base}-{n}");
             *n += 1;
         }
         self.used.insert(candidate.clone());
         candidate
+    }
+}
+
+/// The ids headings from includes take on a page, around the ids the page's own headings took first.
+/// A taken id gets `-2`, then `-3`, so the second copy of an include on a page reads as the second.
+pub(crate) struct IdClaims(Ids);
+
+impl IdClaims {
+    pub(crate) fn claim(&mut self, base: &str) -> String {
+        self.0.claim_from(base, 2)
     }
 }
 
@@ -64,6 +81,153 @@ pub fn assign_ids(doc: &mut Document) -> Vec<TocEntry> {
     let mut toc = Vec::new();
     walk(doc, &mut ids, &mut toc, false);
     toc
+}
+
+/// Like [`assign_ids`], then renames every heading an include wrote into the tree (as `Generated` or
+/// `FilledHtmlBlock` output) to an id the page hasn't taken, in `outputs` too. The page's own headings keep the ids
+/// [`assign_ids`] gives them. Returns the table of contents with every heading in document order.
+///
+/// With `mark`, each heading's id in the tree is a marker for its place in the returned toc instead, for
+/// [`unmark`] to swap for the real id once the tree is rendered; an include uses it to find its headings' ids in its
+/// markup.
+pub(crate) fn assign_ids_with_includes(
+    doc: &mut Document,
+    outputs: &mut [Output],
+    mark: bool,
+) -> Vec<TocEntry> {
+    let mut ids = Ids::default();
+    let mut own = Vec::new();
+    walk(doc, &mut ids, &mut own, false);
+    let included = |o: &Output| matches!(o, Output::Html(m) if !m.headings.is_empty());
+    if !mark && !outputs.iter().any(included) {
+        return own;
+    }
+    let mut join = Join {
+        claims: IdClaims(ids),
+        own: own.into_iter(),
+        toc: Vec::new(),
+        outputs,
+        mark,
+    };
+    join.visit(doc);
+    join.toc
+}
+
+const MARK_OPEN: char = '\u{E002}';
+const MARK_CLOSE: char = '\u{E003}';
+
+fn marker(n: usize) -> String {
+    format!("{MARK_OPEN}{n}{MARK_CLOSE}")
+}
+
+/// `html` rendered from a tree [`assign_ids_with_includes`] marked, with each marker swapped for its heading's id
+/// from `toc`, as an include's output.
+pub(crate) fn unmark(html: &str, toc: &[TocEntry]) -> Html {
+    let mut markup = String::with_capacity(html.len());
+    let mut headings = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find(MARK_OPEN) {
+        markup.push_str(&rest[..start]);
+        let after = &rest[start + MARK_OPEN.len_utf8()..];
+        let found = after.split_once(MARK_CLOSE).and_then(|(n, tail)| {
+            let entry = toc.get(n.parse::<usize>().ok()?)?;
+            Some((entry, tail))
+        });
+        let Some((entry, tail)) = found else {
+            markup.push(MARK_OPEN);
+            rest = after;
+            continue;
+        };
+        let at = markup.len()..markup.len() + entry.id.len();
+        markup.push_str(&entry.id);
+        headings.push(IncludedHeading {
+            level: entry.level,
+            text: entry.text.clone(),
+            id: entry.id.clone(),
+            at,
+        });
+        rest = tail;
+    }
+    markup.push_str(rest);
+    Html {
+        markup,
+        origin: None,
+        headings,
+    }
+}
+
+/// The second walk of [`assign_ids_with_includes`], which meets every heading in document order.
+struct Join<'a> {
+    claims: IdClaims,
+    /// The page's own toc entries, which come in the order this walk meets their headings.
+    own: std::vec::IntoIter<TocEntry>,
+    toc: Vec<TocEntry>,
+    outputs: &'a mut [Output],
+    mark: bool,
+}
+
+impl Join<'_> {
+    fn visit(&mut self, node: &mut Node) {
+        match &mut node.kind {
+            NodeKind::Heading { id, .. } => {
+                if let Some(entry) = self.own.next() {
+                    if self.mark {
+                        *id = marker(self.toc.len());
+                    }
+                    self.toc.push(entry);
+                }
+                // An include inside a heading is left out, as the walk that gave the page's ids doesn't look in it.
+                return;
+            }
+            NodeKind::Generated { html, block, .. } => {
+                if let Some(markup) = self.rename(*block) {
+                    html.clone_from(&markup.html);
+                }
+            }
+            NodeKind::FilledHtmlBlock { html, fills } => {
+                let mut filled = String::with_capacity(html.len());
+                let mut last = 0;
+                for fill in fills.iter_mut() {
+                    filled.push_str(&html[last..fill.range.start]);
+                    let start = filled.len();
+                    match self.rename(fill.block) {
+                        Some(markup) => filled.push_str(&markup.html),
+                        None => filled.push_str(&html[fill.range.clone()]),
+                    }
+                    last = fill.range.end;
+                    fill.range = start..filled.len();
+                }
+                filled.push_str(&html[last..]);
+                *html = filled;
+            }
+            _ => {}
+        }
+        for child in &mut node.children {
+            self.visit(child);
+        }
+    }
+
+    /// Block `block`'s output with the headings in it renamed and added to the toc, or `None` if it has none.
+    fn rename(&mut self, block: usize) -> Option<&Markup> {
+        let Some(Output::Html(markup)) = self.outputs.get_mut(block) else {
+            return None;
+        };
+        if markup.headings.is_empty() {
+            return None;
+        }
+        let (claims, toc, mark) = (&mut self.claims, &mut self.toc, self.mark);
+        markup.rename_headings(|heading| {
+            let id = claims.claim(&heading.id);
+            let n = toc.len();
+            toc.push(TocEntry {
+                level: heading.level,
+                id: id.clone(),
+                text: heading.text.clone(),
+            });
+            if mark { marker(n) } else { id }
+        });
+        Some(markup)
+    }
 }
 
 /// Like [`assign_ids`] for a tree whose blocks haven't run. A heading holding a block placeholder

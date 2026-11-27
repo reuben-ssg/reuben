@@ -26,6 +26,7 @@ use crate::blocks::{self, Block, BlockKind, Extracted};
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Span};
 use crate::error::{Error, ErrorKind};
+use crate::headings;
 use crate::links::relative_links;
 use crate::markdown;
 use crate::splice::{self, Output};
@@ -573,15 +574,14 @@ impl IncludeRegistry {
             file: &file,
             args: &args,
         };
-        let markup = match &*parsed {
+        match &*parsed {
             Parsed::Markdown {
                 extracted,
                 doc,
                 asts,
-            } => include.markdown(extracted, doc, asts, &mut scope, &config)?,
-            Parsed::Script(ast) => include.script(ast, &mut scope, &config)?,
-        };
-        Ok(Html::new(markup))
+            } => include.markdown(extracted, doc, asts, &mut scope, &config),
+            Parsed::Script(ast) => include.script(ast, &mut scope, &config),
+        }
     }
 
     /// `real` read and parsed, which happens once however many threads ask.
@@ -744,7 +744,7 @@ impl Include<'_> {
         asts: &[Result<AST, Part>],
         scope: &mut Scope<'static>,
         config: &MarkdownConfig,
-    ) -> Result<String, Failure> {
+    ) -> Result<Html, Failure> {
         let mut outputs = Vec::with_capacity(extracted.blocks.len());
         let mut failure = Failure::default();
         for (block, ast) in extracted.blocks.iter().zip(asts) {
@@ -760,7 +760,7 @@ impl Include<'_> {
         let mut doc = doc.clone();
         splice::splice(&mut doc, &outputs, &extracted.map.lines());
         self.check_links(&doc, true)?;
-        render_markdown_fragment(doc, config).map_err(|e| Failure::own((None, e)))
+        render_with_headings(doc, &mut outputs, config)
     }
 
     fn block(
@@ -795,7 +795,7 @@ impl Include<'_> {
         ast: &AST,
         scope: &mut Scope<'static>,
         config: &MarkdownConfig,
-    ) -> Result<String, Failure> {
+    ) -> Result<Html, Failure> {
         let start = Span { line: 1, column: 1 };
         set_position(self.file, start, 0);
         self.check_reads(ast, file_span)?;
@@ -804,20 +804,29 @@ impl Include<'_> {
             .eval_ast_with_scope::<Dynamic>(scope, ast)
             .map_err(|e| failure_of(*e, |pos| in_file(start, 0, pos)))?;
         let text = if value.is::<Html>() {
-            return Ok(value.cast::<Html>().markup);
+            return Ok(Html {
+                origin: None,
+                ..value.cast::<Html>()
+            });
         } else if value.is_string() {
             value.into_string().unwrap_or_default()
         } else {
             match to_output(value, Escape::Html).map_err(|e| Failure::own((None, e)))? {
-                Output::Html(m) => return Ok(m.html),
+                Output::Html(m) => {
+                    return Ok(Html {
+                        markup: m.html,
+                        origin: None,
+                        headings: m.headings,
+                    });
+                }
                 Output::Text(text) => text,
-                Output::Nothing => return Ok(String::new()),
+                Output::Nothing => return Ok(Html::new(String::new())),
             }
         };
         let doc = markdown::parse_with(&text, 1, config.math);
         // Lines in the returned Markdown aren't lines of the file, so none are given.
         self.check_links(&doc, false)?;
-        render_markdown_fragment(doc, config).map_err(|e| Failure::own((None, e)))
+        render_with_headings(doc, &mut [], config)
     }
 
     /// A problem for every relative link in `doc`: an include lands on many pages, so there's nothing to be relative
@@ -858,6 +867,18 @@ impl Include<'_> {
             }
         }
     }
+}
+
+/// An include's spliced tree rendered, with ids for its headings and those of the includes it holds, which the page
+/// it lands on renames to keep them unique there.
+fn render_with_headings(
+    mut doc: Document,
+    outputs: &mut [Output],
+    config: &MarkdownConfig,
+) -> Result<Html, Failure> {
+    let toc = headings::assign_ids_with_includes(&mut doc, outputs, true);
+    let html = render_markdown_fragment(doc, config).map_err(|e| Failure::own((None, e)))?;
+    Ok(headings::unmark(&html, &toc))
 }
 
 /// `err`, raised by an include's code, as a failure: an include it called that failed is a cause, not a problem of

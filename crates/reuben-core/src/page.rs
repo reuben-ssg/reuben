@@ -283,8 +283,13 @@ pub fn render_body(
     }
     // A failed block is spliced as `Output::Nothing`, so link and math errors on the page still surface.
     splice::splice(&mut doc, &outputs, &extracted.map.lines());
-    // Ids are assigned first so a heading's slug reads its LaTeX, not the MathML's annotation.
-    let toc = headings::toc_array(&headings::assign_ids(&mut doc));
+    // Ids are assigned first so a heading's slug reads its LaTeX, not the MathML's annotation. Includes are cached
+    // across pages, so the ids of their headings are made unique here, per page.
+    let toc = headings::toc_array(&headings::assign_ids_with_includes(
+        &mut doc,
+        &mut outputs,
+        false,
+    ));
     let (link_problems, anchors) = links::resolve_tree(
         &mut doc,
         &page.rel,

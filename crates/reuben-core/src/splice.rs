@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::doc::{Document, Fill, Node, NodeKind, Origin};
 use crate::error::{Error, ErrorKind};
+use crate::script::IncludedHeading;
 
 /// What a block produced. `Text` is escaped text from strings and scalars, `Html` is raw markup from `Html` values,
 /// and `Nothing` is a setup block or `()`.
@@ -15,11 +16,12 @@ pub enum Output {
 }
 
 /// Raw markup plus the include lines that wrote parts of it. Each range is the byte range of `html` contributed by
-/// one `Html` value that came from an include.
+/// one `Html` value that came from an include. `headings` are the headings includes rendered into `html`, in order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Markup {
     pub html: String,
     pub origins: Vec<(std::ops::Range<usize>, Origin)>,
+    pub headings: Vec<IncludedHeading>,
 }
 
 impl From<&str> for Markup {
@@ -33,7 +35,43 @@ impl From<String> for Markup {
         Self {
             html,
             origins: Vec::new(),
+            headings: Vec::new(),
         }
+    }
+}
+
+impl Markup {
+    /// Gives each heading, in order, the id `rename` returns for it, moving the origins and later headings to match.
+    pub(crate) fn rename_headings(&mut self, mut rename: impl FnMut(&IncludedHeading) -> String) {
+        let mut html = String::with_capacity(self.html.len());
+        let mut last = 0;
+        // Each heading's old end, with the bytes added and removed up to it.
+        let mut moves = Vec::with_capacity(self.headings.len());
+        let (mut added, mut removed) = (0, 0);
+        for heading in &mut self.headings {
+            let id = rename(heading);
+            html.push_str(&self.html[last..heading.at.start]);
+            let start = html.len();
+            html.push_str(&id);
+            last = heading.at.end;
+            added += id.len();
+            removed += heading.at.len();
+            moves.push((heading.at.end, added, removed));
+            heading.at = start..html.len();
+            heading.id = id;
+        }
+        html.push_str(&self.html[last..]);
+        let moved = |p: usize| {
+            moves
+                .iter()
+                .rev()
+                .find(|(end, ..)| *end <= p)
+                .map_or(p, |(_, added, removed)| p + added - removed)
+        };
+        for (range, _) in &mut self.origins {
+            *range = moved(range.start)..moved(range.end);
+        }
+        self.html = html;
     }
 }
 
@@ -446,6 +484,42 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn renaming_headings_moves_origins_and_later_headings() {
+        let heading = |id: &str, at| IncludedHeading {
+            level: 2,
+            text: "U".into(),
+            id: id.into(),
+            at,
+        };
+        let origin = Origin {
+            file: "modules/m.rhai".into(),
+            line: 1,
+        };
+        let html = "<h2 id=\"u\">U</h2><b>x</b><h2 id=\"u\">U</h2>".to_string();
+        let mut m = Markup {
+            origins: vec![(17..25, origin.clone())],
+            headings: vec![heading("u", 8..9), heading("u", 33..34)],
+            html,
+        };
+        let mut n = 0;
+        m.rename_headings(|h| {
+            n += 1;
+            format!("{}-{n}0", h.id)
+        });
+        assert_eq!(
+            m.html,
+            "<h2 id=\"u-10\">U</h2><b>x</b><h2 id=\"u-20\">U</h2>"
+        );
+        assert_eq!(m.origins, [(20..28, origin)]);
+        assert_eq!(&m.html[m.origins[0].0.clone()], "<b>x</b>");
+        assert_eq!(
+            m.headings,
+            [heading("u-10", 8..12), heading("u-20", 36..40)]
+        );
+        assert!(m.headings.iter().all(|h| m.html[h.at.clone()] == h.id));
     }
 
     #[test]

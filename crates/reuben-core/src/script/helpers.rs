@@ -43,6 +43,7 @@ pub fn register(engine: &mut Engine, site_root: &Path, include_files: &IncludeFi
         .register_fn("raw", move |ctx: NativeCallContext, s: &str| Html {
             markup: s.to_string(),
             origin: origin_of(&ctx, &raw_files),
+            headings: Vec::new(),
         })
         .register_fn("escape", |s: &str| escape_text(s).into_owned())
         .register_fn("sort_by", |items: &mut Array, key: &str| {
@@ -92,6 +93,7 @@ pub fn register_markdown(
                 Ok(Html {
                     markup: render_markdown_fragment(doc, &config)?,
                     origin: origin_of(&ctx, &markdown_files),
+                    headings: Vec::new(),
                 })
             },
         );

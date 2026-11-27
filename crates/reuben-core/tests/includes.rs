@@ -650,3 +650,156 @@ fn relative_link_from_a_script_include_is_an_error() {
     assert!(text.contains("`rules.md`"), "{text}");
     assert!(text.contains("`@/guide/rules.md`"), "{text}");
 }
+
+/// A layout that prints the page's final table of contents as `id:level:text` entries before the content.
+const TOC_LAYOUT: (&str, &str) = (
+    "layouts/default.html",
+    "[{{ page.toc.map(|e| e.id + \":\" + e.level + \":\" + e.text) }}]{{ content }}",
+);
+
+#[test]
+fn included_heading_appears_in_page_toc_in_order() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n\nRun it.\n"),
+        (
+            "content/index.md",
+            &page("# Top\n\n{{ include(\"usage.md\") }}\n\n## End\n"),
+        ),
+        TOC_LAYOUT,
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("[top:1:Topusage:2:Usageend:2:End]"), "{html}");
+    assert!(html.contains("<h2 id=\"usage\">Usage</h2>"), "{html}");
+}
+
+#[test]
+fn same_include_twice_suffixes_the_second_copy_with_2_then_3() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/index.md",
+            &page(
+                "{{ include(\"usage.md\") }}\n\n{{ include(\"usage.md\") }}\n\n{{ include(\"usage.md\") }}\n",
+            ),
+        ),
+        TOC_LAYOUT,
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("[usage:2:Usageusage-2:2:Usageusage-3:2:Usage]"),
+        "{html}"
+    );
+    for id in ["usage", "usage-2", "usage-3"] {
+        assert!(
+            html.contains(&format!("<h2 id=\"{id}\">Usage</h2>")),
+            "{id}: {html}"
+        );
+    }
+}
+
+#[test]
+fn included_heading_colliding_with_a_page_heading_gets_a_unique_id() {
+    // The page's own heading keeps its id even though the include comes first.
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"usage.md\") }}\n\n## Usage\n"),
+        ),
+        TOC_LAYOUT,
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("[usage-2:2:Usageusage:2:Usage]"), "{html}");
+    assert!(html.contains("<h2 id=\"usage-2\">Usage</h2>"), "{html}");
+    assert!(html.contains("<h2 id=\"usage\">Usage</h2>"), "{html}");
+}
+
+#[test]
+fn nested_and_script_include_headings_join_the_toc() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "includes/outer.md",
+            "# Outer\n\n{{ include(\"usage.md\") }}\n\n{{ include(\"usage.md\") }}\n",
+        ),
+        ("includes/parts/notes.rhai", "\"## Notes\\n\\nText.\"\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"outer.md\") }}\n\n{{ include(\"parts/notes.rhai\") }}\n"),
+        ),
+        TOC_LAYOUT,
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("[outer:1:Outerusage:2:Usageusage-2:2:Usagenotes:2:Notes]"),
+        "{html}"
+    );
+    for tag in [
+        "<h1 id=\"outer\">Outer</h1>",
+        "<h2 id=\"usage\">Usage</h2>",
+        "<h2 id=\"usage-2\">Usage</h2>",
+        "<h2 id=\"notes\">Notes</h2>",
+    ] {
+        assert!(html.contains(tag), "{tag}: {html}");
+    }
+}
+
+#[test]
+fn shared_include_gets_ids_per_page_at_any_job_count() {
+    let files = [
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/a.md",
+            &page("{{ include(\"usage.md\") }}\n") as &str,
+        ),
+        (
+            "content/b.md",
+            &page("## Usage\n\n{{ include(\"usage.md\") }}\n"),
+        ),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, *t)).collect();
+    let tmp = site(&files);
+    let pages = |jobs| {
+        let site = Site::load(tmp.path()).unwrap();
+        let (output, _) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: Some(jobs),
+            })
+            .unwrap();
+        ["a/index.html", "b/index.html"].map(|file| match output.files.get(Path::new(file)) {
+            Some(OutputFile::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+            other => panic!("{file}: {other:?}"),
+        })
+    };
+    let one = pages(1);
+    assert!(one[0].contains("<h2 id=\"usage\">Usage</h2>"), "{}", one[0]);
+    assert!(one[1].contains("<h2 id=\"usage\">Usage</h2>"), "{}", one[1]);
+    assert!(
+        one[1].contains("<h2 id=\"usage-2\">Usage</h2>"),
+        "{}",
+        one[1]
+    );
+    assert_eq!(one, pages(8));
+}
+
+#[test]
+fn include_in_an_html_block_renames_its_headings_too() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/index.md",
+            &page(
+                "## Usage\n\n<div>\n{{ include(\"usage.md\") }}\n</div>\n\n<section>\n{{ include(\"usage.md\") }}\n</section>\n",
+            ),
+        ),
+        TOC_LAYOUT,
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("[usage:2:Usageusage-2:2:Usageusage-3:2:Usage]"),
+        "{html}"
+    );
+    assert!(html.contains("<h2 id=\"usage-2\">Usage</h2>"), "{html}");
+    assert!(html.contains("<h2 id=\"usage-3\">Usage</h2>"), "{html}");
+}

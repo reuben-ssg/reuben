@@ -421,7 +421,9 @@ fn generated_pieces(
     origins: &mut Vec<Origin>,
 ) -> Vec<(String, Place)> {
     let mut ranges: Vec<&(Range<usize>, Origin)> = match output {
-        Some(Output::Html(Markup { html, origins })) if html == text => origins.iter().collect(),
+        Some(Output::Html(Markup { html, origins, .. })) if html == text => {
+            origins.iter().collect()
+        }
         _ => Vec::new(),
     };
     let made = |origin| Place::Made { line, origin };
@@ -570,6 +572,7 @@ mod tests {
         let outputs = [Output::Html(Markup {
             html: html.into(),
             origins: vec![(0..html.len(), origin.clone())],
+            headings: Vec::new(),
         })];
         assert_eq!(
             items(&format!("{}\n", placeholder(0)), &outputs),
@@ -592,6 +595,7 @@ mod tests {
         let outputs = [Output::Html(Markup {
             html: html.into(),
             origins: vec![(0..html.len(), origin.clone())],
+            headings: Vec::new(),
         })];
         let found = items(
             &format!("a {} b <a href=\"/d/\">d</a>\n", placeholder(0)),
@@ -617,6 +621,7 @@ mod tests {
         let outputs = [Output::Html(Markup {
             html: html.into(),
             origins: vec![(0..html.len(), origin.clone())],
+            headings: Vec::new(),
         })];
         let found = items(&format!("one\n\n{}\n", placeholder(0)), &outputs);
         assert_eq!(

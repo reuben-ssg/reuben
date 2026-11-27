@@ -24,12 +24,13 @@ use crate::links::PageIndex;
 use crate::splice::{Markup, Output};
 use crate::template::Escape;
 
-/// Raw markup from `raw` or `markdown`. `origin` is the module line that made it, `None` when a page, layout or
-/// sidecar did.
+/// Raw markup from `raw`, `markdown` or `include`. `origin` is the module line that made it, `None` when a page,
+/// layout or sidecar did. `headings` are the headings an include rendered into `markup`, in order.
 #[derive(Clone)]
 pub struct Html {
     pub markup: String,
     pub origin: Option<Origin>,
+    pub headings: Vec<IncludedHeading>,
 }
 
 impl Html {
@@ -37,8 +38,19 @@ impl Html {
         Self {
             markup,
             origin: None,
+            headings: Vec::new(),
         }
     }
+}
+
+/// A heading an include rendered. `id` is the id it has in the include's markup, at byte range `at` of that markup;
+/// the page it lands on renames it to an id unique on the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludedHeading {
+    pub level: u8,
+    pub text: String,
+    pub id: String,
+    pub at: std::ops::Range<usize>,
 }
 
 /// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
@@ -653,12 +665,21 @@ fn write_value(
         Ok(())
     } else if value.is::<Html>() {
         *html = true;
-        let Html { markup, origin } = value.cast::<Html>();
+        let Html {
+            markup,
+            origin,
+            headings,
+        } = value.cast::<Html>();
         let start = out.html.len();
         out.html.push_str(&markup);
         if let Some(origin) = origin {
             out.origins.push((start..out.html.len(), origin));
         }
+        out.headings
+            .extend(headings.into_iter().map(|h| IncludedHeading {
+                at: h.at.start + start..h.at.end + start,
+                ..h
+            }));
         Ok(())
     } else if value.is_array() {
         let items = value.into_array().map_err(|t| t.to_string())?;
