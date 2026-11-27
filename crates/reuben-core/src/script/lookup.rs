@@ -6,10 +6,6 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Module,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "include() looks names up with this from Task 6")
-    )]
     Include,
 }
 

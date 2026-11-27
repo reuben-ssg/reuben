@@ -305,6 +305,7 @@ impl Site {
         let (site_data, mut data_errors) =
             data::load(root, (!modules_broken).then_some(&engine), &site_scope);
         errors.append(&mut data_errors);
+        engine.set_site_scope(site_scope.clone(), site_data.value.clone());
 
         let content = root.join("content");
         let mut walk_errors = Vec::new();
@@ -329,6 +330,15 @@ impl Site {
                 if path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+                {
+                    return false;
+                }
+                // `_name.md` is an include and no `_` file is published. `_name.css` partials stay loaded so a
+                // stylesheet can import them; the CSS pass never writes them out.
+                if !is_css(rel)
+                    && path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('_'))
                 {
                     return false;
                 }

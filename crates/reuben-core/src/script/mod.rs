@@ -3,6 +3,7 @@
 pub(crate) mod bindings;
 pub mod collection;
 pub(crate) mod helpers;
+pub(crate) mod include;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
@@ -68,6 +69,7 @@ pub struct ScriptEngine {
     engine: rhai::Engine,
     include_files: IncludeFiles,
     modules: modules::ModuleRegistry,
+    includes: Arc<include::IncludeRegistry>,
 }
 
 impl std::fmt::Debug for ScriptEngine {
@@ -84,6 +86,46 @@ thread_local! {
     static CURRENT_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
     static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Makes `file`, with its code starting at `start` after `prefix` characters of imports, what positions in errors,
+/// `print` and `asset()` misses are reported against.
+fn set_position(file: &str, start: Span, prefix: usize) {
+    CURRENT_FILE.with(|f| f.borrow_mut().replace_range(.., file));
+    CURRENT_START.with(|s| s.set(start));
+    CURRENT_PREFIX.with(|p| p.set(prefix));
+}
+
+/// The file being evaluated on this thread, if any.
+fn current_file() -> Option<PathBuf> {
+    CURRENT_FILE.with(|f| {
+        let f = f.borrow();
+        (!f.is_empty()).then(|| PathBuf::from(&*f))
+    })
+}
+
+/// This thread's evaluation position, put back when dropped, so an include rendered in the middle of a block leaves
+/// the caller's errors pointing into the caller.
+struct SavedPosition {
+    file: String,
+    start: Span,
+    prefix: usize,
+}
+
+impl SavedPosition {
+    fn save() -> Self {
+        Self {
+            file: CURRENT_FILE.with(|f| f.borrow().clone()),
+            start: CURRENT_START.with(std::cell::Cell::get),
+            prefix: CURRENT_PREFIX.with(std::cell::Cell::get),
+        }
+    }
+}
+
+impl Drop for SavedPosition {
+    fn drop(&mut self) {
+        set_position(&self.file, self.start, self.prefix);
+    }
 }
 
 /// An `asset()` call that named no file, with the file and position of the call.
@@ -225,6 +267,12 @@ impl ScriptEngine {
     /// A page render's `LinkContext` still supplies its own settings. Call before loading modules or data.
     pub fn set_markdown(&mut self, config: &MarkdownConfig) {
         helpers::register_markdown(&mut self.engine, &self.include_files, config.clone());
+        self.includes.set_markdown(config.clone());
+    }
+
+    /// The `site` and `data` that includes see. Until it's called, both are empty.
+    pub fn set_site_scope(&self, site: rhai::Map, data: rhai::Map) {
+        self.includes.set_site_scope(site, data);
     }
 
     pub fn new(site_root: &Path) -> Self {
@@ -239,14 +287,14 @@ impl ScriptEngine {
         engine.set_max_map_size(100_000);
         engine.disable_symbol("eval");
         let include_files = IncludeFiles::default();
-        let modules = modules::ModuleRegistry::new(
-            Roots {
-                site: site_root.to_path_buf(),
-                theme: None,
-            },
-            include_files.clone(),
-        );
+        let roots = Roots {
+            site: site_root.to_path_buf(),
+            theme: None,
+        };
+        let modules = modules::ModuleRegistry::new(roots.clone(), include_files.clone());
         engine.set_module_resolver(modules.clone());
+        let includes = Arc::new(include::IncludeRegistry::new(roots));
+        include::register(&mut engine, includes.clone());
         engine.on_print(|text| {
             CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
         });
@@ -266,15 +314,20 @@ impl ScriptEngine {
             engine,
             include_files,
             modules,
+            includes,
         }
     }
 
-    /// Looks modules up in `roots` from now on, and compiles every `*.rhai` file under the site's and the theme's
+    /// Looks modules and includes up in `roots` from now on, and compiles every `*.rhai` file under the site's and the theme's
     /// `modules/` so a broken one is reported at load, before any page runs.
     /// A `.rhai` file left in `includes/` is an error too.
     pub(crate) fn load_modules(&mut self, roots: &Roots) -> Result<(), Vec<Error>> {
         self.modules = modules::ModuleRegistry::new(roots.clone(), self.include_files.clone());
         self.engine.set_module_resolver(self.modules.clone());
+        let includes = include::IncludeRegistry::new(roots.clone());
+        includes.set_markdown(self.includes.markdown());
+        self.includes = Arc::new(includes);
+        include::register(&mut self.engine, self.includes.clone());
         let mut errors = leftover_includes(roots);
         let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())
@@ -345,9 +398,7 @@ impl ScriptEngine {
         } else {
             std::borrow::Cow::Owned(imports + block.source.as_str())
         };
-        CURRENT_FILE.with(|f| f.borrow_mut().clone_from(&file_str));
-        CURRENT_START.with(|s| s.set(block.span));
-        CURRENT_PREFIX.with(|p| p.set(prefix));
+        set_position(&file_str, block.span, prefix);
         let map_pos = |pos: rhai::Position| in_file(block.span, prefix, pos);
         let mut ast = self.engine.compile(&*source).map_err(|e| ScriptError {
             message: parse_message(&e),
@@ -424,9 +475,7 @@ impl ScriptEngine {
 
     fn compile_file(&self, path: &Path) -> Result<rhai::AST, ScriptError> {
         let path_str = path.display().to_string();
-        CURRENT_FILE.with(|f| f.borrow_mut().clone_from(&path_str));
-        CURRENT_START.with(|s| s.set(Span { line: 1, column: 1 }));
-        CURRENT_PREFIX.with(|p| p.set(0));
+        set_position(&path_str, Span { line: 1, column: 1 }, 0);
         let plain = |message: String, pos: rhai::Position| ScriptError {
             message,
             location: file_span(pos),
@@ -520,7 +569,7 @@ fn runtime_error(
     };
     let message = match inner {
         rhai::EvalAltResult::ErrorStackOverflow(_) => {
-            "include call depth limit (32) exceeded; an include probably calls itself".to_string()
+            "call depth limit (32) exceeded; a function probably calls itself, directly or through others".to_string()
         }
         other => other.to_string(),
     };
@@ -739,7 +788,7 @@ mod tests {
         let err = eval_with("loop", None, &importing("ping", "m::ping(0)")).unwrap_err();
         assert_eq!(
             err.message,
-            "include call depth limit (32) exceeded; an include probably calls itself"
+            "call depth limit (32) exceeded; a function probably calls itself, directly or through others"
         );
         assert_eq!(err.location.unwrap().line, 10);
     }

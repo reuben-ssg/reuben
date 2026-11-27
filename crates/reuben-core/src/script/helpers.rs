@@ -6,7 +6,7 @@ use rhai::{Array, Dynamic, Engine, EvalAltResult, NativeCallContext};
 
 use super::{Html, IncludeFiles, collection, record_asset_miss, with_current_link};
 use crate::config::MarkdownConfig;
-use crate::doc::Origin;
+use crate::doc::{Document, Origin};
 use crate::html::{HtmlOptions, escape_text, render_opts};
 use crate::links::{parse_source_link, resolve_tree, source_links};
 use crate::markdown::parse_with;
@@ -87,40 +87,49 @@ pub fn register_markdown(
         .register_fn(
             "markdown",
             move |ctx: NativeCallContext, s: &str| -> RhaiResult<Html> {
-                let config = with_current_link(|ctx| {
-                    ctx.map_or_else(|| default.clone(), |c| c.markdown.clone())
-                });
-                let math = config.math;
-                let mut doc = parse_with(s, 1, math);
-                if math {
-                    render_math(&mut doc).map_err(|errors| {
-                        let (span, message) = &errors[0];
-                        format!("math at {}:{}: {message}", span.line, span.column)
-                    })?;
-                }
-                // Anchors aren't checked here: the output may land anywhere on the page.
-                let messages: Vec<String> = with_current_link(|ctx| match ctx {
-                    Some(ctx) => {
-                        resolve_tree(&mut doc, &ctx.page_rel, &ctx.index, &ctx.base_path, false)
-                            .0
-                            .iter()
-                            .map(|(_, p)| p.to_string())
-                            .collect()
-                    }
-                    None => source_links(&doc)
-                        .into_iter()
-                        .map(|dest| format!("markdown: `{dest}` needs a page being built"))
-                        .collect(),
-                });
-                if !messages.is_empty() {
-                    return Err(messages.join("; ").into());
-                }
+                let config = fragment_config(&default);
+                let doc = parse_with(s, 1, config.math);
                 Ok(Html {
-                    markup: render_opts(&doc, &HtmlOptions::from(&config)),
+                    markup: render_markdown_fragment(doc, &config)?,
                     origin: origin_of(&ctx, &markdown_files),
                 })
             },
         );
+}
+
+/// The `[markdown]` settings a fragment renders with: the page's while one renders, otherwise `default`.
+pub(crate) fn fragment_config(default: &MarkdownConfig) -> MarkdownConfig {
+    with_current_link(|ctx| ctx.map_or_else(|| default.clone(), |c| c.markdown.clone()))
+}
+
+/// Renders a parsed fragment of Markdown to HTML with `config`: its math, and its source links resolved against the
+/// page being built.
+pub(crate) fn render_markdown_fragment(
+    mut doc: Document,
+    config: &MarkdownConfig,
+) -> Result<String, String> {
+    if config.math {
+        render_math(&mut doc).map_err(|errors| {
+            let (span, message) = &errors[0];
+            format!("math at {}:{}: {message}", span.line, span.column)
+        })?;
+    }
+    // Anchors aren't checked here: the output may land anywhere on the page.
+    let messages: Vec<String> = with_current_link(|ctx| match ctx {
+        Some(ctx) => resolve_tree(&mut doc, &ctx.page_rel, &ctx.index, &ctx.base_path, false)
+            .0
+            .iter()
+            .map(|(_, p)| p.to_string())
+            .collect(),
+        None => source_links(&doc)
+            .into_iter()
+            .map(|dest| format!("markdown: `{dest}` needs a page being built"))
+            .collect(),
+    });
+    if !messages.is_empty() {
+        return Err(messages.join("; "));
+    }
+    Ok(render_opts(&doc, &HtmlOptions::from(config)))
 }
 
 /// Registering again replaces the earlier `url_for`, so this is also how the real `base_url` is applied.
