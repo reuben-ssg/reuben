@@ -30,7 +30,7 @@ use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, pre
 use crate::page::{Failed, PreBlock};
 use crate::route::{Route, route_for_page, route_for_template};
 use crate::script::helpers::url_for;
-use crate::script::{Html, LinkContext, ScriptEngine, take_asset_misses, with_link_context};
+use crate::script::{Html, LinkContext, Roots, ScriptEngine, take_asset_misses, with_link_context};
 use crate::sitemap;
 use crate::template::{self, Escape};
 use crate::theme::{PageShell, builtin_page};
@@ -113,9 +113,9 @@ pub struct Site {
     /// Markdown files under `content/` (relative to it) that failed to load. Links to them resolve, so the
     /// file's own error isn't repeated on every page that links to it.
     failed_markdown: Vec<PathBuf>,
-    /// An `includes/*.rhai` file failed, so nothing that runs Rhai is rendered: every call into the includes would
-    /// fail and bury the real error.
-    pub(crate) includes_broken: bool,
+    /// A file in `modules/` failed, or a `.rhai` file was left in `includes/`, so nothing that runs Rhai is
+    /// rendered: every call into those files would fail and bury the real error.
+    pub(crate) modules_broken: bool,
     /// Some script may read `collections`, so members' summaries and tocs were parsed at load. See
     /// [`collections_named`].
     pub(crate) collections_named: bool,
@@ -285,16 +285,19 @@ impl Site {
         let mut engine = ScriptEngine::new(root);
         engine.set_base_url(&config.base_url);
         engine.set_markdown(&config.markdown);
-        let include_errors = engine
-            .load_includes(&include_dirs(root, &config))
+        let module_errors = engine
+            .load_modules(&Roots {
+                site: root.to_path_buf(),
+                theme: config.theme.clone(),
+            })
             .err()
             .unwrap_or_default();
-        let includes_broken = !include_errors.is_empty();
-        errors.extend(include_errors);
+        let modules_broken = !module_errors.is_empty();
+        errors.extend(module_errors);
         let site_scope = page::site_map(&config).map_err(|e| vec![e])?;
 
         let (site_data, mut data_errors) =
-            data::load(root, (!includes_broken).then_some(&engine), &site_scope);
+            data::load(root, (!modules_broken).then_some(&engine), &site_scope);
         errors.append(&mut data_errors);
 
         let content = root.join("content");
@@ -428,7 +431,7 @@ impl Site {
             load_errors: errors,
             broken_dirs: dirs.broken().clone(),
             failed_markdown,
-            includes_broken,
+            modules_broken,
             site_map: site_scope,
             collections_named,
         })
@@ -587,7 +590,7 @@ impl Site {
         // Skipped pages count as failed with nothing to add, so templated partials still import as empty.
         let render_all =
             |batch: &[&Page], assets: &Arc<AssetMap>| -> Vec<Result<Rendered, Failed>> {
-                if self.includes_broken {
+                if self.modules_broken {
                     batch.iter().map(|_| Err(Failed::default())).collect()
                 } else {
                     pool.install(|| batch.par_iter().map(|p| render_one(p, assets)).collect())
@@ -1398,12 +1401,12 @@ fn built_html(output: &Output, stage: Option<&Path>, page: &Page) -> Option<Resu
 
 /// Whether any script a render may run names `collections`: a Markdown page's body when it has a block opener, a
 /// template page's body, a sidecar, any file in the site's or the theme's `layouts/` (comments and unused layouts
-/// included), or an include as it was compiled. A sidecar or layout that can't be read counts as naming it.
+/// included), or a module as it was compiled. A sidecar or layout that can't be read counts as naming it.
 ///
 /// When none does, no page can read another's summary or toc, because a script reaches a scope variable only by
 /// naming it: `eval` is disabled, scripts can't list their scope, `markdown()` never runs blocks so no script text
-/// is built at run time, the module resolver is the dummy one so nothing is imported, and includes can't see a
-/// page's constants, as each is evaluated into a module from an empty scope (`global::collections` fails there).
+/// is built at run time, and modules can't see a page's constants, as each is evaluated from an empty scope
+/// (`global::collections` fails there).
 fn collections_named(root: &Path, config: &Config, pages: &[Page], engine: &ScriptEngine) -> bool {
     const NAME: &str = "collections";
     let names = |path: &Path| fs::read_to_string(path).map_or(true, |text| text.contains(NAME));
@@ -1424,7 +1427,7 @@ fn collections_named(root: &Path, config: &Config, pages: &[Page], engine: &Scri
         };
         (blocks && page.body.contains(NAME)) || page.sidecar.as_deref().is_some_and(names)
     };
-    engine.includes_mention(NAME)
+    engine.modules_mention(NAME)
         || pages.iter().any(in_page)
         || [Some(root), config.theme.as_deref()]
             .into_iter()
@@ -1432,13 +1435,13 @@ fn collections_named(root: &Path, config: &Config, pages: &[Page], engine: &Scri
             .any(|dir| in_dir(&dir.join("layouts")))
 }
 
-/// The folders of `*.rhai` includes that exist, lowest precedence first: the theme's, then the site's.
-pub(crate) fn include_dirs(root: &Path, config: &Config) -> Vec<PathBuf> {
+/// The `folder` (`modules` or `includes`) of the theme and the site, where each exists, lowest precedence first.
+pub(crate) fn shared_dirs(root: &Path, config: &Config, folder: &str) -> Vec<PathBuf> {
     config
         .theme
         .iter()
-        .map(|t| t.join("includes"))
-        .chain([root.join("includes")])
+        .map(|t| t.join(folder))
+        .chain([root.join(folder)])
         .filter(|d| d.is_dir())
         .collect()
 }
@@ -2656,15 +2659,18 @@ mod tests {
         );
     }
 
-    /// The `collections` scan relies on includes not seeing a page's constants.
+    /// The `collections` scan relies on modules not seeing a page's constants.
     #[test]
-    fn an_include_cannot_reach_collections_through_global() {
+    fn a_module_cannot_reach_collections_through_global() {
         let tmp = site_dir(&[
             (
-                "includes/peek.rhai",
+                "modules/peek.rhai",
                 "fn peek() { global::collections.docs.len() }\n",
             ),
-            ("content/index.md", "---\ntitle: Home\n---\n{{ peek() }}\n"),
+            (
+                "content/index.md",
+                "---\ntitle: Home\n---\n{{ import \"peek\" as p; p::peek() }}\n",
+            ),
             ("content/docs/a.md", "---\ntitle: A\n---\nAlpha.\n"),
         ]);
         let failure = render_site(tmp.path()).unwrap_err();

@@ -81,16 +81,19 @@ fn check_counts_errors_and_findings() {
 }
 
 #[test]
-fn include_note_is_printed() {
+fn module_note_is_printed() {
     let tmp = site(&[
         (
-            "includes/card.rhai",
+            "modules/card.rhai",
             "// a card\nfn card() { raw(\"<a href='/a/'>read more</a>\") }\n",
         ),
-        ("content/a.md", "---\ntitle: A\n---\n# A\n\n{{ card() }}\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n# A\n\n{{ import \"card\" as c; c::card() }}\n",
+        ),
     ]);
     check(&tmp).code(1).stderr(predicates::str::contains(
-        "= note: from includes/card.rhai:2",
+        "= note: from modules/card.rhai:2",
     ));
 }
 
@@ -98,19 +101,22 @@ fn include_note_is_printed() {
 fn diagnostics_name_files_relative_to_the_root() {
     let tmp = site(&[
         (
-            "includes/card.rhai",
+            "modules/card.rhai",
             "// a card\nfn card() { raw(\"<a href='/a/'>read more</a>\") }\n",
         ),
+        ("modules/fail.rhai", "fn fail() {\n    throw \"boom\";\n}\n"),
         (
-            "includes/fail.rhai",
-            "fn fail() {\n    throw \"boom\";\n}\n",
+            "content/a.md",
+            "---\ntitle: A\n---\n# A\n\n{{ import \"card\" as c; c::card() }}\n",
         ),
-        ("content/a.md", "---\ntitle: A\n---\n# A\n\n{{ card() }}\n"),
         (
             "content/b.md",
             "---\ntitle: B\n---\n# One\n\n<h1>Two</h1>\n",
         ),
-        ("content/c.md", "---\ntitle: C\n---\n# C\n\n{{ fail() }}\n"),
+        (
+            "content/c.md",
+            "---\ntitle: C\n---\n# C\n\n{{ import \"fail\" as f; f::fail() }}\n",
+        ),
         ("content/d.md", "---\ndraft: false\n---\n# D\n"),
     ]);
     assert!(tmp.path().is_absolute());
@@ -118,10 +124,10 @@ fn diagnostics_name_files_relative_to_the_root() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     for expected in [
         "--> content/a.md:6:1",
-        "= note: from includes/card.rhai:2",
+        "= note: from modules/card.rhai:2",
         "--> content/b.md (built as b/index.html, line ",
         "--> content/c.md:6:",
-        "= in include `fail` (includes/fail.rhai:2:",
+        "= in module `fail` (modules/fail.rhai:2:",
         "error: content/d.md: front matter: `title` is required",
     ] {
         assert!(stderr.contains(expected), "{expected:?} in:\n{stderr}");

@@ -143,11 +143,17 @@ fn markdown_links_named_by_title_or_image() {
 fn include_finding_names_both() {
     let tmp = site(&[
         (
-            "includes/card.rhai",
+            "modules/card.rhai",
             "// a card\nfn card() { raw(\"<a href='/a/'>read more</a>\") }\n",
         ),
-        ("content/a.md", "---\ntitle: A\n---\n{{ card() }}\n"),
-        ("content/b.md", "---\ntitle: B\n---\n\n{{ card() }}\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ import \"card\" as c; c::card() }}\n",
+        ),
+        (
+            "content/b.md",
+            "---\ntitle: B\n---\n\n{{ import \"card\" as c; c::card() }}\n",
+        ),
     ]);
     let all = findings(&tmp);
     let hits = with_rule(&all, Rule::LinkText);
@@ -156,7 +162,7 @@ fn include_finding_names_both() {
         assert_eq!(names(&hit.path), page);
         assert_eq!(hit.location.unwrap().line, line);
         let origin = hit.include.as_ref().expect("include named");
-        assert!(origin.file.ends_with("includes/card.rhai"), "{origin:?}");
+        assert!(origin.file.ends_with("modules/card.rhai"), "{origin:?}");
         assert_eq!(origin.line, 2);
     }
 }
@@ -178,15 +184,15 @@ fn link_text_lines(all: &[Finding]) -> Vec<(usize, Option<(String, usize)>)> {
 fn include_output_inside_an_html_block_is_located_at_its_call() {
     let tmp = site(&[
         (
-            "includes/card.rhai",
+            "modules/card.rhai",
             "// a card\nfn card(name) {\n    raw(\"<div>\\n<a href='/\" + name + \"/'>read more</a>\\n</div>\")\n}\n",
         ),
         (
             "content/index.md",
             "---\ntitle: Home\n---\n# Home\n\n\
              <div class=\"grid\">\n\
-             {{ card(\"a\") }}\n\
-             {{ card(\"b\") }}\n\
+             {{ import \"card\" as c; c::card(\"a\") }}\n\
+             {{ import \"card\" as c; c::card(\"b\") }}\n\
              <a href=\"/x/\">here</a>\n\
              </div>\n",
         ),
@@ -201,18 +207,21 @@ fn include_output_inside_an_html_block_is_located_at_its_call() {
 #[test]
 fn include_calling_include_names_the_inner_one() {
     let tmp = site(&[
-        ("includes/outer.rhai", "fn outer() {\n    inner()\n}\n"),
         (
-            "includes/inner.rhai",
+            "modules/outer.rhai",
+            "import \"inner\" as i;\nfn outer() {\n    i::inner()\n}\n",
+        ),
+        (
+            "modules/inner.rhai",
             "// inner\n\nfn inner() {\n    raw(\"<a href='/'>here</a>\")\n}\n",
         ),
         (
-            "includes/md.rhai",
+            "modules/md.rhai",
             "fn md() {\n    markdown(\"[more](/)\")\n}\n",
         ),
         (
             "content/index.md",
-            "---\ntitle: Home\n---\n# Home\n\n{{ outer() }}\n\n<div>\n{{ md() }}\n</div>\n",
+            "---\ntitle: Home\n---\n# Home\n\n{{ import \"outer\" as o; o::outer() }}\n\n<div>\n{{ import \"md\" as m; m::md() }}\n</div>\n",
         ),
     ]);
     assert_eq!(

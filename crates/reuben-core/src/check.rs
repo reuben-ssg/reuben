@@ -564,7 +564,7 @@ mod tests {
     fn generated_items_carry_the_include() {
         let html = "<h4>Card</h4>";
         let origin = Origin {
-            file: "includes/card.rhai".into(),
+            file: "modules/card.rhai".into(),
             line: 3,
         };
         let outputs = [Output::Html(Markup {
@@ -586,7 +586,7 @@ mod tests {
     fn generated_inline_links_keep_their_own_include() {
         let html = "<a href=\"/c/\">more</a>";
         let origin = Origin {
-            file: "includes/more.rhai".into(),
+            file: "modules/more.rhai".into(),
             line: 2,
         };
         let outputs = [Output::Html(Markup {
@@ -611,7 +611,7 @@ mod tests {
     fn multi_line_include_output_is_located_at_the_call() {
         let html = "<div>\n<p>text</p>\n<h2>Deep</h2></div>";
         let origin = Origin {
-            file: "includes/card.rhai".into(),
+            file: "modules/card.rhai".into(),
             line: 7,
         };
         let outputs = [Output::Html(Markup {

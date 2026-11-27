@@ -16,8 +16,8 @@ use crate::layout::Layouts;
 use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
-use crate::script::{helpers, list_rhai, with_link_context};
-use crate::site::{Page, Site, include_dirs};
+use crate::script::{helpers, list_rhai_tree, with_link_context};
+use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +89,8 @@ impl Site {
             });
         }
 
-        // After a broken include the sidecar and the page's blocks would only fail on the include's account.
-        if !self.includes_broken {
+        // After a broken module the sidecar and the page's blocks would only fail on the module's account.
+        if !self.modules_broken {
             let index = Arc::new(self.page_index(found.draft_excluded));
             let scopes = SiteScopes {
                 site: &self.site_map,
@@ -165,7 +165,10 @@ impl Site {
                 .map(|d| content.join(d).join("_dir.toml"))
                 .collect()
         };
-        let includes = include_dirs(&self.root, &self.config);
+        let shared: Vec<PathBuf> = ["modules", "includes"]
+            .into_iter()
+            .flat_map(|folder| shared_dirs(&self.root, &self.config, folder))
+            .collect();
         let data = self.root.join("data");
         self.load_errors
             .iter()
@@ -174,7 +177,7 @@ impl Site {
                     || page.sidecar.as_ref() == Some(&e.path)
                     || dir_files.contains(&e.path)
                     || e.path.starts_with(&data)
-                    || includes.iter().any(|d| e.path.starts_with(d))
+                    || shared.iter().any(|d| e.path.starts_with(d))
             })
             .cloned()
             .collect()
@@ -287,14 +290,13 @@ impl Site {
         }
     }
 
-    /// The functions of the include files, as `name/arity`. A site include replaces a theme one of the same name
-    /// and arity, as it does when a page calls it.
+    /// The functions of the files in `modules/`, as `name/arity`. A site module's function replaces a theme one of
+    /// the same name and arity.
     fn include_entries(&self, out: &mut Vec<Entry>) {
         let mut functions: BTreeMap<(String, usize), (PathBuf, locate::FnDecl)> = BTreeMap::new();
-        for dir in include_dirs(&self.root, &self.config) {
-            let mut files = list_rhai(&dir).unwrap_or_default();
-            files.sort();
-            for file in files {
+        for dir in shared_dirs(&self.root, &self.config, "modules") {
+            for rel in list_rhai_tree(&dir).unwrap_or_default() {
+                let file = dir.join(rel);
                 let Ok(text) = fs::read_to_string(&file) else {
                     continue;
                 };

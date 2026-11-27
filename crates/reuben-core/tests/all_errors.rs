@@ -219,10 +219,10 @@ fn error_list_is_identical_whatever_the_thread_count() {
 }
 
 #[test]
-fn broken_include_is_reported_with_every_other_error() {
+fn broken_module_is_reported_with_every_other_error() {
     let tmp = site_of(&[
-        ("includes/good.rhai", "fn helper() { \"h\" }\n"),
-        ("includes/h.rhai", "fn x( {\n"),
+        ("modules/good.rhai", "fn helper() { \"h\" }\n"),
+        ("modules/h.rhai", "fn x( {\n"),
         ("content/a.md", "---\n---\nno title\n"),
         ("content/b.md", "---\ntitle: B\n---\n{{ helper() }}\n"),
         ("content/c.md", "---\ntitle: C\nlayout: l\n---\nc\n"),
@@ -241,7 +241,7 @@ fn broken_include_is_reported_with_every_other_error() {
     ]);
     let errors = build(&tmp).unwrap_err();
     for file in [
-        "includes/h.rhai",
+        "modules/h.rhai",
         "content/a.md",
         "data/bad.toml",
         "static/bad.css",

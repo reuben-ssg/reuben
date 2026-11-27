@@ -14,7 +14,7 @@ use crate::math::render_math;
 
 type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
 
-/// The include file and line a native function was called from, or `None` when the caller isn't an include.
+/// The module file and line a native function was called from, or `None` when the caller isn't a module.
 fn origin_of(ctx: &NativeCallContext, files: &IncludeFiles) -> Option<Origin> {
     let source = ctx.call_source()?;
     let known = files.read().is_ok_and(|f| f.contains(source));

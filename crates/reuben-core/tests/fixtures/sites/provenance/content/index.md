@@ -1,10 +1,10 @@
 ---
 title: Home
 ---
-{{ card("alone") }}
+{{ import "card" as c; c::card("alone") }}
 
-Inline {{ card("mid") }} text and {{ raw("<b>page</b>") }} and {{ "<escaped>" }}.
+Inline {{ import "card" as c; c::card("mid") }} text and {{ raw("<b>page</b>") }} and {{ "<escaped>" }}.
 
-{{ [card("one"), "<", note("two")] }}
+{{ import "card" as c; [c::card("one"), "<", c::note("two")] }}
 
-# Heading {{ note("h") }}
+# Heading {{ import "card" as c; c::note("h") }}

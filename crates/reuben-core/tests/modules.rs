@@ -1,0 +1,127 @@
+use std::path::Path;
+
+use assert_fs::TempDir;
+use assert_fs::prelude::*;
+use reuben_core::error::Error;
+use reuben_core::site::{RenderOptions, Site};
+use reuben_core::{ErrorKind, output::OutputFile};
+
+fn site(files: &[(&str, &str)]) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+fn render(tmp: &TempDir) -> Result<String, Vec<Error>> {
+    let site = Site::load(tmp.path())?;
+    if !site.load_errors.is_empty() {
+        return Err(site.load_errors);
+    }
+    let (output, _) = site
+        .render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .map_err(|f| f.errors)?;
+    match output.files.get(Path::new("index.html")) {
+        Some(OutputFile::Bytes(b)) => Ok(String::from_utf8(b.clone()).unwrap()),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn script_line(err: &Error) -> Option<usize> {
+    match &err.kind {
+        ErrorKind::Script(e) => e.location.map(|l| l.line),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn leftover_include_rhai_files_each_report_one_error() {
+    let tmp = site(&[
+        ("includes/a.rhai", "fn a() { 1 }"),
+        ("includes/b.rhai", "fn b() { 2 }"),
+        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let messages: Vec<String> = site
+        .load_errors
+        .iter()
+        .map(|e| e.kind.to_string())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "`includes/a.rhai` is a module now: move it to `modules/a.rhai`",
+            "`includes/b.rhai` is a module now: move it to `modules/b.rhai`",
+        ]
+    );
+    assert!(site.load_errors[0].path.ends_with("includes/a.rhai"));
+}
+
+#[test]
+fn broken_module_is_reported_at_load_with_its_line() {
+    let tmp = site(&[
+        ("modules/bad.rhai", "let x = 1;\nlet y = ;\n"),
+        ("modules/shop/worse.rhai", "fn f() {\n    1 +\n}\n"),
+        ("modules/good.rhai", "fn ok() { 1 }"),
+        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let errors = &site.load_errors;
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors[0].path.ends_with("modules/bad.rhai"), "{errors:#?}");
+    assert_eq!(script_line(&errors[0]), Some(2));
+    assert!(
+        errors[1].path.ends_with("modules/shop/worse.rhai"),
+        "{errors:#?}"
+    );
+    assert_eq!(script_line(&errors[1]), Some(3));
+}
+
+#[test]
+fn theme_module_is_overridden_by_site_module_of_the_same_path() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"t\"\n"),
+        (
+            "t/modules/shop/price.rhai",
+            "fn label() { \"theme\" }\nlet broken = ;\n",
+        ),
+        ("t/modules/tax.rhai", "fn rate() { \"theme tax\" }"),
+        ("modules/shop/price.rhai", "fn label() { \"site\" }"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ { import \"shop/price\" as p; p::label() } }} {{ { import \"tax\" as t; t::rate() } }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("site theme tax"), "{html}");
+}
+
+#[test]
+fn site_with_no_modules_folder_loads_clean() {
+    let tmp = site(&[("content/index.md", "---\ntitle: Home\n---\n{{ 1 + 1 }}\n")]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains('2'), "{html}");
+
+    tmp.child("modules").create_dir_all().unwrap();
+    tmp.child("includes").create_dir_all().unwrap();
+    render(&tmp).unwrap();
+}
+
+#[test]
+fn a_module_is_not_global() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ format(1) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+}

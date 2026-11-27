@@ -365,10 +365,16 @@ fn url_for_in_a_layout() {
 #[test]
 fn url_for_relative_follows_the_page() {
     let tmp = site_of(&[
-        ("includes/card.rhai", "fn card() { url_for(\"c.md\") }\n"),
-        ("content/a/b.md", &page("[{{ card() }}]()")),
+        ("modules/card.rhai", "fn card() { url_for(\"c.md\") }\n"),
+        (
+            "content/a/b.md",
+            &page("[{{ import \"card\" as c; c::card() }}]()"),
+        ),
         ("content/a/c.md", &page("c")),
-        ("content/x.md", &page("[{{ card() }}]()")),
+        (
+            "content/x.md",
+            &page("[{{ import \"card\" as c; c::card() }}]()"),
+        ),
         ("content/c.md", &page("c")),
     ]);
     build(&tmp).unwrap();

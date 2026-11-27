@@ -9,7 +9,7 @@ use std::thread::ThreadId;
 use rhai::{Engine, EvalAltResult, Module, Position, Shared};
 
 use super::lookup::{self, Kind, LookupError, Roots};
-use super::{ScriptError, file_span, parse_message};
+use super::{IncludeFiles, ScriptError, file_span, parse_message};
 use crate::error::{Error, ErrorKind};
 
 type Compiled = Result<Shared<Module>, Error>;
@@ -21,6 +21,10 @@ pub(crate) struct ModuleRegistry(Arc<Inner>);
 
 struct Inner {
     roots: Roots,
+    /// Each root as given, with its canonical form.
+    real_roots: Vec<(PathBuf, PathBuf)>,
+    /// Every module compiled is added, so helpers called from one attribute their output to its file and line.
+    files: IncludeFiles,
     state: Mutex<State>,
     compiles: AtomicUsize,
     /// Called by `get` between its bookkeeping and the compile or wait, with whether this thread owns the compile.
@@ -87,7 +91,7 @@ impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         if self.owner && self.cell.get().is_none() {
             let _ = self.cell.set(Err(Error::new(
-                self.key,
+                self.registry.shown(self.key),
                 ErrorKind::Script(ScriptError {
                     message: "compiling this module stopped unexpectedly".to_string(),
                     location: None,
@@ -110,9 +114,15 @@ impl Drop for Cleanup<'_> {
 }
 
 impl ModuleRegistry {
-    pub(crate) fn new(roots: Roots) -> Self {
+    pub(crate) fn new(roots: Roots, files: IncludeFiles) -> Self {
+        let real_roots = std::iter::once(&roots.site)
+            .chain(roots.theme.as_ref())
+            .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
+            .collect();
         Self(Arc::new(Inner {
             roots,
+            real_roots,
+            files,
             state: Mutex::default(),
             compiles: AtomicUsize::new(0),
             #[cfg(test)]
@@ -170,11 +180,23 @@ impl ModuleRegistry {
         }
     }
 
+    /// `key`, which is canonical, under its root as the site gave it, so a message names the file the way the site's
+    /// other files are named.
+    pub(crate) fn shown(&self, key: &Path) -> PathBuf {
+        self.0
+            .real_roots
+            .iter()
+            .find_map(|(given, real)| Some(given.join(key.strip_prefix(real).ok()?)))
+            .unwrap_or_else(|| key.to_path_buf())
+    }
+
+    /// Whether the source of any module compiled so far contains `word`.
+    pub(crate) fn mention(&self, word: &str) -> bool {
+        self.lock().sources.values().any(|s| s.contains(word))
+    }
+
     /// The source of every module compiled so far, in path order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "modules_mention reads this from Task 2")
-    )]
+    #[cfg(test)]
     pub(crate) fn sources(&self) -> Vec<String> {
         self.lock().sources.values().cloned().collect()
     }
@@ -195,9 +217,10 @@ impl ModuleRegistry {
 
     fn compile(&self, engine: &Engine, key: &Path) -> Compiled {
         self.0.compiles.fetch_add(1, Ordering::Relaxed);
+        let shown = self.shown(key);
         let fail = |message: String, pos: Position| {
             Error::new(
-                key,
+                &shown,
                 ErrorKind::Script(ScriptError {
                     message,
                     location: file_span(pos),
@@ -205,12 +228,17 @@ impl ModuleRegistry {
                 }),
             )
         };
-        let src = std::fs::read_to_string(key).map_err(|e| Error::new(key, e))?;
+        let src = std::fs::read_to_string(key).map_err(|e| Error::new(&shown, e))?;
+        // Frames, `raw` origins and `asset()` misses name the file by this source, and `./` imports inside the
+        // module resolve against it.
+        let source = shown.display().to_string();
+        if let Ok(mut files) = self.0.files.write() {
+            files.insert(source.clone());
+        }
         let mut ast = engine
             .compile(&src)
             .map_err(|e| fail(parse_message(&e), e.position()))?;
-        // `./` imports inside the module resolve against this source.
-        ast.set_source(key.display().to_string());
+        ast.set_source(source);
         let module =
             Module::eval_ast_as_new(rhai::Scope::new(), &ast, engine).map_err(|mut e| {
                 let pos = e.take_position();
@@ -233,7 +261,7 @@ impl ModuleRegistry {
             .collect::<Vec<_>>()
             .join(" → ");
         Error::new(
-            key,
+            self.shown(key),
             ErrorKind::Script(ScriptError {
                 message: format!("modules import each other in a loop: {chain}"),
                 location: None,
@@ -303,10 +331,13 @@ mod tests {
         for (path, src) in files {
             dir.child(path).write_str(src).unwrap();
         }
-        let registry = ModuleRegistry::new(Roots {
-            site: dir.path().to_path_buf(),
-            theme: None,
-        });
+        let registry = ModuleRegistry::new(
+            Roots {
+                site: dir.path().to_path_buf(),
+                theme: None,
+            },
+            IncludeFiles::default(),
+        );
         let mut engine = rhai::Engine::new();
         engine.set_module_resolver(registry.clone());
         (dir, registry, engine)
@@ -349,13 +380,13 @@ mod tests {
 
     #[test]
     fn import_cycle_is_an_error_naming_the_chain() {
-        let (_dir, registry, engine) = site(&[
+        let (dir, registry, engine) = site(&[
             ("modules/a.rhai", "import \"b\" as b;\nfn f() { b::g() }"),
             ("modules/b.rhai", "import \"a\" as a;\nfn g() { 1 }"),
         ]);
         let key = registry.key_for("a", None).unwrap();
         let err = registry.get(&engine, &key).unwrap_err();
-        assert_eq!(err.path, key);
+        assert_eq!(err.path, dir.path().join("modules/a.rhai"));
         let text = err.to_string();
         assert!(text.contains("a.rhai → b.rhai → a.rhai"), "{text}");
     }
@@ -480,15 +511,17 @@ mod tests {
 
     #[test]
     fn syntax_error_names_file_and_line() {
-        let (_dir, registry, engine) = site(&[("modules/bad.rhai", "let x = 1;\nlet y = ;\n")]);
+        let (dir, registry, engine) = site(&[("modules/bad.rhai", "let x = 1;\nlet y = ;\n")]);
         let key = registry.key_for("bad", None).unwrap();
         let err = registry.get(&engine, &key).unwrap_err();
-        assert_eq!(err.path, key);
+        // Named under the site root as given, not canonically, so diagnostics can show it relative to the site.
+        let shown = dir.path().join("modules/bad.rhai");
+        assert_eq!(err.path, shown);
         match &err.kind {
             ErrorKind::Script(e) => assert_eq!(e.location.unwrap().line, 2),
             other => panic!("{other:?}"),
         }
-        assert_eq!(registry.get(&engine, &key).unwrap_err().path, key);
+        assert_eq!(registry.get(&engine, &key).unwrap_err().path, shown);
         assert_eq!(registry.compile_count(), 1);
     }
 

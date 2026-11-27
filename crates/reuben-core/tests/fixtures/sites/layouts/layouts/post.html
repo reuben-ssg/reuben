@@ -1,1 +1,1 @@
-<article>{{ content }}{{ badge() }}{{ subtitle }}</article>
+<article>{{ content }}{{ import "badge" as b; b::badge() }}{{ subtitle }}</article>

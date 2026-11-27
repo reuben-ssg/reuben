@@ -26,7 +26,7 @@ pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
         "<!doctype html>\n<html><body><main>{{ content }}</main></body></html>\n",
     )?;
     write(
-        "includes/card.rhai",
+        "modules/card.rhai",
         "fn card(title, url) { raw(\"<a class=\\\"card\\\" href=\\\"\" + escape(url) + \"\\\">\" + escape(title) + \"</a>\") }\n",
     )?;
     write("data/info.toml", "name = \"Rye\"\n")?;
@@ -55,7 +55,7 @@ pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
         write!(
             body,
             "Inline math $x^{{{i}}} + y$ and a note.[^1]\n\n\
-             {{{{ card(page.title, \"/{name}/p{i:05}/\") }}}}\n\n\
+             {{{{ import \"card\" as c; c::card(page.title, \"/{name}/p{i:05}/\") }}}}\n\n\
              {{{{ data.info.name }}}}\n\n\
              Section: {{{{ page.params.section }}}}\n\n\
              ```rust\nfn main() {{\n    let n = {i};\n    println!(\"{{}}\", n);\n}}\n```\n\n\

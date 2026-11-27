@@ -260,13 +260,16 @@ fn asset_miss_in_a_layout_prints_line_and_column() {
 }
 
 #[test]
-fn asset_miss_in_an_include_prints_line_and_column() {
+fn asset_miss_in_a_module_prints_line_and_column() {
     let stderr = failing_build(&[
-        ("content/index.md", "---\ntitle: H\n---\n{{ logo() }}"),
         (
-            "includes/logo.rhai",
+            "content/index.md",
+            "---\ntitle: H\n---\n{{ import \"logo\" as l; l::logo() }}",
+        ),
+        (
+            "modules/logo.rhai",
             "// logo\nfn logo() {\n    asset(\"img/nope.png\")\n}\n",
         ),
     ]);
-    assert!(stderr.contains("includes/logo.rhai:3:"), "{stderr}");
+    assert!(stderr.contains("modules/logo.rhai:3:"), "{stderr}");
 }

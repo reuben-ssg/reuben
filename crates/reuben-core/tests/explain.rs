@@ -86,7 +86,7 @@ fn names_come_in_the_documented_order() {
     let tmp = site(&[
         ("reuben.toml", "title = \"T\"\n"),
         ("data/info.toml", "name = \"Rye\"\n"),
-        ("includes/card.rhai", "fn card(p) {\n    p\n}\n"),
+        ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
         ("content/blog/post.md", POST),
         ("content/blog/other.md", "---\ntitle: Other\n---\n"),
     ]);
@@ -167,7 +167,7 @@ fn sidecar_and_include_origins() {
             "content/blog/post.rhai",
             "// sidecar\nlet a = 1;\nlet posts = [1,2,3];\n",
         ),
-        ("includes/card.rhai", "fn card(p) {\n    p\n}\n"),
+        ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
     ]);
     let ex = explain(&tmp, "content/blog/post.md");
     let posts = entry(&ex, "posts");
@@ -182,7 +182,7 @@ fn sidecar_and_include_origins() {
     assert_eq!(
         entry(&ex, "card/1").source,
         Source::Include {
-            file: tmp.path().join("includes/card.rhai"),
+            file: tmp.path().join("modules/card.rhai"),
             line: Some(1)
         }
     );

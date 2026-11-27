@@ -124,7 +124,12 @@ fn find_relative(
         )));
     };
     let root = canonical(&roots.site)?;
-    let from = roots.site.join(from);
+    // A page or module under a relative site root names itself with that root in front already.
+    let from = if from.starts_with(&roots.site) {
+        from.to_path_buf()
+    } else {
+        roots.site.join(from)
+    };
     let base = from.parent().unwrap_or(&from);
     let base = base.canonicalize().unwrap_or_else(|_| {
         let base = normalize(base);
@@ -196,6 +201,28 @@ pub(crate) fn list_rhai(dir: &Path) -> io::Result<Vec<PathBuf>> {
             files.push(path);
         }
     }
+    Ok(files)
+}
+
+/// The `.rhai` files anywhere under `dir`, relative to it, in sorted order.
+/// Symlinked folders aren't followed, so a link back up the tree can't loop.
+pub(crate) fn list_rhai_tree(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = rel.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                walk(&path, &rel, out)?;
+            } else if path.is_file() && path.extension().is_some_and(|e| e == "rhai") {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, Path::new(""), &mut files)?;
+    files.sort();
     Ok(files)
 }
 
@@ -407,5 +434,23 @@ mod tests {
         dir.child("site/modules/sub/c.rhai").touch().unwrap();
         let files = list_rhai(&roots.site.join("modules")).unwrap();
         assert_eq!(files, [roots.site.join("modules/a.rhai")]);
+    }
+
+    #[test]
+    fn list_rhai_tree_lists_nested_rhai_files_sorted() {
+        let (dir, roots) = site();
+        dir.child("site/modules/b.rhai").touch().unwrap();
+        dir.child("site/modules/a.md").touch().unwrap();
+        dir.child("site/modules/sub/c.rhai").touch().unwrap();
+        dir.child("site/modules/a.rhai").touch().unwrap();
+        let files = list_rhai_tree(&roots.site.join("modules")).unwrap();
+        assert_eq!(
+            files,
+            [
+                PathBuf::from("a.rhai"),
+                PathBuf::from("b.rhai"),
+                Path::new("sub").join("c.rhai")
+            ]
+        );
     }
 }
