@@ -426,6 +426,7 @@ impl ScriptEngine {
         }
         let _page = Restore(CURRENT_PAGE.with(|p| p.borrow_mut().replace(page.to_path_buf())));
         FAILED_ON_INCLUDE.with(|f| f.set(false));
+        include::forget_raised();
         let file_str = file.display().to_string();
         let imports = imports_for(scope, &block.source);
         let prefix = imports.chars().count();

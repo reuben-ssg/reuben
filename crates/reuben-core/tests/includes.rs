@@ -480,6 +480,50 @@ fn failing_include_is_reported_once_for_the_build() {
 }
 
 #[test]
+fn caught_include_failure_still_fails_the_build() {
+    let tmp = site(&[
+        ("includes/bad.md", "{{ nope() }}\n"),
+        (
+            "content/index.md",
+            &page("{{ try { include(\"bad.md\") } catch (e) { `caught: ${e}` } }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/bad.md"), "{err:?}");
+    assert!(message(&err).contains("`content/index.md`"), "{err:?}");
+}
+
+#[test]
+fn failure_caught_inside_an_include_is_reported_the_same_at_any_job_count() {
+    let tmp = many_pages(
+        &[
+            (
+                "includes/outer.md",
+                "{{ try { include(\"inner.md\") } catch { \"fallback\" } }}\n",
+            ),
+            ("includes/inner.md", "{{ nope() }}\n"),
+        ],
+        50,
+        "{{ include(\"outer.md\") }}\n",
+    );
+    let text = |jobs: usize| -> Vec<String> {
+        let site = Site::load(tmp.path()).unwrap();
+        let errors = render_with(&site, jobs).unwrap_err();
+        errors.iter().map(ToString::to_string).collect()
+    };
+    let one = text(1);
+    assert_eq!(one.len(), 1, "{one:#?}");
+    assert!(one[0].contains("includes/inner.md"), "{one:?}");
+    assert!(
+        one[0].contains("50 pages") && one[0].contains("`content/p000.md`"),
+        "{one:?}"
+    );
+    for _ in 0..6 {
+        assert_eq!(text(8), one);
+    }
+}
+
+#[test]
 fn failure_inside_a_nested_include_is_reported_once_at_the_inner_file() {
     let tmp = many_pages(
         &[

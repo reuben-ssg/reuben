@@ -101,17 +101,29 @@ struct Entry {
     /// The file relative to its root, for messages.
     named: String,
     rendered: OnceLock<Result<Html, Failure>>,
+    /// The failed includes its render called, directly or through others, whether or not its code caught the
+    /// failure. Set before `rendered`, so every later use of this entry, rendered or cached, replays them.
+    failed_calls: OnceLock<Vec<Arc<Entry>>>,
     /// The pages that reached this entry while it was failing, so its error can say who called it.
     callers: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl Entry {
-    /// Records `page` as a caller of this failed entry and of every failed include it called.
+    /// Whether using this entry reaches a failed include: it failed, or its render called one that did.
+    fn reaches_failure(&self) -> bool {
+        matches!(self.rendered.get(), Some(Err(_)))
+            || self
+                .failed_calls
+                .get()
+                .is_some_and(|calls| !calls.is_empty())
+    }
+
+    /// Records `page` as a caller of this entry and of every failed include its render called.
     fn record(&self, page: &Path) {
         let new = lock(&self.callers).insert(page.to_path_buf());
-        if new && let Some(Err(failure)) = self.rendered.get() {
-            for cause in &failure.causes {
-                cause.record(page);
+        if new {
+            for call in self.failed_calls.get().into_iter().flatten() {
+                call.record(page);
             }
         }
     }
@@ -138,12 +150,21 @@ impl Entry {
     }
 }
 
-/// What `include()` raises when the include failed during a page render. The page's block adds no error of its own:
-/// the registry reports the include once, after rendering.
-#[derive(Clone)]
-struct IncludeFailed(Arc<Entry>);
+thread_local! {
+    /// For each include this thread is rendering, innermost last, the failed includes its code has called so far.
+    static FAILED_CALLS: std::cell::RefCell<Vec<Vec<Arc<Entry>>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The messages `include()` raised on this thread for failed includes, by identity, so an error carrying one is
+    /// known to be the include's while a script that catches it still gets readable text.
+    static RAISED: std::cell::RefCell<Vec<(rhai::ImmutableString, Arc<Entry>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
-/// Whether `err` came from an include that failed during a page render.
+/// Forgets the messages raised for failed includes; called as each page or layout block starts.
+pub(super) fn forget_raised() {
+    RAISED.with(|r| r.borrow_mut().clear());
+}
+
+/// Whether `err` came from an include that failed during a page render. The page's block adds no error of its own:
+/// the registry reports the include once, after rendering.
 pub(super) fn is_include_failure(err: &EvalAltResult) -> bool {
     failed_include(err).is_some()
 }
@@ -151,13 +172,54 @@ pub(super) fn is_include_failure(err: &EvalAltResult) -> bool {
 /// The failed include behind `err`, however deep in function calls it was raised.
 fn failed_include(err: &EvalAltResult) -> Option<Arc<Entry>> {
     match err {
-        EvalAltResult::ErrorRuntime(value, _) => value
-            .read_lock::<IncludeFailed>()
-            .map(|failed| failed.0.clone()),
+        EvalAltResult::ErrorRuntime(value, _) => {
+            let text = value.read_lock::<rhai::ImmutableString>()?;
+            RAISED.with(|r| {
+                r.borrow()
+                    .iter()
+                    .find(|(raised, _)| raised.ptr_eq(&text))
+                    .map(|(_, entry)| entry.clone())
+            })
+        }
         EvalAltResult::ErrorInFunctionCall(_, _, inner, _)
         | EvalAltResult::ErrorInModule(_, inner, _) => failed_include(inner),
         _ => None,
     }
+}
+
+/// Collects the failed includes called while it lives into the include render that made it.
+struct CallCollector;
+
+impl CallCollector {
+    fn start() -> Self {
+        FAILED_CALLS.with(|f| f.borrow_mut().push(Vec::new()));
+        Self
+    }
+
+    fn finish(self) -> Vec<Arc<Entry>> {
+        std::mem::forget(self);
+        FAILED_CALLS
+            .with(|f| f.borrow_mut().pop())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for CallCollector {
+    /// Only reached when the render unwinds; `finish` forgets the collector.
+    fn drop(&mut self) {
+        FAILED_CALLS.with(|f| f.borrow_mut().pop());
+    }
+}
+
+/// Notes `entry`, which reaches a failed include, in the include render this thread is running, if any.
+fn note_failed_call(entry: &Arc<Entry>) {
+    FAILED_CALLS.with(|f| {
+        if let Some(calls) = f.borrow_mut().last_mut()
+            && !calls.iter().any(|c| Arc::ptr_eq(c, entry))
+        {
+            calls.push(entry.clone());
+        }
+    });
 }
 
 #[cfg(test)]
@@ -441,7 +503,9 @@ impl IncludeRegistry {
         }
         // Only the thread whose stack holds `key` renders it, so the loop check above sees every render in progress.
         if owner {
+            let collector = CallCollector::start();
             let result = self.render(engine, &key.0, args, &entry);
+            let _ = entry.failed_calls.set(collector.finish());
             let _ = entry.rendered.set(result);
         } else {
             entry.rendered.wait();
@@ -454,6 +518,7 @@ impl IncludeRegistry {
             file: self.shown(real),
             named: self.named(real),
             rendered: OnceLock::new(),
+            failed_calls: OnceLock::new(),
             callers: Mutex::default(),
         }
     }
@@ -901,18 +966,27 @@ fn call(
         .map(PathBuf::from)
         .or_else(super::current_file);
     let entry = registry.include(ctx.engine(), name, args, from.as_deref())?;
+    let page = super::current_page();
+    // Done on every use, cached or not and caught or not, so which pages reach a failure doesn't depend on which
+    // page rendered an include first.
+    if entry.reaches_failure() {
+        note_failed_call(&entry);
+        if let Some(page) = &page {
+            entry.record(page);
+        }
+    }
     match entry.rendered.get() {
         Some(Ok(html)) => Ok(html.clone()),
-        Some(Err(_)) => match super::current_page() {
-            Some(page) => {
-                entry.record(&page);
-                Err(Box::new(EvalAltResult::ErrorRuntime(
-                    Dynamic::from(IncludeFailed(entry)),
-                    ctx.call_position(),
-                )))
+        Some(Err(_)) => {
+            let text = rhai::ImmutableString::from(entry.describe());
+            if page.is_some() {
+                RAISED.with(|r| r.borrow_mut().push((text.clone(), entry.clone())));
             }
-            None => Err(entry.describe().into()),
-        },
+            Err(Box::new(EvalAltResult::ErrorRuntime(
+                text.into(),
+                ctx.call_position(),
+            )))
+        }
         None => Err(format!("`{}` didn't finish rendering", entry.named).into()),
     }
 }
@@ -929,6 +1003,84 @@ mod tests {
 
     fn map(src: &str) -> Map {
         Engine::new().eval::<Map>(src).unwrap()
+    }
+
+    /// An engine for a site holding `files`.
+    fn engine_with(files: &[(&str, &str)]) -> (TempDir, ScriptEngine) {
+        let dir = TempDir::new().unwrap();
+        for (path, text) in files {
+            dir.child(path).write_str(text).unwrap();
+        }
+        let roots = Roots {
+            site: dir.path().to_path_buf(),
+            theme: None,
+        };
+        let mut engine = ScriptEngine::new(dir.path());
+        engine.load_modules(&roots).unwrap();
+        (dir, engine)
+    }
+
+    fn output_block(source: &str) -> Block {
+        Block {
+            kind: BlockKind::Output,
+            source: source.into(),
+            span: Span::default(),
+        }
+    }
+
+    #[test]
+    fn a_caught_include_failure_is_readable_and_still_reported() {
+        let (_dir, engine) = engine_with(&[("includes/bad.md", "{{ nope() }}\n")]);
+        let block = output_block(
+            "let r = \"\"; try { r = include(\"bad.md\").to_string() } catch (e) { r = `caught: ${e}` } r",
+        );
+        let page = PathBuf::from("p.md");
+        let out = engine
+            .eval_block(&mut Scope::new(), &block, &page, &page, Escape::Html)
+            .unwrap();
+        let Output::Text(text) = out else {
+            panic!("{out:?}")
+        };
+        assert!(
+            text.starts_with("caught: in `includes/bad.md` at line 1:") && text.contains("nope"),
+            "{text}"
+        );
+        let failures = engine.take_include_failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].path.ends_with("includes/bad.md"));
+    }
+
+    #[test]
+    fn threads_rendering_includes_that_include_each_other_report_one_loop() {
+        let (_dir, engine) = engine_with(&[
+            ("includes/a.md", "A {{ include(\"b.md\") }}\n"),
+            ("includes/b.md", "B {{ include(\"a.md\") }}\n"),
+        ]);
+        // Each thread owns its include before either includes the other, so one waits on the other across threads.
+        let barrier = Barrier::new(2);
+        let owners = AtomicUsize::new(0);
+        engine.includes.set_hook(Box::new(move |_, owner| {
+            if owner && owners.fetch_add(1, Ordering::SeqCst) < 2 {
+                barrier.wait();
+            }
+        }));
+        std::thread::scope(|s| {
+            for (i, name) in ["a.md", "b.md"].into_iter().enumerate() {
+                let engine = &engine;
+                s.spawn(move || {
+                    let page = PathBuf::from(format!("p{i}.md"));
+                    let block = output_block(&format!("include(\"{name}\")"));
+                    let result =
+                        engine.eval_block(&mut Scope::new(), &block, &page, &page, Escape::Html);
+                    assert!(result.is_err() && crate::script::failed_on_include());
+                });
+            }
+        });
+        let failures = engine.take_include_failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let text = failures[0].kind.to_string();
+        assert!(text.contains("a.md → b.md → a.md"), "{text}");
+        assert!(text.contains("2 pages"), "{text}");
     }
 
     #[test]
