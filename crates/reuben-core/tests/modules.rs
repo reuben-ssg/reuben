@@ -318,3 +318,189 @@ fn sidecar_functions_are_not_visible_to_blocks() {
     let text = errors[0].kind.to_string();
     assert!(text.contains("Function not found"), "{text}");
 }
+
+/// Every error of a full render, sorted by file.
+fn render_errors(tmp: &TempDir) -> Vec<Error> {
+    let site = Site::load(tmp.path()).unwrap();
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    let Err(failed) = site.render(&RenderOptions {
+        drafts: false,
+        jobs: None,
+    }) else {
+        panic!("render succeeded");
+    };
+    let mut errors = failed.errors;
+    errors.sort_by(|a, b| a.path.cmp(&b.path));
+    errors
+}
+
+const CART: (&str, &str) = (
+    "content/shop/cart.md",
+    "---\ntitle: Cart\n---\n{{ price::format(3) }}\n",
+);
+
+const HINT: &str = "`price::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `price`";
+
+#[test]
+fn unbound_function_names_the_module_and_the_dir_toml() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}` }"),
+        ("modules/tax.rhai", "fn rate() { 1 }"),
+        ("content/shop/_dir.toml", "modules = [\"tax\"]\n"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(errors[0].kind.to_string(), HINT);
+    assert_eq!(script_span(&errors[0]), Some((4, 4)));
+}
+
+#[test]
+fn no_dir_toml_above_the_page_says_where_to_create_one() {
+    let tmp = site(&[("modules/price.rhai", "fn format(x) { `$${x}` }"), CART]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`price::format` isn't available here: `modules/price.rhai` has it, but there's no `_dir.toml` above `content/shop/cart.md`: create `content/shop/_dir.toml` and list `price` in its `modules`"
+    );
+}
+
+#[test]
+fn wrong_arity_gets_no_hint() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}` }"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ price::format(3, 4) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(!text.contains("isn't available here"), "{text}");
+    assert!(text.contains("price"), "{text}");
+}
+
+#[test]
+fn two_modules_with_the_function_list_both() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"t\"\n"),
+        ("t/modules/money.rhai", "fn format(x) { x }"),
+        ("modules/price.rhai", "fn format(x) { `$${x}` }"),
+        (
+            "modules/shop/price.rhai",
+            "fn format(y) { y }\nfn format(a, b) { a }",
+        ),
+        ("modules/other.rhai", "fn format(a, b) { a }"),
+        ("content/shop/_dir.toml", "title = \"Shop\"\n"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`price::format` isn't available here: `modules/price.rhai`, `modules/shop/price.rhai` and `t/modules/money.rhai` have it, but no `_dir.toml` above `content/shop/cart.md` lists `price`"
+    );
+}
+
+#[test]
+fn private_functions_are_not_offered() {
+    let tmp = site(&[("modules/other.rhai", "private fn format(x) { x }"), CART]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn errors_across_pages_are_all_reported() {
+    let page = "---\ntitle: P\n---\n{{ price::format(1) }}\n";
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}` }"),
+        ("content/_dir.toml", "title = \"x\"\n"),
+        ("content/a.md", page),
+        ("content/shop/b.md", page),
+        ("content/shop/deep/c.md", page),
+    ]);
+    let errors = render_errors(&tmp);
+    let messages: Vec<String> = errors.iter().map(|e| e.kind.to_string()).collect();
+    let expected: Vec<String> = [
+        "content/a.md",
+        "content/shop/b.md",
+        "content/shop/deep/c.md",
+    ]
+    .iter()
+    .map(|p| HINT.replace("content/shop/cart.md", p))
+    .collect();
+    assert_eq!(messages, expected);
+}
+
+#[test]
+fn bound_namespace_without_the_function_gets_no_hint() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn total(x) { x }"),
+        ("modules/shop/price.rhai", "fn format(x) { x }"),
+        ("content/shop/_dir.toml", "modules = [\"price\"]\n"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(
+        text.starts_with("Function not found: price::format"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_miss_inside_a_module_gets_no_hint() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { x }"),
+        ("modules/cart.rhai", "fn total(x) { price::format(x) }"),
+        ("content/shop/_dir.toml", "modules = [\"cart\"]\n"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ cart::total(3) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn static_page_hint_points_at_its_front_matter() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { x }"),
+        (
+            "static/x.html",
+            "---\ntitle: X\n---\n{{ price::format(1) }}\n",
+        ),
+        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`price::format` isn't available here: `modules/price.rhai` has it, but `static/x.html` doesn't list `price` in its front matter `modules`"
+    );
+}
+
+#[test]
+fn layout_hint_names_the_page() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}` }"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main>{{ price::format(9) }}",
+        ),
+        ("content/_dir.toml", "title = \"x\"\n"),
+        ("content/shop/cart.md", "---\ntitle: Cart\n---\nHi\n"),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("layouts/default.html"));
+    assert_eq!(errors[0].kind.to_string(), HINT);
+}

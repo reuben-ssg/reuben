@@ -26,6 +26,9 @@ struct Inner {
     /// Every module compiled is added, so helpers called from one attribute their output to its file and line.
     files: IncludeFiles,
     state: Mutex<State>,
+    /// The site's and the theme's `modules/` files that compiled, by the path `providers` shows, made on the first
+    /// call to `providers` so a build without a missing function never makes it.
+    shared: OnceLock<Vec<(PathBuf, Shared<Module>)>>,
     compiles: AtomicUsize,
     /// Called by `get` between its bookkeeping and the compile or wait, with whether this thread owns the compile.
     #[cfg(test)]
@@ -124,6 +127,7 @@ impl ModuleRegistry {
             real_roots,
             files,
             state: Mutex::default(),
+            shared: OnceLock::new(),
             compiles: AtomicUsize::new(0),
             #[cfg(test)]
             hook: OnceLock::new(),
@@ -212,6 +216,62 @@ impl ModuleRegistry {
             .iter()
             .find_map(|(given, real)| Some(given.join(key.strip_prefix(real).ok()?)))
             .unwrap_or_else(|| key.to_path_buf())
+    }
+
+    /// `path` relative to the site root as given, with `/` separators, or whole when it's outside the site.
+    pub(crate) fn site_relative(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.0.roots.site) {
+            Ok(rest) => rest
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => path.display().to_string(),
+        }
+    }
+
+    pub(crate) fn site_root(&self) -> &Path {
+        &self.0.roots.site
+    }
+
+    /// The site's and the theme's `modules/` files that export a public function `name` taking `arity` arguments,
+    /// as [`site_relative`](Self::site_relative) paths in sorted order.
+    /// Only modules already compiled count; `load_modules` compiles every one of them.
+    pub(crate) fn providers(&self, name: &str, arity: usize) -> Vec<PathBuf> {
+        self.0
+            .shared
+            .get_or_init(|| self.shared_modules())
+            .iter()
+            .filter(|(_, module)| {
+                module
+                    .get_script_fn(name, arity)
+                    .is_some_and(|f| f.access == rhai::FnAccess::Public)
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    fn shared_modules(&self) -> Vec<(PathBuf, Shared<Module>)> {
+        let roots = &self.0.roots;
+        let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
+            .chain(roots.theme.as_ref())
+            .filter_map(|root| root.join("modules").canonicalize().ok())
+            .collect();
+        let state = self.lock();
+        let mut found: Vec<_> = state
+            .cells
+            .iter()
+            .filter(|(key, _)| dirs.iter().any(|d| key.starts_with(d)))
+            .filter_map(|(key, cell)| match cell.get() {
+                Some(Ok(module)) => Some((
+                    PathBuf::from(self.site_relative(&self.shown(key))),
+                    module.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
     }
 
     /// Whether the source of any module compiled so far contains `word`.

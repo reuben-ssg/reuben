@@ -89,7 +89,7 @@ pub fn render(
     let mut outputs = Vec::with_capacity(extracted.blocks.len());
     let mut errors = Vec::new();
     for block in &extracted.blocks {
-        match engine.eval_block(&mut scope, block, &page.source, escape) {
+        match engine.eval_block(&mut scope, block, &page.source, &page.source, escape) {
             Ok(out) => outputs.push(out),
             Err(e) => {
                 errors.push(Error::new(&page.source, ErrorKind::Script(e)));

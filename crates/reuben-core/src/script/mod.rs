@@ -4,6 +4,7 @@ pub(crate) mod bindings;
 pub mod collection;
 pub(crate) mod helpers;
 pub(crate) mod lookup;
+mod missing;
 pub(crate) mod modules;
 
 pub(crate) use lookup::{Roots, list_rhai, list_rhai_tree};
@@ -159,15 +160,26 @@ pub(crate) fn push_modules(scope: &mut rhai::Scope<'static>, set: &bindings::Mod
     }
 }
 
+/// Calls `f` with the module set `push_modules` put in `scope`, or `None` when it put none.
+fn with_modules<R>(
+    scope: &rhai::Scope<'static>,
+    f: impl FnOnce(Option<&bindings::ModuleSet>) -> R,
+) -> R {
+    let set = scope
+        .get(MODULES_VAR)
+        .and_then(rhai::Dynamic::read_lock::<bindings::ModuleSet>);
+    f(set.as_deref())
+}
+
 /// The imports to put before `source`: one for each binding in `scope` whose `alias::` appears in it.
 fn imports_for(scope: &rhai::Scope<'static>, source: &str) -> String {
+    with_modules(scope, |set| {
+        set.map(|set| imports(set, source)).unwrap_or_default()
+    })
+}
+
+fn imports(set: &bindings::ModuleSet, source: &str) -> String {
     let mut out = String::new();
-    let Some(set) = scope
-        .get(MODULES_VAR)
-        .and_then(rhai::Dynamic::read_lock::<bindings::ModuleSet>)
-    else {
-        return out;
-    };
     for binding in set.iter() {
         let alias = binding.alias.as_str();
         let named = source
@@ -315,11 +327,14 @@ impl ScriptEngine {
         self.modules.mention(word)
     }
 
+    /// Evaluates `block` from `file`, which is `page` or the layout rendering it. A call to a module the page doesn't
+    /// bind is explained in terms of `page`.
     pub fn eval_block(
         &self,
         scope: &mut rhai::Scope<'static>,
         block: &Block,
         file: &Path,
+        page: &Path,
         escape: Escape,
     ) -> Result<Output, ScriptError> {
         let file_str = file.display().to_string();
@@ -340,26 +355,48 @@ impl ScriptEngine {
             stack: Vec::new(),
         })?;
         ast.set_source(file_str);
-        let runtime_err = |e: Box<rhai::EvalAltResult>| runtime_error(*e, map_pos);
-        match block.kind {
-            BlockKind::Setup => {
-                self.engine
-                    .run_ast_with_scope(scope, &ast)
-                    .map_err(runtime_err)?;
-                Ok(Output::Nothing)
-            }
-            BlockKind::Output => {
-                let value = self
-                    .engine
-                    .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                    .map_err(runtime_err)?;
-                to_output(value, escape).map_err(|message| ScriptError {
-                    message,
-                    location: Some(block.span),
-                    stack: Vec::new(),
-                })
+        let result = match block.kind {
+            BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
+            BlockKind::Output => self
+                .engine
+                .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                .map(Some),
+        };
+        match result {
+            Ok(None) => Ok(Output::Nothing),
+            Ok(Some(value)) => to_output(value, escape).map_err(|message| ScriptError {
+                message,
+                location: Some(block.span),
+                stack: Vec::new(),
+            }),
+            Err(e) => {
+                let hint = self.missing_hint(&e, &source, scope, page);
+                let mut err = runtime_error(*e, map_pos);
+                if let Some(hint) = hint {
+                    err.message = hint;
+                }
+                Err(err)
             }
         }
+    }
+
+    /// What to say instead of Rhai's message when `err` is a call, made in `source`, to a namespace the page's scope
+    /// doesn't bind and a shared module has the function.
+    fn missing_hint(
+        &self,
+        err: &rhai::EvalAltResult,
+        source: &str,
+        scope: &rhai::Scope<'static>,
+        page: &Path,
+    ) -> Option<String> {
+        let call = missing::call(err, source)?;
+        let bound = with_modules(scope, |set| {
+            set.is_some_and(|set| set.iter().any(|b| b.alias == call.namespace))
+        });
+        if bound {
+            return None;
+        }
+        missing::hint(&call, &self.modules, page)
     }
 
     pub fn run_file(
@@ -569,7 +606,13 @@ mod tests {
                 column: 4,
             },
         };
-        engine.eval_block(&mut scope, &block, Path::new("page.md"), Escape::Html)
+        engine.eval_block(
+            &mut scope,
+            &block,
+            Path::new("page.md"),
+            Path::new("page.md"),
+            Escape::Html,
+        )
     }
     fn roots(dir: &Path) -> Roots {
         Roots {
@@ -604,7 +647,13 @@ mod tests {
         };
         let mut scope = rhai::Scope::new();
         engine
-            .eval_block(&mut scope, &block, Path::new("page.md"), Escape::Html)
+            .eval_block(
+                &mut scope,
+                &block,
+                Path::new("page.md"),
+                Path::new("page.md"),
+                Escape::Html,
+            )
             .unwrap()
     }
 
@@ -649,7 +698,13 @@ mod tests {
                 column: 4,
             },
         };
-        engine.eval_block(&mut scope, &block, Path::new("page.md"), Escape::Html)
+        engine.eval_block(
+            &mut scope,
+            &block,
+            Path::new("page.md"),
+            Path::new("page.md"),
+            Escape::Html,
+        )
     }
 
     #[test]
@@ -774,7 +829,13 @@ mod tests {
         };
         assert_eq!(
             engine
-                .eval_block(&mut scope, &block, Path::new("p.json"), Escape::None)
+                .eval_block(
+                    &mut scope,
+                    &block,
+                    Path::new("p.json"),
+                    Path::new("p.json"),
+                    Escape::None
+                )
                 .unwrap(),
             Output::Html("<a>1<b>".into())
         );
@@ -784,7 +845,13 @@ mod tests {
         };
         assert_eq!(
             engine
-                .eval_block(&mut scope, &block, Path::new("p.json"), Escape::None)
+                .eval_block(
+                    &mut scope,
+                    &block,
+                    Path::new("p.json"),
+                    Path::new("p.json"),
+                    Escape::None
+                )
                 .unwrap(),
             Output::Text("<a>".into())
         );
@@ -839,13 +906,25 @@ mod tests {
         };
         assert_eq!(
             engine
-                .eval_block(&mut scope, &setup, Path::new("p.md"), Escape::Html)
+                .eval_block(
+                    &mut scope,
+                    &setup,
+                    Path::new("p.md"),
+                    Path::new("p.md"),
+                    Escape::Html
+                )
                 .unwrap(),
             Output::Nothing
         );
         assert_eq!(
             engine
-                .eval_block(&mut scope, &out, Path::new("p.md"), Escape::Html)
+                .eval_block(
+                    &mut scope,
+                    &out,
+                    Path::new("p.md"),
+                    Path::new("p.md"),
+                    Escape::Html
+                )
                 .unwrap(),
             Output::Text("42".into())
         );
@@ -944,7 +1023,13 @@ mod tests {
                 column: 4,
             },
         };
-        engine.eval_block(scope, &block, Path::new("page.md"), Escape::Html)
+        engine.eval_block(
+            scope,
+            &block,
+            Path::new("page.md"),
+            Path::new("page.md"),
+            Escape::Html,
+        )
     }
 
     #[test]

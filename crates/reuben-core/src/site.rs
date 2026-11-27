@@ -1234,10 +1234,15 @@ impl Site {
             failed(vec![e])
         })?;
         let html = match (layout, page.kind) {
-            (Some(path), _) => {
-                layout::render_layout(&path, layouts, &self.engine, &mut scope, Html::new(body))
-                    .map_err(failed)?
-            }
+            (Some(path), _) => layout::render_layout(
+                &path,
+                &page.source,
+                layouts,
+                &self.engine,
+                &mut scope,
+                Html::new(body),
+            )
+            .map_err(failed)?,
             (None, PageKind::Markdown) => builtin_page(&PageShell {
                 title: &page.front_matter.title,
                 lang: "en",

@@ -87,8 +87,10 @@ impl Layouts {
     }
 }
 
+/// Renders the layout at `path` around the content of the page from `page`.
 pub fn render_layout(
     path: &Path,
+    page: &Path,
     layouts: &Layouts,
     engine: &ScriptEngine,
     scope: &mut rhai::Scope<'static>,
@@ -102,7 +104,7 @@ pub fn render_layout(
     let mut outputs = Vec::with_capacity(extracted.blocks.len());
     let mut errors = Vec::new();
     for block in &extracted.blocks {
-        match engine.eval_block(scope, block, path, Escape::Html) {
+        match engine.eval_block(scope, block, path, page, Escape::Html) {
             Ok(out) => outputs.push(out),
             Err(e) => {
                 errors.push(Error::new(path, ErrorKind::Script(e)));
