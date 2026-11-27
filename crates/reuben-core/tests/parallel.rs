@@ -181,3 +181,56 @@ fn load_order_is_stable() {
         assert_eq!(dist_bytes(&tmp.path().join("dist")), first_dist);
     }
 }
+
+#[test]
+fn output_is_identical_for_one_and_eight_jobs() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("includes/card.md")
+        .write_str(
+            "**{{ include.title }}** {{ include(\"parts/note.rhai\", #{ n: include.n % 3 }) }}\n",
+        )
+        .unwrap();
+    tmp.child("includes/parts/note.rhai")
+        .write_str("`note ${include.n}`\n")
+        .unwrap();
+    for i in 0..200 {
+        tmp.child(format!("content/p{i:03}.md"))
+            .write_str(&format!(
+                "---\ntitle: P{i}\n---\n{{{{ include(\"card.md\", #{{ title: \"T{}\", n: {i} }}) }}}}\n",
+                i % 7
+            ))
+            .unwrap();
+    }
+    let one = render(&Site::load(tmp.path()).unwrap(), 1).unwrap();
+    let eight = render(&Site::load(tmp.path()).unwrap(), 8).unwrap();
+    assert_eq!(one.files.len(), 200);
+    assert_eq!(one.files, eight.files);
+
+    // The same holds for the errors: a loop and a failing include, reached from many pages at once.
+    tmp.child("includes/a.md")
+        .write_str("{{ include(\"b.md\") }}\n")
+        .unwrap();
+    tmp.child("includes/b.md")
+        .write_str("{{ include(\"a.md\") }}\n")
+        .unwrap();
+    tmp.child("includes/bad.md")
+        .write_str("{{ nope() }}\n")
+        .unwrap();
+    for i in 0..100 {
+        let (first, second) = if i % 2 == 0 { ("a", "b") } else { ("b", "a") };
+        tmp.child(format!("content/loop{i:03}.md"))
+            .write_str(&format!(
+                "---\ntitle: L{i}\n---\n{{{{ include(\"{first}.md\") }}}}\n\n{{{{ include(\"{second}.md\") }}}}\n\n{{{{ include(\"bad.md\") }}}}\n"
+            ))
+            .unwrap();
+    }
+    let text = |failure: Failure| -> Vec<String> {
+        failure.errors.iter().map(ToString::to_string).collect()
+    };
+    let one = text(render(&Site::load(tmp.path()).unwrap(), 1).unwrap_err());
+    for _ in 0..5 {
+        let eight = text(render(&Site::load(tmp.path()).unwrap(), 8).unwrap_err());
+        assert_eq!(one, eight);
+    }
+    assert_eq!(one.len(), 2, "{one:#?}");
+}

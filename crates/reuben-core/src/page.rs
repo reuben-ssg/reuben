@@ -267,11 +267,16 @@ pub fn render_body(
 
     let mut outputs = Vec::with_capacity(extracted.blocks.len());
     let mut errors = Vec::new();
+    // A block that failed only because an include did adds no error: the include is reported once for the build.
+    let mut failed = false;
     for block in &extracted.blocks {
         match engine.eval_block(&mut scope, block, &page.source, &page.source, Escape::Html) {
             Ok(out) => outputs.push(out),
             Err(e) => {
-                errors.push(Error::new(&page.source, ErrorKind::Script(e)));
+                failed = true;
+                if !crate::script::failed_on_include() {
+                    errors.push(Error::new(&page.source, ErrorKind::Script(e)));
+                }
                 outputs.push(Output::Nothing);
             }
         }
@@ -295,7 +300,7 @@ pub fn render_body(
             Error::new(&page.source, ErrorKind::Math { message, location })
         }));
     }
-    if !errors.is_empty() {
+    if failed || !errors.is_empty() {
         return Err(Failed { errors, anchors });
     }
 

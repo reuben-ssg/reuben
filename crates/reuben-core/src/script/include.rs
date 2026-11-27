@@ -1,28 +1,167 @@
 //! `include(name)` and `include(name, map)`: render a Markdown or script include in a scope of its own.
+//!
+//! Each include file is read and parsed once per build, and rendered once for each distinct set of arguments.
+//! The first thread to need a file or a render does the work; others wait for its result.
+//! A render that fails is one error for the build, however many pages called it.
 
-use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::thread::ThreadId;
 
-use rhai::{ASTNode, Dynamic, Engine, Expr, Map, NativeCallContext, Position, Scope};
+use rhai::{
+    AST, ASTNode, Dynamic, Engine, EvalAltResult, Expr, Map, NativeCallContext, Position, Scope,
+};
 
 use super::helpers::{fragment_config, render_markdown_fragment};
 use super::lookup::{self, Kind, Roots};
-use super::{Html, SavedPosition, in_file, parse_message, runtime_error, set_position, to_output};
-use crate::blocks::{self, Block, BlockKind};
+use super::modules::{cycle, from_smallest};
+use super::{
+    Html, SavedPosition, ScriptError, file_span, in_file, parse_message, runtime_error,
+    set_position, to_output,
+};
+use crate::blocks::{self, Block, BlockKind, Extracted};
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Span};
+use crate::error::{Error, ErrorKind};
 use crate::links::relative_links;
 use crate::markdown;
 use crate::splice::{self, Output};
 use crate::template::Escape;
 
-/// How deeply includes may nest before the render is stopped as a loop.
+/// How deeply includes may nest. Only an include that includes itself with different arguments each time, and never
+/// stops, gets this far: the same arguments again are a loop, reported as one.
 const MAX_DEPTH: usize = 32;
 
-thread_local! {
-    static DEPTH: Cell<usize> = const { Cell::new(0) };
+/// An include file and the canonical form of the arguments it's rendered with.
+type Key = (PathBuf, String);
+
+/// One problem in an include: where in the file, if known, and what.
+type Part = (Option<Span>, String);
+
+/// An include file read and parsed, filled in by the first thread to need it.
+type FileCell = Arc<OnceLock<Result<Arc<Parsed>, Part>>>;
+
+/// How many times include files were read, parsed and rendered, for tests that check the caches.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncludeStats {
+    pub reads: usize,
+    pub parses: usize,
+    pub renders: usize,
 }
+
+/// An include file, read and parsed.
+enum Parsed {
+    Markdown {
+        extracted: Extracted,
+        doc: Document,
+        /// Each block compiled, in block order.
+        asts: Vec<Result<AST, Part>>,
+    },
+    Script(AST),
+}
+
+/// Why a render failed: problems in the include itself, and the includes it called that failed.
+/// An include that failed only because one it called did has no parts, and so no error of its own.
+#[derive(Default)]
+struct Failure {
+    parts: Vec<Part>,
+    causes: Vec<Arc<Entry>>,
+}
+
+impl Failure {
+    fn own(part: Part) -> Self {
+        Self {
+            parts: vec![part],
+            causes: Vec::new(),
+        }
+    }
+
+    fn absorb(&mut self, other: Failure) {
+        self.parts.extend(other.parts);
+        self.causes.extend(other.causes);
+    }
+
+    fn into_result(self) -> Result<(), Failure> {
+        if self.parts.is_empty() && self.causes.is_empty() {
+            Ok(())
+        } else {
+            Err(self)
+        }
+    }
+}
+
+/// One include rendered with one set of arguments, or a loop of includes.
+struct Entry {
+    /// The include file as the site names it, which is what its code runs under and where its error is reported.
+    file: PathBuf,
+    /// The file relative to its root, for messages.
+    named: String,
+    rendered: OnceLock<Result<Html, Failure>>,
+    /// The pages that reached this entry while it was failing, so its error can say who called it.
+    callers: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl Entry {
+    /// Records `page` as a caller of this failed entry and of every failed include it called.
+    fn record(&self, page: &Path) {
+        let new = lock(&self.callers).insert(page.to_path_buf());
+        if new && let Some(Err(failure)) = self.rendered.get() {
+            for cause in &failure.causes {
+                cause.record(page);
+            }
+        }
+    }
+
+    /// What went wrong, as one line naming the include, for a caller that isn't a page and so can't defer to the
+    /// registry's report.
+    fn describe(&self) -> String {
+        match self.rendered.get() {
+            Some(Err(failure)) if failure.parts.is_empty() => failure
+                .causes
+                .first()
+                .map_or_else(String::new, |cause| cause.describe()),
+            Some(Err(failure)) => failure
+                .parts
+                .iter()
+                .map(|(span, message)| match span {
+                    Some(span) => format!("in `{}` at line {}: {message}", self.named, span.line),
+                    None => format!("in `{}`: {message}", self.named),
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            _ => String::new(),
+        }
+    }
+}
+
+/// What `include()` raises when the include failed during a page render. The page's block adds no error of its own:
+/// the registry reports the include once, after rendering.
+#[derive(Clone)]
+struct IncludeFailed(Arc<Entry>);
+
+/// Whether `err` came from an include that failed during a page render.
+pub(super) fn is_include_failure(err: &EvalAltResult) -> bool {
+    failed_include(err).is_some()
+}
+
+/// The failed include behind `err`, however deep in function calls it was raised.
+fn failed_include(err: &EvalAltResult) -> Option<Arc<Entry>> {
+    match err {
+        EvalAltResult::ErrorRuntime(value, _) => value
+            .read_lock::<IncludeFailed>()
+            .map(|failed| failed.0.clone()),
+        EvalAltResult::ErrorInFunctionCall(_, _, inner, _)
+        | EvalAltResult::ErrorInModule(_, inner, _) => failed_include(inner),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path, bool) + Send + Sync>;
 
 /// Finds include files and renders them with the site's `site` and `data`.
 pub(crate) struct IncludeRegistry {
@@ -32,6 +171,56 @@ pub(crate) struct IncludeRegistry {
     /// What a render outside a page uses; a page render's link context supplies its own.
     markdown: RwLock<MarkdownConfig>,
     site: RwLock<(Map, Map)>,
+    files: Mutex<HashMap<PathBuf, FileCell>>,
+    state: Mutex<State>,
+    reads: AtomicUsize,
+    parses: AtomicUsize,
+    renders: AtomicUsize,
+    /// Called by `get` between its bookkeeping and the render or wait, with whether this thread owns the render.
+    #[cfg(test)]
+    hook: OnceLock<Hook>,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<Key, Arc<Entry>>,
+    /// The includes each thread is rendering, outermost first.
+    stacks: HashMap<ThreadId, Vec<Key>>,
+    /// The include each thread is waiting on another thread to render.
+    waiting: HashMap<ThreadId, Key>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Undoes `get`'s bookkeeping however it returns.
+/// If the owner unwinds before setting the entry, it fails the entry so waiting threads don't block forever.
+struct Cleanup<'a> {
+    registry: &'a IncludeRegistry,
+    entry: &'a Entry,
+    me: ThreadId,
+    owner: bool,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if self.owner && self.entry.rendered.get().is_none() {
+            let message = "rendering this include stopped unexpectedly".to_string();
+            let _ = self.entry.rendered.set(Err(Failure::own((None, message))));
+        }
+        let mut state = self.registry.lock();
+        if self.owner {
+            if let Some(stack) = state.stacks.get_mut(&self.me) {
+                stack.pop();
+                if stack.is_empty() {
+                    state.stacks.remove(&self.me);
+                }
+            }
+        } else {
+            state.waiting.remove(&self.me);
+        }
+    }
 }
 
 impl IncludeRegistry {
@@ -45,12 +234,21 @@ impl IncludeRegistry {
             real_roots,
             markdown: RwLock::default(),
             site: RwLock::default(),
+            files: Mutex::default(),
+            state: Mutex::default(),
+            reads: AtomicUsize::new(0),
+            parses: AtomicUsize::new(0),
+            renders: AtomicUsize::new(0),
+            #[cfg(test)]
+            hook: OnceLock::new(),
         }
     }
 
     /// The `site` and `data` every include render sees.
+    /// Renders made with the earlier ones are dropped, so none is reused with the wrong values.
     pub(crate) fn set_site_scope(&self, site: Map, data: Map) {
         *self.site.write().unwrap_or_else(|e| e.into_inner()) = (site, data);
+        self.lock().entries.clear();
     }
 
     pub(crate) fn set_markdown(&self, config: MarkdownConfig) {
@@ -64,6 +262,75 @@ impl IncludeRegistry {
             .clone()
     }
 
+    pub(crate) fn stats(&self) -> IncludeStats {
+        IncludeStats {
+            reads: self.reads.load(Ordering::Relaxed),
+            parses: self.parses.load(Ordering::Relaxed),
+            renders: self.renders.load(Ordering::Relaxed),
+        }
+    }
+
+    /// One error for each include render that failed since the last call, in path order, naming the first page
+    /// that called it (the least by path) and how many did.
+    /// The renders are dropped, so a later render of the site starts afresh.
+    pub(crate) fn take_failures(&self) -> Vec<Error> {
+        let entries = std::mem::take(&mut self.lock().entries);
+        let mut entries: Vec<(Key, Arc<Entry>)> = entries.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+            .into_iter()
+            .filter_map(|(_, entry)| self.failure_error(&entry))
+            .collect()
+    }
+
+    /// The error for `entry`, if it failed for reasons of its own and a page called it.
+    /// A failure no page reached was reported to its caller as that caller's own error.
+    fn failure_error(&self, entry: &Entry) -> Option<Error> {
+        let Some(Err(failure)) = entry.rendered.get() else {
+            return None;
+        };
+        let (first_part, rest) = failure.parts.split_first()?;
+        let callers = lock(&entry.callers);
+        let first = self.site_relative(callers.first()?);
+        let mut message = if rest.is_empty() {
+            first_part.1.clone()
+        } else {
+            failure
+                .parts
+                .iter()
+                .map(|(span, message)| match span {
+                    Some(span) => format!("line {}: {message}", span.line),
+                    None => message.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let _ = match callers.len() {
+            1 => write!(message, " (called from `{first}`)"),
+            n => write!(
+                message,
+                " (called from {n} pages with these arguments, first `{first}`)"
+            ),
+        };
+        Some(Error::new(
+            &entry.file,
+            ErrorKind::Script(ScriptError {
+                message,
+                location: failure.parts.iter().find_map(|(span, _)| *span),
+                stack: Vec::new(),
+            }),
+        ))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    #[cfg(test)]
+    fn set_hook(&self, hook: Hook) {
+        assert!(self.hook.set(hook).is_ok(), "hook already set");
+    }
+
     /// `real`, a canonical path, under its root as the site gave it.
     fn shown(&self, real: &Path) -> PathBuf {
         self.real_roots
@@ -74,58 +341,249 @@ impl IncludeRegistry {
 
     /// `real` relative to the site or theme root, with `/` separators, for messages.
     fn named(&self, real: &Path) -> String {
-        self.real_roots
+        let rest = self
+            .real_roots
             .iter()
-            .find_map(|(_, root)| real.strip_prefix(root).ok())
-            .map_or_else(
-                || real.display().to_string(),
-                |rest| {
-                    rest.components()
-                        .map(|c| c.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                },
-            )
+            .find_map(|(_, root)| real.strip_prefix(root).ok());
+        rest.map_or_else(|| real.display().to_string(), slashed)
     }
 
-    /// Renders the include `name`, named in `from`, with `args` as its `include` map.
-    fn render(
+    /// `real` relative to the `includes/` folder that holds it, or else to the site, for a loop's chain.
+    fn short(&self, real: &Path) -> String {
+        let includes = self
+            .real_roots
+            .iter()
+            .map(|(_, root)| root.join("includes"));
+        let site = self.real_roots.first().map(|(_, root)| root.clone());
+        let rest = includes
+            .chain(site)
+            .find_map(|base| real.strip_prefix(base).ok().map(Path::to_path_buf));
+        rest.map_or_else(|| real.display().to_string(), |rest| slashed(&rest))
+    }
+
+    /// `path`, a page's source, relative to the site root as given.
+    fn site_relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.roots.site)
+            .map_or_else(|_| path.display().to_string(), slashed)
+    }
+
+    /// The render of the include `name`, named in `from`, with `args` as its `include` map.
+    /// An `Err` is a mistake in the call itself, which is the calling page's error.
+    fn include(
         &self,
         engine: &Engine,
         name: &str,
         args: Map,
         from: Option<&Path>,
-    ) -> Result<Html, String> {
+    ) -> Result<Arc<Entry>, String> {
         check_args(engine, name, &args)?;
         let real = lookup::find(&self.roots, Kind::Include, name, from).map_err(|e| e.0)?;
-        let named = self.named(&real);
-        let is_markdown = match real.extension().and_then(|e| e.to_str()) {
-            Some("md") => true,
-            Some("rhai") => false,
-            _ => {
+        if !matches!(
+            real.extension().and_then(|e| e.to_str()),
+            Some("md" | "rhai")
+        ) {
+            return Err(format!(
+                "`{}` isn't an include: an include is a `.md` or `.rhai` file",
+                self.named(&real)
+            ));
+        }
+        let key = canonical_key(&args).map_err(|type_name| {
+            format!("`include(\"{name}\")` can't pass a value of type {type_name}")
+        })?;
+        self.get(engine, (real, key), args)
+    }
+
+    /// The entry for `key`, rendering it on first use.
+    /// The first thread to ask renders it; the others wait for that result.
+    /// An include that would wait on itself, on this thread or through others, gets the loop's entry instead.
+    fn get(&self, engine: &Engine, key: Key, args: Map) -> Result<Arc<Entry>, String> {
+        let me = std::thread::current().id();
+        let (entry, owner) = {
+            let mut state = self.lock();
+            if let Some(done) = state.entries.get(&key)
+                && done.rendered.get().is_some()
+            {
+                return Ok(done.clone());
+            }
+            if let Some(chain) = cycle(&state.stacks, &state.waiting, me, &key) {
+                return Ok(self.loop_entry(&mut state, &chain));
+            }
+            if state.stacks.get(&me).map_or(0, Vec::len) >= MAX_DEPTH {
                 return Err(format!(
-                    "`{named}` isn't an include: an include is a `.md` or `.rhai` file"
+                    "includes nest more than {MAX_DEPTH} deep; an include that includes itself needs arguments that end the recursion"
                 ));
             }
+            let entry = state
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(self.entry(&key.0)))
+                .clone();
+            let owned = state
+                .stacks
+                .iter()
+                .any(|(t, s)| *t != me && s.contains(&key));
+            if owned {
+                state.waiting.insert(me, key.clone());
+            } else {
+                state.stacks.entry(me).or_default().push(key.clone());
+            }
+            (entry, !owned)
         };
-        let file = self.shown(&real).display().to_string();
-        let source = std::fs::read_to_string(&real).map_err(|e| format!("`{named}`: {e}"))?;
-        let _depth = Depth::enter()?;
+        let _cleanup = Cleanup {
+            registry: self,
+            entry: &entry,
+            me,
+            owner,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.hook.get() {
+            hook(&key.0, owner);
+        }
+        // Only the thread whose stack holds `key` renders it, so the loop check above sees every render in progress.
+        if owner {
+            let result = self.render(engine, &key.0, args, &entry);
+            let _ = entry.rendered.set(result);
+        } else {
+            entry.rendered.wait();
+        }
+        Ok(entry.clone())
+    }
+
+    fn entry(&self, real: &Path) -> Entry {
+        Entry {
+            file: self.shown(real),
+            named: self.named(real),
+            rendered: OnceLock::new(),
+            callers: Mutex::default(),
+        }
+    }
+
+    /// The failed entry for the loop `chain`, which ends with the key it starts with.
+    /// It's keyed by the loop, starting at its smallest key, so the loop is one error whichever include a page
+    /// entered it by and whichever thread found it.
+    fn loop_entry(&self, state: &mut State, chain: &[Key]) -> Arc<Entry> {
+        let ring = from_smallest(chain);
+        let text = ring
+            .iter()
+            .map(|(path, _)| self.short(path))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        let first = &ring[0].0;
+        let message = if ring.len() == 2 {
+            format!("`{}` includes itself: {text}", self.named(first))
+        } else {
+            format!("includes include each other in a loop: {text}")
+        };
+        let key = (first.clone(), format!("\0loop {text}"));
+        state
+            .entries
+            .entry(key)
+            .or_insert_with(|| {
+                let entry = self.entry(first);
+                let _ = entry.rendered.set(Err(Failure::own((None, message))));
+                Arc::new(entry)
+            })
+            .clone()
+    }
+
+    /// Renders `real` with `args` in a fresh scope.
+    fn render(
+        &self,
+        engine: &Engine,
+        real: &Path,
+        args: Map,
+        entry: &Entry,
+    ) -> Result<Html, Failure> {
+        self.renders.fetch_add(1, Ordering::Relaxed);
+        let file = entry.file.display().to_string();
+        let config = fragment_config(&self.markdown());
+        let parsed = self
+            .parsed(engine, real, &entry.named, &file, config.math)
+            .map_err(Failure::own)?;
         let _saved = SavedPosition::save();
         let mut scope = self.scope(args.clone());
         let include = Include {
             engine,
-            named: &named,
+            named: &entry.named,
             file: &file,
             args: &args,
         };
-        let config = fragment_config(&self.markdown());
-        let markup = if is_markdown {
-            include.markdown(&source, &mut scope, &config)?
-        } else {
-            include.script(&source, &mut scope, &config)?
+        let markup = match &*parsed {
+            Parsed::Markdown {
+                extracted,
+                doc,
+                asts,
+            } => include.markdown(extracted, doc, asts, &mut scope, &config)?,
+            Parsed::Script(ast) => include.script(ast, &mut scope, &config)?,
         };
         Ok(Html::new(markup))
+    }
+
+    /// `real` read and parsed, which happens once however many threads ask.
+    fn parsed(
+        &self,
+        engine: &Engine,
+        real: &Path,
+        named: &str,
+        file: &str,
+        math: bool,
+    ) -> Result<Arc<Parsed>, Part> {
+        let cell = lock(&self.files)
+            .entry(real.to_path_buf())
+            .or_default()
+            .clone();
+        cell.get_or_init(|| self.parse(engine, real, named, file, math).map(Arc::new))
+            .clone()
+    }
+
+    fn parse(
+        &self,
+        engine: &Engine,
+        real: &Path,
+        named: &str,
+        file: &str,
+        math: bool,
+    ) -> Result<Parsed, Part> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let source =
+            std::fs::read_to_string(real).map_err(|e| (None, format!("can't be read: {e}")))?;
+        self.parses.fetch_add(1, Ordering::Relaxed);
+        let compile = |code: &str, at: &dyn Fn(Position) -> Option<Span>| {
+            let mut ast = engine
+                .compile(code)
+                .map_err(|e| (at(e.position()), parse_message(&e)))?;
+            ast.set_source(file);
+            Ok(ast)
+        };
+        if real.extension().is_some_and(|e| e == "rhai") {
+            return compile(&source, &file_span).map(Parsed::Script);
+        }
+        let first = source
+            .lines()
+            .next()
+            .map(|l| l.trim_start_matches('\u{feff}'));
+        if matches!(first, Some("---" | "+++")) {
+            return Err((
+                Some(Span { line: 1, column: 1 }),
+                format!(
+                    "`{named}` starts with front matter, which an include can't have; pass values in the `include()` map instead"
+                ),
+            ));
+        }
+        let ranges = crate::page::code_ranges(&source, math);
+        let extracted =
+            blocks::extract(&source, 1, &ranges).map_err(|e| (Some(e.span), e.message))?;
+        let doc = markdown::parse_extracted(&extracted, 1, math);
+        let asts = extracted
+            .blocks
+            .iter()
+            .map(|block| compile(&block.source, &|pos| in_file(block.span, 0, pos)))
+            .collect();
+        Ok(Parsed::Markdown {
+            extracted,
+            doc,
+            asts,
+        })
     }
 
     /// A fresh scope holding only `include`, `site` and `data`.
@@ -139,26 +597,68 @@ impl IncludeRegistry {
     }
 }
 
-/// Counts one level of include nesting on this thread for as long as it lives.
-struct Depth;
-
-impl Depth {
-    fn enter() -> Result<Self, String> {
-        let depth = DEPTH.with(Cell::get);
-        if depth >= MAX_DEPTH {
-            return Err(format!(
-                "include depth limit ({MAX_DEPTH}) exceeded; an include probably includes itself, directly or through others"
-            ));
-        }
-        DEPTH.with(|d| d.set(depth + 1));
-        Ok(Self)
-    }
+/// `path`'s components joined with `/`.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
-impl Drop for Depth {
-    fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+/// A string that's the same for two argument maps exactly when they hold the same values: keys in sorted order,
+/// every value tagged with its type (so `"1"` and `1` differ), strings and keys prefixed with their length, floats
+/// by their bits.
+/// The `Err` is the type name of a value an include can't take.
+pub(crate) fn canonical_key(args: &Map) -> Result<String, String> {
+    fn map(map: &Map, out: &mut String) -> Result<(), String> {
+        let mut pairs: Vec<_> = map.iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        out.push('{');
+        for (i, (k, v)) in pairs.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}:{k}=", k.len());
+            value(v, out)?;
+        }
+        out.push('}');
+        Ok(())
     }
+    fn value(v: &Dynamic, out: &mut String) -> Result<(), String> {
+        if let Some(m) = v.read_lock::<Map>() {
+            return map(&m, out);
+        }
+        if let Some(items) = v.read_lock::<rhai::Array>() {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                value(item, out)?;
+            }
+            out.push(']');
+            return Ok(());
+        }
+        let _ = if v.is_unit() {
+            write!(out, "u")
+        } else if let Ok(b) = v.as_bool() {
+            write!(out, "b{b}")
+        } else if let Ok(n) = v.as_int() {
+            write!(out, "i{n}")
+        } else if let Ok(f) = v.as_float() {
+            write!(out, "f{:x}", f.to_bits())
+        } else if let Ok(c) = v.as_char() {
+            write!(out, "c{}", u32::from(c))
+        } else if let Some(s) = v.read_lock::<rhai::ImmutableString>() {
+            write!(out, "s{}:{}", s.len(), s.as_str())
+        } else {
+            return Err(v.type_name().to_string());
+        };
+        Ok(())
+    }
+    let mut out = String::new();
+    map(args, &mut out)?;
+    Ok(out)
 }
 
 /// One include file being rendered.
@@ -172,110 +672,78 @@ struct Include<'a> {
 }
 
 impl Include<'_> {
-    fn at(&self, line: Option<usize>, message: &str) -> String {
-        match line {
-            Some(line) => format!("in `{}` at line {line}: {message}", self.named),
-            None => format!("in `{}`: {message}", self.named),
-        }
-    }
-
     fn markdown(
         &self,
-        source: &str,
+        extracted: &Extracted,
+        doc: &Document,
+        asts: &[Result<AST, Part>],
         scope: &mut Scope<'static>,
         config: &MarkdownConfig,
-    ) -> Result<String, String> {
-        let first = source
-            .lines()
-            .next()
-            .map(|l| l.trim_start_matches('\u{feff}'));
-        if matches!(first, Some("---" | "+++")) {
-            return Err(format!(
-                "`{}` starts with front matter, which an include can't have; pass values in the `include()` map instead",
-                self.named
-            ));
-        }
-        let math = config.math;
-        let ranges = crate::page::code_ranges(source, math);
-        let extracted = blocks::extract(source, 1, &ranges)
-            .map_err(|e| self.at(Some(e.span.line), &e.message))?;
-        let mut doc = markdown::parse_extracted(&extracted, 1, math);
+    ) -> Result<String, Failure> {
         let mut outputs = Vec::with_capacity(extracted.blocks.len());
-        let mut errors = Vec::new();
-        for block in &extracted.blocks {
-            match self.block(scope, block) {
+        let mut failure = Failure::default();
+        for (block, ast) in extracted.blocks.iter().zip(asts) {
+            match self.block(scope, block, ast) {
                 Ok(out) => outputs.push(out),
-                Err(e) => {
-                    errors.push(e);
+                Err(f) => {
+                    failure.absorb(f);
                     outputs.push(Output::Nothing);
                 }
             }
         }
-        if !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
+        failure.into_result()?;
+        let mut doc = doc.clone();
         splice::splice(&mut doc, &outputs, &extracted.map.lines());
         self.check_links(&doc, true)?;
-        render_markdown_fragment(doc, config).map_err(|e| self.at(None, &e))
+        render_markdown_fragment(doc, config).map_err(|e| Failure::own((None, e)))
     }
 
-    fn block(&self, scope: &mut Scope<'static>, block: &Block) -> Result<Output, String> {
+    fn block(
+        &self,
+        scope: &mut Scope<'static>,
+        block: &Block,
+        ast: &Result<AST, Part>,
+    ) -> Result<Output, Failure> {
+        let ast = ast.as_ref().map_err(|part| Failure::own(part.clone()))?;
         set_position(self.file, block.span, 0);
-        let line = |pos: Position| in_file(block.span, 0, pos).map(|s| s.line);
-        let mut ast = self
-            .engine
-            .compile(&block.source)
-            .map_err(|e| self.at(line(e.position()), &parse_message(&e)))?;
-        ast.set_source(self.file);
-        self.check_reads(&ast, line)?;
+        let at = |pos: Position| in_file(block.span, 0, pos);
+        self.check_reads(ast, at)?;
         let result = match block.kind {
-            BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
+            BlockKind::Setup => self.engine.run_ast_with_scope(scope, ast).map(|()| None),
             BlockKind::Output => self
                 .engine
-                .eval_ast_with_scope::<Dynamic>(scope, &ast)
+                .eval_ast_with_scope::<Dynamic>(scope, ast)
                 .map(Some),
         };
         match result {
             Ok(None) => Ok(Output::Nothing),
             Ok(Some(value)) => {
-                to_output(value, Escape::Html).map_err(|e| self.at(Some(block.span.line), &e))
+                to_output(value, Escape::Html).map_err(|e| Failure::own((Some(block.span), e)))
             }
-            Err(e) => {
-                let err = runtime_error(*e, |pos| in_file(block.span, 0, pos));
-                Err(self.at(err.location.map(|s| s.line), &err.message))
-            }
+            Err(e) => Err(failure_of(*e, at)),
         }
     }
 
     /// A script include's last expression, as markup: `raw()` output as it is, anything else as Markdown.
     fn script(
         &self,
-        source: &str,
+        ast: &AST,
         scope: &mut Scope<'static>,
         config: &MarkdownConfig,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         let start = Span { line: 1, column: 1 };
         set_position(self.file, start, 0);
-        let line = |pos: Position| pos.line();
-        let mut ast = self
-            .engine
-            .compile(source)
-            .map_err(|e| self.at(line(e.position()), &parse_message(&e)))?;
-        ast.set_source(self.file);
-        self.check_reads(&ast, line)?;
+        self.check_reads(ast, file_span)?;
         let value = self
             .engine
-            .eval_ast_with_scope::<Dynamic>(scope, &ast)
-            .map_err(|e| {
-                let err = runtime_error(*e, |pos| in_file(start, 0, pos));
-                self.at(err.location.map(|s| s.line), &err.message)
-            })?;
+            .eval_ast_with_scope::<Dynamic>(scope, ast)
+            .map_err(|e| failure_of(*e, |pos| in_file(start, 0, pos)))?;
         let text = if value.is::<Html>() {
             return Ok(value.cast::<Html>().markup);
         } else if value.is_string() {
             value.into_string().unwrap_or_default()
         } else {
-            match to_output(value, Escape::Html).map_err(|e| self.at(None, &e))? {
+            match to_output(value, Escape::Html).map_err(|e| Failure::own((None, e)))? {
                 Output::Html(m) => return Ok(m.html),
                 Output::Text(text) => text,
                 Output::Nothing => return Ok(String::new()),
@@ -284,46 +752,61 @@ impl Include<'_> {
         let doc = markdown::parse_with(&text, 1, config.math);
         // Lines in the returned Markdown aren't lines of the file, so none are given.
         self.check_links(&doc, false)?;
-        render_markdown_fragment(doc, config).map_err(|e| self.at(None, &e))
+        render_markdown_fragment(doc, config).map_err(|e| Failure::own((None, e)))
     }
 
-    /// An error naming every relative link in `doc`: an include lands on many pages, so there's nothing to be relative to.
-    fn check_links(&self, doc: &Document, lines: bool) -> Result<(), String> {
-        let errors: Vec<String> = relative_links(doc)
+    /// A problem for every relative link in `doc`: an include lands on many pages, so there's nothing to be relative
+    /// to.
+    fn check_links(&self, doc: &Document, lines: bool) -> Result<(), Failure> {
+        let parts = relative_links(doc)
             .into_iter()
             .map(|(span, url)| {
-                self.at(
-                    lines.then_some(span.line),
-                    &format!(
+                (
+                    lines.then_some(span),
+                    format!(
                         "link `{url}` is relative, but an include has no page of its own for it to be relative to; use a source link (`@/guide/rules.md`), a root-relative URL (`/guide/rules/`), an external URL or a `#fragment`"
                     ),
                 )
             })
             .collect();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
+        Failure {
+            parts,
+            causes: Vec::new(),
         }
+        .into_result()
     }
 
-    /// An error for the first `include.<key>` in `ast` whose key the call didn't pass, before any of it runs.
-    fn check_reads(
-        &self,
-        ast: &rhai::AST,
-        line: impl Fn(Position) -> Option<usize>,
-    ) -> Result<(), String> {
+    /// A problem for the first `include.<key>` in `ast` whose key the call didn't pass, before any of it runs.
+    fn check_reads(&self, ast: &AST, at: impl Fn(Position) -> Option<Span>) -> Result<(), Failure> {
         match missing_read(ast, self.args) {
             None => Ok(()),
-            Some((key, pos)) => Err(format!(
-                "`{}`{} reads `include.{key}`, but the call passes no `{key}`; to leave it empty on purpose, pass `{key}: ()`",
-                self.named,
-                line(pos).map_or_else(String::new, |l| format!(" line {l}")),
-            )),
+            Some((key, pos)) => {
+                let span = at(pos);
+                Err(Failure::own((
+                    span,
+                    format!(
+                        "`{}`{} reads `include.{key}`, but the call passes no `{key}`; to leave it empty on purpose, pass `{key}: ()`",
+                        self.named,
+                        span.map_or_else(String::new, |s| format!(" line {}", s.line)),
+                    ),
+                )))
+            }
         }
     }
 }
 
+/// `err`, raised by an include's code, as a failure: an include it called that failed is a cause, not a problem of
+/// its own.
+fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Failure {
+    if let Some(entry) = failed_include(&err) {
+        return Failure {
+            parts: Vec::new(),
+            causes: vec![entry],
+        };
+    }
+    let err = runtime_error(err, at);
+    Failure::own((err.location, err.message))
+}
 /// The first property read of the `include` variable in `ast` that `args` has no key for, with its position.
 fn missing_read(ast: &rhai::AST, args: &Map) -> Option<(String, Position)> {
     let mut found = None;
@@ -417,7 +900,115 @@ fn call(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(super::current_file);
-    registry
-        .render(ctx.engine(), name, args, from.as_deref())
-        .map_err(Into::into)
+    let entry = registry.include(ctx.engine(), name, args, from.as_deref())?;
+    match entry.rendered.get() {
+        Some(Ok(html)) => Ok(html.clone()),
+        Some(Err(_)) => match super::current_page() {
+            Some(page) => {
+                entry.record(&page);
+                Err(Box::new(EvalAltResult::ErrorRuntime(
+                    Dynamic::from(IncludeFailed(entry)),
+                    ctx.call_position(),
+                )))
+            }
+            None => Err(entry.describe().into()),
+        },
+        None => Err(format!("`{}` didn't finish rendering", entry.named).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use assert_fs::TempDir;
+    use assert_fs::prelude::*;
+
+    use super::*;
+    use crate::script::ScriptEngine;
+
+    fn map(src: &str) -> Map {
+        Engine::new().eval::<Map>(src).unwrap()
+    }
+
+    #[test]
+    fn canonical_key_sorts_keys_and_types_values() {
+        let key = |src: &str| canonical_key(&map(src)).unwrap();
+        assert_eq!(key("#{ a: 1, b: 2 }"), key("#{ b: 2, a: 1 }"));
+        assert_eq!(
+            key("#{ n: #{ y: [1, 'c'], x: () } }"),
+            key("#{ n: #{ x: (), y: [1, 'c'] } }")
+        );
+        assert_ne!(key("#{ a: 1 }"), key("#{ a: \"1\" }"));
+        assert_ne!(key("#{ a: 1 }"), key("#{ a: 1.0 }"));
+        assert_ne!(key("#{ a: true }"), key("#{ a: \"true\" }"));
+        assert_ne!(key("#{ a: 0.0 }"), key("#{ a: -0.0 }"));
+        assert_ne!(key("#{ a: [1, 2] }"), key("#{ a: [[1], 2] }"));
+        // Lengths keep a string's content from passing for structure.
+        assert_ne!(key("#{ a: \"x\", b: \"y\" }"), key("#{ a: \"x,1:b=sy\" }"));
+        assert_eq!(key("#{}"), "{}");
+    }
+
+    #[test]
+    fn canonical_key_refuses_other_types() {
+        let mut args = Map::new();
+        args.insert("f".into(), Dynamic::from(Html::new(String::new())));
+        assert!(canonical_key(&args).is_err());
+    }
+
+    #[test]
+    fn two_threads_racing_on_one_include_compute_it_once() {
+        let dir = TempDir::new().unwrap();
+        dir.child("includes/card.md")
+            .write_str("**{{ include.n }}**\n")
+            .unwrap();
+        let roots = Roots {
+            site: dir.path().to_path_buf(),
+            theme: None,
+        };
+        let mut engine = ScriptEngine::new(dir.path());
+        engine.load_modules(&roots).unwrap();
+        // The first two requests meet before either renders, so one owns the render and the other waits on it.
+        let barrier = Barrier::new(2);
+        let met = AtomicUsize::new(0);
+        let owners = Arc::new(AtomicUsize::new(0));
+        let counted = owners.clone();
+        engine.includes.set_hook(Box::new(move |_, owner| {
+            if met.fetch_add(1, Ordering::SeqCst) < 2 {
+                barrier.wait();
+                if owner {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }));
+        let block = Block {
+            kind: BlockKind::Output,
+            source: "include(\"card.md\", #{ n: 1 })".into(),
+            span: Span::default(),
+        };
+        let outputs: Vec<Output> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|i| {
+                    let (engine, block) = (&engine, &block);
+                    s.spawn(move || {
+                        let page = PathBuf::from(format!("p{i}.md"));
+                        let mut scope = Scope::new();
+                        engine
+                            .eval_block(&mut scope, block, &page, &page, Escape::Html)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(outputs[0], outputs[1]);
+        assert!(
+            matches!(&outputs[0], Output::Html(m) if m.html.contains("<strong>1</strong>")),
+            "{outputs:?}"
+        );
+        assert_eq!(owners.load(Ordering::SeqCst), 1);
+        let stats = engine.include_stats();
+        assert_eq!((stats.reads, stats.parses, stats.renders), (1, 1, 1));
+    }
 }

@@ -86,7 +86,24 @@ thread_local! {
     static CURRENT_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
     static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The page whose block `eval_block` is running, which an include that fails records as a caller.
+    static CURRENT_PAGE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Whether the last block `eval_block` ran failed only because an include it called failed.
+    static FAILED_ON_INCLUDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// The page being rendered on this thread, if a block of it is running.
+fn current_page() -> Option<PathBuf> {
+    CURRENT_PAGE.with(|p| p.borrow().clone())
+}
+
+/// Whether the error the last `eval_block` on this thread returned came from an include that failed.
+/// The registry reports that include once for the build, so the block adds no error of its own.
+pub(crate) fn failed_on_include() -> bool {
+    FAILED_ON_INCLUDE.with(std::cell::Cell::get)
+}
+
+pub use include::IncludeStats;
 
 /// Makes `file`, with its code starting at `start` after `prefix` characters of imports, what positions in errors,
 /// `print` and `asset()` misses are reported against.
@@ -366,6 +383,17 @@ impl ScriptEngine {
         }
     }
 
+    /// One error for each include that failed in the renders since the last call, naming the pages that called it.
+    /// Includes render afresh after this.
+    pub(crate) fn take_include_failures(&self) -> Vec<Error> {
+        self.includes.take_failures()
+    }
+
+    #[doc(hidden)]
+    pub fn include_stats(&self) -> IncludeStats {
+        self.includes.stats()
+    }
+
     pub(crate) fn module_registry(&self) -> &modules::ModuleRegistry {
         &self.modules
     }
@@ -390,6 +418,14 @@ impl ScriptEngine {
         page: &Path,
         escape: Escape,
     ) -> Result<Output, ScriptError> {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT_PAGE.with(|p| *p.borrow_mut() = self.0.take());
+            }
+        }
+        let _page = Restore(CURRENT_PAGE.with(|p| p.borrow_mut().replace(page.to_path_buf())));
+        FAILED_ON_INCLUDE.with(|f| f.set(false));
         let file_str = file.display().to_string();
         let imports = imports_for(scope, &block.source);
         let prefix = imports.chars().count();
@@ -421,6 +457,7 @@ impl ScriptEngine {
                 stack: Vec::new(),
             }),
             Err(e) => {
+                FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
                 let hint = self.missing_hint(&e, &source, scope, page);
                 let mut err = runtime_error(*e, map_pos);
                 if let Some(hint) = hint {

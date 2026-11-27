@@ -112,6 +112,7 @@ impl Site {
                     {
                         errors.extend(e.errors);
                     }
+                    errors.extend(self.engine.take_include_failures());
                 }
                 Err(e) => errors.extend(e),
             }

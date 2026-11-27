@@ -197,3 +197,29 @@ fn reserved_prefix_is_a_render_error() {
         "{errs:?}"
     );
 }
+
+#[test]
+fn serve_rebuild_sees_an_edited_include() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("includes/note.md").write_str("first\n").unwrap();
+    tmp.child("content/index.md")
+        .write_str("---\ntitle: Home\n---\n{{ include(\"note.md\") }}\n")
+        .unwrap();
+    let home = || {
+        let site = Site::load(tmp.path()).unwrap();
+        let (out, _) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .unwrap();
+        match out.files.get(std::path::Path::new("index.html")) {
+            Some(OutputFile::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(home().contains("first"));
+    tmp.child("includes/note.md").write_str("second\n").unwrap();
+    let html = home();
+    assert!(html.contains("second") && !html.contains("first"), "{html}");
+}

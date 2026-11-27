@@ -59,34 +59,56 @@ struct State {
 }
 
 impl State {
-    /// The import chain that would loop if `me` waited for `key`, or `None` when waiting is safe.
-    /// The chain may run through other threads: a thread compiling `a` waits for `b`, which another thread is
-    /// compiling and which imports `a`; waiting there would deadlock both.
     fn cycle(&self, me: ThreadId, key: &Path) -> Option<Vec<PathBuf>> {
-        let mine = self.stacks.get(&me).map_or(&[][..], Vec::as_slice);
-        if let Some(i) = mine.iter().position(|k| k == key) {
-            let mut chain = mine[i..].to_vec();
-            chain.push(key.to_path_buf());
-            return Some(chain);
-        }
-        let mut chain = mine.to_vec();
-        let mut target = key;
-        for _ in 0..self.stacks.len() {
-            let (thread, stack) = self
-                .stacks
-                .iter()
-                .find(|(t, s)| **t != me && s.iter().any(|k| k == target))?;
-            let i = stack.iter().position(|k| k == target)?;
-            chain.extend_from_slice(&stack[i..]);
-            let next = self.waiting.get(thread)?;
-            if let Some(j) = mine.iter().position(|k| k == next) {
-                chain.push(next.clone());
-                return Some(chain.split_off(j));
-            }
-            target = next;
-        }
-        None
+        cycle(&self.stacks, &self.waiting, me, &key.to_path_buf())
     }
+}
+
+/// The chain that would loop if `me` waited for `key`, or `None` when waiting is safe, given what each thread is
+/// computing (`stacks`, outermost first) and what each is waiting on another thread for (`waiting`).
+/// The chain ends with the key it starts with.
+/// It may run through other threads: a thread compiling `a` waits for `b`, which another thread is compiling and
+/// which imports `a`; waiting there would deadlock both.
+pub(crate) fn cycle<K: PartialEq + Clone>(
+    stacks: &HashMap<ThreadId, Vec<K>>,
+    waiting: &HashMap<ThreadId, K>,
+    me: ThreadId,
+    key: &K,
+) -> Option<Vec<K>> {
+    let mine = stacks.get(&me).map_or(&[][..], Vec::as_slice);
+    if let Some(i) = mine.iter().position(|k| k == key) {
+        let mut chain = mine[i..].to_vec();
+        chain.push(key.clone());
+        return Some(chain);
+    }
+    let mut chain = mine.to_vec();
+    let mut target = key;
+    for _ in 0..stacks.len() {
+        let (thread, stack) = stacks
+            .iter()
+            .find(|(t, s)| **t != me && s.iter().any(|k| k == target))?;
+        let i = stack.iter().position(|k| k == target)?;
+        chain.extend_from_slice(&stack[i..]);
+        let next = waiting.get(thread)?;
+        if let Some(j) = mine.iter().position(|k| k == next) {
+            chain.push(next.clone());
+            return Some(chain.split_off(j));
+        }
+        target = next;
+    }
+    None
+}
+
+/// `chain`, which ends with the key it starts with, turned to start and end at its smallest key, so the loop reads
+/// the same whichever key was asked for first.
+pub(crate) fn from_smallest<K: Ord>(chain: &[K]) -> Vec<&K> {
+    let ring = &chain[..chain.len().saturating_sub(1)];
+    let start = (0..ring.len()).min_by_key(|&i| &ring[i]).unwrap_or(0);
+    ring[start..]
+        .iter()
+        .chain(&ring[..start])
+        .chain(ring.get(start))
+        .collect()
 }
 
 /// Undoes `get`'s bookkeeping however it returns.
@@ -352,13 +374,8 @@ impl ModuleRegistry {
 
     /// `chain` ends with the module it starts with.
     fn cycle_error(&self, key: &Path, chain: &[PathBuf]) -> Error {
-        // Start the loop at its smallest path, so the text doesn't depend on which module was asked for first.
-        let ring = &chain[..chain.len() - 1];
-        let start = (0..ring.len()).min_by_key(|&i| &ring[i]).unwrap_or(0);
-        let chain = ring[start..]
-            .iter()
-            .chain(&ring[..start])
-            .chain(ring.get(start))
+        let chain = from_smallest(chain)
+            .into_iter()
             .map(|p| self.short(p))
             .collect::<Vec<_>>()
             .join(" → ");

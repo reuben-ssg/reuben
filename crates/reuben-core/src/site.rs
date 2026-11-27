@@ -762,6 +762,8 @@ impl Site {
                 }
             }
         }
+        // Pages whose blocks failed only on an include added no error of their own; each include is reported here.
+        m.errors.extend(self.engine.take_include_failures());
         let Merged {
             mut output,
             mut errors,

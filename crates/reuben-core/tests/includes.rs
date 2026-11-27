@@ -129,16 +129,14 @@ fn missing_parameter_is_an_error_naming_include_key_and_caller() {
         ),
     ]);
     let err = one_error(&tmp);
-    assert!(err.path.ends_with("content/index.md"), "{err:?}");
-    let ErrorKind::Script(e) = &err.kind else {
-        panic!("{err:?}")
-    };
-    assert_eq!(e.location.unwrap().line, 6, "{err:?}");
+    assert!(err.path.ends_with("includes/card.md"), "{err:?}");
+    assert_eq!(err.location().unwrap().line, 3, "{err:?}");
     let text = message(&err);
     assert!(text.contains("includes/card.md"), "{text}");
     assert!(text.contains("line 3"), "{text}");
     assert!(text.contains("`subtitle`"), "{text}");
     assert!(text.contains("subtitle: ()"), "{text}");
+    assert!(text.contains("`content/index.md`"), "{text}");
 }
 
 #[test]
@@ -166,7 +164,7 @@ fn include_cannot_see_the_page() {
     let err = one_error(&tmp);
     let text = message(&err);
     assert!(text.contains("page"), "{text}");
-    assert!(text.contains("includes/peek.md"), "{text}");
+    assert!(err.path.ends_with("includes/peek.md"), "{err:?}");
 }
 
 #[test]
@@ -197,7 +195,7 @@ fn include_gets_no_modules_from_the_page() {
     ]);
     let err = one_error(&tmp);
     let text = message(&err);
-    assert!(text.contains("includes/cost.md"), "{text}");
+    assert!(err.path.ends_with("includes/cost.md"), "{err:?}");
     assert!(text.contains("price"), "{text}");
 }
 
@@ -226,7 +224,7 @@ fn include_with_front_matter_is_an_error_saying_so() {
     ]);
     let err = one_error(&tmp);
     let text = message(&err);
-    assert!(text.contains("includes/fm.md"), "{text}");
+    assert!(err.path.ends_with("includes/fm.md"), "{err:?}");
     assert!(text.contains("front matter"), "{text}");
 }
 
@@ -326,13 +324,205 @@ fn chained_reads_check_the_first_key() {
 }
 
 #[test]
-fn an_include_that_includes_itself_is_stopped() {
+fn include_loop_names_the_chain() {
     let tmp = site(&[
         ("includes/self.md", "{{ include(\"self.md\") }}\n"),
         ("content/index.md", &page("{{ include(\"self.md\") }}\n")),
     ]);
     let err = one_error(&tmp);
-    assert!(message(&err).contains("include depth limit"), "{err:?}");
+    assert!(err.path.ends_with("includes/self.md"), "{err:?}");
+    assert!(message(&err).contains("self.md → self.md"), "{err:?}");
+
+    // Whichever end a page enters the loop from, the chain reads the same and is reported once.
+    let tmp = site(&[
+        ("includes/a.md", "A {{ include(\"b.md\") }}\n"),
+        ("includes/b.md", "B {{ include(\"a.md\") }}\n"),
+        ("content/index.md", &page("{{ include(\"b.md\") }}\n")),
+        ("content/other.md", &page("{{ include(\"a.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/a.md"), "{err:?}");
+    let text = message(&err);
+    assert!(text.contains("a.md → b.md → a.md"), "{text}");
+    assert!(text.contains("2 pages"), "{text}");
+}
+
+#[test]
+fn recursive_include_with_changing_arguments_is_not_a_loop() {
+    let tmp = site(&[
+        (
+            "includes/parts/count.rhai",
+            "if include.n == 0 { raw(\"done\") } else { raw(`${include.n} ` + include(\"parts/count.rhai\", #{ n: include.n - 1 }).to_string()) }\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"parts/count.rhai\", #{ n: 3 }) }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("3 2 1 done"), "{html}");
+}
+
+#[test]
+fn endless_recursion_with_changing_arguments_is_stopped() {
+    let tmp = site(&[
+        (
+            "includes/parts/up.rhai",
+            "include(\"parts/up.rhai\", #{ n: include.n + 1 })\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"parts/up.rhai\", #{ n: 0 }) }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/parts/up.rhai"), "{err:?}");
+    assert!(message(&err).contains("more than 32 deep"), "{err:?}");
+}
+
+/// A site of `count` pages, `content/p000.md` onward, each with `body`.
+fn many_pages(files: &[(&str, &str)], count: usize, body: &str) -> TempDir {
+    let tmp = site(files);
+    for i in 0..count {
+        tmp.child(format!("content/p{i:03}.md"))
+            .write_str(&format!("---\ntitle: P{i}\n---\n{body}"))
+            .unwrap();
+    }
+    tmp
+}
+
+fn render_with(site: &Site, jobs: usize) -> Result<reuben_core::output::Output, Vec<Error>> {
+    site.render(&RenderOptions {
+        drafts: false,
+        jobs: Some(jobs),
+    })
+    .map(|(o, _)| o)
+    .map_err(|f| f.errors)
+}
+
+#[test]
+fn five_hundred_identical_calls_read_parse_and_render_once() {
+    let tmp = many_pages(
+        &[("includes/card.md", "**{{ include.title }}**\n")],
+        500,
+        "{{ include(\"card.md\", #{ title: \"Hi\" }) }}\n",
+    );
+    let site = Site::load(tmp.path()).unwrap();
+    let output = render_with(&site, 8).unwrap();
+    assert_eq!(output.files.len(), 500);
+    let stats = site.engine.include_stats();
+    assert_eq!((stats.reads, stats.parses, stats.renders), (1, 1, 1));
+}
+
+#[test]
+fn different_argument_sets_render_separately() {
+    let tmp = site(&[
+        ("includes/card.md", "**{{ include.title }}**\n"),
+        (
+            "content/index.md",
+            &page(
+                "{{ include(\"card.md\", #{ title: \"A\" }) }}\n\n{{ include(\"card.md\", #{ title: \"B\" }) }}\n\n{{ include(\"card.md\", #{ title: \"A\" }) }}\n\n{{ include(\"card.md\", #{ title: 1 }) }}\n\n{{ include(\"card.md\", #{ title: \"1\" }) }}\n",
+            ),
+        ),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let html = match render_with(&site, 1)
+        .unwrap()
+        .files
+        .get(Path::new("index.html"))
+    {
+        Some(OutputFile::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(html.matches("<strong>A</strong>").count(), 2, "{html}");
+    assert!(html.contains("<strong>B</strong>"), "{html}");
+    let stats = site.engine.include_stats();
+    assert_eq!((stats.parses, stats.renders), (1, 4));
+}
+
+#[test]
+fn argument_key_ignores_map_insertion_order() {
+    let tmp = site(&[
+        (
+            "includes/pair.md",
+            "{{ include.a }}-{{ include.b[1].x }}{{ include.b[1].y }}\n",
+        ),
+        (
+            "content/index.md",
+            &page(
+                "{{ include(\"pair.md\", #{ a: 1, b: [2, #{ x: 3, y: 4 }] }) }}\n\n{{ include(\"pair.md\", #{ b: [2, #{ y: 4, x: 3 }], a: 1 }) }}\n\n{{ let m = #{}; m.b = [2, #{ y: 4, x: 3 }]; m.a = 1; include(\"pair.md\", m) }}\n",
+            ),
+        ),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    render_with(&site, 1).unwrap();
+    assert_eq!(site.engine.include_stats().renders, 1);
+}
+
+#[test]
+fn failing_include_is_reported_once_for_the_build() {
+    let tmp = many_pages(
+        &[("includes/bad.md", "Fine\n\n{{ nope() }}\n")],
+        500,
+        "{{ include(\"bad.md\") }}\n",
+    );
+    let site = Site::load(tmp.path()).unwrap();
+    let errors = render_with(&site, 8).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let err = &errors[0];
+    assert!(err.path.ends_with("includes/bad.md"), "{err:?}");
+    assert_eq!(err.location().unwrap().line, 3, "{err:?}");
+    let text = message(err);
+    assert!(text.contains("nope"), "{text}");
+    assert!(text.contains("`content/p000.md`"), "{text}");
+    assert!(text.contains("500 pages"), "{text}");
+    assert_eq!(site.engine.include_stats().renders, 1);
+}
+
+#[test]
+fn failure_inside_a_nested_include_is_reported_once_at_the_inner_file() {
+    let tmp = many_pages(
+        &[
+            ("includes/outer.md", "Outer {{ include(\"inner.md\") }}\n"),
+            ("includes/inner.md", "{{ nope() }}\n"),
+        ],
+        20,
+        "{{ include(\"outer.md\") }}\n",
+    );
+    let site = Site::load(tmp.path()).unwrap();
+    let errors = render_with(&site, 8).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("includes/inner.md"), "{errors:?}");
+    let text = message(&errors[0]);
+    assert!(
+        text.contains("20 pages") && text.contains("`content/p000.md`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn failing_include_in_a_layout_is_reported_once() {
+    let tmp = many_pages(
+        &[
+            ("includes/bad.md", "{{ nope() }}\n"),
+            (
+                "layouts/l.html",
+                "<main>{{ include(\"bad.md\") }}{{ content }}</main>",
+            ),
+        ],
+        0,
+        "",
+    );
+    for i in 0..3 {
+        tmp.child(format!("content/p{i}.md"))
+            .write_str(&format!("---\ntitle: P{i}\nlayout: l\n---\nx\n"))
+            .unwrap();
+    }
+    let site = Site::load(tmp.path()).unwrap();
+    let errors = render_with(&site, 2).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("includes/bad.md"), "{errors:?}");
+    assert!(message(&errors[0]).contains("3 pages"), "{errors:?}");
 }
 
 #[test]
@@ -348,12 +538,12 @@ fn relative_link_in_an_include_is_an_error() {
     let errors = render(&tmp).unwrap_err();
     assert_eq!(errors.len(), 2, "{errors:#?}");
     for (err, include, line, link) in [
-        (&errors[0], "includes/note.md", "line 3", "`rules.md`"),
-        (&errors[1], "includes/pic.md", "line 2", "`../img/a.png`"),
+        (&errors[0], "includes/note.md", 3, "`rules.md`"),
+        (&errors[1], "includes/pic.md", 2, "`../img/a.png`"),
     ] {
         let text = message(err);
-        assert!(text.contains(include), "{text}");
-        assert!(text.contains(line), "{text}");
+        assert!(err.path.ends_with(include), "{err:?}");
+        assert_eq!(err.location().unwrap().line, line, "{err:?}");
         assert!(text.contains(link), "{text}");
         assert!(text.contains("`@/guide/rules.md`"), "{text}");
     }
@@ -412,7 +602,7 @@ fn relative_link_from_a_script_include_is_an_error() {
     ]);
     let err = one_error(&tmp);
     let text = message(&err);
-    assert!(text.contains("includes/parts/link.rhai"), "{text}");
+    assert!(err.path.ends_with("includes/parts/link.rhai"), "{err:?}");
     assert!(text.contains("`rules.md`"), "{text}");
     assert!(text.contains("`@/guide/rules.md`"), "{text}");
 }
