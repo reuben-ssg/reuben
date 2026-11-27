@@ -125,3 +125,85 @@ fn a_module_is_not_global() {
     let text = errors[0].kind.to_string();
     assert!(text.contains("Function not found"), "{text}");
 }
+
+#[test]
+fn modules_key_is_not_an_ordinary_front_matter_value() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn f() { 1 }"),
+        ("modules/tax.rhai", "fn g() { 2 }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\nmodules: [tax]\n---\n[{{ type_of(page.modules) }}]\n",
+        ),
+    ]);
+    let loaded = Site::load(tmp.path()).unwrap();
+    assert!(loaded.load_errors.is_empty(), "{:#?}", loaded.load_errors);
+    let extra = &loaded.pages[0].front_matter.extra;
+    assert!(!extra.contains_key("modules"), "{extra:?}");
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("[()]"), "{html}");
+}
+
+#[test]
+fn bad_dir_toml_entry_is_reported_once_for_all_its_pages() {
+    let tmp = site(&[
+        ("content/shop/_dir.toml", "modules = [\"nope\"]\n"),
+        ("content/shop/a.md", "---\ntitle: A\n---\nA\n"),
+        ("content/shop/deep/b.md", "---\ntitle: B\n---\nB\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let errors = &site.load_errors;
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("content/shop/_dir.toml"));
+    assert!(errors[0].kind.to_string().contains("no module `nope`"));
+}
+
+#[test]
+fn bad_front_matter_entry_names_the_page() {
+    let tmp = site(&[
+        ("content/a.md", "---\ntitle: A\nmodules: nope\n---\nA\n"),
+        ("static/x.html", "---\nmodules: [\"nope\"]\n---\nX\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let errors = &site.load_errors;
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors[0].path.ends_with("content/a.md"), "{errors:#?}");
+    assert!(errors[1].path.ends_with("static/x.html"), "{errors:#?}");
+}
+
+#[test]
+fn broken_bound_module_is_reported_once_naming_its_file() {
+    let tmp = site(&[
+        ("content/shop/_dir.toml", "modules = [\"./bad.rhai\"]\n"),
+        ("content/shop/bad.rhai", "let x = 1;\nlet y = ;\n"),
+        ("content/shop/a.md", "---\ntitle: A\n---\nA\n"),
+        (
+            "content/shop/b.md",
+            "---\ntitle: B\nmodules: [\"./bad.rhai\"]\n---\nB\n",
+        ),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let errors = &site.load_errors;
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].path.ends_with("content/shop/bad.rhai"),
+        "{errors:#?}"
+    );
+    assert_eq!(script_line(&errors[0]), Some(2));
+}
+
+#[test]
+fn broken_module_in_modules_folder_is_not_reported_again_when_bound() {
+    let tmp = site(&[
+        ("modules/bad.rhai", "let y = ;\n"),
+        ("content/_dir.toml", "modules = [\"bad\"]\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\nmodules: [bad]\n---\nHi\n",
+        ),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    assert_eq!(site.load_errors.len(), 1, "{:#?}", site.load_errors);
+    assert!(site.load_errors[0].path.ends_with("modules/bad.rhai"));
+}

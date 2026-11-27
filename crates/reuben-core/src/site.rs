@@ -29,7 +29,9 @@ use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
 use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, prepare_staging};
 use crate::page::{Failed, PreBlock};
 use crate::route::{Route, route_for_page, route_for_template};
+use crate::script::bindings::{self, ModuleSet};
 use crate::script::helpers::url_for;
+use crate::script::modules::ModuleRegistry;
 use crate::script::{Html, LinkContext, Roots, ScriptEngine, take_asset_misses, with_link_context};
 use crate::sitemap;
 use crate::template::{self, Escape};
@@ -72,6 +74,8 @@ pub struct Page {
     /// Parsed at load for a collection member when some script may read `collections`, so other pages can read its
     /// summary and toc before it renders; `None` otherwise. Boxed, so a page that never needs it costs one pointer.
     pub(crate) pre_block: Option<Box<PreBlock>>,
+    /// The shared modules the page's blocks and layout call by namespace.
+    pub(crate) modules: ModuleSet,
 }
 
 impl Page {
@@ -292,7 +296,9 @@ impl Site {
             })
             .err()
             .unwrap_or_default();
-        let modules_broken = !module_errors.is_empty();
+        let mut modules_broken = !module_errors.is_empty();
+        let module_error_paths: HashSet<PathBuf> =
+            module_errors.iter().map(|e| e.path.clone()).collect();
         errors.extend(module_errors);
         let site_scope = page::site_map(&config).map_err(|e| vec![e])?;
 
@@ -307,6 +313,9 @@ impl Site {
             dirs::from_files(&content, walked.iter().map(|(path, _)| path.as_path()));
         errors.append(&mut dir_errors);
         errors.append(&mut walk_errors);
+        let mut broken_dirs = dirs.broken().clone();
+        let registry = engine.module_registry();
+        let folders = Folders::content(&dirs, registry, &mut errors, &mut broken_dirs);
         let mut asset_rels = Vec::new();
         let mut failed_markdown = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
@@ -337,9 +346,9 @@ impl Site {
                 record_work_thread(path);
                 if path.extension().is_some_and(|e| e == "md") {
                     let kind = PageKind::Markdown;
-                    load_page(path, rel, Some(&dirs), &listing, kind, config.a11y).map(Some)
+                    load_page(path, rel, &folders, &listing, kind, config.a11y).map(Some)
                 } else {
-                    load_template(path, rel, Some(&dirs), &listing, config.a11y)
+                    load_template(path, rel, &folders, &listing, config.a11y)
                 }
             })
             .collect();
@@ -378,9 +387,10 @@ impl Site {
                 .into_iter()
                 .filter(|(_, rel)| !is_junk(rel))
                 .collect();
+            let folders = Folders::static_dir(registry);
             let loaded_all: Vec<_> = to_load
                 .par_iter()
-                .map(|(path, rel)| load_template(path, rel, None, &listing, config.a11y))
+                .map(|(path, rel)| load_template(path, rel, &folders, &listing, config.a11y))
                 .collect();
             for ((_, rel), loaded) in to_load.into_iter().zip(loaded_all) {
                 match loaded {
@@ -406,6 +416,10 @@ impl Site {
             _ => Vec::new(),
         };
 
+        let module_errors = folders.compile(&pages, &engine, &module_error_paths);
+        modules_broken |= !module_errors.is_empty();
+        errors.extend(module_errors);
+
         // Collection items carry each member's summary and toc before blocks run, which takes a parse of its own.
         // Only a script that names `collections` can read them, so without one the items go without and each page
         // is parsed only when it renders.
@@ -429,7 +443,7 @@ impl Site {
             config,
             engine: Arc::new(engine),
             load_errors: errors,
-            broken_dirs: dirs.broken().clone(),
+            broken_dirs,
             failed_markdown,
             modules_broken,
             site_map: site_scope,
@@ -1640,12 +1654,103 @@ impl From<Error> for LoadFailure {
     }
 }
 
+/// What pages load with besides their own file: the `_dir.toml` files over them and the modules those bind.
+struct Folders<'a> {
+    /// `None` under `static/`, whose pages get no folder defaults.
+    dirs: Option<&'a DirDefaults>,
+    /// The bindings of each `_dir.toml` that binds any, keyed by the file, so a page beneath it doesn't resolve its
+    /// names again and a bad entry is reported once rather than once per page.
+    dir_sets: HashMap<PathBuf, ModuleSet>,
+    registry: &'a ModuleRegistry,
+}
+
+impl<'a> Folders<'a> {
+    /// A folder whose `_dir.toml` has a bad `modules` entry joins `broken_dirs`: its pages would only fail on calls
+    /// into the module that entry meant.
+    fn content(
+        dirs: &'a DirDefaults,
+        registry: &'a ModuleRegistry,
+        errors: &mut Vec<Error>,
+        broken_dirs: &mut BTreeSet<PathBuf>,
+    ) -> Self {
+        let mut dir_sets = HashMap::new();
+        for (rel_dir, values, file) in dirs.files() {
+            if !values.contains_key(bindings::KEY) {
+                continue;
+            }
+            match bindings::module_set(&[(values, file)], None, file, registry) {
+                Ok(set) => {
+                    dir_sets.insert(file.to_path_buf(), set);
+                }
+                Err(mut e) => {
+                    errors.append(&mut e);
+                    broken_dirs.insert(rel_dir.to_path_buf());
+                }
+            }
+        }
+        Self {
+            dirs: Some(dirs),
+            dir_sets,
+            registry,
+        }
+    }
+
+    fn static_dir(registry: &'a ModuleRegistry) -> Self {
+        Self {
+            dirs: None,
+            dir_sets: HashMap::new(),
+            registry,
+        }
+    }
+
+    /// The modules of a page from `source`, beneath the `_dir.toml` files of `layers` (outermost first), whose own
+    /// front matter `modules` value is `own`.
+    fn bind(
+        &self,
+        layers: &[(&serde_json::Map<String, serde_json::Value>, &Path)],
+        own: Option<&serde_json::Value>,
+        source: &Path,
+    ) -> Result<ModuleSet, Vec<Error>> {
+        let mut set = ModuleSet::default();
+        for (_, file) in layers {
+            if let Some(dir_set) = self.dir_sets.get(*file) {
+                set.extend(dir_set);
+            }
+        }
+        if own.is_some() {
+            set.extend(&bindings::module_set(&[], own, source, self.registry)?);
+        }
+        Ok(set)
+    }
+
+    /// Compiles every module bound anywhere, each once. Modules already reported failing (`reported`) aren't
+    /// reported again.
+    fn compile(
+        &self,
+        pages: &[Page],
+        engine: &ScriptEngine,
+        reported: &HashSet<PathBuf>,
+    ) -> Vec<Error> {
+        let keys: BTreeSet<&Path> = self
+            .dir_sets
+            .values()
+            .chain(pages.iter().map(|p| &p.modules))
+            .flat_map(ModuleSet::iter)
+            .map(|b| b.key.as_path())
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| engine.compile_module(key).err())
+            .filter(|e| !reported.contains(&e.path))
+            .collect()
+    }
+}
+
 /// Reads a content or static file. Markdown always becomes a page; other files do only if they start with front
 /// matter, and `Ok(None)` means the file is not a template.
 fn load_template(
     path: &Path,
     rel: &Path,
-    dirs: Option<&DirDefaults>,
+    folders: &Folders,
     listing: &Listing,
     rules: RuleSet,
 ) -> Result<Option<Page>, LoadFailure> {
@@ -1668,19 +1773,19 @@ fn load_template(
     let kind = PageKind::Template {
         escape: template::escape_for(rel),
     };
-    load_page_from(path, rel, bytes, dirs, listing, kind, rules).map(Some)
+    load_page_from(path, rel, bytes, folders, listing, kind, rules).map(Some)
 }
 
 fn load_page(
     path: &Path,
     rel: &Path,
-    dirs: Option<&DirDefaults>,
+    folders: &Folders,
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
 ) -> Result<Page, LoadFailure> {
     let bytes = fs::read(path).map_err(|e| Error::new(path, e))?;
-    load_page_from(path, rel, bytes, dirs, listing, kind, rules)
+    load_page_from(path, rel, bytes, folders, listing, kind, rules)
 }
 
 /// `rules` are the accessibility rules the config leaves on; the page's merged `a11y.disable` switches more off.
@@ -1689,16 +1794,19 @@ fn load_page_from(
     path: &Path,
     rel: &Path,
     bytes: Vec<u8>,
-    dirs: Option<&DirDefaults>,
+    folders: &Folders,
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
 ) -> Result<Page, LoadFailure> {
     let src = String::from_utf8(bytes).map_err(|_| Error::new(path, ErrorKind::NotUtf8))?;
-    let raw = frontmatter::parse_raw(&src).map_err(|e| Error::new(path, e))?;
+    let mut raw = frontmatter::parse_raw(&src).map_err(|e| Error::new(path, e))?;
+    let own_modules = raw.value.remove(bindings::KEY);
     let rel_dir = rel.parent().unwrap_or(Path::new(""));
+    let dirs = folders.dirs;
     let mut merged = dirs.map_or_else(Default::default, |d| d.defaults_for(rel_dir));
     let mut layers = dirs.map_or_else(Vec::new, |d| d.layers_for(rel_dir));
+    let modules = folders.bind(&layers, own_modules.as_ref(), path);
     layers.push((&raw.value, path));
     let rules = page_rules(rules, &layers);
     merged.merge(raw.value.clone(), path);
@@ -1714,19 +1822,22 @@ fn load_page_from(
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         merged.value.insert("title".into(), name.into());
     }
-    let (front_matter, rules) = match (frontmatter::from_value(merged.value), rules) {
-        (Ok(front_matter), Ok(rules)) => (front_matter, rules),
-        (front_matter, rules) => {
-            return Err(LoadFailure {
-                errors: rules.err().unwrap_or_default(),
-                from_defaults: front_matter
-                    .err()
-                    .map(|e| Error::new(path, e))
-                    .into_iter()
-                    .collect(),
-            });
-        }
-    };
+    let (front_matter, rules, modules) =
+        match (frontmatter::from_value(merged.value), rules, modules) {
+            (Ok(front_matter), Ok(rules), Ok(modules)) => (front_matter, rules, modules),
+            (front_matter, rules, modules) => {
+                let mut errors = rules.err().unwrap_or_default();
+                errors.extend(modules.err().unwrap_or_default());
+                return Err(LoadFailure {
+                    errors,
+                    from_defaults: front_matter
+                        .err()
+                        .map(|e| Error::new(path, e))
+                        .into_iter()
+                        .collect(),
+                });
+            }
+        };
     let sidecar = listing.sidecar(path);
     let route = match kind {
         PageKind::Markdown => route_for_page(rel),
@@ -1745,6 +1856,7 @@ fn load_page_from(
         front_matter_sources: merged.sources,
         draft_excluded: false,
         pre_block: None,
+        modules,
         rules,
     })
 }
@@ -1874,6 +1986,7 @@ mod tests {
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
             pre_block: None,
+            modules: ModuleSet::default(),
             rules: RuleSet::all(),
         }
     }
@@ -1898,6 +2011,33 @@ mod tests {
             tmp.child(path).write_str(text).unwrap();
         }
         tmp
+    }
+
+    #[test]
+    fn pages_bind_their_folders_modules_and_static_pages_only_their_own() {
+        let tmp = site_dir(&[
+            ("modules/a.rhai", "fn f() { 1 }"),
+            ("modules/b.rhai", "fn f() { 1 }"),
+            ("modules/c.rhai", "fn f() { 1 }"),
+            ("content/_dir.toml", "modules = [\"a\"]\n"),
+            ("content/shop/_dir.toml", "modules = [\"b\"]\n"),
+            ("content/shop/p.md", "---\ntitle: P\nmodules: [c]\n---\nP\n"),
+            ("content/q.md", "---\ntitle: Q\n---\nQ\n"),
+            ("static/s.html", "---\nmodules: [c]\n---\nS\n"),
+        ]);
+        let site = Site::load(tmp.path()).unwrap();
+        assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+        let aliases = |name: &str| -> Vec<String> {
+            let page = site
+                .pages
+                .iter()
+                .find(|p| p.source.ends_with(name))
+                .unwrap();
+            page.modules.iter().map(|b| b.alias.clone()).collect()
+        };
+        assert_eq!(aliases("shop/p.md"), ["a", "b", "c"]);
+        assert_eq!(aliases("content/q.md"), ["a"]);
+        assert_eq!(aliases("static/s.html"), ["c"]);
     }
 
     /// How many pages under `dir` had their finished HTML tokenized.

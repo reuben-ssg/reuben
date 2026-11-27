@@ -1,5 +1,6 @@
 //! The sandboxed Rhai engine that evaluates template blocks and sidecar scripts.
 
+pub(crate) mod bindings;
 pub mod collection;
 pub(crate) mod helpers;
 pub(crate) mod lookup;
@@ -252,6 +253,15 @@ impl ScriptEngine {
         } else {
             Err(errors)
         }
+    }
+
+    pub(crate) fn module_registry(&self) -> &modules::ModuleRegistry {
+        &self.modules
+    }
+
+    /// Compiles the module at `key`, a path the registry gave, unless it already was.
+    pub(crate) fn compile_module(&self, key: &Path) -> Result<(), Error> {
+        self.modules.get(&self.engine, key).map(drop)
     }
 
     /// Whether the source of any module this engine compiled contains `word`.
