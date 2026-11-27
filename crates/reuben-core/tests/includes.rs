@@ -334,3 +334,85 @@ fn an_include_that_includes_itself_is_stopped() {
     let err = one_error(&tmp);
     assert!(message(&err).contains("include depth limit"), "{err:?}");
 }
+
+#[test]
+fn relative_link_in_an_include_is_an_error() {
+    let tmp = site(&[
+        ("includes/note.md", "Intro\n\nSee [rules](rules.md).\n"),
+        ("includes/pic.md", "One\ntwo ![a](../img/a.png)\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"note.md\") }}\n\n{{ include(\"pic.md\") }}\n"),
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    for (err, include, line, link) in [
+        (&errors[0], "includes/note.md", "line 3", "`rules.md`"),
+        (&errors[1], "includes/pic.md", "line 2", "`../img/a.png`"),
+    ] {
+        let text = message(err);
+        assert!(text.contains(include), "{text}");
+        assert!(text.contains(line), "{text}");
+        assert!(text.contains(link), "{text}");
+        assert!(text.contains("`@/guide/rules.md`"), "{text}");
+    }
+}
+
+#[test]
+fn allowed_link_forms_pass() {
+    let tmp = site(&[
+        (
+            "content/guide/rules.md",
+            "---\ntitle: Rules\n---\n## Anchor\n",
+        ),
+        (
+            "includes/ok.md",
+            "[a](@/guide/rules.md#anchor) [b](/guide/rules/) [c](https://example.com) [d](mailto:a@b.c) [e](#section) ![f](/img/f.png)\n",
+        ),
+        ("content/index.md", &page("{{ include(\"ok.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    for href in [
+        "href=\"/guide/rules/#anchor\"",
+        "href=\"/guide/rules/\"",
+        "href=\"https://example.com\"",
+        "href=\"mailto:a@b.c\"",
+        "href=\"#section\"",
+        "src=\"/img/f.png\"",
+    ] {
+        assert!(html.contains(href), "{href}: {html}");
+    }
+}
+
+#[test]
+fn every_bad_link_in_an_include_is_reported() {
+    let tmp = site(&[
+        (
+            "includes/many.md",
+            "[one](a.md)\n\n[two][r] and ![three](./b.png)\n\n[r]: ../c.md\n",
+        ),
+        ("content/index.md", &page("{{ include(\"many.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    for part in ["`a.md`", "line 1", "`../c.md`", "`./b.png`", "line 3"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[test]
+fn relative_link_from_a_script_include_is_an_error() {
+    let tmp = site(&[
+        ("includes/parts/link.rhai", "\"See [rules](rules.md)\"\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"parts/link.rhai\") }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(text.contains("includes/parts/link.rhai"), "{text}");
+    assert!(text.contains("`rules.md`"), "{text}");
+    assert!(text.contains("`@/guide/rules.md`"), "{text}");
+}

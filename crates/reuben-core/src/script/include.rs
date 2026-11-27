@@ -11,7 +11,8 @@ use super::lookup::{self, Kind, Roots};
 use super::{Html, SavedPosition, in_file, parse_message, runtime_error, set_position, to_output};
 use crate::blocks::{self, Block, BlockKind};
 use crate::config::MarkdownConfig;
-use crate::doc::Span;
+use crate::doc::{Document, Span};
+use crate::links::relative_links;
 use crate::markdown;
 use crate::splice::{self, Output};
 use crate::template::Escape;
@@ -214,6 +215,7 @@ impl Include<'_> {
             return Err(errors.join("; "));
         }
         splice::splice(&mut doc, &outputs, &extracted.map.lines());
+        self.check_links(&doc, true)?;
         render_markdown_fragment(doc, config).map_err(|e| self.at(None, &e))
     }
 
@@ -280,7 +282,29 @@ impl Include<'_> {
             }
         };
         let doc = markdown::parse_with(&text, 1, config.math);
+        // Lines in the returned Markdown aren't lines of the file, so none are given.
+        self.check_links(&doc, false)?;
         render_markdown_fragment(doc, config).map_err(|e| self.at(None, &e))
+    }
+
+    /// An error naming every relative link in `doc`: an include lands on many pages, so there's nothing to be relative to.
+    fn check_links(&self, doc: &Document, lines: bool) -> Result<(), String> {
+        let errors: Vec<String> = relative_links(doc)
+            .into_iter()
+            .map(|(span, url)| {
+                self.at(
+                    lines.then_some(span.line),
+                    &format!(
+                        "link `{url}` is relative, but an include has no page of its own for it to be relative to; use a source link (`@/guide/rules.md`), a root-relative URL (`/guide/rules/`), an external URL or a `#fragment`"
+                    ),
+                )
+            })
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 
     /// An error for the first `include.<key>` in `ast` whose key the call didn't pass, before any of it runs.
