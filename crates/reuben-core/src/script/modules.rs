@@ -23,7 +23,13 @@ struct Inner {
     roots: Roots,
     state: Mutex<State>,
     compiles: AtomicUsize,
+    /// Called by `get` between its bookkeeping and the compile or wait, with whether this thread owns the compile.
+    #[cfg(test)]
+    hook: OnceLock<Hook>,
 }
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path, bool) + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -67,12 +73,50 @@ impl State {
     }
 }
 
+/// Undoes `get`'s bookkeeping however it returns.
+/// If the owner unwinds before setting the cell, it fails the cell so waiting threads don't block forever.
+struct Cleanup<'a> {
+    registry: &'a ModuleRegistry,
+    cell: &'a OnceLock<Compiled>,
+    key: &'a Path,
+    me: ThreadId,
+    owner: bool,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if self.owner && self.cell.get().is_none() {
+            let _ = self.cell.set(Err(Error::new(
+                self.key,
+                ErrorKind::Script(ScriptError {
+                    message: "compiling this module stopped unexpectedly".to_string(),
+                    location: None,
+                    stack: Vec::new(),
+                }),
+            )));
+        }
+        let mut state = self.registry.lock();
+        if self.owner {
+            if let Some(stack) = state.stacks.get_mut(&self.me) {
+                stack.pop();
+                if stack.is_empty() {
+                    state.stacks.remove(&self.me);
+                }
+            }
+        } else {
+            state.waiting.remove(&self.me);
+        }
+    }
+}
+
 impl ModuleRegistry {
     pub(crate) fn new(roots: Roots) -> Self {
         Self(Arc::new(Inner {
             roots,
             state: Mutex::default(),
             compiles: AtomicUsize::new(0),
+            #[cfg(test)]
+            hook: OnceLock::new(),
         }))
     }
 
@@ -105,19 +149,25 @@ impl ModuleRegistry {
             }
             (cell, !owned)
         };
-        let result = cell.get_or_init(|| self.compile(engine, key)).clone();
-        let mut state = self.lock();
-        if owner {
-            if let Some(stack) = state.stacks.get_mut(&me) {
-                stack.pop();
-                if stack.is_empty() {
-                    state.stacks.remove(&me);
-                }
-            }
-        } else {
-            state.waiting.remove(&me);
+        let _cleanup = Cleanup {
+            registry: self,
+            cell: &cell,
+            key,
+            me,
+            owner,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.0.hook.get() {
+            hook(key, owner);
         }
-        result
+        // Only the thread whose stack holds `key` compiles it, so the cycle check above sees every import in progress.
+        if owner {
+            let result = self.compile(engine, key);
+            let _ = cell.set(result.clone());
+            result
+        } else {
+            cell.wait().clone()
+        }
     }
 
     /// The source of every module compiled so far, in path order.
@@ -127,6 +177,11 @@ impl ModuleRegistry {
     )]
     pub(crate) fn sources(&self) -> Vec<String> {
         self.lock().sources.values().cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn set_hook(&self, hook: Hook) {
+        assert!(self.0.hook.set(hook).is_ok(), "hook already set");
     }
 
     #[cfg(test)]
@@ -165,9 +220,15 @@ impl ModuleRegistry {
         Ok(module.into())
     }
 
+    /// `chain` ends with the module it starts with.
     fn cycle_error(&self, key: &Path, chain: &[PathBuf]) -> Error {
-        let chain = chain
+        // Start the loop at its smallest path, so the text doesn't depend on which module was asked for first.
+        let ring = &chain[..chain.len() - 1];
+        let start = (0..ring.len()).min_by_key(|&i| &ring[i]).unwrap_or(0);
+        let chain = ring[start..]
             .iter()
+            .chain(&ring[..start])
+            .chain(ring.get(start))
             .map(|p| self.short(p))
             .collect::<Vec<_>>()
             .join(" → ");
@@ -331,6 +392,90 @@ mod tests {
             assert!(err.contains("loop: "), "{err}");
         }
         assert_eq!(registry.compile_count(), 2);
+    }
+
+    #[test]
+    fn waiter_arriving_before_the_owner_still_reports_the_cycle() {
+        let (_dir, registry, engine) = site(&[
+            ("modules/a.rhai", "import \"b\" as b;\nfn f() { 1 }"),
+            ("modules/b.rhai", "import \"a\" as a;\nfn g() { 1 }"),
+        ]);
+        let a = registry.key_for("a", None).unwrap();
+        // The first two requests for `a` meet; the owner then stalls so the waiter goes first.
+        let barrier = std::sync::Barrier::new(2);
+        let met = AtomicUsize::new(0);
+        let hook_key = a.clone();
+        let hook = move |key: &Path, owner: bool| {
+            if key == hook_key && met.fetch_add(1, Ordering::SeqCst) < 2 {
+                barrier.wait();
+                if owner {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        };
+        registry.set_hook(Box::new(hook));
+        let errors: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| registry.get(&engine, &a).unwrap_err().to_string()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for err in &errors {
+            assert_eq!(chain_of(err), "a.rhai → b.rhai → a.rhai", "{err}");
+        }
+        assert_eq!(registry.compile_count(), 2);
+    }
+
+    /// The loop named in a cycle error, wherever it sits among the wrapping import errors.
+    fn chain_of(err: &str) -> &str {
+        let start = err.find("loop: ").expect(err) + "loop: ".len();
+        err[start..].lines().next().unwrap()
+    }
+
+    const LOOP: [(&str, &str); 3] = [
+        ("modules/a.rhai", "import \"b\" as b;\nfn f() { 1 }"),
+        ("modules/b.rhai", "import \"c\" as c;\nfn g() { 1 }"),
+        ("modules/c.rhai", "import \"a\" as a;\nfn h() { 1 }"),
+    ];
+
+    #[test]
+    fn loop_chain_is_the_same_whichever_module_is_asked_first() {
+        for first in ["a", "b", "c"] {
+            let (_dir, registry, engine) = site(&LOOP);
+            let key = registry.key_for(first, None).unwrap();
+            let err = registry.get(&engine, &key).unwrap_err().to_string();
+            assert_eq!(chain_of(&err), "a.rhai → b.rhai → c.rhai → a.rhai", "{err}");
+            for other in ["a", "b", "c"] {
+                let key = registry.key_for(other, None).unwrap();
+                let err = registry.get(&engine, &key).unwrap_err().to_string();
+                assert_eq!(chain_of(&err), "a.rhai → b.rhai → c.rhai → a.rhai", "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn loop_chain_is_the_same_across_threads() {
+        for _ in 0..20 {
+            let (_dir, registry, engine) = site(&LOOP);
+            let barrier = std::sync::Barrier::new(3);
+            let errors: Vec<String> = std::thread::scope(|s| {
+                let handles: Vec<_> = ["a", "b", "c"]
+                    .map(|name| {
+                        let (registry, engine, barrier) = (&registry, &engine, &barrier);
+                        s.spawn(move || {
+                            let key = registry.key_for(name, None).unwrap();
+                            barrier.wait();
+                            registry.get(engine, &key).unwrap_err().to_string()
+                        })
+                    })
+                    .into_iter()
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for err in &errors {
+                assert_eq!(chain_of(err), "a.rhai → b.rhai → c.rhai → a.rhai", "{err}");
+            }
+        }
     }
 
     #[test]

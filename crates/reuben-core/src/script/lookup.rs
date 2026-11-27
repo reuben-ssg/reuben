@@ -86,8 +86,16 @@ fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupErr
         .chain(roots.theme.as_ref())
         .map(|root| root.join(folder))
         .collect();
-    if let Some(path) = dirs.iter().map(|d| d.join(&file)).find(|p| p.is_file()) {
-        return canonical(&path);
+    if let Some(dir) = dirs.iter().find(|d| d.join(&file).is_file()) {
+        // A symlink in the folder may point outside it.
+        let real = canonical(&dir.join(&file))?;
+        if !real.starts_with(canonical(dir)?) {
+            return Err(LookupError(format!(
+                "`{name}` leaves the site: a {noun} found in `{}/` must be inside it",
+                dir.display()
+            )));
+        }
+        return Ok(real);
     }
     if dirs.iter().any(|d| d.join(name).is_dir()) {
         return Err(is_a_folder(kind, name));
@@ -307,6 +315,42 @@ mod tests {
             )
             .unwrap();
             let err = find(&roots, Kind::Module, "./link", Some(&from)).unwrap_err();
+            assert!(err.0.contains("leaves the site"), "{}", err.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_name_symlink_may_not_leave_its_folder() {
+        let (dir, roots) = site();
+        dir.child("outside/x.rhai").touch().unwrap();
+        dir.child("outside/x.md").touch().unwrap();
+        dir.child("site/content/y.rhai").touch().unwrap();
+        std::fs::create_dir_all(roots.site.join("modules")).unwrap();
+        std::fs::create_dir_all(roots.site.join("includes")).unwrap();
+        std::fs::create_dir_all(dir.path().join("theme/modules")).unwrap();
+        let link = std::os::unix::fs::symlink;
+        link(
+            dir.path().join("outside/x.rhai"),
+            roots.site.join("modules/x.rhai"),
+        )
+        .unwrap();
+        link(
+            dir.path().join("outside/x.md"),
+            roots.site.join("includes/x.md"),
+        )
+        .unwrap();
+        link(
+            roots.site.join("content/y.rhai"),
+            dir.path().join("theme/modules/y.rhai"),
+        )
+        .unwrap();
+        for (kind, name) in [
+            (Kind::Module, "x"),
+            (Kind::Include, "x.md"),
+            (Kind::Module, "y"),
+        ] {
+            let err = find(&roots, kind, name, None).unwrap_err();
             assert!(err.0.contains("leaves the site"), "{}", err.0);
         }
     }
