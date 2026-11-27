@@ -40,7 +40,7 @@ pub(super) fn hint(call: &Call, registry: &ModuleRegistry, page: &Path) -> Optio
     let providers = registry.providers(&call.function, call.arity);
     let shown: Vec<String> = providers
         .iter()
-        .map(|p| format!("`{}`", p.display()))
+        .map(|p| format!("`{}`", p.path.display()))
         .collect();
     let has = match shown.as_slice() {
         [] => return None,
@@ -54,26 +54,48 @@ pub(super) fn hint(call: &Call, registry: &ModuleRegistry, page: &Path) -> Optio
     } = call;
     let page_text = registry.site_relative(page);
     let content = registry.site_root().join("content");
-    let fix = if !page.starts_with(&content) {
-        format!("but `{page_text}` doesn't list `{namespace}` in its front matter `modules`")
+    let in_content = page.starts_with(&content);
+    let entries: Vec<String> = providers
+        .iter()
+        .map(|p| format!("`{}`", entry(&p.name, namespace, in_content)))
+        .collect();
+    let entries = match entries.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => entries.concat(),
+    };
+    let fix = if !in_content {
+        format!("but `{page_text}` doesn't list {entries} in its front matter `modules`")
     } else if page
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(&content))
         .any(|dir| dir.join("_dir.toml").is_file())
     {
-        format!("but no `_dir.toml` above `{page_text}` lists `{namespace}`")
+        format!("but no `_dir.toml` above `{page_text}` lists {entries}")
     } else {
         let folder = page
             .parent()
             .map_or_else(String::new, |p| registry.site_relative(p));
         format!(
-            "but there's no `_dir.toml` above `{page_text}`: create `{folder}/_dir.toml` and list `{namespace}` in its `modules`"
+            "but there's no `_dir.toml` above `{page_text}`: create `{folder}/_dir.toml` and list {entries} in its `modules`"
         )
     };
     Some(format!(
         "`{namespace}::{function}` isn't available here: {has}, {fix}"
     ))
+}
+
+/// The `modules` entry that binds the module `name` as `namespace`: the bare name when its file stem is the
+/// namespace, otherwise a table renaming it, written in TOML for a `_dir.toml` or YAML for front matter.
+fn entry(name: &str, namespace: &str, toml: bool) -> String {
+    let stem = name.rsplit('/').next().unwrap_or(name);
+    if stem == namespace {
+        name.to_string()
+    } else if toml {
+        format!("{{ path = \"{name}\", as = \"{namespace}\" }}")
+    } else {
+        format!("{{ path: \"{name}\", as: \"{namespace}\" }}")
+    }
 }
 
 /// From Rhai's signature for a missing namespaced function, `price::format (i64, map)`.
@@ -141,6 +163,11 @@ fn items(chars: &mut Chars<'_>, close: char) -> Option<usize> {
                 items(chars, inner)?;
             }
             ')' | ']' | '}' => return None,
+            // A `|` that starts an item opens a closure's parameter list, whose commas aren't arguments; `||` is an
+            // empty one. Anywhere else it's the `|` operator.
+            '|' if !item => {
+                chars.find(|&c| c == '|')?;
+            }
             '"' | '\'' => quoted(chars, c)?,
             '`' => backtick(chars)?,
             '/' if chars.clone().next() == Some('/') => {
@@ -204,6 +231,15 @@ mod tests {
         assert_eq!(arity("ns::f(1, // a, b\n 2 /* c, d */)"), Some(2));
         assert_eq!(arity("ns::f(1, 2,)"), Some(2));
         assert_eq!(arity("ns::f(\"\\\", x\")"), Some(1));
+    }
+
+    #[test]
+    fn closure_parameters_are_not_arguments() {
+        assert_eq!(arity("ns::f(|a, b| a, 2)"), Some(2));
+        assert_eq!(arity("ns::f(|a, b| a < b)"), Some(1));
+        assert_eq!(arity("ns::f(|| 1)"), Some(1));
+        assert_eq!(arity("ns::f(1, || 2, |x| x | 1)"), Some(3));
+        assert_eq!(arity("ns::f(a | b, c)"), Some(2));
     }
 
     #[test]

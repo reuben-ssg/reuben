@@ -28,11 +28,20 @@ struct Inner {
     state: Mutex<State>,
     /// The site's and the theme's `modules/` files that compiled, by the path `providers` shows, made on the first
     /// call to `providers` so a build without a missing function never makes it.
-    shared: OnceLock<Vec<(PathBuf, Shared<Module>)>>,
+    shared: OnceLock<Vec<(Provider, Shared<Module>)>>,
     compiles: AtomicUsize,
     /// Called by `get` between its bookkeeping and the compile or wait, with whether this thread owns the compile.
     #[cfg(test)]
     hook: OnceLock<Hook>,
+}
+
+/// A shared module that has a function a page called.
+#[derive(Debug, Clone)]
+pub(crate) struct Provider {
+    /// Relative to the site root, with `/` separators.
+    pub path: PathBuf,
+    /// The name a `modules` list gives it: its path under `modules/` without `.rhai`.
+    pub name: String,
 }
 
 #[cfg(test)]
@@ -235,9 +244,9 @@ impl ModuleRegistry {
     }
 
     /// The site's and the theme's `modules/` files that export a public function `name` taking `arity` arguments,
-    /// as [`site_relative`](Self::site_relative) paths in sorted order.
+    /// sorted by path.
     /// Only modules already compiled count; `load_modules` compiles every one of them.
-    pub(crate) fn providers(&self, name: &str, arity: usize) -> Vec<PathBuf> {
+    pub(crate) fn providers(&self, name: &str, arity: usize) -> Vec<Provider> {
         self.0
             .shared
             .get_or_init(|| self.shared_modules())
@@ -247,11 +256,11 @@ impl ModuleRegistry {
                     .get_script_fn(name, arity)
                     .is_some_and(|f| f.access == rhai::FnAccess::Public)
             })
-            .map(|(path, _)| path.clone())
+            .map(|(provider, _)| provider.clone())
             .collect()
     }
 
-    fn shared_modules(&self) -> Vec<(PathBuf, Shared<Module>)> {
+    fn shared_modules(&self) -> Vec<(Provider, Shared<Module>)> {
         let roots = &self.0.roots;
         let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())
@@ -261,16 +270,25 @@ impl ModuleRegistry {
         let mut found: Vec<_> = state
             .cells
             .iter()
-            .filter(|(key, _)| dirs.iter().any(|d| key.starts_with(d)))
-            .filter_map(|(key, cell)| match cell.get() {
-                Some(Ok(module)) => Some((
-                    PathBuf::from(self.site_relative(&self.shown(key))),
-                    module.clone(),
-                )),
-                _ => None,
+            .filter_map(|(key, cell)| {
+                let rest = dirs.iter().find_map(|d| key.strip_prefix(d).ok())?;
+                let Some(Ok(module)) = cell.get() else {
+                    return None;
+                };
+                let name = rest
+                    .with_extension("")
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let provider = Provider {
+                    path: PathBuf::from(self.site_relative(&self.shown(key))),
+                    name,
+                };
+                Some((provider, module.clone()))
             })
             .collect();
-        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.sort_by(|a, b| a.0.path.cmp(&b.0.path));
         found
     }
 

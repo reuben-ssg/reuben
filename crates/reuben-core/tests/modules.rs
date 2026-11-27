@@ -400,7 +400,62 @@ fn two_modules_with_the_function_list_both() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`price::format` isn't available here: `modules/price.rhai`, `modules/shop/price.rhai` and `t/modules/money.rhai` have it, but no `_dir.toml` above `content/shop/cart.md` lists `price`"
+        "`price::format` isn't available here: `modules/price.rhai`, `modules/shop/price.rhai` and `t/modules/money.rhai` have it, but no `_dir.toml` above `content/shop/cart.md` lists `price`, `shop/price` or `{ path = \"money\", as = \"price\" }`"
+    );
+}
+
+#[test]
+fn namespace_unlike_the_file_stem_is_listed_with_as() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { x }"),
+        ("content/shop/_dir.toml", "title = \"Shop\"\n"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ x::format(3) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`x::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `{ path = \"price\", as = \"x\" }`"
+    );
+}
+
+#[test]
+fn nested_module_is_listed_by_its_path() {
+    let tmp = site(&[
+        ("modules/shop/price.rhai", "fn format(x) { x }"),
+        ("content/shop/_dir.toml", "title = \"Shop\"\n"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`price::format` isn't available here: `modules/shop/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `shop/price`"
+    );
+}
+
+#[test]
+fn closure_argument_counts_once() {
+    let tmp = site(&[
+        (
+            "modules/list.rhai",
+            "fn sort_by(f) { f }\nfn sort_by(f, g) { f }",
+        ),
+        ("modules/two.rhai", "fn sort_by(f, g) { f }"),
+        ("content/_dir.toml", "title = \"x\"\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ list::sort_by(|a, b| a < b) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`list::sort_by` isn't available here: `modules/list.rhai` has it, but no `_dir.toml` above `content/index.md` lists `list`"
     );
 }
 
