@@ -2,7 +2,48 @@
 
 ## Unreleased
 
+### Changed scripting
+
+The `.rhai` files of functions that lived in `includes/` are now modules, and live in `modules/`, in the site and in a theme alike.
+A `.rhai` file left directly in `includes/` is an error that names the file and says where to move it, and every such file is reported in one build.
+A module is no longer global: a page calls it by namespace, such as `price::format(3)`, once its folder binds it.
+List the modules a folder's pages use in its `_dir.toml`:
+
+```toml
+# content/shop/_dir.toml
+modules = ["price", "./discounts.rhai"]
+```
+
+Each entry is named after its file, so `price` becomes `price::` and `./discounts.rhai` becomes `discounts::`.
+`{ path = "price", as = "money" }` binds a module under another name.
+Lists add up from the outermost `_dir.toml` in, a page's front matter can add a `modules` list of its own, and a nearer folder wins when two bind the same name.
+A page's sidecar `.rhai` file can call the modules its page binds.
+A call to a module the page doesn't bind names the module that has the function and the `_dir.toml` to list it in.
+To upgrade, move each `includes/x.rhai` to `modules/x.rhai`, list `x` in `content/_dir.toml`, and change each call `f()` to `x::f()`.
+
+### Changed output
+
+A file in `content/` whose name starts with `_` is no longer published, except a `_name.css` partial, which a stylesheet can still import.
+This catches files such as `_hero.png`, a `_headers` file kept in `content/`, and a Hugo-style `_index.md`, which is no longer a page.
+Move a file you want published out of its `_` name, and put `_headers` in `static/`.
+
 ### Added
+
+`include("name.md")` and `include("name.md", #{ key: value })` pull an include into a page, a layout or another include.
+An include is a Markdown file in `includes/` (or the theme's), or a `_name.md` file in `content/` named with a `./` or `../` path.
+It's Markdown with blocks, rendered with the site's `[markdown]` settings, and its parameters are the map passed in, which it reads as `include.key`.
+Reading a key the call didn't pass is an error naming the include, the key and the calling page; pass `()` to leave one empty on purpose.
+A `.rhai` include in a subfolder of `includes/`, such as `includes/scripts/table.rhai`, returns its content as its last expression.
+An include sees only its parameters, `site` and `data`, never the calling page or the page's modules, and imports what it needs with Rhai's `import` at the top of a block, which serves the blocks after it too.
+Each include is read and parsed once per build and rendered once for each distinct set of parameters, however many pages use it.
+An include that includes itself, directly or through others, is an error naming the chain.
+
+A link in an include must be a source link (`@/guide/rules.md`), a root-relative URL, an external URL or a `#fragment`.
+A relative link is an error naming the include and the line, because an include is shared by every page that uses it and has no page to be relative to.
+This covers links in the include's Markdown and the paths it passes to `url_for` and `markdown()`.
+
+Headings in an include join the page's table of contents.
+When the same include appears twice on a page, the second copy's heading ids get `-2`, then `-3`, so every anchor stays unique.
 
 `reuben new <path> [--npm]` creates a minimal site in a new or empty folder.
 It writes `reuben.toml`, `content/index.md` and a `.gitignore`, creating any missing parent folders.
@@ -10,6 +51,14 @@ It refuses a folder that already has files in it, and a path that is a file, bef
 If it fails partway, it removes only what it created.
 It runs `git init` when `git` is on the `PATH`, and otherwise prints a note and still succeeds; it makes no commit.
 `--npm` also writes a `package.json` that pins the exact version of Reuben that ran the command, and adds `node_modules/` to `.gitignore`.
+
+### Library API
+
+These changes to `reuben-core` break code that builds the changed structs with literals or calls the changed functions.
+
+- `script::Html` replaces `origin` with `origins`, the byte ranges each module or include line made, and adds `headings`, the headings an include rendered, as `script::IncludedHeading` values.
+- `script::ScriptEngine::eval_block` takes the page being rendered after the file, and `run_file` takes the page whose sidecar it runs.
+- `script::ScriptEngine::set_site_scope` sets the `site` and `data` that includes see.
 
 ## 0.3.1 (2026-11-26)
 

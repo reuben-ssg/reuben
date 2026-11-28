@@ -19,7 +19,9 @@ syntect = { version = "5.3", default-features = false, features = ["default-synt
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde-saphyr = "2.1"
-rhai = { version = "1.27", features = ["sync", "serde", "internals"] }
+# `internals` exposes Rhai's syntax tree, which `missing_read` and `own_imports` in `script/include.rs` walk.
+# Those types can change in any minor release, so Rhai stays on 1.27.x until they're checked against a newer one.
+rhai = { version = "~1.27", features = ["sync", "serde", "internals"] }
 toml = "1.2"
 clap = { version = "4.6", features = ["derive"] }
 thiserror = "2.0"
