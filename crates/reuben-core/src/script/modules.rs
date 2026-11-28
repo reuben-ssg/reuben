@@ -82,6 +82,21 @@ pub(crate) fn watch_failed_modules<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (result, REACHED_FAILED.with(std::cell::Cell::get))
 }
 
+/// Notes, for the innermost [`watch_failed_modules`], that a module that failed at load was reached.
+pub(crate) fn note_reached_failed() {
+    REACHED_FAILED.with(|r| r.set(true));
+}
+
+/// Runs `f`, one block or script, and lets a module that failed at load count toward the enclosing watch only when
+/// `f` fails, so a failure the script caught doesn't hide the page's later errors.
+pub(crate) fn failing_on_failed_modules<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let (result, reached) = watch_failed_modules(f);
+    if reached && result.is_err() {
+        note_reached_failed();
+    }
+    result
+}
+
 impl State {
     fn cycle(&self, me: ThreadId, key: &Path) -> Option<Vec<PathBuf>> {
         cycle(&self.stacks, &self.waiting, me, &key.to_path_buf())
@@ -497,7 +512,7 @@ impl rhai::ModuleResolver for ModuleRegistry {
         };
         self.get(engine, &key).map_err(|e| {
             if self.reaches_failed(&key) {
-                REACHED_FAILED.with(|r| r.set(true));
+                note_reached_failed();
             }
             in_module(e.to_string())
         })

@@ -221,7 +221,6 @@ fn error_list_is_identical_whatever_the_thread_count() {
 #[test]
 fn broken_module_is_reported_with_every_other_error() {
     let tmp = site_of(&[
-        ("modules/good.rhai", "fn helper() { \"h\" }\n"),
         ("modules/h.rhai", "fn x( {\n"),
         ("content/a.md", "---\n---\nno title\n"),
         (
@@ -258,6 +257,8 @@ fn broken_module_is_reported_with_every_other_error() {
         "content/a.md",
         "content/e.md",
         "data/bad.toml",
+        // Reported, so the key it would have set is explained.
+        "data/s.rhai",
         "static/bad.css",
     ] {
         assert!(
@@ -275,7 +276,6 @@ fn broken_module_is_reported_with_every_other_error() {
         "content/b.md",
         "content/c.md",
         "layouts/l.html",
-        "data/s.rhai",
         "static/t.css",
         "static/main.css",
         "static/_p.css",

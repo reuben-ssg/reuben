@@ -299,7 +299,7 @@ impl Site {
         engine.module_registry().seal_load_failures();
         let site_scope = page::site_map(&config).map_err(|e| vec![e])?;
 
-        let (site_data, mut data_errors) = data::load(root, Some(&engine), &site_scope);
+        let (site_data, mut data_errors) = data::load(root, &engine, &site_scope);
         errors.append(&mut data_errors);
         engine.set_site_scope(site_scope.clone(), site_data.value.clone());
 

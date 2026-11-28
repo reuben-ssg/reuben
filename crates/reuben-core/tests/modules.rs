@@ -789,6 +789,97 @@ fn errors_beside_a_broken_module_are_the_same_at_any_job_count() {
 }
 
 #[test]
+fn reading_data_from_a_script_that_imports_a_broken_module_adds_no_cascade() {
+    let tmp = site(&[
+        ("modules/menu.rhai", "fn items() { 1 }\nlet y = ;\n"),
+        (
+            "data/nav.rhai",
+            "import \"menu\" as m;\n#{ title: m::items() }\n",
+        ),
+        ("data/site.toml", "name = \"S\"\n"),
+        (
+            "layouts/default.html",
+            "<nav>{{ data.nav.title }}</nav><main>{{ content }}</main>",
+        ),
+        ("content/a.md", "---\ntitle: A\n---\nA\n"),
+        (
+            "content/b.md",
+            "---\ntitle: B\n---\n{{ data[\"nav\"][\"title\"] }}\n",
+        ),
+        ("content/c.md", "---\ntitle: C\n---\n{{ nope() }}\n"),
+    ]);
+    for jobs in [1, 8] {
+        let errors = all_errors(&tmp, jobs);
+        assert_eq!(
+            paths(&errors),
+            ["content/c.md", "data/nav.rhai", "modules/menu.rhai"],
+            "{errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn include_that_imports_a_broken_module_adds_no_error_per_call() {
+    let mut files = vec![
+        (
+            "modules/bad.rhai".to_string(),
+            "fn f() { 1 }\nlet y = ;\n".to_string(),
+        ),
+        (
+            "includes/card.md".to_string(),
+            "{{ import \"bad\" as b; }}Card {{ include.n }} {{ b::f() }}\n".to_string(),
+        ),
+        (
+            "includes/outer.md".to_string(),
+            "Outer {{ include(\"card.md\", #{ n: include.n }) }}\n".to_string(),
+        ),
+        (
+            "content/z.md".to_string(),
+            "---\ntitle: Z\n---\n{{ nope() }}\n".to_string(),
+        ),
+    ];
+    for i in 0..16 {
+        let name = if i % 2 == 0 { "card.md" } else { "outer.md" };
+        files.push((
+            format!("content/p{i:02}.md"),
+            format!("---\ntitle: P{i}\n---\n{{{{ include(\"{name}\", #{{ n: {i} }}) }}}}\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let tmp = site(&refs);
+    let one = all_errors(&tmp, 1);
+    assert_eq!(
+        paths(&one),
+        ["content/z.md", "modules/bad.rhai"],
+        "{one:#?}"
+    );
+    for _ in 0..4 {
+        assert_eq!(all_errors(&tmp, 8), one);
+    }
+}
+
+#[test]
+fn caught_failure_from_a_broken_module_keeps_the_pages_own_error() {
+    let tmp = site(&[
+        ("modules/bad.rhai", "let y = ;\n"),
+        ("includes/card.md", "{{ import \"bad\" as b; }}Card\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ try { include(\"card.md\") } catch { \"\" } }}\n\n{{ nope() }}\n",
+        ),
+    ]);
+    let errors = all_errors(&tmp, 1);
+    assert_eq!(
+        paths(&errors),
+        ["content/a.md", "modules/bad.rhai"],
+        "{errors:#?}"
+    );
+}
+
+#[test]
 fn explain_reports_a_pages_own_error_beside_an_unused_broken_module() {
     let tmp = site(&[
         ("modules/unused.rhai", "let y = ;\n"),
