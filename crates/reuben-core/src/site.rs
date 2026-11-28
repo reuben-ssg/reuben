@@ -10,7 +10,7 @@ use walkdir::WalkDir;
 
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use reuben_a11y::{LocalLink, Rule, RuleSet};
 
@@ -280,7 +280,7 @@ impl Site {
     }
 
     /// Reads every page and static file. Only a broken config (`reuben.toml` and its `include` files) stops the
-    /// load; a bad page, data file, `_dir.toml` or Rhai include is kept in `load_errors` and the rest still loads.
+    /// load; a bad page, data file, `_dir.toml` or module is kept in `load_errors` and the rest still loads.
     pub fn load_with(root: &Path, opts: &LoadOptions) -> Result<Site, Vec<Error>> {
         let mut errors = Vec::new();
         let mut pages = Vec::new();
@@ -1678,6 +1678,9 @@ struct Folders<'a> {
     /// The bindings of each `_dir.toml` that binds any, keyed by the file, so a page beneath it doesn't resolve its
     /// names again and a bad entry is reported once rather than once per page.
     dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// The modules named by the good entries of `modules` lists that also had a bad one. No page binds them, but
+    /// they're compiled with the rest, so a broken one is reported in the same run as the bad entry.
+    stray: Mutex<BTreeSet<PathBuf>>,
     registry: &'a ModuleRegistry,
 }
 
@@ -1691,23 +1694,24 @@ impl<'a> Folders<'a> {
         broken_dirs: &mut BTreeSet<PathBuf>,
     ) -> Self {
         let mut dir_sets = HashMap::new();
+        let mut stray = BTreeSet::new();
         for (rel_dir, values, file) in dirs.files() {
             if !values.contains_key(bindings::KEY) {
                 continue;
             }
-            match bindings::module_set(&[(values, file)], None, file, registry) {
-                Ok(set) => {
-                    dir_sets.insert(file.to_path_buf(), set);
-                }
-                Err(mut e) => {
-                    errors.append(&mut e);
-                    broken_dirs.insert(rel_dir.to_path_buf());
-                }
+            let (set, mut e) = bindings::module_set(&[(values, file)], None, file, registry);
+            if e.is_empty() {
+                dir_sets.insert(file.to_path_buf(), set);
+            } else {
+                errors.append(&mut e);
+                broken_dirs.insert(rel_dir.to_path_buf());
+                stray.extend(set.iter().map(|b| b.key.clone()));
             }
         }
         Self {
             dirs: Some(dirs),
             dir_sets,
+            stray: Mutex::new(stray),
             registry,
         }
     }
@@ -1716,6 +1720,7 @@ impl<'a> Folders<'a> {
         Self {
             dirs: None,
             dir_sets: HashMap::new(),
+            stray: Mutex::default(),
             registry,
         }
     }
@@ -1735,7 +1740,15 @@ impl<'a> Folders<'a> {
             }
         }
         if own.is_some() {
-            set.extend(&bindings::module_set(&[], own, source, self.registry)?);
+            let (own_set, errors) = bindings::module_set(&[], own, source, self.registry);
+            if !errors.is_empty() {
+                self.stray
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(own_set.iter().map(|b| b.key.clone()));
+                return Err(errors);
+            }
+            set.extend(&own_set);
         }
         Ok(set)
     }
@@ -1748,12 +1761,17 @@ impl<'a> Folders<'a> {
         engine: &ScriptEngine,
         reported: &HashSet<PathBuf>,
     ) -> Vec<Error> {
+        let stray = self
+            .stray
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let keys: BTreeSet<&Path> = self
             .dir_sets
             .values()
             .chain(pages.iter().map(|p| &p.modules))
             .flat_map(ModuleSet::iter)
             .map(|b| b.key.as_path())
+            .chain(stray.iter().map(PathBuf::as_path))
             .collect();
         keys.into_iter()
             .filter_map(|key| engine.compile_module(key).err())

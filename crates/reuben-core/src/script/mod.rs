@@ -627,7 +627,9 @@ fn leftover_includes(roots: &Roots) -> Vec<Error> {
         files.sort();
         for file in files {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let message = format!("`includes/{name}` is a module now: move it to `modules/{name}`");
+            let message = format!(
+                "`includes/{name}` is a module now: move it to `modules/{name}`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
+            );
             errors.push(Error::new(&file, script_message(message)));
         }
     }
@@ -954,7 +956,7 @@ mod tests {
         assert_eq!(errs[0].path, dir.path().join("t/includes/notes.rhai"));
         assert_eq!(
             errs[0].kind.to_string(),
-            "`includes/notes.rhai` is a module now: move it to `modules/notes.rhai`"
+            "`includes/notes.rhai` is a module now: move it to `modules/notes.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
         );
     }
 

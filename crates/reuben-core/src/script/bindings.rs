@@ -60,13 +60,14 @@ impl FromIterator<Binding> for ModuleSet {
 
 /// The modules bound by `layers` (each a `_dir.toml`'s values and file, outermost first) and then by the page's own
 /// front matter `modules` value, from `source`.
-/// Every bad entry in every layer is reported, each naming the file that wrote it.
+/// Every bad entry in every layer is reported, each naming the file that wrote it, and the good entries are bound
+/// beside them, so the modules they name can still be checked.
 pub(crate) fn module_set(
     layers: &[(&Map<String, Value>, &Path)],
     front_matter_modules: Option<&Value>,
     source: &Path,
     registry: &ModuleRegistry,
-) -> Result<ModuleSet, Vec<Error>> {
+) -> (ModuleSet, Vec<Error>) {
     let mut set = ModuleSet::default();
     let mut errors = Vec::new();
     let lists = layers
@@ -82,17 +83,42 @@ pub(crate) fn module_set(
             ));
             continue;
         };
+        // The entry that took each namespace in this list, so a second one is an error rather than a silent win.
+        let mut taken: Vec<(String, &Value)> = Vec::new();
         for entry in entries {
             match binding(entry, file, registry) {
-                Ok(b) => set.bind(b),
+                Ok(b) => match taken.iter().find(|(alias, _)| *alias == b.alias) {
+                    Some((alias, first)) => errors.push(error(
+                        file,
+                        format!(
+                            "`modules` binds the namespace `{alias}` twice, with `{}` and `{}`; give one of them another name with `as`",
+                            shown(first),
+                            shown(entry)
+                        ),
+                    )),
+                    None => {
+                        taken.push((b.alias.clone(), entry));
+                        set.bind(b);
+                    }
+                },
                 Err(message) => errors.push(error(file, message)),
             }
         }
     }
-    if errors.is_empty() {
-        Ok(set)
-    } else {
-        Err(errors)
+    (set, errors)
+}
+
+/// A `modules` entry as written in a `_dir.toml`.
+fn shown(entry: &Value) -> String {
+    match entry {
+        Value::Object(table) => {
+            let fields: Vec<String> = ["path", "as"]
+                .into_iter()
+                .filter_map(|k| Some(format!("{k} = {}", table.get(k)?)))
+                .collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
+        other => other.to_string(),
     }
 }
 
@@ -100,11 +126,31 @@ fn binding(entry: &Value, file: &Path, registry: &ModuleRegistry) -> Result<Bind
     let (path, alias) = match entry {
         Value::String(path) => (path.as_str(), None),
         Value::Object(table) => {
-            let Some(Value::String(path)) = table.get("path") else {
-                return Err(
-                    "a `modules` table needs a `path` naming the module, like `{ path = \"price\", as = \"money\" }`"
-                        .to_string(),
-                );
+            let unknown: Vec<String> = table
+                .keys()
+                .filter(|k| !matches!(k.as_str(), "path" | "as"))
+                .map(|k| format!("`{k}`"))
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "a `modules` table takes only `path` and `as`, not {}: write it like `{{ path = \"price\", as = \"money\" }}`",
+                    unknown.join(", ")
+                ));
+            }
+            let path = match table.get("path") {
+                Some(Value::String(path)) => path,
+                Some(_) => {
+                    return Err(
+                        "a `modules` table's `path` must be a string naming the module, like `{ path = \"price\", as = \"money\" }`"
+                            .to_string(),
+                    );
+                }
+                None => {
+                    return Err(
+                        "a `modules` table needs a `path` naming the module, like `{ path = \"price\", as = \"money\" }`"
+                            .to_string(),
+                    );
+                }
             };
             match table.get("as") {
                 None => (path.as_str(), None),
@@ -176,6 +222,24 @@ mod tests {
             IncludeFiles::default(),
         );
         (dir, registry)
+    }
+
+    /// `module_set`'s result as a set with no errors, or as its errors.
+    trait Checked {
+        fn unwrap(self) -> ModuleSet;
+        fn unwrap_err(self) -> Vec<Error>;
+    }
+
+    impl Checked for (ModuleSet, Vec<Error>) {
+        fn unwrap(self) -> ModuleSet {
+            assert!(self.1.is_empty(), "{:?}", self.1);
+            self.0
+        }
+
+        fn unwrap_err(self) -> Vec<Error> {
+            assert!(!self.1.is_empty(), "no errors");
+            self.1
+        }
     }
 
     fn map(v: Value) -> Map<String, Value> {
@@ -319,6 +383,49 @@ mod tests {
         assert!(texts[0].contains("must be a list"), "{texts:?}");
         assert!(texts[1].contains("needs a `path`"), "{texts:?}");
         assert!(texts[2].contains("no module `nope`"), "{texts:?}");
+    }
+
+    #[test]
+    fn good_entries_bind_beside_bad_ones() {
+        let (dir, registry) = site(&["modules/a.rhai"]);
+        let page = dir.path().join("content/p.md");
+        let (set, errors) = module_set(&[], Some(&json!(["nope", "a"])), &page, &registry);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(aliases(&set), ["a"]);
+    }
+
+    #[test]
+    fn table_keys_are_checked() {
+        let (dir, registry) = site(&["modules/a.rhai"]);
+        let page = dir.path().join("content/p.md");
+        let fm = json!([{"path": "a", "alias": "x"}, {"path": 3}]);
+        let (set, errors) = module_set(&[], Some(&fm), &page, &registry);
+        let texts: Vec<String> = errors.iter().map(|e| e.kind.to_string()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts[0].contains("`alias`") && texts[0].contains("`path` and `as`"),
+            "{texts:?}"
+        );
+        assert!(texts[1].contains("`path` must be a string"), "{texts:?}");
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn the_same_namespace_twice_in_one_list_is_an_error() {
+        let (dir, registry) = site(&["modules/price.rhai", "modules/shop/price.rhai"]);
+        let root = map(json!({"modules": ["price", {"path": "shop/price", "as": "price"}]}));
+        let root_file = dir.path().join("content/_dir.toml");
+        let page = dir.path().join("content/p.md");
+        let (_, errors) = module_set(&[(&root, &root_file)], None, &page, &registry);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].path, root_file);
+        let text = errors[0].kind.to_string();
+        assert!(
+            text.contains("`price` twice")
+                && text.contains("`\"price\"`")
+                && text.contains("`{ path = \"shop/price\", as = \"price\" }`"),
+            "{text}"
+        );
     }
 
     #[test]

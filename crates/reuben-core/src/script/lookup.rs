@@ -24,6 +24,22 @@ impl Kind {
         }
     }
 
+    /// The noun with its article.
+    fn a_noun(self) -> &'static str {
+        match self {
+            Kind::Module => "a module",
+            Kind::Include => "an include",
+        }
+    }
+
+    /// A nested name of this kind, for messages.
+    fn example(self) -> &'static str {
+        match self {
+            Kind::Module => "shop/price",
+            Kind::Include => "shop/card.md",
+        }
+    }
+
     /// A module name may leave off `.rhai`; an include name is always the whole file name.
     fn file_name(self, name: &str) -> String {
         match self {
@@ -66,7 +82,7 @@ pub(crate) fn find(
 }
 
 fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupError> {
-    let (noun, folder) = (kind.noun(), kind.folder());
+    let (noun, a_noun, folder) = (kind.noun(), kind.a_noun(), kind.folder());
     // Only plain components, so joining can't replace the folder (an absolute name) or climb out of it.
     if name.is_empty()
         || !Path::new(name)
@@ -74,7 +90,8 @@ fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupErr
             .all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(LookupError(format!(
-            "`{name}` isn't a {noun} name: name a file in `{folder}/` (like `shop/price`), or start with `./` or `../` for a file beside this one"
+            "`{name}` isn't {a_noun} name: name a file in `{folder}/` (like `{}`), or start with `./` or `../` for a file beside this one",
+            kind.example()
         )));
     }
     let file = kind.file_name(name);
@@ -87,7 +104,7 @@ fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupErr
         let real = canonical(&dir.join(&file))?;
         if !real.starts_with(canonical(dir)?) {
             return Err(LookupError(format!(
-                "`{name}` leaves the site: a {noun} found in `{}/` must be inside it",
+                "`{name}` leaves the site: {a_noun} found in `{}/` must be inside it",
                 dir.display()
             )));
         }
@@ -135,9 +152,14 @@ fn find_relative(
         }
     });
     let leaves = || {
+        let site = if normalize(&roots.site).as_os_str().is_empty() {
+            "the site folder".to_string()
+        } else {
+            format!("`{}`", roots.site.display())
+        };
         LookupError(format!(
-            "`{name}` leaves the site: a {noun} named with `./` or `../` must be inside `{}`",
-            roots.site.display()
+            "`{name}` leaves the site: {} named with `./` or `../` must be inside {site}",
+            kind.a_noun()
         ))
     };
     let path = normalize(&base.join(kind.file_name(name)));
@@ -163,8 +185,8 @@ fn find_relative(
 
 fn is_a_folder(kind: Kind, name: &str) -> LookupError {
     LookupError(format!(
-        "`{name}` is a folder, not a {}; name a file inside it, like `{name}/<name>`",
-        kind.noun()
+        "`{name}` is a folder, not {}; name a file inside it, like `{name}/<name>`",
+        kind.a_noun()
     ))
 }
 
@@ -420,6 +442,46 @@ mod tests {
         assert!(err.0.contains(&site_modules), "{}", err.0);
         assert!(err.0.contains(&theme_modules), "{}", err.0);
         assert!(err.0.contains("`price`"), "{}", err.0);
+    }
+
+    #[test]
+    fn messages_use_the_article_and_example_of_their_kind() {
+        let (dir, roots) = site();
+        dir.child("site/includes/shop/card.md").touch().unwrap();
+        dir.child("site/content/page.md").touch().unwrap();
+        let err = find(&roots, Kind::Include, "shop/../x.md", None).unwrap_err();
+        assert!(
+            err.0.contains("isn't an include name") && err.0.contains("`shop/card.md`"),
+            "{}",
+            err.0
+        );
+        let err = find(&roots, Kind::Module, "shop/../x", None).unwrap_err();
+        assert!(
+            err.0.contains("isn't a module name") && err.0.contains("`shop/price`"),
+            "{}",
+            err.0
+        );
+        let from = roots.site.join("content/page.md");
+        let err = find(&roots, Kind::Include, "../../x.md", Some(&from)).unwrap_err();
+        assert!(err.0.contains("an include named with"), "{}", err.0);
+        let err = find(&roots, Kind::Include, "shop", None).unwrap_err();
+        assert!(err.0.contains("not an include"), "{}", err.0);
+    }
+
+    #[test]
+    fn a_site_root_of_dot_is_called_the_site_folder() {
+        let roots = Roots {
+            site: PathBuf::from("."),
+            theme: None,
+        };
+        let err = find(
+            &roots,
+            Kind::Module,
+            "../../x",
+            Some(Path::new("content/page.md")),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("inside the site folder"), "{}", err.0);
     }
 
     #[test]

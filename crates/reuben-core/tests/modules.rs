@@ -54,8 +54,8 @@ fn leftover_include_rhai_files_each_report_one_error() {
     assert_eq!(
         messages,
         [
-            "`includes/a.rhai` is a module now: move it to `modules/a.rhai`",
-            "`includes/b.rhai` is a module now: move it to `modules/b.rhai`",
+            "`includes/a.rhai` is a module now: move it to `modules/a.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`",
+            "`includes/b.rhai` is a module now: move it to `modules/b.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`",
         ]
     );
     assert!(site.load_errors[0].path.ends_with("includes/a.rhai"));
@@ -192,6 +192,42 @@ fn broken_bound_module_is_reported_once_naming_its_file() {
         "{errors:#?}"
     );
     assert_eq!(script_line(&errors[0]), Some(2));
+}
+
+#[test]
+fn a_bad_entry_does_not_hide_a_broken_sibling_module() {
+    let tmp = site(&[
+        (
+            "content/shop/_dir.toml",
+            "modules = [\"nope\", \"./disc.rhai\"]\n",
+        ),
+        ("content/shop/disc.rhai", "let y = ;\n"),
+        ("content/shop/a.md", "---\ntitle: A\n---\nA\n"),
+        (
+            "content/b.md",
+            "---\ntitle: B\nmodules: [\"nope2\", \"./_fm.rhai\"]\n---\nB\n",
+        ),
+        ("content/_fm.rhai", "fn f() {\n  1 +\n}\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let mut errors: Vec<&Error> = site.load_errors.iter().collect();
+    errors.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(errors.len(), 4, "{errors:#?}");
+    assert!(errors[0].path.ends_with("content/_fm.rhai"), "{errors:#?}");
+    assert!(errors[1].path.ends_with("content/b.md"), "{errors:#?}");
+    assert!(
+        errors[1].kind.to_string().contains("`nope2`"),
+        "{errors:#?}"
+    );
+    assert!(
+        errors[2].path.ends_with("content/shop/_dir.toml"),
+        "{errors:#?}"
+    );
+    assert!(errors[2].kind.to_string().contains("`nope`"), "{errors:#?}");
+    assert!(
+        errors[3].path.ends_with("content/shop/disc.rhai"),
+        "{errors:#?}"
+    );
 }
 
 #[test]
