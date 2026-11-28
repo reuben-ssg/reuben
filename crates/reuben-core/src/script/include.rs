@@ -1202,6 +1202,13 @@ fn call(
     name: &str,
     args: Map,
 ) -> Result<Html, Box<rhai::EvalAltResult>> {
+    if let Some(module) = super::modules::loading() {
+        let module = registry.site_relative(&module);
+        return Err(format!(
+            "`{module}` calls `include(\"{name}\")` while it loads; a module's top-level code can't call `include()`, though an include may import modules; move the call into a function in the module for a page or include to call"
+        )
+        .into());
+    }
     let from = ctx
         .call_source()
         .filter(|s| !s.is_empty())
@@ -1323,6 +1330,59 @@ mod tests {
         let text = failures[0].kind.to_string();
         assert!(text.contains("a.md → b.md → a.md"), "{text}");
         assert!(text.contains("2 pages"), "{text}");
+    }
+
+    #[test]
+    fn module_calling_include_while_another_thread_renders_it_does_not_hang() {
+        let (dir, mut engine) = engine_with(&[
+            (
+                "content/m.rhai",
+                "both_started();\ninclude(\"j.md\");\nfn f() { 1 }\n",
+            ),
+            (
+                "includes/j.md",
+                "{{ both_started(); import \"../content/m\" as m; m::f() }}\n",
+            ),
+        ]);
+        // One thread compiles `m` and the other renders `j.md` before either reaches for what the other holds.
+        let barrier = Arc::new(Barrier::new(2));
+        engine.engine.register_fn("both_started", move || {
+            barrier.wait();
+        });
+        let engine = Arc::new(engine);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (i, source) in ["import \"./m\" as m; m::f()", "include(\"j.md\")"]
+            .into_iter()
+            .enumerate()
+        {
+            let (engine, tx) = (engine.clone(), tx.clone());
+            let page = dir.path().join(format!("content/p{i}.md"));
+            std::thread::spawn(move || {
+                let block = output_block(source);
+                let result =
+                    engine.eval_block(&mut Scope::new(), &block, &page, &page, Escape::Html);
+                let on_include = crate::script::failed_on_include();
+                let _ = tx.send((i, result.map_err(|e| e.message), on_include));
+            });
+        }
+        let mut results: Vec<_> = (0..2)
+            .map(|_| {
+                rx.recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the build hung")
+            })
+            .collect();
+        results.sort_by_key(|(i, ..)| *i);
+        let refusal = "`content/m.rhai` calls `include(\"j.md\")` while it loads";
+        // The page importing `m` reports the refusal itself; the page calling `j.md` defers to the include's error.
+        match &results[0] {
+            (_, Err(message), false) => assert!(message.contains(refusal), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(results[1], (_, Err(_), true)), "{:?}", results[1]);
+        let failures = engine.take_include_failures();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        let text = failures[0].kind.to_string();
+        assert!(text.contains(refusal), "{text}");
     }
 
     #[test]
