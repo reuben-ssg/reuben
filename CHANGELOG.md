@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-11-28)
 
 ### Changed scripting
 
@@ -64,6 +64,12 @@ These changes to `reuben-core` break code that builds the changed structs with l
 - `script::ScriptEngine::eval_block` takes the page being rendered after the file, and `run_file` takes the page whose sidecar it runs.
 - `script::ScriptEngine::set_site_scope` sets the `site` and `data` that includes see.
 - `data::load` takes a `&ScriptEngine` instead of an `Option`, and always runs the data scripts.
+
+### Performance
+
+A site that uses no modules or includes builds in about the same time as on 0.3.1.
+Measured with the `build` benchmark, alternating 0.3.1 and this release on one machine, the 1,000-page build was 1.6% slower and the 5,000-page build 0.7% slower.
+The 100-page build was 3.6% slower, about 0.2 ms.
 
 ## 0.3.1 (2026-11-26)
 
