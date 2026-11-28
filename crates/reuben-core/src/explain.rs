@@ -153,8 +153,8 @@ impl Site {
         }
     }
 
-    /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the includes and
-    /// the data. Errors in other pages and static files don't.
+    /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the modules it binds,
+    /// the shared modules and includes, and the data. Errors in other pages and static files don't.
     fn errors_for(&self, page: &Page) -> Vec<Error> {
         let content = self.root.join("content");
         let rel_dir = page.rel.parent().unwrap_or(Path::new(""));
@@ -170,6 +170,13 @@ impl Site {
             .into_iter()
             .flat_map(|folder| shared_dirs(&self.root, &self.config, folder))
             .collect();
+        // A module the page binds from beside a folder (`./discounts.rhai`) lives outside the shared folders.
+        let registry = self.engine.module_registry();
+        let bound: Vec<PathBuf> = page
+            .modules
+            .iter()
+            .map(|b| registry.shown(&b.key))
+            .collect();
         let data = self.root.join("data");
         self.load_errors
             .iter()
@@ -179,6 +186,7 @@ impl Site {
                     || dir_files.contains(&e.path)
                     || e.path.starts_with(&data)
                     || shared.iter().any(|d| e.path.starts_with(d))
+                    || bound.contains(&e.path)
             })
             .cloned()
             .collect()

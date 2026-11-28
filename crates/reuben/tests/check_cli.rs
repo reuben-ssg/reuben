@@ -148,3 +148,65 @@ fn built_location_for_html_findings() {
         .code(1)
         .stderr(predicates::str::contains("(built as a/index.html, line "));
 }
+
+#[test]
+fn check_attributes_an_a11y_finding_in_include_output_to_the_include_line() {
+    let tmp = site(&[
+        (
+            "includes/card.md",
+            "Intro.\n\n[click here](/a/)\n\nThen\n[read more](/a/).\n",
+        ),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n# A\n\n{{ include(\"card.md\") }}\n",
+        ),
+    ]);
+    let out = check(&tmp).code(1).get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for expected in [
+        "warning[link-text]",
+        "--> content/a.md:6:1",
+        "= note: from includes/card.md:3\n",
+        "= note: from includes/card.md:5\n",
+    ] {
+        assert!(stderr.contains(expected), "{expected:?} in:\n{stderr}");
+    }
+    assert_eq!(stderr.matches("= note: from").count(), 2, "{stderr}");
+}
+
+#[test]
+fn cli_shows_in_module_frames() {
+    let tmp = site(&[
+        ("modules/fail.rhai", "fn fail() {\n    throw \"boom\";\n}\n"),
+        ("content/_dir.toml", "modules = [\"fail\"]\n"),
+        (
+            "includes/risky.md",
+            "Risky:\n\n{{ import \"fail\" as fail; fail::fail() }}\n",
+        ),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n# A\n\n{{ fail::fail() }}\n",
+        ),
+        (
+            "content/b.md",
+            "---\ntitle: B\n---\n# B\n\n{{ include(\"risky.md\") }}\n",
+        ),
+    ]);
+    let out = check(&tmp).code(1).get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for expected in [
+        "--> content/a.md:6:",
+        "--> includes/risky.md:3:",
+        "= in module `fail` (modules/fail.rhai:2:",
+    ] {
+        assert!(stderr.contains(expected), "{expected:?} in:\n{stderr}");
+    }
+    assert_eq!(
+        stderr
+            .matches("= in module `fail` (modules/fail.rhai:2:")
+            .count(),
+        2,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("in include"), "{stderr}");
+}

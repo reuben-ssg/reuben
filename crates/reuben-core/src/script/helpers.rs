@@ -40,10 +40,8 @@ pub fn register(engine: &mut Engine, site_root: &Path, include_files: &IncludeFi
     let root: PathBuf = site_root.to_path_buf();
     let raw_files = include_files.clone();
     engine
-        .register_fn("raw", move |ctx: NativeCallContext, s: &str| Html {
-            markup: s.to_string(),
-            origin: origin_of(&ctx, &raw_files),
-            headings: Vec::new(),
+        .register_fn("raw", move |ctx: NativeCallContext, s: &str| {
+            Html::made_by(s.to_string(), origin_of(&ctx, &raw_files))
         })
         .register_fn("escape", |s: &str| escape_text(s).into_owned())
         .register_fn("sort_by", |items: &mut Array, key: &str| {
@@ -90,11 +88,10 @@ pub fn register_markdown(
             move |ctx: NativeCallContext, s: &str| -> RhaiResult<Html> {
                 let config = fragment_config(&default);
                 let doc = parse_with(s, 1, config.math);
-                Ok(Html {
-                    markup: render_markdown_fragment(doc, &config)?,
-                    origin: origin_of(&ctx, &markdown_files),
-                    headings: Vec::new(),
-                })
+                Ok(Html::made_by(
+                    render_markdown_fragment(doc, &config)?,
+                    origin_of(&ctx, &markdown_files),
+                ))
             },
         );
 }

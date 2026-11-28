@@ -24,12 +24,13 @@ use crate::links::PageIndex;
 use crate::splice::{Markup, Output};
 use crate::template::Escape;
 
-/// Raw markup from `raw`, `markdown` or `include`. `origin` is the module line that made it, `None` when a page,
-/// layout or sidecar did. `headings` are the headings an include rendered into `markup`, in order.
+/// Raw markup from `raw`, `markdown` or `include`. `origins` are the byte ranges of `markup` a module or include
+/// line made, with that line; markup a page, layout or sidecar made has none. `headings` are the headings an include
+/// rendered into `markup`, in order.
 #[derive(Clone)]
 pub struct Html {
     pub markup: String,
-    pub origin: Option<Origin>,
+    pub origins: Vec<(std::ops::Range<usize>, Origin)>,
     pub headings: Vec<IncludedHeading>,
 }
 
@@ -37,7 +38,17 @@ impl Html {
     pub fn new(markup: String) -> Self {
         Self {
             markup,
-            origin: None,
+            origins: Vec::new(),
+            headings: Vec::new(),
+        }
+    }
+
+    /// `markup`, made whole by the line `origin` names, if any.
+    pub(crate) fn made_by(markup: String, origin: Option<Origin>) -> Self {
+        let origins = origin.map(|o| (0..markup.len(), o)).into_iter().collect();
+        Self {
+            markup,
+            origins,
             headings: Vec::new(),
         }
     }
@@ -667,14 +678,16 @@ fn write_value(
         *html = true;
         let Html {
             markup,
-            origin,
+            origins,
             headings,
         } = value.cast::<Html>();
         let start = out.html.len();
         out.html.push_str(&markup);
-        if let Some(origin) = origin {
-            out.origins.push((start..out.html.len(), origin));
-        }
+        out.origins.extend(
+            origins
+                .into_iter()
+                .map(|(at, origin)| (at.start + start..at.end + start, origin)),
+        );
         out.headings
             .extend(headings.into_iter().map(|h| IncludedHeading {
                 at: h.at.start + start..h.at.end + start,

@@ -479,3 +479,30 @@ fn every_unknown_config_id_is_reported() {
     assert!(text.contains("unknown accessibility rule `a`"), "{text}");
     assert!(text.contains("unknown accessibility rule `b`"), "{text}");
 }
+
+#[test]
+fn include_file_output_names_the_include_line() {
+    let tmp = site(&[
+        (
+            "includes/card.md",
+            "Intro.\n\n[click here](/a/)\n\n<div>\n<a href=\"/b/\">read more</a>\n</div>\n",
+        ),
+        (
+            "includes/parts/links.rhai",
+            "let text = \"here\";\n\nraw(`<a href=\"/c/\">${text}</a>`)\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n# Home\n\n{{ include(\"card.md\") }}\n\n<div>\n{{ include(\"parts/links.rhai\") }}\n</div>\n",
+        ),
+    ]);
+    let line = |file: &str, line| Some((file.to_string(), line));
+    assert_eq!(
+        link_text_lines(&findings(&tmp)),
+        [
+            (6, line("card.md", 3)),
+            (6, line("card.md", 5)),
+            (9, line("links.rhai", 3)),
+        ]
+    );
+}

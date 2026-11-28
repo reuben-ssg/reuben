@@ -7,9 +7,32 @@ use std::path::Path;
 
 const COLLECTIONS: [&str; 4] = ["guides", "notes", "posts", "refs"];
 
+/// What a generated site uses beyond plain pages.
+#[derive(Debug, Clone, Copy)]
+pub struct Features {
+    /// Whether every page calls a module function for its card; without, each page makes the card in its own block.
+    pub modules: bool,
+    /// How many pages, from the first, call one shared include with the same arguments.
+    pub include_pages: usize,
+}
+
+impl Default for Features {
+    fn default() -> Self {
+        Self {
+            modules: true,
+            include_pages: 0,
+        }
+    }
+}
+
 /// Writes a site with `pages` Markdown pages spread over four collections, plus config, a layout, a module every
 /// page binds, a data file and a stylesheet that imports a partial. Identical input always yields identical files.
 pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
+    generate_with(dir, pages, Features::default())
+}
+
+/// Like [`generate`], using what `features` says.
+pub fn generate_with(dir: &Path, pages: usize, features: Features) -> io::Result<()> {
     let write = |rel: &str, text: &str| -> io::Result<()> {
         let path = dir.join(rel);
         if let Some(parent) = path.parent() {
@@ -25,22 +48,33 @@ pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
         "layouts/default.html",
         "<!doctype html>\n<html><body><main>{{ content }}</main></body></html>\n",
     )?;
-    write(
-        "modules/card.rhai",
-        "fn card(title, url) { raw(\"<a class=\\\"card\\\" href=\\\"\" + escape(url) + \"\\\">\" + escape(title) + \"</a>\") }\n",
-    )?;
+    if features.modules {
+        write(
+            "modules/card.rhai",
+            "fn card(title, url) { raw(\"<a class=\\\"card\\\" href=\\\"\" + escape(url) + \"\\\">\" + escape(title) + \"</a>\") }\n",
+        )?;
+    }
+    if features.include_pages > 0 {
+        write(
+            "includes/note.md",
+            "> **{{ include.kind }}:** every page in this group shares this note.\n\nSee [the guides](/guides/).\n",
+        )?;
+    }
     write("data/info.toml", "name = \"Rye\"\n")?;
     write("static/_vars.css", ":root {\n  --accent: #336699;\n}\n")?;
     write(
         "static/site.css",
         "@import \"_vars.css\";\nbody {\n  color: var(--accent);\n  margin: 0 auto;\n}\n.card {\n  padding: 4px 8px;\n}\n",
     )?;
+    let modules = if features.modules {
+        "modules = [\"card\"]\n"
+    } else {
+        ""
+    };
     for name in COLLECTIONS {
         write(
             &format!("content/{name}/_dir.toml"),
-            &format!(
-                "layout = \"default.html\"\nmodules = [\"card\"]\n\n[params]\nsection = \"{name}\"\n"
-            ),
+            &format!("layout = \"default.html\"\n{modules}\n[params]\nsection = \"{name}\"\n"),
         )?;
     }
     for i in 0..pages {
@@ -54,10 +88,21 @@ pub fn generate(dir: &Path, pages: usize) -> io::Result<()> {
             )
             .unwrap();
         }
+        if i < features.include_pages {
+            body.push_str("{{ include(\"note.md\", #{ kind: \"Tip\" }) }}\n\n");
+        }
+        let url = format!("/{name}/p{i:05}/");
+        let card = if features.modules {
+            format!("card::card(page.title, \"{url}\")")
+        } else {
+            format!(
+                "raw(\"<a class=\\\"card\\\" href=\\\"\" + escape(\"{url}\") + \"\\\">\" + escape(page.title) + \"</a>\")"
+            )
+        };
         write!(
             body,
             "Inline math $x^{{{i}}} + y$ and a note.[^1]\n\n\
-             {{{{ card::card(page.title, \"/{name}/p{i:05}/\") }}}}\n\n\
+             {{{{ {card} }}}}\n\n\
              {{{{ data.info.name }}}}\n\n\
              Section: {{{{ page.params.section }}}}\n\n\
              ```rust\nfn main() {{\n    let n = {i};\n    println!(\"{{}}\", n);\n}}\n```\n\n\
@@ -127,5 +172,30 @@ mod tests {
             "{css}"
         );
         assert!(!output.files.contains_key(Path::new("_vars.css")));
+    }
+
+    #[test]
+    fn features_switch_modules_off_and_includes_on() {
+        let tmp = TempDir::new().unwrap();
+        let features = Features {
+            modules: false,
+            include_pages: 3,
+        };
+        generate_with(tmp.path(), 8, features).unwrap();
+        assert!(!tmp.path().join("modules").exists());
+        let site = Site::load(tmp.path()).unwrap();
+        let (output, _) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .unwrap();
+        let card = "<a class=\"card\" href=\"/notes/p00001/\">Page 1</a>";
+        let with = text(&output, "notes/p00001/index.html");
+        assert!(with.contains(card), "{with}");
+        assert!(with.contains("<strong>Tip:</strong>"), "{with}");
+        let without = text(&output, "refs/p00003/index.html");
+        assert!(!without.contains("Tip:"), "{without}");
+        assert_eq!(site.engine.include_stats().renders, 1);
     }
 }

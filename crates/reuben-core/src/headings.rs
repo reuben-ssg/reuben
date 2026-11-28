@@ -151,7 +151,7 @@ pub(crate) fn unmark(html: &str, toc: &[TocEntry]) -> Html {
     markup.push_str(rest);
     Html {
         markup,
-        origin: None,
+        origins: Vec::new(),
         headings,
     }
 }

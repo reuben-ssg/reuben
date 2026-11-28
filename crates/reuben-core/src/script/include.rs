@@ -19,12 +19,12 @@ use super::helpers::{fragment_config, render_markdown_fragment};
 use super::lookup::{self, Kind, Roots};
 use super::modules::{cycle, from_smallest};
 use super::{
-    Html, SavedPosition, ScriptError, file_span, in_file, parse_message, runtime_error,
+    Frame, Html, SavedPosition, ScriptError, file_span, in_file, parse_message, runtime_error,
     set_position, to_output,
 };
 use crate::blocks::{self, Block, BlockKind, Extracted};
 use crate::config::MarkdownConfig;
-use crate::doc::{Document, Span};
+use crate::doc::{Document, Node, NodeKind, Origin, Span};
 use crate::error::{Error, ErrorKind};
 use crate::headings;
 use crate::links::relative_links;
@@ -39,8 +39,23 @@ const MAX_DEPTH: usize = 32;
 /// An include file and the canonical form of the arguments it's rendered with.
 type Key = (PathBuf, String);
 
-/// One problem in an include: where in the file, if known, and what.
-type Part = (Option<Span>, String);
+/// One problem in an include: where in the file, if known, what, and the module calls it was raised in.
+#[derive(Clone)]
+struct Part {
+    span: Option<Span>,
+    message: String,
+    stack: Vec<Frame>,
+}
+
+impl From<(Option<Span>, String)> for Part {
+    fn from((span, message): (Option<Span>, String)) -> Self {
+        Self {
+            span,
+            message,
+            stack: Vec::new(),
+        }
+    }
+}
 
 /// An include file read and parsed, filled in by the first thread to need it.
 type FileCell = Arc<OnceLock<Result<Arc<Parsed>, Part>>>;
@@ -74,9 +89,9 @@ struct Failure {
 }
 
 impl Failure {
-    fn own(part: Part) -> Self {
+    fn own(part: impl Into<Part>) -> Self {
         Self {
-            parts: vec![part],
+            parts: vec![part.into()],
             causes: Vec::new(),
         }
     }
@@ -140,7 +155,7 @@ impl Entry {
             Some(Err(failure)) => failure
                 .parts
                 .iter()
-                .map(|(span, message)| match span {
+                .map(|Part { span, message, .. }| match span {
                     Some(span) => format!("in `{}` at line {}: {message}", self.named, span.line),
                     None => format!("in `{}`: {message}", self.named),
                 })
@@ -356,12 +371,12 @@ impl IncludeRegistry {
         let callers = lock(&entry.callers);
         let first = self.site_relative(callers.first()?);
         let mut message = if rest.is_empty() {
-            first_part.1.clone()
+            first_part.message.clone()
         } else {
             failure
                 .parts
                 .iter()
-                .map(|(span, message)| match span {
+                .map(|Part { span, message, .. }| match span {
                     Some(span) => format!("line {}: {message}", span.line),
                     None => message.clone(),
                 })
@@ -375,12 +390,14 @@ impl IncludeRegistry {
                 " (called from {n} pages with these arguments, first `{first}`)"
             ),
         };
+        // The error points at the first located part, so the module frames shown are that part's.
+        let located = failure.parts.iter().find(|p| p.span.is_some());
         Some(Error::new(
             &entry.file,
             ErrorKind::Script(ScriptError {
                 message,
-                location: failure.parts.iter().find_map(|(span, _)| *span),
-                stack: Vec::new(),
+                location: located.and_then(|p| p.span),
+                stack: located.map(|p| p.stack.clone()).unwrap_or_default(),
             }),
         ))
     }
@@ -633,7 +650,8 @@ impl IncludeRegistry {
                 format!(
                     "`{named}` starts with front matter, which an include can't have; pass values in the `include()` map instead"
                 ),
-            ));
+            )
+                .into());
         }
         let ranges = crate::page::code_ranges(&source, math);
         let extracted =
@@ -760,7 +778,9 @@ impl Include<'_> {
         let mut doc = doc.clone();
         splice::splice(&mut doc, &outputs, &extracted.map.lines());
         self.check_links(&doc, true)?;
-        render_with_headings(doc, &mut outputs, config)
+        mark_lines(&mut doc);
+        let html = render_with_headings(doc, &mut outputs, config)?;
+        Ok(unmark_lines(html, self.file))
     }
 
     fn block(
@@ -803,21 +823,25 @@ impl Include<'_> {
             .engine
             .eval_ast_with_scope::<Dynamic>(scope, ast)
             .map_err(|e| failure_of(*e, |pos| in_file(start, 0, pos)))?;
+        // All of the output comes from the last expression, so that's the line it's attributed to.
+        let line = ast
+            .statements()
+            .last()
+            .and_then(|stmt| stmt.position().line())
+            .unwrap_or(1);
+        let made = |html: Html| self.made_at(html, line);
         let text = if value.is::<Html>() {
-            return Ok(Html {
-                origin: None,
-                ..value.cast::<Html>()
-            });
+            return Ok(made(value.cast::<Html>()));
         } else if value.is_string() {
             value.into_string().unwrap_or_default()
         } else {
             match to_output(value, Escape::Html).map_err(|e| Failure::own((None, e)))? {
                 Output::Html(m) => {
-                    return Ok(Html {
+                    return Ok(made(Html {
                         markup: m.html,
-                        origin: None,
+                        origins: Vec::new(),
                         headings: m.headings,
-                    });
+                    }));
                 }
                 Output::Text(text) => text,
                 Output::Nothing => return Ok(Html::new(String::new())),
@@ -826,7 +850,22 @@ impl Include<'_> {
         let doc = markdown::parse_with(&text, 1, config.math);
         // Lines in the returned Markdown aren't lines of the file, so none are given.
         self.check_links(&doc, false)?;
-        render_with_headings(doc, &mut [], config)
+        render_with_headings(doc, &mut [], config).map(made)
+    }
+
+    /// `html`, made whole by line `line` of this include.
+    fn made_at(&self, html: Html, line: usize) -> Html {
+        if html.markup.is_empty() {
+            return html;
+        }
+        let origins = vec![(
+            0..html.markup.len(),
+            Origin {
+                file: PathBuf::from(self.file),
+                line,
+            },
+        )];
+        Html { origins, ..html }
     }
 
     /// A problem for every relative link in `doc`: an include lands on many pages, so there's nothing to be relative
@@ -841,6 +880,7 @@ impl Include<'_> {
                         "link `{url}` is relative, but an include has no page of its own for it to be relative to; use a source link (`@/guide/rules.md`), a root-relative URL (`/guide/rules/`), an external URL or a `#fragment`"
                     ),
                 )
+                    .into()
             })
             .collect();
         Failure {
@@ -881,6 +921,84 @@ fn render_with_headings(
     Ok(headings::unmark(&html, &toc))
 }
 
+const LINE_OPEN: char = '\u{E004}';
+const LINE_CLOSE: char = '\u{E005}';
+
+/// Puts a marker naming its first line before each top-level block of an include's `doc`, for [`unmark_lines`] to
+/// find in the rendered markup.
+fn mark_lines(doc: &mut Document) {
+    let blocks = std::mem::take(&mut doc.children);
+    doc.children = Vec::with_capacity(blocks.len() * 2);
+    for block in blocks {
+        doc.children.push(Node {
+            kind: NodeKind::Raw(format!("{LINE_OPEN}{}{LINE_CLOSE}", block.span.line)),
+            span: block.span,
+            children: Vec::new(),
+        });
+        doc.children.push(block);
+    }
+}
+
+/// `html`, rendered from a tree [`mark_lines`] marked, without the markers, and with each block's markup attributed
+/// to its line of `file`. The renderer starts every block on a new line, so the line break it put after a marker is
+/// dropped with the marker, leaving the markup exactly as an unmarked tree renders.
+fn unmark_lines(html: Html, file: &str) -> Html {
+    let Html {
+        markup: marked,
+        mut headings,
+        ..
+    } = html;
+    let mut markup = String::with_capacity(marked.len());
+    // Each block's line and where its markup starts; each removed marker's end in `marked`, with the bytes removed
+    // up to it.
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut removed: Vec<(usize, usize)> = Vec::new();
+    let mut rest = marked.as_str();
+    while let Some(start) = rest.find(LINE_OPEN) {
+        markup.push_str(&rest[..start]);
+        let after = &rest[start + LINE_OPEN.len_utf8()..];
+        let found = after
+            .split_once(LINE_CLOSE)
+            .and_then(|(n, tail)| Some((n.parse::<usize>().ok()?, tail)));
+        let Some((line, tail)) = found else {
+            markup.push(LINE_OPEN);
+            rest = after;
+            continue;
+        };
+        let tail = tail.strip_prefix('\n').unwrap_or(tail);
+        starts.push((line, markup.len()));
+        let end = marked.len() - tail.len();
+        removed.push((end, end - markup.len()));
+        rest = tail;
+    }
+    markup.push_str(rest);
+    let mut origins = Vec::with_capacity(starts.len());
+    for (i, &(line, start)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(markup.len(), |&(_, next)| next);
+        if start < end {
+            let origin = Origin {
+                file: PathBuf::from(file),
+                line,
+            };
+            origins.push((start..end, origin));
+        }
+    }
+    // Headings never hold a marker, so each moves back by the bytes removed before it.
+    for heading in &mut headings {
+        let shift = removed
+            .iter()
+            .take_while(|(end, _)| *end <= heading.at.start)
+            .last()
+            .map_or(0, |&(_, bytes)| bytes);
+        heading.at = heading.at.start - shift..heading.at.end - shift;
+    }
+    Html {
+        markup,
+        origins,
+        headings,
+    }
+}
+
 /// `err`, raised by an include's code, as a failure: an include it called that failed is a cause, not a problem of
 /// its own.
 fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Failure {
@@ -891,7 +1009,11 @@ fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Fail
         };
     }
     let err = runtime_error(err, at);
-    Failure::own((err.location, err.message))
+    Failure::own(Part {
+        span: err.location,
+        message: err.message,
+        stack: err.stack,
+    })
 }
 /// The first property read of the `include` variable in `ast` that `args` has no key for, with its position.
 fn missing_read(ast: &rhai::AST, args: &Map) -> Option<(String, Position)> {
@@ -1127,6 +1249,39 @@ mod tests {
         let mut args = Map::new();
         args.insert("f".into(), Dynamic::from(Html::new(String::new())));
         assert!(canonical_key(&args).is_err());
+    }
+
+    #[test]
+    fn line_markers_leave_the_markup_as_it_was_and_attribute_each_block() {
+        let text = "# Title\n\nIntro *text*.\n\n- a\n- b\n\n> quote\n\n```\ncode\n```\n\n<div>\nraw\n</div>\n\n| A |\n| - |\n| 1 |\n\n## Two\n\nA note.[^n]\n\n---\n\n[^n]: The note.\n";
+        let config = MarkdownConfig::default();
+        let render = |mark: bool| {
+            let mut doc = markdown::parse_with(text, 1, false);
+            if mark {
+                mark_lines(&mut doc);
+            }
+            render_with_headings(doc, &mut [], &config).unwrap_or_else(|_| panic!("render"))
+        };
+        let plain = render(false);
+        let marked = unmark_lines(render(true), "includes/x.md");
+        assert_eq!(marked.markup, plain.markup);
+        assert_eq!(marked.headings, plain.headings);
+        assert!(!plain.headings.is_empty());
+        let lines: Vec<usize> = marked.origins.iter().map(|(_, o)| o.line).collect();
+        assert_eq!(lines, [1, 3, 5, 8, 10, 14, 18, 22, 24, 26, 28]);
+        let block = |line: usize| {
+            let (range, _) = marked.origins.iter().find(|(_, o)| o.line == line).unwrap();
+            &marked.markup[range.clone()]
+        };
+        assert_eq!(block(3), "<p>Intro <em>text</em>.</p>\n");
+        assert!(block(1).starts_with("<h1"), "{}", block(1));
+        assert!(
+            marked
+                .origins
+                .windows(2)
+                .all(|w| w[0].0.end == w[1].0.start)
+        );
+        assert_eq!(marked.origins.last().unwrap().0.end, marked.markup.len());
     }
 
     #[test]
