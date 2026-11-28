@@ -16,6 +16,7 @@ use crate::layout::Layouts;
 use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
+use crate::script::modules::watch_failed_modules;
 use crate::script::{MODULES_VAR, helpers, list_rhai_tree, with_link_context};
 use crate::site::{Page, Site, shared_dirs};
 
@@ -89,8 +90,8 @@ impl Site {
             });
         }
 
-        // After a broken module the sidecar and the page's blocks would only fail on the module's account.
-        if !self.modules_broken {
+        // A page that binds a broken module would only fail on the module's account, as `render_page` skips it.
+        if !self.binds_failed_module(found) {
             let index = Arc::new(self.page_index(found.draft_excluded));
             let scopes = SiteScopes {
                 site: &self.site_map,
@@ -99,10 +100,14 @@ impl Site {
                 pages: &index,
             };
             let assets = self.asset_map(true);
-            let built = with_link_context(self.link_context(found, &index, &assets), || {
-                page::build_scope(found, &self.engine, &self.config, &scopes)
+            let (built, reached_failed) = watch_failed_modules(|| {
+                with_link_context(self.link_context(found, &index, &assets), || {
+                    page::build_scope(found, &self.engine, &self.config, &scopes)
+                })
             });
             match built {
+                // A sidecar that imports a broken module fails on the module's account, as the render does.
+                Err(_) if reached_failed => {}
                 // A sidecar that fails fails the render too, with the same error, so only a good one goes on.
                 Ok(scope) => {
                     self.sidecar_entries(found, &scope, &mut texts, &mut entries);

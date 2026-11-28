@@ -19,6 +19,8 @@ Each entry is named after its file, so `price` becomes `price::` and `./discount
 Lists add up from the outermost `_dir.toml` in, a page's front matter can add a `modules` list of its own, and a nearer folder wins when two bind the same name.
 A page's sidecar `.rhai` file can call the modules its page binds.
 A call to a module the page doesn't bind names the module that has the function and the `_dir.toml` to list it in.
+A module that fails to compile no longer stops every page from rendering.
+Only the pages that bind it, or that import it from a block, a sidecar or a layout, are skipped, and every other page's errors are reported in the same run as the module's.
 To upgrade, move each `includes/x.rhai` to `modules/x.rhai`, list `x` in `content/_dir.toml`, and change each call `f()` to `x::f()`.
 
 ### Changed output

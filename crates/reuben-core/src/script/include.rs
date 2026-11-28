@@ -559,7 +559,10 @@ impl IncludeRegistry {
         // Only the thread whose stack holds `key` renders it, so the loop check above sees every render in progress.
         if owner {
             let collector = CallCollector::start();
-            let result = self.render(engine, &key.0, args, &entry);
+            // The include's failure is its own error, reported once whichever page renders it first, so a module it
+            // reaches doesn't count against that page.
+            let (result, _) =
+                super::modules::watch_failed_modules(|| self.render(engine, &key.0, args, &entry));
             let _ = entry.failed_calls.set(collector.finish());
             let _ = entry.rendered.set(result);
         } else {

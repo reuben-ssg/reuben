@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 use crate::error::{Error, ErrorKind};
 use crate::merge::{Layered, toml_to_json};
 use crate::script::ScriptEngine;
+use crate::script::modules::watch_failed_modules;
 use crate::site::is_junk;
 
 #[derive(Debug, Clone, Default)]
@@ -27,8 +28,9 @@ enum Claim {
 }
 
 /// Plain files nest by folder and stem, then each `.rhai` runs once with `data` (plain files only) and `site`.
-/// A file that fails is reported and its key left out; the rest still load.
-/// With no `engine` the scripts are skipped: after an include failed they could only fail too.
+/// A file that fails is reported and its key left out; the rest still load. A script that fails after importing a
+/// module that failed at load is left out without an error of its own, since the module's error explains it.
+/// With no `engine` the scripts are skipped.
 pub fn load(root: &Path, engine: Option<&ScriptEngine>, site: &Map) -> (SiteData, Vec<Error>) {
     let dir = root.join("data");
     if !dir.is_dir() {
@@ -92,11 +94,14 @@ pub fn load(root: &Path, engine: Option<&ScriptEngine>, site: &Map) -> (SiteData
         let mut scope = Scope::new();
         scope.push_constant("data", plain_map.clone());
         scope.push_constant("site", site.clone());
-        match engine.eval_file(&mut scope, &path) {
+        let (result, reached_failed) = watch_failed_modules(|| engine.eval_file(&mut scope, &path));
+        match result {
             Ok(result) => {
                 insert_nested(&mut value, &keys, result);
                 sources.insert(keys.join("."), path);
             }
+            // The broken module's own error, already reported, explains this one.
+            Err(_) if reached_failed => {}
             Err(e) => errors.push(Error::new(&path, ErrorKind::Script(e))),
         }
     }

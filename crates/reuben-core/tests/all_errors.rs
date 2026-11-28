@@ -224,18 +224,31 @@ fn broken_module_is_reported_with_every_other_error() {
         ("modules/good.rhai", "fn helper() { \"h\" }\n"),
         ("modules/h.rhai", "fn x( {\n"),
         ("content/a.md", "---\n---\nno title\n"),
-        ("content/b.md", "---\ntitle: B\n---\n{{ helper() }}\n"),
-        ("content/c.md", "---\ntitle: C\nlayout: l\n---\nc\n"),
-        ("layouts/l.html", "<main>{{ helper() }}</main>"),
+        (
+            "content/b.md",
+            "---\ntitle: B\nmodules: [h]\n---\n{{ h::x() }}\n",
+        ),
+        (
+            "content/c.md",
+            "---\ntitle: C\nlayout: l\nmodules: [h]\n---\nc\n",
+        ),
+        ("layouts/l.html", "<main>{{ h::x() }}</main>"),
+        ("content/e.md", "---\ntitle: E\n---\n{{ nope() }}\n"),
         ("data/bad.toml", "x = [\n"),
-        ("data/s.rhai", "helper()\n"),
+        ("data/s.rhai", "import \"h\" as h;\nh::x()\n"),
         ("static/bad.css", "a {\n}}} x {{\n"),
-        ("static/t.css", "---\n---\na{content:\"{{ helper() }}\"}\n"),
+        (
+            "static/t.css",
+            "---\nmodules: [h]\n---\na{content:\"{{ h::x() }}\"}\n",
+        ),
         (
             "static/main.css",
             "@import \"_p.css\";\na{color:var(--c)}\n",
         ),
-        ("static/_p.css", "---\n---\n:root{--c:{{ helper() }}}\n"),
+        (
+            "static/_p.css",
+            "---\nmodules: [h]\n---\n:root{--c:{{ h::x() }}}\n",
+        ),
         ("content/d.md", "---\ntitle: D\n---\nd\n"),
         ("content/d/index.md", "---\ntitle: D2\n---\nd\n"),
     ]);
@@ -243,6 +256,7 @@ fn broken_module_is_reported_with_every_other_error() {
     for file in [
         "modules/h.rhai",
         "content/a.md",
+        "content/e.md",
         "data/bad.toml",
         "static/bad.css",
     ] {

@@ -3,7 +3,7 @@ use std::path::Path;
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_core::error::Error;
-use reuben_core::site::{RenderOptions, Site};
+use reuben_core::site::{LoadOptions, RenderOptions, Site};
 use reuben_core::{ErrorKind, output::OutputFile};
 
 fn site(files: &[(&str, &str)]) -> TempDir {
@@ -628,6 +628,192 @@ fn static_page_hint_points_at_its_front_matter() {
     assert_eq!(
         errors[0].kind.to_string(),
         "`price::format` isn't available here: `modules/price.rhai` has it, but `static/x.html` doesn't list `price` in its front matter `modules`"
+    );
+}
+
+/// Every error of loading and rendering the site with `jobs` threads, in the order the render reports them, each as
+/// its path relative to the site and its message.
+fn all_errors(tmp: &TempDir, jobs: usize) -> Vec<(String, String)> {
+    let (_, rendered) = Site::load_and_render(
+        tmp.path(),
+        &LoadOptions::default(),
+        &RenderOptions {
+            drafts: false,
+            jobs: Some(jobs),
+        },
+    )
+    .unwrap();
+    let Err(failed) = rendered else {
+        panic!("render succeeded");
+    };
+    failed
+        .errors
+        .iter()
+        .map(|e| {
+            let rel = e.path.strip_prefix(tmp.path()).unwrap_or(&e.path);
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            (rel, e.kind.to_string())
+        })
+        .collect()
+}
+
+fn paths(errors: &[(String, String)]) -> Vec<&str> {
+    errors.iter().map(|(p, _)| p.as_str()).collect()
+}
+
+#[test]
+fn unused_broken_module_does_not_hide_other_pages_errors() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"t\"\n"),
+        ("t/modules/unused.rhai", "let y = ;\n"),
+        ("content/index.md", "---\ntitle: Home\n---\n{{ nope() }}\n"),
+        ("content/about.md", "---\ntitle: About\n---\n{{ 1 + 1 }}\n"),
+    ]);
+    let errors = all_errors(&tmp, 1);
+    assert_eq!(
+        paths(&errors),
+        ["content/index.md", "t/modules/unused.rhai"],
+        "{errors:#?}"
+    );
+    assert!(errors[0].1.contains("nope"), "{errors:#?}");
+}
+
+#[test]
+fn page_that_uses_a_broken_module_is_skipped_and_the_module_reported_once() {
+    let tmp = site(&[
+        ("modules/bad.rhai", "fn f() { 1 }\nlet y = ;\n"),
+        ("content/shop/_dir.toml", "modules = [\"bad\"]\n"),
+        ("content/shop/a.md", "---\ntitle: A\n---\n{{ bad::f() }}\n"),
+        // Bound through its folder, so skipped; its own mistake would only follow the module's.
+        ("content/shop/b.md", "---\ntitle: B\n---\n{{ nope() }}\n"),
+        (
+            "content/c.md",
+            "---\ntitle: C\nmodules: [bad]\n---\n{{ bad::f() }}\n",
+        ),
+        (
+            "content/d.md",
+            "---\ntitle: D\n---\n{{ import \"bad\" as b; b::f() }}\n",
+        ),
+        (
+            "layouts/special.html",
+            "{{ import \"bad\" as b; }}<main>{{ content }}</main>",
+        ),
+        ("content/e.md", "---\ntitle: E\nlayout: special\n---\nHi\n"),
+        ("content/f.md", "---\ntitle: F\n---\n{{ also_nope() }}\n"),
+    ]);
+    let errors = all_errors(&tmp, 1);
+    assert_eq!(
+        paths(&errors),
+        ["content/f.md", "modules/bad.rhai"],
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn broken_folder_module_does_not_stop_sibling_folders() {
+    let tmp = site(&[
+        ("content/shop/_dir.toml", "modules = [\"./disc.rhai\"]\n"),
+        ("content/shop/disc.rhai", "let y = ;\n"),
+        ("content/shop/a.md", "---\ntitle: A\n---\n{{ disc::f() }}\n"),
+        (
+            "content/blog/post.md",
+            "---\ntitle: Post\n---\n{{ nope() }}\n",
+        ),
+        ("content/index.md", "---\ntitle: Home\n---\n{{ 1 }}\n"),
+    ]);
+    let errors = all_errors(&tmp, 1);
+    assert_eq!(
+        paths(&errors),
+        ["content/blog/post.md", "content/shop/disc.rhai"],
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn errors_beside_a_broken_module_are_the_same_at_any_job_count() {
+    let mut files = vec![
+        ("modules/bad.rhai".to_string(), "let y = ;\n".to_string()),
+        (
+            "content/shop/_dir.toml".to_string(),
+            "modules = [\"bad\"]\n".to_string(),
+        ),
+        (
+            "layouts/special.html".to_string(),
+            "{{ import \"bad\" as b; }}<main>{{ content }}</main>".to_string(),
+        ),
+        // Bound nowhere, so first compiled by whichever page imports it first, while others wait for it.
+        (
+            "content/docs/h.rhai".to_string(),
+            "import \"bad\" as b;\nfn f() { 1 }\n".to_string(),
+        ),
+    ];
+    for i in 0..24 {
+        let (dir, text) = match i % 4 {
+            0 => ("shop", format!("{{{{ bad::f({i}) }}}}")),
+            1 => ("blog", format!("{{{{ nope{i}() }}}}")),
+            2 => ("docs", "{{ import \"./h\" as h; h::f() }}".to_string()),
+            _ => ("blog", "Hi".to_string()),
+        };
+        let layout = if i % 8 == 2 { "layout: special\n" } else { "" };
+        files.push((
+            format!("content/{dir}/p{i:02}.md"),
+            format!("---\ntitle: P{i}\n{layout}---\n{text}\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let tmp = site(&refs);
+    let one = all_errors(&tmp, 1);
+    assert!(one.iter().any(|(p, _)| p == "modules/bad.rhai"), "{one:#?}");
+    assert_eq!(
+        one.iter()
+            .filter(|(p, _)| p.starts_with("content/blog/"))
+            .count(),
+        6,
+        "{one:#?}"
+    );
+    assert!(
+        !one.iter()
+            .any(|(p, _)| p.starts_with("content/shop/") || p.starts_with("content/docs/")),
+        "{one:#?}"
+    );
+    for _ in 0..4 {
+        assert_eq!(all_errors(&tmp, 8), one);
+    }
+}
+
+#[test]
+fn explain_reports_a_pages_own_error_beside_an_unused_broken_module() {
+    let tmp = site(&[
+        ("modules/unused.rhai", "let y = ;\n"),
+        ("modules/bad.rhai", "let y = ;\n"),
+        ("content/index.md", "---\ntitle: Home\n---\n{{ nope() }}\n"),
+        (
+            "content/shop/a.md",
+            "---\ntitle: A\nmodules: [bad]\n---\n{{ nope() }}\n",
+        ),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let ex = site.explain("content/index.md").unwrap();
+    let files: Vec<_> = ex
+        .errors
+        .iter()
+        .map(|e| e.path.strip_prefix(tmp.path()).unwrap().to_path_buf())
+        .collect();
+    assert!(files.contains(&"content/index.md".into()), "{files:?}");
+    let ex = site.explain("content/shop/a.md").unwrap();
+    assert!(
+        !ex.errors
+            .iter()
+            .any(|e| e.path.ends_with("content/shop/a.md")),
+        "{:#?}",
+        ex.errors
     );
 }
 
