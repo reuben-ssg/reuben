@@ -19,6 +19,9 @@ Each entry is named after its file, so `price` becomes `price::` and `./discount
 Lists add up from the outermost `_dir.toml` in, a page's front matter can add a `modules` list of its own, and a nearer folder wins when two bind the same name.
 A page's sidecar `.rhai` file can call the modules its page binds.
 A call to a module the page doesn't bind names the module that has the function and the `_dir.toml` to list it in.
+A module that fails to compile no longer stops every page from rendering.
+Only the pages that bind it, or that import it from a block, a sidecar or a layout, are skipped, and every other page's errors are reported in the same run as the module's.
+An include that imports it adds no error for each call, and a page that reads data from a data script that imports it is skipped too, while the data script's own error is still reported.
 To upgrade, move each `includes/x.rhai` to `modules/x.rhai`, list `x` in `content/_dir.toml`, and change each call `f()` to `x::f()`.
 
 ### Changed output
@@ -60,6 +63,7 @@ These changes to `reuben-core` break code that builds the changed structs with l
 - `script::Html` replaces `origin` with `origins`, the byte ranges each module or include line made, and adds `headings`, the headings an include rendered, as `script::IncludedHeading` values.
 - `script::ScriptEngine::eval_block` takes the page being rendered after the file, and `run_file` takes the page whose sidecar it runs.
 - `script::ScriptEngine::set_site_scope` sets the `site` and `data` that includes see.
+- `data::load` takes a `&ScriptEngine` instead of an `Option`, and always runs the data scripts.
 
 ## 0.3.1 (2026-11-26)
 

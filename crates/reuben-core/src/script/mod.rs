@@ -24,6 +24,42 @@ use crate::links::PageIndex;
 use crate::splice::{Markup, Output};
 use crate::template::Escape;
 
+/// What `data` holds under the key of a data script that failed after importing a module that failed at load.
+/// Reading into it, iterating it or outputting it fails without an error of the page's own, since the module's error
+/// and the data script's explain it.
+#[derive(Clone, Copy)]
+pub(crate) struct FailedData;
+
+impl FailedData {
+    const MESSAGE: &str = "this data comes from a data script that failed";
+
+    fn fail<T>() -> Result<T, Box<rhai::EvalAltResult>> {
+        modules::note_reached_failed();
+        Err(Self::MESSAGE.into())
+    }
+
+    fn register(engine: &mut rhai::Engine) {
+        engine
+            .register_type_with_name::<FailedData>("FailedData")
+            .register_indexer_get(|_: &mut FailedData, _: &str| Self::fail::<rhai::Dynamic>())
+            .register_indexer_get(|_: &mut FailedData, _: i64| Self::fail::<rhai::Dynamic>())
+            .register_fn("len", |_: &mut FailedData| Self::fail::<i64>())
+            .register_fn("to_string", |_: &mut FailedData| Self::fail::<String>())
+            .register_iterator::<FailedData>();
+    }
+}
+
+impl IntoIterator for FailedData {
+    type Item = rhai::Dynamic;
+    type IntoIter = std::iter::Empty<rhai::Dynamic>;
+
+    /// Iterating reaches the failed module too, but can't fail, so the loop just runs no times.
+    fn into_iter(self) -> Self::IntoIter {
+        modules::note_reached_failed();
+        std::iter::empty()
+    }
+}
+
 /// Raw markup from `raw`, `markdown` or `include`. `origins` are the byte ranges of `markup` a module or include
 /// line made, with that line; markup a page, layout or sidecar made has none. `headings` are the headings an include
 /// rendered into `markup`, in order.
@@ -373,6 +409,7 @@ impl ScriptEngine {
             .register_type_with_name::<Html>("Html")
             .register_fn("to_string", |h: &mut Html| h.markup.clone());
         collection::register(&mut engine);
+        FailedData::register(&mut engine);
         helpers::register(&mut engine, site_root, &include_files);
         Self {
             engine,
@@ -490,30 +527,32 @@ impl ScriptEngine {
             stack: Vec::new(),
         })?;
         ast.set_source(file_str);
-        let result = match block.kind {
-            BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
-            BlockKind::Output => self
-                .engine
-                .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                .map(Some),
-        };
-        match result {
-            Ok(None) => Ok(Output::Nothing),
-            Ok(Some(value)) => to_output(value, escape).map_err(|message| ScriptError {
-                message,
-                location: Some(block.span),
-                stack: Vec::new(),
-            }),
-            Err(e) => {
-                FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
-                let hint = self.missing_hint(&e, &source, scope, page);
-                let mut err = runtime_error(*e, map_pos);
-                if let Some(hint) = hint {
-                    err.message = hint;
+        modules::failing_on_failed_modules(|| {
+            let result = match block.kind {
+                BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
+                BlockKind::Output => self
+                    .engine
+                    .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                    .map(Some),
+            };
+            match result {
+                Ok(None) => Ok(Output::Nothing),
+                Ok(Some(value)) => to_output(value, escape).map_err(|message| ScriptError {
+                    message,
+                    location: Some(block.span),
+                    stack: Vec::new(),
+                }),
+                Err(e) => {
+                    FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
+                    let hint = self.missing_hint(&e, &source, scope, page);
+                    let mut err = runtime_error(*e, map_pos);
+                    if let Some(hint) = hint {
+                        err.message = hint;
+                    }
+                    Err(err)
                 }
-                Err(err)
             }
-        }
+        })
     }
 
     /// What to say instead of Rhai's message when `err` is a call, made in `source`, to a namespace the page's scope
@@ -562,13 +601,15 @@ impl ScriptEngine {
             stack: Vec::new(),
         })?;
         ast.set_source(path_str);
-        self.engine.run_ast_with_scope(scope, &ast).map_err(|e| {
-            let hint = self.missing_hint(&e, &source, scope, page);
-            let mut err = runtime_error(*e, map_pos);
-            if let Some(hint) = hint {
-                err.message = hint;
-            }
-            err
+        modules::failing_on_failed_modules(|| {
+            self.engine.run_ast_with_scope(scope, &ast).map_err(|e| {
+                let hint = self.missing_hint(&e, &source, scope, page);
+                let mut err = runtime_error(*e, map_pos);
+                if let Some(hint) = hint {
+                    err.message = hint;
+                }
+                err
+            })
         })
     }
 
@@ -579,9 +620,11 @@ impl ScriptEngine {
         path: &Path,
     ) -> Result<rhai::Dynamic, ScriptError> {
         let ast = self.compile_file(path)?;
-        self.engine
-            .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-            .map_err(|e| runtime_error(*e, file_span))
+        modules::failing_on_failed_modules(|| {
+            self.engine
+                .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                .map_err(|e| runtime_error(*e, file_span))
+        })
     }
 
     fn compile_file(&self, path: &Path) -> Result<rhai::AST, ScriptError> {
@@ -753,6 +796,9 @@ fn write_value(
             .try_for_each(|item| write_value(item, escape, out, html))
     } else if value.is_map() {
         Err("can't output a map; output one of its fields".to_string())
+    } else if value.is::<FailedData>() {
+        modules::note_reached_failed();
+        Err(FailedData::MESSAGE.to_string())
     } else if value.is_int() || value.is_float() || value.is_bool() || value.is_char() {
         out.html.push_str(&text(value.to_string()));
         Ok(())

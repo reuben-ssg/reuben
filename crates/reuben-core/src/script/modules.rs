@@ -1,9 +1,9 @@
 //! Finds and compiles each module file once per build, and serves Rhai's `import` from that cache.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::ThreadId;
 
 use rhai::{Engine, EvalAltResult, Module, Position, Shared};
@@ -29,6 +29,8 @@ struct Inner {
     /// The site's and the theme's `modules/` files that compiled, by the path `providers` shows, made on the first
     /// call to `providers` so a build without a missing function never makes it.
     shared: OnceLock<Vec<(Provider, Shared<Module>)>>,
+    /// The modules that failed while the site loaded, whose errors the load reported.
+    failed_at_load: RwLock<HashSet<PathBuf>>,
     compiles: AtomicUsize,
     /// Called by `get` between its bookkeeping and the compile or wait, with whether this thread owns the compile.
     #[cfg(test)]
@@ -56,6 +58,43 @@ struct State {
     stacks: HashMap<ThreadId, Vec<PathBuf>>,
     /// The module each thread is waiting on another thread to compile.
     waiting: HashMap<ThreadId, PathBuf>,
+    /// Modules whose compile imported one already marked as failed at load.
+    reach_failed: HashSet<PathBuf>,
+}
+
+thread_local! {
+    /// Whether this thread's script imported a module that failed at load, directly or through other modules, since
+    /// the innermost [`watch_failed_modules`] began.
+    static REACHED_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` and says whether it imported a module that failed at load, directly or through other modules.
+/// What `f` imports doesn't count toward an enclosing watch.
+pub(crate) fn watch_failed_modules<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REACHED_FAILED.with(|r| r.set(self.0));
+        }
+    }
+    let _restore = Restore(REACHED_FAILED.with(|r| r.replace(false)));
+    let result = f();
+    (result, REACHED_FAILED.with(std::cell::Cell::get))
+}
+
+/// Notes, for the innermost [`watch_failed_modules`], that a module that failed at load was reached.
+pub(crate) fn note_reached_failed() {
+    REACHED_FAILED.with(|r| r.set(true));
+}
+
+/// Runs `f`, one block or script, and lets a module that failed at load count toward the enclosing watch only when
+/// `f` fails, so a failure the script caught doesn't hide the page's later errors.
+pub(crate) fn failing_on_failed_modules<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let (result, reached) = watch_failed_modules(f);
+    if reached && result.is_err() {
+        note_reached_failed();
+    }
+    result
 }
 
 impl State {
@@ -187,6 +226,7 @@ impl ModuleRegistry {
             files,
             state: Mutex::default(),
             shared: OnceLock::new(),
+            failed_at_load: RwLock::default(),
             compiles: AtomicUsize::new(0),
             #[cfg(test)]
             hook: OnceLock::new(),
@@ -259,12 +299,46 @@ impl ModuleRegistry {
         }
         // Only the thread whose stack holds `key` compiles it, so the cycle check above sees every import in progress.
         if owner {
-            let result = self.compile(engine, key);
+            let (result, reached) = watch_failed_modules(|| self.compile(engine, key));
+            // Recorded before the cell is set, so a thread waiting on it sees this once it wakes.
+            if reached {
+                self.lock().reach_failed.insert(key.to_path_buf());
+            }
             let _ = cell.set(result.clone());
             result
         } else {
             cell.wait().clone()
         }
+    }
+
+    /// Marks every module that has failed so far as failed at load, once its error has been reported.
+    pub(crate) fn seal_load_failures(&self) {
+        let failed = self
+            .lock()
+            .cells
+            .iter()
+            .filter(|(_, cell)| matches!(cell.get(), Some(Err(_))))
+            .map(|(key, _)| key.clone())
+            .collect();
+        *self
+            .0
+            .failed_at_load
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = failed;
+    }
+
+    /// Whether the module at `key` failed while the site loaded.
+    pub(crate) fn failed_at_load(&self, key: &Path) -> bool {
+        self.0
+            .failed_at_load
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(key)
+    }
+
+    /// Whether importing the module at `key`, which failed, means a module that failed at load was reached.
+    fn reaches_failed(&self, key: &Path) -> bool {
+        self.failed_at_load(key) || self.lock().reach_failed.contains(key)
     }
 
     /// `key`, which is canonical, under its root as the site gave it, so a message names the file the way the site's
@@ -465,7 +539,12 @@ impl rhai::ModuleResolver for ModuleRegistry {
             Some(key) => key,
             None => self.key_for(path, from).map_err(|e| in_module(e.0))?,
         };
-        self.get(engine, &key).map_err(|e| in_module(e.to_string()))
+        self.get(engine, &key).map_err(|e| {
+            if self.reaches_failed(&key) {
+                note_reached_failed();
+            }
+            in_module(e.to_string())
+        })
     }
 }
 

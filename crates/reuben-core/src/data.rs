@@ -10,7 +10,8 @@ use walkdir::WalkDir;
 
 use crate::error::{Error, ErrorKind};
 use crate::merge::{Layered, toml_to_json};
-use crate::script::ScriptEngine;
+use crate::script::modules::watch_failed_modules;
+use crate::script::{FailedData, ScriptEngine};
 use crate::site::is_junk;
 
 #[derive(Debug, Clone, Default)]
@@ -27,9 +28,10 @@ enum Claim {
 }
 
 /// Plain files nest by folder and stem, then each `.rhai` runs once with `data` (plain files only) and `site`.
-/// A file that fails is reported and its key left out; the rest still load.
-/// With no `engine` the scripts are skipped: after an include failed they could only fail too.
-pub fn load(root: &Path, engine: Option<&ScriptEngine>, site: &Map) -> (SiteData, Vec<Error>) {
+/// A file that fails is reported and its key left out; the rest still load. A script that fails after importing a
+/// module that failed at load is reported too, and its key holds a value that a page reading it fails on without an
+/// error of its own, since the script's and the module's errors explain it.
+pub fn load(root: &Path, engine: &ScriptEngine, site: &Map) -> (SiteData, Vec<Error>) {
     let dir = root.join("data");
     if !dir.is_dir() {
         return (SiteData::default(), Vec::new());
@@ -85,19 +87,22 @@ pub fn load(root: &Path, engine: Option<&ScriptEngine>, site: &Map) -> (SiteData
     };
     let mut value = plain_map.clone();
     let mut sources = plain.sources;
-    let Some(engine) = engine else {
-        return (SiteData { value, sources }, errors);
-    };
     for (path, keys) in scripts {
         let mut scope = Scope::new();
         scope.push_constant("data", plain_map.clone());
         scope.push_constant("site", site.clone());
-        match engine.eval_file(&mut scope, &path) {
+        let (result, reached_failed) = watch_failed_modules(|| engine.eval_file(&mut scope, &path));
+        match result {
             Ok(result) => {
                 insert_nested(&mut value, &keys, result);
                 sources.insert(keys.join("."), path);
             }
-            Err(e) => errors.push(Error::new(&path, ErrorKind::Script(e))),
+            Err(e) => {
+                if reached_failed {
+                    insert_nested(&mut value, &keys, Dynamic::from(FailedData));
+                }
+                errors.push(Error::new(&path, ErrorKind::Script(e)));
+            }
         }
     }
 
@@ -212,11 +217,7 @@ mod tests {
     use assert_fs::prelude::*;
 
     fn load_in(dir: &TempDir) -> Result<SiteData, Vec<Error>> {
-        match load(
-            dir.path(),
-            Some(&ScriptEngine::new(dir.path())),
-            &Map::new(),
-        ) {
+        match load(dir.path(), &ScriptEngine::new(dir.path()), &Map::new()) {
             (data, errors) if errors.is_empty() => Ok(data),
             (_, errors) => Err(errors),
         }

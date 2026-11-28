@@ -31,7 +31,7 @@ use crate::page::{Failed, PreBlock};
 use crate::route::{Route, route_for_page, route_for_template};
 use crate::script::bindings::{self, ModuleSet};
 use crate::script::helpers::url_for;
-use crate::script::modules::ModuleRegistry;
+use crate::script::modules::{ModuleRegistry, watch_failed_modules};
 use crate::script::{Html, LinkContext, Roots, ScriptEngine, take_asset_misses, with_link_context};
 use crate::sitemap;
 use crate::template::{self, Escape};
@@ -117,9 +117,6 @@ pub struct Site {
     /// Markdown files under `content/` (relative to it) that failed to load. Links to them resolve, so the
     /// file's own error isn't repeated on every page that links to it.
     failed_markdown: Vec<PathBuf>,
-    /// A file in `modules/` failed, or a `.rhai` file was left in `includes/`, so nothing that runs Rhai is
-    /// rendered: every call into those files would fail and bury the real error.
-    pub(crate) modules_broken: bool,
     /// Some script may read `collections`, so members' summaries and tocs were parsed at load. See
     /// [`collections_named`].
     pub(crate) collections_named: bool,
@@ -296,14 +293,13 @@ impl Site {
             })
             .err()
             .unwrap_or_default();
-        let mut modules_broken = !module_errors.is_empty();
         let module_error_paths: HashSet<PathBuf> =
             module_errors.iter().map(|e| e.path.clone()).collect();
         errors.extend(module_errors);
+        engine.module_registry().seal_load_failures();
         let site_scope = page::site_map(&config).map_err(|e| vec![e])?;
 
-        let (site_data, mut data_errors) =
-            data::load(root, (!modules_broken).then_some(&engine), &site_scope);
+        let (site_data, mut data_errors) = data::load(root, &engine, &site_scope);
         errors.append(&mut data_errors);
         engine.set_site_scope(site_scope.clone(), site_data.value.clone());
 
@@ -426,9 +422,9 @@ impl Site {
             _ => Vec::new(),
         };
 
-        let module_errors = folders.compile(&pages, &engine, &module_error_paths);
-        modules_broken |= !module_errors.is_empty();
-        errors.extend(module_errors);
+        errors.extend(folders.compile(&pages, &engine, &module_error_paths));
+        // Every module a page binds has now been compiled, so the ones that failed are known and reported.
+        registry.seal_load_failures();
 
         // Collection items carry each member's summary and toc before blocks run, which takes a parse of its own.
         // Only a script that names `collections` can read them, so without one the items go without and each page
@@ -455,7 +451,6 @@ impl Site {
             load_errors: errors,
             broken_dirs,
             failed_markdown,
-            modules_broken,
             site_map: site_scope,
             collections_named,
         })
@@ -611,14 +606,11 @@ impl Site {
             Ok(done)
         };
         errors.extend(pool.error.clone());
-        // Skipped pages count as failed with nothing to add, so templated partials still import as empty.
+        // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
+        // as empty.
         let render_all =
             |batch: &[&Page], assets: &Arc<AssetMap>| -> Vec<Result<Rendered, Failed>> {
-                if self.modules_broken {
-                    batch.iter().map(|_| Err(Failed::default())).collect()
-                } else {
-                    pool.install(|| batch.par_iter().map(|p| render_one(p, assets)).collect())
-                }
+                pool.install(|| batch.par_iter().map(|p| render_one(p, assets)).collect())
             };
         let run_css =
             |jobs: &[(CssJob, bool)], templates: &CssTemplates, assets: Option<&AssetMap>| {
@@ -1095,6 +1087,13 @@ impl Site {
         })
     }
 
+    /// Whether `page` binds a module that failed while the site loaded. Such a page isn't rendered: its calls into the
+    /// module would only fail and bury the module's own error, which is reported once.
+    pub(crate) fn binds_failed_module(&self, page: &Page) -> bool {
+        let registry = self.engine.module_registry();
+        page.modules.iter().any(|b| registry.failed_at_load(&b.key))
+    }
+
     pub(crate) fn in_broken_dir(&self, page: &Page) -> bool {
         !page.from_static
             && page
@@ -1112,6 +1111,8 @@ impl Site {
 
     /// Renders one page or template to its final output text, layout included. A Markdown page also returns what the
     /// tree pass found in its final body tree. `layouts` is shared by every page of one render.
+    /// A page that binds a module that failed at load, or fails after importing one, fails with no errors of its own:
+    /// the module's error, reported once at load, explains it.
     pub(crate) fn render_page(
         &self,
         page: &Page,
@@ -1119,11 +1120,20 @@ impl Site {
         assets: &Arc<AssetMap>,
         layouts: &Layouts,
     ) -> Result<(String, Option<TreeReport>, Vec<AnchorRequest>), Failed> {
+        if self.binds_failed_module(page) {
+            return Err(Failed::default());
+        }
         // Rayon reuses threads, so misses left by an earlier page must not leak into this one.
         take_asset_misses();
-        let result = with_link_context(self.link_context(page, scopes.pages, assets), || {
-            self.render_page_in_context(page, scopes, layouts)
+        let (result, reached_failed) = watch_failed_modules(|| {
+            with_link_context(self.link_context(page, scopes.pages, assets), || {
+                self.render_page_in_context(page, scopes, layouts)
+            })
         });
+        if reached_failed && result.is_err() {
+            take_asset_misses();
+            return Err(Failed::default());
+        }
         // A miss in a layout or include is reported there, once per call site however many pages use it: `Error::sort`
         // drops the repeats other pages add.
         let mut seen = HashSet::new();

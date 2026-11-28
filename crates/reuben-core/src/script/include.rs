@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::ThreadId;
 
@@ -156,6 +156,9 @@ struct Entry {
     failed_calls: OnceLock<Vec<Arc<Entry>>>,
     /// The pages that reached this entry while it was failing, so its error can say who called it.
     callers: Mutex<BTreeSet<PathBuf>>,
+    /// The render failed after reaching a module that failed at load, whose error explains it, so the entry reports
+    /// none of its own and a script that uses it counts as reaching that module. Set before `rendered`.
+    on_failed_module: AtomicBool,
 }
 
 impl Entry {
@@ -404,6 +407,9 @@ impl IncludeRegistry {
         let Some(Err(failure)) = entry.rendered.get() else {
             return None;
         };
+        if entry.on_failed_module.load(Ordering::Acquire) {
+            return None;
+        }
         let (first_part, rest) = failure.parts.split_first()?;
         let callers = lock(&entry.callers);
         let first = self.site_relative(callers.first()?);
@@ -559,7 +565,12 @@ impl IncludeRegistry {
         // Only the thread whose stack holds `key` renders it, so the loop check above sees every render in progress.
         if owner {
             let collector = CallCollector::start();
-            let result = self.render(engine, &key.0, args, &entry);
+            // Kept on the entry rather than this thread, so every use of it counts the same whichever page rendered it.
+            let (result, reached) =
+                super::modules::watch_failed_modules(|| self.render(engine, &key.0, args, &entry));
+            entry
+                .on_failed_module
+                .store(reached && result.is_err(), Ordering::Release);
             let _ = entry.failed_calls.set(collector.finish());
             let _ = entry.rendered.set(result);
         } else {
@@ -575,6 +586,7 @@ impl IncludeRegistry {
             rendered: OnceLock::new(),
             failed_calls: OnceLock::new(),
             callers: Mutex::default(),
+            on_failed_module: AtomicBool::new(false),
         }
     }
 
@@ -1223,6 +1235,9 @@ fn call(
         if let Some(page) = &page {
             entry.record(page);
         }
+    }
+    if entry.on_failed_module.load(Ordering::Acquire) {
+        super::modules::note_reached_failed();
     }
     match entry.rendered.get() {
         Some(Ok(html)) => Ok(html.clone()),
