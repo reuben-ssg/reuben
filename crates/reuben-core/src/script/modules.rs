@@ -111,6 +111,34 @@ pub(crate) fn from_smallest<K: Ord>(chain: &[K]) -> Vec<&K> {
         .collect()
 }
 
+thread_local! {
+    /// The modules whose top-level code this thread is running, innermost last, as the site names them.
+    static LOADING: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The module whose top-level code is running on this thread, if any.
+/// `include()` refuses to run then: the include registry's waits and this registry's can't see each other, so an
+/// include that imports the module back would deadlock across threads.
+pub(crate) fn loading() -> Option<PathBuf> {
+    LOADING.with(|l| l.borrow().last().cloned())
+}
+
+/// Marks a module's top-level code as running on this thread until dropped.
+struct Loading;
+
+impl Loading {
+    fn enter(shown: &Path) -> Self {
+        LOADING.with(|l| l.borrow_mut().push(shown.to_path_buf()));
+        Self
+    }
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        LOADING.with(|l| l.borrow_mut().pop());
+    }
+}
+
 /// Undoes `get`'s bookkeeping however it returns.
 /// If the owner unwinds before setting the cell, it fails the cell so waiting threads don't block forever.
 struct Cleanup<'a> {
@@ -363,6 +391,7 @@ impl ModuleRegistry {
             .compile(&src)
             .map_err(|e| fail(parse_message(&e), e.position()))?;
         ast.set_source(source);
+        let _loading = Loading::enter(&shown);
         let module =
             Module::eval_ast_as_new(rhai::Scope::new(), &ast, engine).map_err(|mut e| {
                 let pos = e.take_position();

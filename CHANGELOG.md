@@ -37,6 +37,7 @@ A `.rhai` include in a subfolder of `includes/`, such as `includes/scripts/table
 An include sees only its parameters, `site` and `data`, never the calling page or the page's modules, and imports what it needs with Rhai's `import` at the top of a block, which serves the blocks after it too.
 Each include is read and parsed once per build and rendered once for each distinct set of parameters, however many pages use it.
 An include that includes itself, directly or through others, is an error naming the chain.
+A module's top-level code can't call `include()`, which is an error naming the module and the include; a function the module defines can still call it when a page or include calls that function.
 
 A link in an include must be a source link (`@/guide/rules.md`), a root-relative URL, an external URL or a `#fragment`.
 A relative link is an error naming the include and the line, because an include is shared by every page that uses it and has no page to be relative to.
