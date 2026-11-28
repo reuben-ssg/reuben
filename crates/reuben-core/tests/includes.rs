@@ -922,3 +922,109 @@ fn include_in_an_html_block_renames_its_headings_too() {
     assert!(html.contains("<h2 id=\"usage-2\">Usage</h2>"), "{html}");
     assert!(html.contains("<h2 id=\"usage-3\">Usage</h2>"), "{html}");
 }
+
+/// The errors of rendering `tmp` with `jobs` threads, as their text, sorted.
+fn error_texts(tmp: &TempDir, jobs: usize) -> Vec<String> {
+    let site = Site::load(tmp.path()).unwrap();
+    let mut errors = site.load_errors.clone();
+    if errors.is_empty() {
+        errors = render_with(&site, jobs).unwrap_err();
+    }
+    let mut texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    texts.sort();
+    texts
+}
+
+const REFUSAL: &str = "calls `include(\"j.md\")` while it loads; a module's top-level code can't call `include()`, though an include may import modules";
+
+#[test]
+fn module_top_level_include_is_refused_at_any_job_count() {
+    let tmp = site(&[
+        ("includes/j.md", "J\n"),
+        ("content/m.rhai", "include(\"j.md\");\nfn f() { 1 }\n"),
+        (
+            "content/index.md",
+            &page("{{ import \"./m\" as m; m::f() }}\n"),
+        ),
+    ]);
+    let one = error_texts(&tmp, 1);
+    assert_eq!(one.len(), 1, "{one:#?}");
+    assert!(
+        one[0].contains(&format!("`content/m.rhai` {REFUSAL}")),
+        "{one:#?}"
+    );
+    assert_eq!(one, error_texts(&tmp, 8));
+}
+
+#[test]
+fn module_including_an_include_that_imports_it_is_refused_not_hung() {
+    // Pages race to compile `m` and to render `j.md`, which imports `m`.
+    let mut files = vec![
+        (
+            "includes/j.md".to_string(),
+            "{{ import \"../content/m\" as m; m::f() }}\n".to_string(),
+        ),
+        (
+            "content/m.rhai".to_string(),
+            "include(\"j.md\");\nfn f() { 1 }\n".to_string(),
+        ),
+    ];
+    for i in 0..16 {
+        let body = if i % 2 == 0 {
+            "{{ import \"./m\" as m; m::f() }}\n"
+        } else {
+            "{{ include(\"j.md\") }}\n"
+        };
+        files.push((format!("content/p{i:02}.md"), page(body)));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let tmp = site(&files);
+    let one = error_texts(&tmp, 1);
+    // Each importing page reports the module's error, and `j.md` reports it once for the pages that call it.
+    assert_eq!(one.len(), 9, "{one:#?}");
+    assert!(one.iter().all(|e| e.contains(REFUSAL)), "{one:#?}");
+    for _ in 0..5 {
+        assert_eq!(one, error_texts(&tmp, 8));
+    }
+}
+
+#[test]
+fn shared_module_top_level_include_is_refused_at_load() {
+    let tmp = site(&[
+        ("includes/j.md", "J\n"),
+        ("modules/m.rhai", "include(\"j.md\");\nfn f() { 1 }\n"),
+        ("content/index.md", &page("Hi\n")),
+    ]);
+    let errors = error_texts(&tmp, 1);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains(&format!("`modules/m.rhai` {REFUSAL}")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn module_function_may_call_include_when_a_page_calls_it() {
+    let tmp = site(&[
+        ("includes/j.md", "**J {{ include.n }}**\n"),
+        (
+            "modules/card.rhai",
+            "fn show(n) { include(\"j.md\", #{ n: n }) }\n",
+        ),
+        (
+            "content/m.rhai",
+            "fn f() { include(\"j.md\", #{ n: 2 }) }\n",
+        ),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
+        (
+            "content/index.md",
+            &page("{{ card::show(1) }}\n\n{{ import \"./m\" as m; m::f() }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<strong>J 1</strong>"), "{html}");
+    assert!(html.contains("<strong>J 2</strong>"), "{html}");
+}
