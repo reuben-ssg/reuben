@@ -5,7 +5,7 @@ Chips and pickle included.
 
 Reuben is a static site generator written in Rust.
 It's built on rye: [Rhai](https://rhai.rs) scripting runs inside your Markdown at build time, with access to collections and page data.
-Includes are plain Rhai functions, so every variable a page uses can be traced back to where it was passed in.
+Shared functions live in Rhai modules that a folder's `_dir.toml` binds by name, and an include sees only the values passed to it, plus `site` and `data`, so every variable a page uses can be traced back to where it was passed in.
 
 Reuben is in early development: `reuben new`, `build`, `serve`, `check` and `explain` work today, but anything may still change.
 
@@ -161,8 +161,10 @@ Layouts and includes can use the same forms with `url_for`, which is how to link
 ```
 
 `url_for` joins the full `base_url`, so the result also works in feeds, while a Markdown source link gets only the base path, such as `/sub/writing-guide/`, so the output stays portable between hosts.
-Relative paths resolve against the page being built, including in an include or layout it uses, so use `@/` in includes and layouts shared across folders.
+Relative paths resolve against the page being built, including in a layout it uses, so use `@/` in layouts shared across folders.
 A relative path in `markdown()` output resolves the same way.
+An include is rendered once and shared by every page that uses it, so it has no page to resolve against.
+A relative link in an include, whether in its Markdown, in `url_for` or in `markdown()`, is an error: use `@/`, a root-relative URL or a `#fragment` there.
 The fragment check covers only the Markdown of a page, not `url_for` results or links inside `markdown()` output, because that text may land anywhere on the page.
 A `markdown()` link is still resolved, and a missing file there is an error, but its `#fragment` isn't checked.
 Outside a page being built, such as in a `data/` file, `url_for` and `markdown()` can't resolve a source link, so it is an error there.

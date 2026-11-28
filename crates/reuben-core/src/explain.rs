@@ -16,8 +16,8 @@ use crate::layout::Layouts;
 use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
-use crate::script::{helpers, list_rhai, with_link_context};
-use crate::site::{Page, Site, include_dirs};
+use crate::script::{MODULES_VAR, helpers, list_rhai_tree, with_link_context};
+use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +89,8 @@ impl Site {
             });
         }
 
-        // After a broken include the sidecar and the page's blocks would only fail on the include's account.
-        if !self.includes_broken {
+        // After a broken module the sidecar and the page's blocks would only fail on the module's account.
+        if !self.modules_broken {
             let index = Arc::new(self.page_index(found.draft_excluded));
             let scopes = SiteScopes {
                 site: &self.site_map,
@@ -112,6 +112,7 @@ impl Site {
                     {
                         errors.extend(e.errors);
                     }
+                    errors.extend(self.engine.take_include_failures());
                 }
                 Err(e) => errors.extend(e),
             }
@@ -152,8 +153,8 @@ impl Site {
         }
     }
 
-    /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the includes and
-    /// the data. Errors in other pages and static files don't.
+    /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the modules it binds,
+    /// the shared modules and includes, and the data. Errors in other pages and static files don't.
     fn errors_for(&self, page: &Page) -> Vec<Error> {
         let content = self.root.join("content");
         let rel_dir = page.rel.parent().unwrap_or(Path::new(""));
@@ -165,7 +166,17 @@ impl Site {
                 .map(|d| content.join(d).join("_dir.toml"))
                 .collect()
         };
-        let includes = include_dirs(&self.root, &self.config);
+        let shared: Vec<PathBuf> = ["modules", "includes"]
+            .into_iter()
+            .flat_map(|folder| shared_dirs(&self.root, &self.config, folder))
+            .collect();
+        // A module the page binds from beside a folder (`./discounts.rhai`) lives outside the shared folders.
+        let registry = self.engine.module_registry();
+        let bound: Vec<PathBuf> = page
+            .modules
+            .iter()
+            .map(|b| registry.shown(&b.key))
+            .collect();
         let data = self.root.join("data");
         self.load_errors
             .iter()
@@ -174,7 +185,8 @@ impl Site {
                     || page.sidecar.as_ref() == Some(&e.path)
                     || dir_files.contains(&e.path)
                     || e.path.starts_with(&data)
-                    || includes.iter().any(|d| e.path.starts_with(d))
+                    || shared.iter().any(|d| e.path.starts_with(d))
+                    || bound.contains(&e.path)
             })
             .cloned()
             .collect()
@@ -271,9 +283,14 @@ impl Site {
         let Some(file) = &page.sidecar else {
             return;
         };
-        // The scope starts with `page`, `site`, `data` and `collections`. A name declared twice keeps its last value.
+        // The scope starts with `page`, `site`, `data`, `collections` and maybe the module set. A name declared twice
+        // keeps its last value.
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
-        for (name, _, value) in scope.iter().skip(4) {
+        let sidecar = scope
+            .iter()
+            .skip(4)
+            .filter(|(name, ..)| *name != MODULES_VAR);
+        for (name, _, value) in sidecar {
             variables.retain(|(earlier, _)| *earlier != name);
             variables.push((name, value));
         }
@@ -287,14 +304,13 @@ impl Site {
         }
     }
 
-    /// The functions of the include files, as `name/arity`. A site include replaces a theme one of the same name
-    /// and arity, as it does when a page calls it.
+    /// The functions of the files in `modules/`, as `name/arity`. A site module's function replaces a theme one of
+    /// the same name and arity.
     fn include_entries(&self, out: &mut Vec<Entry>) {
         let mut functions: BTreeMap<(String, usize), (PathBuf, locate::FnDecl)> = BTreeMap::new();
-        for dir in include_dirs(&self.root, &self.config) {
-            let mut files = list_rhai(&dir).unwrap_or_default();
-            files.sort();
-            for file in files {
+        for dir in shared_dirs(&self.root, &self.config, "modules") {
+            for rel in list_rhai_tree(&dir).unwrap_or_default() {
+                let file = dir.join(rel);
                 let Ok(text) = fs::read_to_string(&file) else {
                     continue;
                 };

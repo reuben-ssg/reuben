@@ -48,7 +48,7 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
     let (mut out, pad) = located("error", message, &error.path, span, source, root);
     for f in stack {
         out += &format!(
-            "{pad}= in include `{}` ({}:{}:{})\n",
+            "{pad}= in module `{}` ({}:{}:{})\n",
             f.function,
             shown(&f.file, root),
             f.line,
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_include_frames() {
+    fn renders_module_frames() {
         let err = Error::new(
             "content/p.md",
             ErrorKind::Script(ScriptError {
@@ -227,7 +227,7 @@ mod tests {
                 location: Some(Span { line: 1, column: 1 }),
                 stack: vec![Frame {
                     function: "fail".into(),
-                    file: "/site/includes/fail.rhai".into(),
+                    file: "/site/modules/fail.rhai".into(),
                     line: 3,
                     column: 5,
                 }],
@@ -235,7 +235,7 @@ mod tests {
         );
         assert!(
             render(&err, Some("x\n"), Path::new("/site"))
-                .ends_with("  = in include `fail` (includes/fail.rhai:3:5)\n")
+                .ends_with("  = in module `fail` (modules/fail.rhai:3:5)\n")
         );
     }
 
@@ -250,14 +250,14 @@ mod tests {
             rule: Rule::LinkText,
             message: "bad link".into(),
             include: Some(Origin {
-                file: "/site/includes/card.rhai".into(),
+                file: "/site/modules/card.rhai".into(),
                 line: 2,
             }),
             built: None,
         };
         assert_eq!(
             render_finding(&tree, Some("x\n{{ card() }}\n"), Path::new("/site")),
-            "warning[link-text]: bad link\n  --> content/p.md:2:1\n  |\n2 | {{ card() }}\n  | ^\n  = note: from includes/card.rhai:2\n"
+            "warning[link-text]: bad link\n  --> content/p.md:2:1\n  |\n2 | {{ card() }}\n  | ^\n  = note: from modules/card.rhai:2\n"
         );
         let html = Finding {
             location: None,

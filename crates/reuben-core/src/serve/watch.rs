@@ -13,7 +13,9 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use crate::config::Config;
 
 /// Site folders whose whole tree is watched.
-const WATCHED_DIRS: [&str; 5] = ["content", "includes", "layouts", "data", "static"];
+const WATCHED_DIRS: [&str; 6] = [
+    "content", "includes", "modules", "layouts", "data", "static",
+];
 
 /// Existing paths a change to which should rebuild the site: the site folders, the theme folder,
 /// `reuben.toml`, `reuben.<env>.toml` and the files `include` pulled in.
@@ -412,12 +414,14 @@ mod tests {
         tmp.child("themes/x/layouts").create_dir_all().unwrap();
         tmp.child("content").create_dir_all().unwrap();
         tmp.child("includes").create_dir_all().unwrap();
+        tmp.child("modules").create_dir_all().unwrap();
         tmp.child("layouts").create_dir_all().unwrap();
         let cfg = config::load(tmp.path(), None).unwrap();
         let paths = watch_paths(tmp.path(), &cfg);
         for want in [
             "content",
             "includes",
+            "modules",
             "layouts",
             "themes/x",
             "reuben.toml",

@@ -163,3 +163,23 @@ fn layout_cannot_assign_to_page() {
     ]);
     assert!(result.is_err());
 }
+
+#[test]
+fn layout_toc_includes_include_headings() {
+    let html = build(
+        &[
+            ("includes/usage.md", "## Usage\n"),
+            (
+                "content/index.md",
+                "---\ntitle: T\n---\n# Intro\n\n{{ include(\"usage.md\") }}\n",
+            ),
+            (
+                "layouts/default.html",
+                "[{{ page.toc.map(|e| e.id + \":\" + e.level) }}]{{ content }}",
+            ),
+        ],
+        "index.html",
+    );
+    assert!(html.contains("[intro:1usage:2]"), "{html}");
+    assert!(html.contains("<h2 id=\"usage\">Usage</h2>"), "{html}");
+}

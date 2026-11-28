@@ -9,7 +9,7 @@ pub struct Span {
     pub column: usize,
 }
 
-/// A line in an `includes/*.rhai` file.
+/// A line in a module file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Origin {
     pub file: std::path::PathBuf,

@@ -421,7 +421,9 @@ fn generated_pieces(
     origins: &mut Vec<Origin>,
 ) -> Vec<(String, Place)> {
     let mut ranges: Vec<&(Range<usize>, Origin)> = match output {
-        Some(Output::Html(Markup { html, origins })) if html == text => origins.iter().collect(),
+        Some(Output::Html(Markup { html, origins, .. })) if html == text => {
+            origins.iter().collect()
+        }
         _ => Vec::new(),
     };
     let made = |origin| Place::Made { line, origin };
@@ -564,12 +566,13 @@ mod tests {
     fn generated_items_carry_the_include() {
         let html = "<h4>Card</h4>";
         let origin = Origin {
-            file: "includes/card.rhai".into(),
+            file: "modules/card.rhai".into(),
             line: 3,
         };
         let outputs = [Output::Html(Markup {
             html: html.into(),
             origins: vec![(0..html.len(), origin.clone())],
+            headings: Vec::new(),
         })];
         assert_eq!(
             items(&format!("{}\n", placeholder(0)), &outputs),
@@ -586,12 +589,13 @@ mod tests {
     fn generated_inline_links_keep_their_own_include() {
         let html = "<a href=\"/c/\">more</a>";
         let origin = Origin {
-            file: "includes/more.rhai".into(),
+            file: "modules/more.rhai".into(),
             line: 2,
         };
         let outputs = [Output::Html(Markup {
             html: html.into(),
             origins: vec![(0..html.len(), origin.clone())],
+            headings: Vec::new(),
         })];
         let found = items(
             &format!("a {} b <a href=\"/d/\">d</a>\n", placeholder(0)),
@@ -611,12 +615,13 @@ mod tests {
     fn multi_line_include_output_is_located_at_the_call() {
         let html = "<div>\n<p>text</p>\n<h2>Deep</h2></div>";
         let origin = Origin {
-            file: "includes/card.rhai".into(),
+            file: "modules/card.rhai".into(),
             line: 7,
         };
         let outputs = [Output::Html(Markup {
             html: html.into(),
             origins: vec![(0..html.len(), origin.clone())],
+            headings: Vec::new(),
         })];
         let found = items(&format!("one\n\n{}\n", placeholder(0)), &outputs);
         assert_eq!(

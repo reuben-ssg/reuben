@@ -1,0 +1,747 @@
+//! Finds and compiles each module file once per build, and serves Rhai's `import` from that cache.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::ThreadId;
+
+use rhai::{Engine, EvalAltResult, Module, Position, Shared};
+
+use super::lookup::{self, Kind, LookupError, Roots};
+use super::{IncludeFiles, ScriptError, file_span, parse_message};
+use crate::error::{Error, ErrorKind};
+
+type Compiled = Result<Shared<Module>, Error>;
+
+/// The build's module cache, shared by every thread rendering with the engine it's installed in.
+/// Cloning shares the same cache.
+#[derive(Clone)]
+pub(crate) struct ModuleRegistry(Arc<Inner>);
+
+struct Inner {
+    roots: Roots,
+    /// Each root as given, with its canonical form.
+    real_roots: Vec<(PathBuf, PathBuf)>,
+    /// Every module compiled is added, so helpers called from one attribute their output to its file and line.
+    files: IncludeFiles,
+    state: Mutex<State>,
+    /// The site's and the theme's `modules/` files that compiled, by the path `providers` shows, made on the first
+    /// call to `providers` so a build without a missing function never makes it.
+    shared: OnceLock<Vec<(Provider, Shared<Module>)>>,
+    compiles: AtomicUsize,
+    /// Called by `get` between its bookkeeping and the compile or wait, with whether this thread owns the compile.
+    #[cfg(test)]
+    hook: OnceLock<Hook>,
+}
+
+/// A shared module that has a function a page called.
+#[derive(Debug, Clone)]
+pub(crate) struct Provider {
+    /// Relative to the site root, with `/` separators.
+    pub path: PathBuf,
+    /// The name a `modules` list gives it: its path under `modules/` without `.rhai`.
+    pub name: String,
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(&Path, bool) + Send + Sync>;
+
+#[derive(Default)]
+struct State {
+    cells: HashMap<PathBuf, Arc<OnceLock<Compiled>>>,
+    /// The source of each module that compiled, by path, so listing them is in a stable order.
+    sources: BTreeMap<PathBuf, String>,
+    /// The modules each thread is compiling, outermost first.
+    stacks: HashMap<ThreadId, Vec<PathBuf>>,
+    /// The module each thread is waiting on another thread to compile.
+    waiting: HashMap<ThreadId, PathBuf>,
+}
+
+impl State {
+    fn cycle(&self, me: ThreadId, key: &Path) -> Option<Vec<PathBuf>> {
+        cycle(&self.stacks, &self.waiting, me, &key.to_path_buf())
+    }
+}
+
+/// The chain that would loop if `me` waited for `key`, or `None` when waiting is safe, given what each thread is
+/// computing (`stacks`, outermost first) and what each is waiting on another thread for (`waiting`).
+/// The chain ends with the key it starts with.
+/// It may run through other threads: a thread compiling `a` waits for `b`, which another thread is compiling and
+/// which imports `a`; waiting there would deadlock both.
+pub(crate) fn cycle<K: PartialEq + Clone>(
+    stacks: &HashMap<ThreadId, Vec<K>>,
+    waiting: &HashMap<ThreadId, K>,
+    me: ThreadId,
+    key: &K,
+) -> Option<Vec<K>> {
+    let mine = stacks.get(&me).map_or(&[][..], Vec::as_slice);
+    if let Some(i) = mine.iter().position(|k| k == key) {
+        let mut chain = mine[i..].to_vec();
+        chain.push(key.clone());
+        return Some(chain);
+    }
+    let mut chain = mine.to_vec();
+    let mut target = key;
+    for _ in 0..stacks.len() {
+        let (thread, stack) = stacks
+            .iter()
+            .find(|(t, s)| **t != me && s.iter().any(|k| k == target))?;
+        let i = stack.iter().position(|k| k == target)?;
+        chain.extend_from_slice(&stack[i..]);
+        let next = waiting.get(thread)?;
+        if let Some(j) = mine.iter().position(|k| k == next) {
+            chain.push(next.clone());
+            return Some(chain.split_off(j));
+        }
+        target = next;
+    }
+    None
+}
+
+/// `chain`, which ends with the key it starts with, turned to start and end at its smallest key, so the loop reads
+/// the same whichever key was asked for first.
+pub(crate) fn from_smallest<K: Ord>(chain: &[K]) -> Vec<&K> {
+    let ring = &chain[..chain.len().saturating_sub(1)];
+    let start = (0..ring.len()).min_by_key(|&i| &ring[i]).unwrap_or(0);
+    ring[start..]
+        .iter()
+        .chain(&ring[..start])
+        .chain(ring.get(start))
+        .collect()
+}
+
+/// Undoes `get`'s bookkeeping however it returns.
+/// If the owner unwinds before setting the cell, it fails the cell so waiting threads don't block forever.
+struct Cleanup<'a> {
+    registry: &'a ModuleRegistry,
+    cell: &'a OnceLock<Compiled>,
+    key: &'a Path,
+    me: ThreadId,
+    owner: bool,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if self.owner && self.cell.get().is_none() {
+            let _ = self.cell.set(Err(Error::new(
+                self.registry.shown(self.key),
+                ErrorKind::Script(ScriptError {
+                    message: "compiling this module stopped unexpectedly".to_string(),
+                    location: None,
+                    stack: Vec::new(),
+                }),
+            )));
+        }
+        let mut state = self.registry.lock();
+        if self.owner {
+            if let Some(stack) = state.stacks.get_mut(&self.me) {
+                stack.pop();
+                if stack.is_empty() {
+                    state.stacks.remove(&self.me);
+                }
+            }
+        } else {
+            state.waiting.remove(&self.me);
+        }
+    }
+}
+
+impl ModuleRegistry {
+    pub(crate) fn new(roots: Roots, files: IncludeFiles) -> Self {
+        let real_roots = std::iter::once(&roots.site)
+            .chain(roots.theme.as_ref())
+            .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
+            .collect();
+        Self(Arc::new(Inner {
+            roots,
+            real_roots,
+            files,
+            state: Mutex::default(),
+            shared: OnceLock::new(),
+            compiles: AtomicUsize::new(0),
+            #[cfg(test)]
+            hook: OnceLock::new(),
+        }))
+    }
+
+    /// The file a module name refers to, which is the key `get` takes.
+    pub(crate) fn key_for(&self, name: &str, from: Option<&Path>) -> Result<PathBuf, LookupError> {
+        lookup::find(&self.0.roots, Kind::Module, name, from)
+    }
+
+    /// `path` when it's a key as this registry gives them, which is how a block imports the modules its page binds:
+    /// one already asked for, or a canonical `.rhai` file that a `./` name could reach in the site or a bare name
+    /// could reach in the theme's `modules/`.
+    /// `None` sends anything else, other absolute paths included, through the normal lookup, which refuses them.
+    fn known_key(&self, path: &str) -> Option<PathBuf> {
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            return None;
+        }
+        if self.lock().cells.contains_key(path) {
+            return Some(path.to_path_buf());
+        }
+        let roots = &self.0.roots;
+        let real = path.canonicalize().ok()?;
+        let fits = real == path
+            && real.is_file()
+            && real.extension().is_some_and(|e| e == "rhai")
+            && std::iter::once(roots.site.clone())
+                .chain(roots.theme.as_ref().map(|t| t.join("modules")))
+                .filter_map(|dir| dir.canonicalize().ok())
+                .any(|dir| real.starts_with(dir));
+        fits.then_some(real)
+    }
+
+    /// The module compiled from `key`, compiling it on first use.
+    /// The first thread to ask compiles it; the others wait for that result.
+    pub(crate) fn get(&self, engine: &Engine, key: &Path) -> Compiled {
+        let me = std::thread::current().id();
+        let (cell, owner) = {
+            let mut state = self.lock();
+            if let Some(done) = state.cells.get(key).and_then(|c| c.get()) {
+                return done.clone();
+            }
+            if let Some(chain) = state.cycle(me, key) {
+                return Err(self.cycle_error(key, &chain));
+            }
+            let cell = state.cells.entry(key.to_path_buf()).or_default().clone();
+            let owned = state
+                .stacks
+                .iter()
+                .any(|(t, s)| *t != me && s.iter().any(|k| k == key));
+            if owned {
+                state.waiting.insert(me, key.to_path_buf());
+            } else {
+                state.stacks.entry(me).or_default().push(key.to_path_buf());
+            }
+            (cell, !owned)
+        };
+        let _cleanup = Cleanup {
+            registry: self,
+            cell: &cell,
+            key,
+            me,
+            owner,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.0.hook.get() {
+            hook(key, owner);
+        }
+        // Only the thread whose stack holds `key` compiles it, so the cycle check above sees every import in progress.
+        if owner {
+            let result = self.compile(engine, key);
+            let _ = cell.set(result.clone());
+            result
+        } else {
+            cell.wait().clone()
+        }
+    }
+
+    /// `key`, which is canonical, under its root as the site gave it, so a message names the file the way the site's
+    /// other files are named.
+    pub(crate) fn shown(&self, key: &Path) -> PathBuf {
+        self.0
+            .real_roots
+            .iter()
+            .find_map(|(given, real)| Some(given.join(key.strip_prefix(real).ok()?)))
+            .unwrap_or_else(|| key.to_path_buf())
+    }
+
+    /// `path` relative to the site root as given, with `/` separators, or whole when it's outside the site.
+    pub(crate) fn site_relative(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.0.roots.site) {
+            Ok(rest) => rest
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => path.display().to_string(),
+        }
+    }
+
+    pub(crate) fn site_root(&self) -> &Path {
+        &self.0.roots.site
+    }
+
+    /// The site's and the theme's `modules/` files that export a public function `name` taking `arity` arguments,
+    /// sorted by path.
+    /// Only modules already compiled count; `load_modules` compiles every one of them.
+    pub(crate) fn providers(&self, name: &str, arity: usize) -> Vec<Provider> {
+        self.0
+            .shared
+            .get_or_init(|| self.shared_modules())
+            .iter()
+            .filter(|(_, module)| {
+                module
+                    .get_script_fn(name, arity)
+                    .is_some_and(|f| f.access == rhai::FnAccess::Public)
+            })
+            .map(|(provider, _)| provider.clone())
+            .collect()
+    }
+
+    fn shared_modules(&self) -> Vec<(Provider, Shared<Module>)> {
+        let roots = &self.0.roots;
+        let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
+            .chain(roots.theme.as_ref())
+            .filter_map(|root| root.join("modules").canonicalize().ok())
+            .collect();
+        let state = self.lock();
+        let mut found: Vec<_> = state
+            .cells
+            .iter()
+            .filter_map(|(key, cell)| {
+                let rest = dirs.iter().find_map(|d| key.strip_prefix(d).ok())?;
+                let Some(Ok(module)) = cell.get() else {
+                    return None;
+                };
+                let name = rest
+                    .with_extension("")
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let provider = Provider {
+                    path: PathBuf::from(self.site_relative(&self.shown(key))),
+                    name,
+                };
+                Some((provider, module.clone()))
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        found
+    }
+
+    /// Whether the source of any module compiled so far contains `word`.
+    pub(crate) fn mention(&self, word: &str) -> bool {
+        self.lock().sources.values().any(|s| s.contains(word))
+    }
+
+    /// The source of every module compiled so far, in path order.
+    #[cfg(test)]
+    pub(crate) fn sources(&self) -> Vec<String> {
+        self.lock().sources.values().cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn set_hook(&self, hook: Hook) {
+        assert!(self.0.hook.set(hook).is_ok(), "hook already set");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compile_count(&self) -> usize {
+        self.0.compiles.load(Ordering::Relaxed)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn compile(&self, engine: &Engine, key: &Path) -> Compiled {
+        self.0.compiles.fetch_add(1, Ordering::Relaxed);
+        let shown = self.shown(key);
+        let fail = |message: String, pos: Position| {
+            Error::new(
+                &shown,
+                ErrorKind::Script(ScriptError {
+                    message,
+                    location: file_span(pos),
+                    stack: Vec::new(),
+                }),
+            )
+        };
+        let src = std::fs::read_to_string(key).map_err(|e| Error::new(&shown, e))?;
+        // Frames, `raw` origins and `asset()` misses name the file by this source, and `./` imports inside the
+        // module resolve against it.
+        let source = shown.display().to_string();
+        if let Ok(mut files) = self.0.files.write() {
+            files.insert(source.clone());
+        }
+        let mut ast = engine
+            .compile(&src)
+            .map_err(|e| fail(parse_message(&e), e.position()))?;
+        ast.set_source(source);
+        let module =
+            Module::eval_ast_as_new(rhai::Scope::new(), &ast, engine).map_err(|mut e| {
+                let pos = e.take_position();
+                fail(e.to_string(), pos)
+            })?;
+        self.lock().sources.insert(key.to_path_buf(), src);
+        Ok(module.into())
+    }
+
+    /// `chain` ends with the module it starts with.
+    fn cycle_error(&self, key: &Path, chain: &[PathBuf]) -> Error {
+        let chain = from_smallest(chain)
+            .into_iter()
+            .map(|p| self.short(p))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        Error::new(
+            self.shown(key),
+            ErrorKind::Script(ScriptError {
+                message: format!("modules import each other in a loop: {chain}"),
+                location: None,
+                stack: Vec::new(),
+            }),
+        )
+    }
+
+    /// `path` relative to the `modules/` folder or the site that holds it, with `/` separators.
+    fn short(&self, path: &Path) -> String {
+        let roots = &self.0.roots;
+        let bases = [
+            Some(roots.site.join("modules")),
+            roots.theme.as_ref().map(|t| t.join("modules")),
+            Some(roots.site.clone()),
+        ];
+        let rest = bases
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.canonicalize().ok())
+            .find_map(|b| path.strip_prefix(b).ok().map(Path::to_path_buf));
+        match rest {
+            Some(rest) => rest
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/"),
+            None => path.display().to_string(),
+        }
+    }
+}
+
+impl rhai::ModuleResolver for ModuleRegistry {
+    fn resolve(
+        &self,
+        engine: &Engine,
+        source: Option<&str>,
+        path: &str,
+        pos: Position,
+    ) -> Result<Shared<Module>, Box<EvalAltResult>> {
+        let in_module = |message: String| {
+            Box::new(EvalAltResult::ErrorInModule(
+                path.to_string(),
+                Box::new(EvalAltResult::ErrorRuntime(message.into(), Position::NONE)),
+                pos,
+            ))
+        };
+        let from = source.filter(|s| !s.is_empty()).map(Path::new);
+        let key = match self.known_key(path) {
+            Some(key) => key,
+            None => self.key_for(path, from).map_err(|e| in_module(e.0))?,
+        };
+        self.get(engine, &key).map_err(|e| in_module(e.to_string()))
+    }
+}
+
+/// `text` as a Rhai string literal.
+pub(crate) fn string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use assert_fs::TempDir;
+    use assert_fs::prelude::*;
+
+    use super::*;
+    use crate::error::ErrorKind;
+
+    fn site(files: &[(&str, &str)]) -> (TempDir, ModuleRegistry, rhai::Engine) {
+        let dir = TempDir::new().unwrap();
+        for (path, src) in files {
+            dir.child(path).write_str(src).unwrap();
+        }
+        let registry = ModuleRegistry::new(
+            Roots {
+                site: dir.path().to_path_buf(),
+                theme: None,
+            },
+            IncludeFiles::default(),
+        );
+        let mut engine = rhai::Engine::new();
+        engine.set_module_resolver(registry.clone());
+        (dir, registry, engine)
+    }
+
+    #[test]
+    fn module_compiles_once_for_many_gets() {
+        let (_dir, registry, engine) = site(&[("modules/price.rhai", "fn double(x) { x * 2 }")]);
+        let key = registry.key_for("price", None).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        registry.get(&engine, &key).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(registry.compile_count(), 1);
+    }
+
+    #[test]
+    fn import_resolves_through_the_registry() {
+        let (_dir, _registry, engine) = site(&[("modules/price.rhai", "fn double(x) { x * 2 }")]);
+        let n = engine
+            .eval::<i64>(r#"import "price" as p; p::double(2)"#)
+            .unwrap();
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn import_of_a_key_inside_the_roots_resolves() {
+        let (_dir, registry, engine) = site(&[
+            ("modules/price.rhai", "fn double(x) { x * 2 }"),
+            ("content/shop/disc.rhai", "fn half(x) { x / 2 }"),
+        ]);
+        let price = registry.key_for("price", None).unwrap();
+        registry.get(&engine, &price).unwrap();
+        let src = format!(
+            "import {} as p; p::double(2)",
+            string_literal(&price.to_string_lossy())
+        );
+        assert_eq!(engine.eval::<i64>(&src).unwrap(), 4);
+
+        let from = registry.0.roots.site.join("content/shop/page.md");
+        let disc = registry.key_for("./disc", Some(&from)).unwrap();
+        let src = format!(
+            "import {} as d; d::half(8)",
+            string_literal(&disc.to_string_lossy())
+        );
+        assert_eq!(engine.eval::<i64>(&src).unwrap(), 4);
+    }
+
+    #[test]
+    fn import_of_an_absolute_path_outside_the_roots_is_refused() {
+        let (_dir, _registry, engine) = site(&[]);
+        let outside = TempDir::new().unwrap();
+        outside.child("m.rhai").write_str("fn f() { 1 }").unwrap();
+        let file = outside.path().join("m.rhai").canonicalize().unwrap();
+        for path in [file.clone(), file.with_extension("")] {
+            let src = format!(
+                "import {} as m; m::f()",
+                string_literal(&path.to_string_lossy())
+            );
+            let err = engine.eval::<i64>(&src).unwrap_err().to_string();
+            assert!(err.contains("isn't a module name"), "{err}");
+        }
+    }
+
+    #[test]
+    fn string_literal_escapes_quotes_and_backslashes() {
+        let src = string_literal("a\\b\"c\nd");
+        assert_eq!(src, r#""a\\b\"c\nd""#);
+        let n = rhai::Engine::new().eval::<String>(&src).unwrap();
+        assert_eq!(n, "a\\b\"c\nd");
+    }
+
+    #[test]
+    fn module_imports_a_relative_module() {
+        let (_dir, _registry, engine) = site(&[
+            ("modules/a.rhai", "import \"./b\" as b;\nfn f() { b::g() }"),
+            ("modules/b.rhai", "fn g() { 7 }"),
+        ]);
+        let n = engine.eval::<i64>(r#"import "a" as a; a::f()"#).unwrap();
+        assert_eq!(n, 7);
+    }
+
+    #[test]
+    fn import_cycle_is_an_error_naming_the_chain() {
+        let (dir, registry, engine) = site(&[
+            ("modules/a.rhai", "import \"b\" as b;\nfn f() { b::g() }"),
+            ("modules/b.rhai", "import \"a\" as a;\nfn g() { 1 }"),
+        ]);
+        let key = registry.key_for("a", None).unwrap();
+        let err = registry.get(&engine, &key).unwrap_err();
+        assert_eq!(err.path, dir.path().join("modules/a.rhai"));
+        let text = err.to_string();
+        assert!(text.contains("a.rhai → b.rhai → a.rhai"), "{text}");
+    }
+
+    #[test]
+    fn threads_compiling_modules_that_import_each_other_do_not_deadlock() {
+        let (_dir, registry, mut engine) = site(&[
+            (
+                "modules/a.rhai",
+                "both_started();\nimport \"b\" as b;\nfn f() { 1 }",
+            ),
+            (
+                "modules/b.rhai",
+                "both_started();\nimport \"a\" as a;\nfn g() { 1 }",
+            ),
+        ]);
+        // Each thread starts compiling its own module before either imports the other.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        engine.register_fn("both_started", move || {
+            barrier.wait();
+        });
+        let keys = [
+            registry.key_for("a", None).unwrap(),
+            registry.key_for("b", None).unwrap(),
+        ];
+        let errors: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = keys
+                .iter()
+                .map(|key| s.spawn(|| registry.get(&engine, key).unwrap_err().to_string()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for err in &errors {
+            assert!(err.contains("loop: "), "{err}");
+        }
+        assert_eq!(registry.compile_count(), 2);
+    }
+
+    #[test]
+    fn waiter_arriving_before_the_owner_still_reports_the_cycle() {
+        let (_dir, registry, engine) = site(&[
+            ("modules/a.rhai", "import \"b\" as b;\nfn f() { 1 }"),
+            ("modules/b.rhai", "import \"a\" as a;\nfn g() { 1 }"),
+        ]);
+        let a = registry.key_for("a", None).unwrap();
+        // The first two requests for `a` meet; the owner then stalls so the waiter goes first.
+        let barrier = std::sync::Barrier::new(2);
+        let met = AtomicUsize::new(0);
+        let hook_key = a.clone();
+        let hook = move |key: &Path, owner: bool| {
+            if key == hook_key && met.fetch_add(1, Ordering::SeqCst) < 2 {
+                barrier.wait();
+                if owner {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        };
+        registry.set_hook(Box::new(hook));
+        let errors: Vec<String> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| registry.get(&engine, &a).unwrap_err().to_string()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for err in &errors {
+            assert_eq!(chain_of(err), "a.rhai → b.rhai → a.rhai", "{err}");
+        }
+        assert_eq!(registry.compile_count(), 2);
+    }
+
+    /// The loop named in a cycle error, wherever it sits among the wrapping import errors.
+    fn chain_of(err: &str) -> &str {
+        let start = err.find("loop: ").expect(err) + "loop: ".len();
+        err[start..].lines().next().unwrap()
+    }
+
+    const LOOP: [(&str, &str); 3] = [
+        ("modules/a.rhai", "import \"b\" as b;\nfn f() { 1 }"),
+        ("modules/b.rhai", "import \"c\" as c;\nfn g() { 1 }"),
+        ("modules/c.rhai", "import \"a\" as a;\nfn h() { 1 }"),
+    ];
+
+    #[test]
+    fn loop_chain_is_the_same_whichever_module_is_asked_first() {
+        for first in ["a", "b", "c"] {
+            let (_dir, registry, engine) = site(&LOOP);
+            let key = registry.key_for(first, None).unwrap();
+            let err = registry.get(&engine, &key).unwrap_err().to_string();
+            assert_eq!(chain_of(&err), "a.rhai → b.rhai → c.rhai → a.rhai", "{err}");
+            for other in ["a", "b", "c"] {
+                let key = registry.key_for(other, None).unwrap();
+                let err = registry.get(&engine, &key).unwrap_err().to_string();
+                assert_eq!(chain_of(&err), "a.rhai → b.rhai → c.rhai → a.rhai", "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn loop_chain_is_the_same_across_threads() {
+        for _ in 0..20 {
+            let (_dir, registry, engine) = site(&LOOP);
+            let barrier = std::sync::Barrier::new(3);
+            let errors: Vec<String> = std::thread::scope(|s| {
+                let handles: Vec<_> = ["a", "b", "c"]
+                    .map(|name| {
+                        let (registry, engine, barrier) = (&registry, &engine, &barrier);
+                        s.spawn(move || {
+                            let key = registry.key_for(name, None).unwrap();
+                            barrier.wait();
+                            registry.get(engine, &key).unwrap_err().to_string()
+                        })
+                    })
+                    .into_iter()
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for err in &errors {
+                assert_eq!(chain_of(err), "a.rhai → b.rhai → c.rhai → a.rhai", "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn syntax_error_names_file_and_line() {
+        let (dir, registry, engine) = site(&[("modules/bad.rhai", "let x = 1;\nlet y = ;\n")]);
+        let key = registry.key_for("bad", None).unwrap();
+        let err = registry.get(&engine, &key).unwrap_err();
+        // Named under the site root as given, not canonically, so diagnostics can show it relative to the site.
+        let shown = dir.path().join("modules/bad.rhai");
+        assert_eq!(err.path, shown);
+        match &err.kind {
+            ErrorKind::Script(e) => assert_eq!(e.location.unwrap().line, 2),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(registry.get(&engine, &key).unwrap_err().path, shown);
+        assert_eq!(registry.compile_count(), 1);
+    }
+
+    #[test]
+    fn missing_import_says_where_it_looked() {
+        let (dir, _registry, engine) = site(&[]);
+        let err = engine
+            .eval::<i64>(r#"import "nope" as n; 1"#)
+            .unwrap_err()
+            .to_string();
+        let modules = dir.path().join("modules").display().to_string();
+        assert!(err.contains(&modules), "{err}");
+    }
+
+    #[test]
+    fn module_top_level_code_runs_once() {
+        let (_dir, registry, engine) = site(&[("modules/n.rhai", "export const N = 1;")]);
+        for _ in 0..3 {
+            let n = engine.eval::<i64>(r#"import "n" as n; n::N"#).unwrap();
+            assert_eq!(n, 1);
+        }
+        assert_eq!(registry.compile_count(), 1);
+    }
+
+    #[test]
+    fn sources_are_the_compiled_modules_text() {
+        let (_dir, registry, engine) = site(&[
+            ("modules/a.rhai", "fn a() { 1 }"),
+            ("modules/b.rhai", "fn b() { 2 }"),
+        ]);
+        for name in ["b", "a"] {
+            let key = registry.key_for(name, None).unwrap();
+            registry.get(&engine, &key).unwrap();
+        }
+        assert_eq!(registry.sources(), ["fn a() { 1 }", "fn b() { 2 }"]);
+    }
+}

@@ -1,10 +1,10 @@
 ---
 title: Home
 ---
-{{ card("alone") }}
+{{ card::card("alone") }}
 
-Inline {{ card("mid") }} text and {{ raw("<b>page</b>") }} and {{ "<escaped>" }}.
+Inline {{ card::card("mid") }} text and {{ raw("<b>page</b>") }} and {{ "<escaped>" }}.
 
-{{ [card("one"), "<", note("two")] }}
+{{ [card::card("one"), "<", card::note("two")] }}
 
-# Heading {{ note("h") }}
+# Heading {{ card::note("h") }}

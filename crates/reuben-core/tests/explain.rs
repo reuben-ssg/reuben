@@ -86,7 +86,7 @@ fn names_come_in_the_documented_order() {
     let tmp = site(&[
         ("reuben.toml", "title = \"T\"\n"),
         ("data/info.toml", "name = \"Rye\"\n"),
-        ("includes/card.rhai", "fn card(p) {\n    p\n}\n"),
+        ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
         ("content/blog/post.md", POST),
         ("content/blog/other.md", "---\ntitle: Other\n---\n"),
     ]);
@@ -167,7 +167,7 @@ fn sidecar_and_include_origins() {
             "content/blog/post.rhai",
             "// sidecar\nlet a = 1;\nlet posts = [1,2,3];\n",
         ),
-        ("includes/card.rhai", "fn card(p) {\n    p\n}\n"),
+        ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
     ]);
     let ex = explain(&tmp, "content/blog/post.md");
     let posts = entry(&ex, "posts");
@@ -182,9 +182,26 @@ fn sidecar_and_include_origins() {
     assert_eq!(
         entry(&ex, "card/1").source,
         Source::Include {
-            file: tmp.path().join("includes/card.rhai"),
+            file: tmp.path().join("modules/card.rhai"),
             line: Some(1)
         }
+    );
+}
+
+#[test]
+fn bound_module_set_is_not_a_sidecar_variable() {
+    let tmp = site(&[
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
+        ("content/blog/post.md", POST),
+        ("content/blog/post.rhai", "let a = 1;\n"),
+        ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
+    ]);
+    let ex = explain(&tmp, "content/blog/post.md");
+    assert_eq!(entry(&ex, "a").value, "1");
+    assert!(
+        ex.entries.iter().all(|e| !e.name.contains('<')),
+        "{:?}",
+        ex.entries
     );
 }
 
@@ -264,5 +281,79 @@ fn broken_dir_defaults_and_data_are_the_pages_errors() {
             tmp.path().join("content/blog/_dir.toml"),
             tmp.path().join("data/bad.json")
         ]
+    );
+}
+
+#[test]
+fn explain_reports_module_and_include_errors_for_a_page() {
+    let tmp = site(&[
+        ("modules/fail.rhai", "fn fail() {\n    throw \"boom\";\n}\n"),
+        ("modules/price.rhai", "fn format(x) { x }\n"),
+        ("content/_dir.toml", "modules = [\"fail\"]\n"),
+        ("includes/note.md", "Hi {{ include.who }}\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ fail::fail() }}\n\n{{ include(\"note.md\") }}\n\n{{ price::format(1) }}\n",
+        ),
+        ("content/b.md", "---\ntitle: B\n---\n{{ nope( }}\n"),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    let script = |e: &reuben_core::Error| match &e.kind {
+        ErrorKind::Script(s) => s.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ex.errors.len(), 3, "{:#?}", ex.errors);
+    let page = tmp.path().join("content/a.md");
+
+    let thrown = ex
+        .errors
+        .iter()
+        .find(|e| e.to_string().contains("boom"))
+        .unwrap_or_else(|| panic!("{:#?}", ex.errors));
+    assert_eq!(thrown.path, page);
+    let frames = script(thrown).stack;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].function, "fail");
+    assert!(frames[0].file.ends_with("modules/fail.rhai"), "{frames:?}");
+    assert_eq!(frames[0].line, 2);
+
+    let missing_fn = ex
+        .errors
+        .iter()
+        .find(|e| e.to_string().contains("price::format"))
+        .unwrap_or_else(|| panic!("{:#?}", ex.errors));
+    assert_eq!(missing_fn.path, page);
+    assert!(missing_fn.to_string().contains("_dir.toml"), "{missing_fn}");
+
+    let include = ex
+        .errors
+        .iter()
+        .find(|e| e.path.ends_with("includes/note.md"))
+        .unwrap_or_else(|| panic!("{:#?}", ex.errors));
+    let message = script(include).message;
+    assert!(message.contains("include.who"), "{message}");
+    assert!(message.contains("called from `content/a.md`"), "{message}");
+}
+
+#[test]
+fn explain_reports_a_broken_module_beside_the_pages_folder() {
+    let tmp = site(&[
+        (
+            "content/shop/_dir.toml",
+            "modules = [\"./discounts.rhai\"]\n",
+        ),
+        ("content/shop/discounts.rhai", "fn off(x) { x +\n"),
+        ("content/shop/item.md", POST),
+        ("content/other/_dir.toml", "modules = [\"./bad.rhai\"]\n"),
+        ("content/other/bad.rhai", "fn bad( {\n"),
+        ("content/other/p.md", POST),
+    ]);
+    let ex = explain(&tmp, "shop/item.md");
+    let paths: Vec<_> = ex.errors.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(
+        paths,
+        [tmp.path().join("content/shop/discounts.rhai")],
+        "{:#?}",
+        ex.errors
     );
 }

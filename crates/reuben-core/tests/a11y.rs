@@ -143,11 +143,12 @@ fn markdown_links_named_by_title_or_image() {
 fn include_finding_names_both() {
     let tmp = site(&[
         (
-            "includes/card.rhai",
+            "modules/card.rhai",
             "// a card\nfn card() { raw(\"<a href='/a/'>read more</a>\") }\n",
         ),
-        ("content/a.md", "---\ntitle: A\n---\n{{ card() }}\n"),
-        ("content/b.md", "---\ntitle: B\n---\n\n{{ card() }}\n"),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
+        ("content/a.md", "---\ntitle: A\n---\n{{ card::card() }}\n"),
+        ("content/b.md", "---\ntitle: B\n---\n\n{{ card::card() }}\n"),
     ]);
     let all = findings(&tmp);
     let hits = with_rule(&all, Rule::LinkText);
@@ -156,7 +157,7 @@ fn include_finding_names_both() {
         assert_eq!(names(&hit.path), page);
         assert_eq!(hit.location.unwrap().line, line);
         let origin = hit.include.as_ref().expect("include named");
-        assert!(origin.file.ends_with("includes/card.rhai"), "{origin:?}");
+        assert!(origin.file.ends_with("modules/card.rhai"), "{origin:?}");
         assert_eq!(origin.line, 2);
     }
 }
@@ -178,15 +179,16 @@ fn link_text_lines(all: &[Finding]) -> Vec<(usize, Option<(String, usize)>)> {
 fn include_output_inside_an_html_block_is_located_at_its_call() {
     let tmp = site(&[
         (
-            "includes/card.rhai",
+            "modules/card.rhai",
             "// a card\nfn card(name) {\n    raw(\"<div>\\n<a href='/\" + name + \"/'>read more</a>\\n</div>\")\n}\n",
         ),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
         (
             "content/index.md",
             "---\ntitle: Home\n---\n# Home\n\n\
              <div class=\"grid\">\n\
-             {{ card(\"a\") }}\n\
-             {{ card(\"b\") }}\n\
+             {{ card::card(\"a\") }}\n\
+             {{ card::card(\"b\") }}\n\
              <a href=\"/x/\">here</a>\n\
              </div>\n",
         ),
@@ -201,18 +203,22 @@ fn include_output_inside_an_html_block_is_located_at_its_call() {
 #[test]
 fn include_calling_include_names_the_inner_one() {
     let tmp = site(&[
-        ("includes/outer.rhai", "fn outer() {\n    inner()\n}\n"),
         (
-            "includes/inner.rhai",
+            "modules/outer.rhai",
+            "import \"inner\" as i;\nfn outer() {\n    i::inner()\n}\n",
+        ),
+        (
+            "modules/inner.rhai",
             "// inner\n\nfn inner() {\n    raw(\"<a href='/'>here</a>\")\n}\n",
         ),
         (
-            "includes/md.rhai",
+            "modules/md.rhai",
             "fn md() {\n    markdown(\"[more](/)\")\n}\n",
         ),
+        ("content/_dir.toml", "modules = [\"outer\", \"md\"]\n"),
         (
             "content/index.md",
-            "---\ntitle: Home\n---\n# Home\n\n{{ outer() }}\n\n<div>\n{{ md() }}\n</div>\n",
+            "---\ntitle: Home\n---\n# Home\n\n{{ outer::outer() }}\n\n<div>\n{{ md::md() }}\n</div>\n",
         ),
     ]);
     assert_eq!(
@@ -472,4 +478,31 @@ fn every_unknown_config_id_is_reported() {
     let text = errors[0].to_string();
     assert!(text.contains("unknown accessibility rule `a`"), "{text}");
     assert!(text.contains("unknown accessibility rule `b`"), "{text}");
+}
+
+#[test]
+fn include_file_output_names_the_include_line() {
+    let tmp = site(&[
+        (
+            "includes/card.md",
+            "Intro.\n\n[click here](/a/)\n\n<div>\n<a href=\"/b/\">read more</a>\n</div>\n",
+        ),
+        (
+            "includes/parts/links.rhai",
+            "let text = \"here\";\n\nraw(`<a href=\"/c/\">${text}</a>`)\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n# Home\n\n{{ include(\"card.md\") }}\n\n<div>\n{{ include(\"parts/links.rhai\") }}\n</div>\n",
+        ),
+    ]);
+    let line = |file: &str, line| Some((file.to_string(), line));
+    assert_eq!(
+        link_text_lines(&findings(&tmp)),
+        [
+            (6, line("card.md", 3)),
+            (6, line("card.md", 5)),
+            (9, line("links.rhai", 3)),
+        ]
+    );
 }

@@ -121,7 +121,9 @@ impl DirDefaults {
         chain.reverse();
         for dir in chain {
             if let Some(file) = self.folders.get(dir) {
-                layered.merge(file.value.clone(), &file.source);
+                let mut value = file.value.clone();
+                value.remove(crate::script::bindings::KEY);
+                layered.merge(value, &file.source);
             }
         }
         layered
@@ -136,6 +138,13 @@ impl DirDefaults {
             .filter_map(|dir| self.folders.get(dir))
             .map(|file| (&file.value, file.source.as_path()))
             .collect()
+    }
+
+    /// Every `_dir.toml` that loaded, as (folder relative to `content/`, values, file), in folder order.
+    pub(crate) fn files(&self) -> impl Iterator<Item = (&Path, &Map<String, Value>, &Path)> {
+        self.folders
+            .iter()
+            .map(|(dir, file)| (dir.as_path(), &file.value, file.source.as_path()))
     }
 
     pub(crate) fn broken(&self) -> &BTreeSet<PathBuf> {
@@ -187,6 +196,20 @@ mod tests {
         assert!(l.sources["params.x"].ends_with("_dir.toml"));
         assert!(l.sources["layout"].ends_with("g/_dir.toml"));
         assert_eq!(dirs.defaults_for(Path::new("")).value["layout"], json!("a"));
+    }
+
+    #[test]
+    fn modules_list_stays_out_of_the_defaults() {
+        let tmp = site(&[("_dir.toml", "layout = \"a\"\nmodules = [\"price\"]\n")]);
+        let (dirs, errors) = load(tmp.path());
+        assert!(errors.is_empty());
+        let l = dirs.defaults_for(Path::new(""));
+        assert_eq!(Value::Object(l.value), json!({"layout": "a"}));
+        assert!(!l.sources.contains_key("modules"));
+        assert_eq!(
+            dirs.layers_for(Path::new(""))[0].0["modules"],
+            json!(["price"])
+        );
     }
 
     #[test]

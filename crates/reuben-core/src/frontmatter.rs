@@ -27,6 +27,9 @@ struct RawFrontMatter {
     date: Option<String>,
     layout: Option<String>,
     weight: Option<i64>,
+    /// Binds the page's modules, so it is kept out of `extra`. The site reads it before typing the front matter.
+    #[serde(default, rename = "modules")]
+    _modules: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -259,6 +262,12 @@ mod raw_tests {
         ));
         let fm = from_value(map(json!({"title": "Hi"}))).unwrap();
         assert_eq!(fm.title, "Hi");
+    }
+
+    #[test]
+    fn modules_is_reserved() {
+        let p = parse("---\ntitle: Hi\nmodules: [price]\n---\n").unwrap();
+        assert!(!p.front_matter.extra.contains_key("modules"));
     }
 
     #[test]

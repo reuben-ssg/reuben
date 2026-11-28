@@ -581,20 +581,21 @@ fn layout_asset_miss_is_reported_once_at_the_layout() {
 }
 
 #[test]
-fn include_asset_miss_is_reported_at_the_include() {
+fn module_asset_miss_is_reported_at_the_module() {
     let tmp = site_of(&[
         (
-            "includes/logo.rhai",
+            "modules/logo.rhai",
             "// logo\nfn logo() {\n    asset(\"img/nope.png\")\n}\n",
         ),
-        ("content/a.md", "---\ntitle: A\n---\n{{ logo() }}"),
-        ("content/b.md", "---\ntitle: B\n---\n{{ logo() }}"),
+        ("content/_dir.toml", "modules = [\"logo\"]\n"),
+        ("content/a.md", "---\ntitle: A\n---\n{{ logo::logo() }}"),
+        ("content/b.md", "---\ntitle: B\n---\n{{ logo::logo() }}"),
     ]);
     let failure = build(&tmp).unwrap_err();
     assert_eq!(
         reported(&tmp, &failure),
         [(
-            "includes/logo.rhai".to_string(),
+            "modules/logo.rhai".to_string(),
             Some(3),
             "asset `img/nope.png` isn't a static file".to_string()
         )]

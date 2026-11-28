@@ -267,7 +267,8 @@ mod tests {
             source: src.into(),
             span: Default::default(),
         };
-        engine.eval_block(&mut s, &block, std::path::Path::new("p.md"), Escape::Html)
+        let page = std::path::Path::new("p.md");
+        engine.eval_block(&mut s, &block, page, page, Escape::Html)
     }
 
     #[test]

@@ -1,13 +1,19 @@
 //! The sandboxed Rhai engine that evaluates template blocks and sidecar scripts.
 
+pub(crate) mod bindings;
 pub mod collection;
 pub(crate) mod helpers;
-mod includes;
+pub(crate) mod include;
+pub(crate) mod lookup;
+mod missing;
+pub(crate) mod modules;
 
-pub(crate) use includes::list_rhai;
+pub(crate) use lookup::{Roots, list_rhai, list_rhai_tree};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use crate::error::{Error, ErrorKind};
 
 use crate::assets::{AssetMap, AssetMiss};
 use crate::blocks::{Block, BlockKind};
@@ -18,24 +24,47 @@ use crate::links::PageIndex;
 use crate::splice::{Markup, Output};
 use crate::template::Escape;
 
-/// Raw markup from `raw` or `markdown`. `origin` is the include line that made it, `None` when a page, layout or
-/// sidecar did.
+/// Raw markup from `raw`, `markdown` or `include`. `origins` are the byte ranges of `markup` a module or include
+/// line made, with that line; markup a page, layout or sidecar made has none. `headings` are the headings an include
+/// rendered into `markup`, in order.
 #[derive(Clone)]
 pub struct Html {
     pub markup: String,
-    pub origin: Option<Origin>,
+    pub origins: Vec<(std::ops::Range<usize>, Origin)>,
+    pub headings: Vec<IncludedHeading>,
 }
 
 impl Html {
     pub fn new(markup: String) -> Self {
         Self {
             markup,
-            origin: None,
+            origins: Vec::new(),
+            headings: Vec::new(),
+        }
+    }
+
+    /// `markup`, made whole by the line `origin` names, if any.
+    pub(crate) fn made_by(markup: String, origin: Option<Origin>) -> Self {
+        let origins = origin.map(|o| (0..markup.len(), o)).into_iter().collect();
+        Self {
+            markup,
+            origins,
+            headings: Vec::new(),
         }
     }
 }
 
-/// The paths of the include files loaded so far, as the strings Rhai holds as their sources.
+/// A heading an include rendered. `id` is the id it has in the include's markup, at byte range `at` of that markup;
+/// the page it lands on renames it to an id unique on the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludedHeading {
+    pub level: u8,
+    pub text: String,
+    pub id: String,
+    pub at: std::ops::Range<usize>,
+}
+
+/// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
 pub(crate) type IncludeFiles = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,8 +91,8 @@ impl std::fmt::Display for ScriptError {
 pub struct ScriptEngine {
     engine: rhai::Engine,
     include_files: IncludeFiles,
-    /// The source of every include compiled, so a check of what the includes name reads the text that runs.
-    include_sources: Vec<String>,
+    modules: modules::ModuleRegistry,
+    includes: Arc<include::IncludeRegistry>,
 }
 
 impl std::fmt::Debug for ScriptEngine {
@@ -76,8 +105,91 @@ thread_local! {
     static CURRENT_FILE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// Where the code being evaluated starts in `CURRENT_FILE`, so a position within it maps to a file position.
     static CURRENT_START: std::cell::Cell<Span> = const { std::cell::Cell::new(Span { line: 1, column: 1 }) };
+    /// How many characters of imports `eval_block` put before the block's first line.
+    static CURRENT_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
     static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The page whose block `eval_block` is running, which an include that fails records as a caller.
+    static CURRENT_PAGE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Whether the last block `eval_block` ran failed only because an include it called failed.
+    static FAILED_ON_INCLUDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many include renders this thread is inside. While it's above zero, `url_for` and `markdown()` refuse
+    /// relative links: the include's output is shared by every page that uses it.
+    static INCLUDE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether an include is rendering on this thread.
+fn in_include() -> bool {
+    INCLUDE_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Marks this thread as rendering an include until dropped.
+struct InInclude;
+
+impl InInclude {
+    fn enter() -> Self {
+        INCLUDE_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for InInclude {
+    fn drop(&mut self) {
+        INCLUDE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// The page being rendered on this thread, if a block of it is running.
+fn current_page() -> Option<PathBuf> {
+    CURRENT_PAGE.with(|p| p.borrow().clone())
+}
+
+/// Whether the error the last `eval_block` on this thread returned came from an include that failed.
+/// The registry reports that include once for the build, so the block adds no error of its own.
+pub(crate) fn failed_on_include() -> bool {
+    FAILED_ON_INCLUDE.with(std::cell::Cell::get)
+}
+
+pub use include::IncludeStats;
+
+/// Makes `file`, with its code starting at `start` after `prefix` characters of imports, what positions in errors,
+/// `print` and `asset()` misses are reported against.
+fn set_position(file: &str, start: Span, prefix: usize) {
+    CURRENT_FILE.with(|f| f.borrow_mut().replace_range(.., file));
+    CURRENT_START.with(|s| s.set(start));
+    CURRENT_PREFIX.with(|p| p.set(prefix));
+}
+
+/// The file being evaluated on this thread, if any.
+fn current_file() -> Option<PathBuf> {
+    CURRENT_FILE.with(|f| {
+        let f = f.borrow();
+        (!f.is_empty()).then(|| PathBuf::from(&*f))
+    })
+}
+
+/// This thread's evaluation position, put back when dropped, so an include rendered in the middle of a block leaves
+/// the caller's errors pointing into the caller.
+struct SavedPosition {
+    file: String,
+    start: Span,
+    prefix: usize,
+}
+
+impl SavedPosition {
+    fn save() -> Self {
+        Self {
+            file: CURRENT_FILE.with(|f| f.borrow().clone()),
+            start: CURRENT_START.with(std::cell::Cell::get),
+            prefix: CURRENT_PREFIX.with(std::cell::Cell::get),
+        }
+    }
+}
+
+impl Drop for SavedPosition {
+    fn drop(&mut self) {
+        set_position(&self.file, self.start, self.prefix);
+    }
 }
 
 /// An `asset()` call that named no file, with the file and position of the call.
@@ -102,7 +214,7 @@ pub struct LinkContext {
     pub assets: Arc<AssetMap>,
 }
 
-/// Records `miss` against the call site: the include file and line when `ctx` is in an include, otherwise the file
+/// Records `miss` against the call site: the module file and line when `ctx` is in a module, otherwise the file
 /// being evaluated, with the call's position mapped into it.
 fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, miss: AssetMiss) {
     let pos = ctx.call_position();
@@ -113,13 +225,8 @@ fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, mis
         Some(source) => (PathBuf::from(source), file_span(pos)),
         None => {
             let start = CURRENT_START.with(std::cell::Cell::get);
-            let location = pos.line().map(|line| Span {
-                line: start.line + line - 1,
-                column: match (line, pos.position().unwrap_or(1)) {
-                    (1, col) => start.column + col - 1,
-                    (_, col) => col,
-                },
-            });
+            let prefix = CURRENT_PREFIX.with(std::cell::Cell::get);
+            let location = in_file(start, prefix, pos);
             (CURRENT_FILE.with(|f| PathBuf::from(&*f.borrow())), location)
         }
     };
@@ -130,6 +237,66 @@ fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, mis
             location,
         });
     });
+}
+
+/// Where `pos`, in code that starts at `start` in its file, is in the file. `prefix` characters were put before the
+/// code's first line, so a position there is counted from after them.
+fn in_file(start: Span, prefix: usize, pos: rhai::Position) -> Option<Span> {
+    let (line, col) = (pos.line()?, pos.position().unwrap_or(1));
+    Some(Span {
+        line: start.line + line - 1,
+        column: if line == 1 {
+            // A position inside the prefix (a failing import) is reported at the block's start.
+            start.column + col.saturating_sub(prefix).max(1) - 1
+        } else {
+            col
+        },
+    })
+}
+
+/// The name the page's [`bindings::ModuleSet`] has in its scope. It isn't a Rhai name, so no script can read or
+/// shadow it.
+pub(crate) const MODULES_VAR: &str = "<modules>";
+
+/// Puts `set` in `scope`, so blocks evaluated in it can call the bound modules by namespace.
+/// An empty set adds nothing, so a page without bindings pays nothing.
+pub(crate) fn push_modules(scope: &mut rhai::Scope<'static>, set: &bindings::ModuleSet) {
+    if !set.is_empty() {
+        scope.push_constant(MODULES_VAR, set.clone());
+    }
+}
+
+/// Calls `f` with the module set `push_modules` put in `scope`, or `None` when it put none.
+fn with_modules<R>(
+    scope: &rhai::Scope<'static>,
+    f: impl FnOnce(Option<&bindings::ModuleSet>) -> R,
+) -> R {
+    let set = scope
+        .get(MODULES_VAR)
+        .and_then(rhai::Dynamic::read_lock::<bindings::ModuleSet>);
+    f(set.as_deref())
+}
+
+/// The imports to put before `source`: one for each binding in `scope` whose `alias::` appears in it.
+fn imports_for(scope: &rhai::Scope<'static>, source: &str) -> String {
+    with_modules(scope, |set| {
+        set.map(|set| imports(set, source)).unwrap_or_default()
+    })
+}
+
+fn imports(set: &bindings::ModuleSet, source: &str) -> String {
+    let mut out = String::new();
+    for binding in set.iter() {
+        let alias = binding.alias.as_str();
+        let named = source
+            .match_indices(alias)
+            .any(|(i, _)| source[i + alias.len()..].starts_with("::"));
+        if named {
+            let key = modules::string_literal(&binding.key.to_string_lossy());
+            out.push_str(&format!("import {key} as {alias}; "));
+        }
+    }
+    out
 }
 
 /// The `asset()` misses since the last call, in call order. Drains this thread's list.
@@ -155,15 +322,21 @@ fn with_current_link<R>(f: impl FnOnce(Option<&LinkContext>) -> R) -> R {
 }
 
 impl ScriptEngine {
-    /// Makes `url_for` use the site's `base_url`. Call before loading includes or data.
+    /// Makes `url_for` use the site's `base_url`. Call before loading modules or data.
     pub fn set_base_url(&mut self, base_url: &str) {
         helpers::register_url_for(&mut self.engine, base_url);
     }
 
     /// Makes `markdown()` follow the site's `[markdown]` wherever it runs, data scripts included.
-    /// A page render's `LinkContext` still supplies its own settings. Call before loading includes or data.
+    /// A page render's `LinkContext` still supplies its own settings. Call before loading modules or data.
     pub fn set_markdown(&mut self, config: &MarkdownConfig) {
         helpers::register_markdown(&mut self.engine, &self.include_files, config.clone());
+        self.includes.set_markdown(config.clone());
+    }
+
+    /// The `site` and `data` that includes see. Until it's called, both are empty.
+    pub fn set_site_scope(&self, site: rhai::Map, data: rhai::Map) {
+        self.includes.set_site_scope(site, data);
     }
 
     pub fn new(site_root: &Path) -> Self {
@@ -177,7 +350,15 @@ impl ScriptEngine {
         engine.set_max_array_size(100_000);
         engine.set_max_map_size(100_000);
         engine.disable_symbol("eval");
-        engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+        let include_files = IncludeFiles::default();
+        let roots = Roots {
+            site: site_root.to_path_buf(),
+            theme: None,
+        };
+        let modules = modules::ModuleRegistry::new(roots.clone(), include_files.clone());
+        engine.set_module_resolver(modules.clone());
+        let includes = Arc::new(include::IncludeRegistry::new(roots, modules.clone()));
+        include::register(&mut engine, includes.clone());
         engine.on_print(|text| {
             CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
         });
@@ -192,81 +373,203 @@ impl ScriptEngine {
             .register_type_with_name::<Html>("Html")
             .register_fn("to_string", |h: &mut Html| h.markup.clone());
         collection::register(&mut engine);
-        let include_files = IncludeFiles::default();
         helpers::register(&mut engine, site_root, &include_files);
         Self {
             engine,
             include_files,
-            include_sources: Vec::new(),
+            modules,
+            includes,
         }
     }
 
-    /// Whether the source of any include this engine compiled contains `word`.
-    pub(crate) fn includes_mention(&self, word: &str) -> bool {
-        self.include_sources.iter().any(|s| s.contains(word))
+    /// Looks modules and includes up in `roots` from now on, and compiles every `*.rhai` file under the site's and the theme's
+    /// `modules/` so a broken one is reported at load, before any page runs.
+    /// A `.rhai` file left in `includes/` is an error too.
+    pub(crate) fn load_modules(&mut self, roots: &Roots) -> Result<(), Vec<Error>> {
+        self.modules = modules::ModuleRegistry::new(roots.clone(), self.include_files.clone());
+        self.engine.set_module_resolver(self.modules.clone());
+        let includes = include::IncludeRegistry::new(roots.clone(), self.modules.clone());
+        includes.set_markdown(self.includes.markdown());
+        self.includes = Arc::new(includes);
+        include::register(&mut self.engine, self.includes.clone());
+        let mut errors = leftover_includes(roots);
+        let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
+            .chain(roots.theme.as_ref())
+            .map(|root| root.join("modules"))
+            .collect();
+        let mut names = std::collections::BTreeSet::new();
+        for dir in &dirs {
+            match list_rhai_tree(dir) {
+                Ok(files) => names.extend(files),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(Error::new(dir, e)),
+            }
+        }
+        for rel in names {
+            let name = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let compiled = self
+                .modules
+                .key_for(&name, None)
+                .map_err(|e| {
+                    let file = dirs.iter().map(|d| d.join(&rel)).find(|f| f.exists());
+                    Error::new(file.unwrap_or_else(|| rel.clone()), script_message(e.0))
+                })
+                .and_then(|key| self.modules.get(&self.engine, &key));
+            if let Err(e) = compiled {
+                errors.push(e);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
+    /// One error for each include that failed in the renders since the last call, naming the pages that called it.
+    /// Includes render afresh after this.
+    pub(crate) fn take_include_failures(&self) -> Vec<Error> {
+        self.includes.take_failures()
+    }
+
+    #[doc(hidden)]
+    pub fn include_stats(&self) -> IncludeStats {
+        self.includes.stats()
+    }
+
+    pub(crate) fn module_registry(&self) -> &modules::ModuleRegistry {
+        &self.modules
+    }
+
+    /// Compiles the module at `key`, a path the registry gave, unless it already was.
+    pub(crate) fn compile_module(&self, key: &Path) -> Result<(), Error> {
+        self.modules.get(&self.engine, key).map(drop)
+    }
+
+    /// Whether the source of any module this engine compiled contains `word`.
+    pub(crate) fn modules_mention(&self, word: &str) -> bool {
+        self.modules.mention(word)
+    }
+
+    /// Evaluates `block` from `file`, which is `page` or the layout rendering it. A call to a module the page doesn't
+    /// bind is explained in terms of `page`.
     pub fn eval_block(
         &self,
         scope: &mut rhai::Scope<'static>,
         block: &Block,
         file: &Path,
+        page: &Path,
         escape: Escape,
     ) -> Result<Output, ScriptError> {
-        let file_str = file.display().to_string();
-        CURRENT_FILE.with(|f| f.borrow_mut().clone_from(&file_str));
-        CURRENT_START.with(|s| s.set(block.span));
-        let map_pos = |pos: rhai::Position| {
-            let (line, col) = (pos.line()?, pos.position().unwrap_or(1));
-            Some(Span {
-                line: block.span.line + line - 1,
-                column: if line == 1 {
-                    block.span.column + col - 1
-                } else {
-                    col
-                },
-            })
-        };
-        let mut ast = self
-            .engine
-            .compile(&block.source)
-            .map_err(|e| ScriptError {
-                message: parse_message(&e),
-                location: map_pos(e.position()),
-                stack: Vec::new(),
-            })?;
-        ast.set_source(file_str);
-        let runtime_err = |e: Box<rhai::EvalAltResult>| runtime_error(*e, map_pos);
-        match block.kind {
-            BlockKind::Setup => {
-                self.engine
-                    .run_ast_with_scope(scope, &ast)
-                    .map_err(runtime_err)?;
-                Ok(Output::Nothing)
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT_PAGE.with(|p| *p.borrow_mut() = self.0.take());
             }
-            BlockKind::Output => {
-                let value = self
-                    .engine
-                    .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                    .map_err(runtime_err)?;
-                to_output(value, escape).map_err(|message| ScriptError {
-                    message,
-                    location: Some(block.span),
-                    stack: Vec::new(),
-                })
+        }
+        let _page = Restore(CURRENT_PAGE.with(|p| p.borrow_mut().replace(page.to_path_buf())));
+        FAILED_ON_INCLUDE.with(|f| f.set(false));
+        include::forget_raised();
+        let file_str = file.display().to_string();
+        let imports = imports_for(scope, &block.source);
+        let prefix = imports.chars().count();
+        let source = if imports.is_empty() {
+            std::borrow::Cow::Borrowed(block.source.as_str())
+        } else {
+            std::borrow::Cow::Owned(imports + block.source.as_str())
+        };
+        set_position(&file_str, block.span, prefix);
+        let map_pos = |pos: rhai::Position| in_file(block.span, prefix, pos);
+        let mut ast = self.engine.compile(&*source).map_err(|e| ScriptError {
+            message: parse_message(&e),
+            location: map_pos(e.position()),
+            stack: Vec::new(),
+        })?;
+        ast.set_source(file_str);
+        let result = match block.kind {
+            BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
+            BlockKind::Output => self
+                .engine
+                .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                .map(Some),
+        };
+        match result {
+            Ok(None) => Ok(Output::Nothing),
+            Ok(Some(value)) => to_output(value, escape).map_err(|message| ScriptError {
+                message,
+                location: Some(block.span),
+                stack: Vec::new(),
+            }),
+            Err(e) => {
+                FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
+                let hint = self.missing_hint(&e, &source, scope, page);
+                let mut err = runtime_error(*e, map_pos);
+                if let Some(hint) = hint {
+                    err.message = hint;
+                }
+                Err(err)
             }
         }
     }
 
+    /// What to say instead of Rhai's message when `err` is a call, made in `source`, to a namespace the page's scope
+    /// doesn't bind and a shared module has the function.
+    fn missing_hint(
+        &self,
+        err: &rhai::EvalAltResult,
+        source: &str,
+        scope: &rhai::Scope<'static>,
+        page: &Path,
+    ) -> Option<String> {
+        let call = missing::call(err, source)?;
+        let bound = with_modules(scope, |set| {
+            set.is_some_and(|set| set.iter().any(|b| b.alias == call.namespace))
+        });
+        if bound {
+            return None;
+        }
+        missing::hint(&call, &self.modules, page)
+    }
+
+    /// Runs `path`, the sidecar of `page`, in `scope`. Its code can call the modules bound in `scope`, as the page's
+    /// blocks can.
     pub fn run_file(
         &self,
         scope: &mut rhai::Scope<'static>,
         path: &Path,
+        page: &Path,
     ) -> Result<(), ScriptError> {
-        let ast = self.compile_file(path)?;
-        self.engine
-            .run_ast_with_scope(scope, &ast)
-            .map_err(|e| runtime_error(*e, file_span))
+        let path_str = path.display().to_string();
+        let start = Span { line: 1, column: 1 };
+        set_position(&path_str, start, 0);
+        let src = std::fs::read_to_string(path).map_err(|e| ScriptError {
+            message: e.to_string(),
+            location: None,
+            stack: Vec::new(),
+        })?;
+        let imports = imports_for(scope, &src);
+        let prefix = imports.chars().count();
+        let source = imports + src.as_str();
+        set_position(&path_str, start, prefix);
+        let map_pos = |pos: rhai::Position| in_file(start, prefix, pos);
+        let mut ast = self.engine.compile(&source).map_err(|e| ScriptError {
+            message: parse_message(&e),
+            location: map_pos(e.position()),
+            stack: Vec::new(),
+        })?;
+        ast.set_source(path_str);
+        self.engine.run_ast_with_scope(scope, &ast).map_err(|e| {
+            let hint = self.missing_hint(&e, &source, scope, page);
+            let mut err = runtime_error(*e, map_pos);
+            if let Some(hint) = hint {
+                err.message = hint;
+            }
+            err
+        })
     }
 
     /// Runs a whole file and returns its final expression.
@@ -283,8 +586,7 @@ impl ScriptEngine {
 
     fn compile_file(&self, path: &Path) -> Result<rhai::AST, ScriptError> {
         let path_str = path.display().to_string();
-        CURRENT_FILE.with(|f| f.borrow_mut().clone_from(&path_str));
-        CURRENT_START.with(|s| s.set(Span { line: 1, column: 1 }));
+        set_position(&path_str, Span { line: 1, column: 1 }, 0);
         let plain = |message: String, pos: rhai::Position| ScriptError {
             message,
             location: file_span(pos),
@@ -299,6 +601,39 @@ impl ScriptEngine {
         ast.set_source(path_str);
         Ok(ast)
     }
+}
+
+fn script_message(message: String) -> ErrorKind {
+    ErrorKind::Script(ScriptError {
+        message,
+        location: None,
+        stack: Vec::new(),
+    })
+}
+
+/// An error for each `.rhai` file directly in the site's or the theme's `includes/`, which holds only includes now.
+fn leftover_includes(roots: &Roots) -> Vec<Error> {
+    let mut errors = Vec::new();
+    for root in std::iter::once(&roots.site).chain(roots.theme.as_ref()) {
+        let dir = root.join("includes");
+        let mut files = match list_rhai(&dir) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                errors.push(Error::new(dir, e));
+                continue;
+            }
+        };
+        files.sort();
+        for file in files {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let message = format!(
+                "`includes/{name}` is a module now: move it to `modules/{name}`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
+            );
+            errors.push(Error::new(&file, script_message(message)));
+        }
+    }
+    errors
 }
 
 /// The message for a Rhai parse error; Rhai's wording for the disabled `eval` doesn't say why it's disabled.
@@ -318,8 +653,8 @@ fn file_span(pos: rhai::Position) -> Option<Span> {
     })
 }
 
-/// Splits a runtime error into the failing call site, the innermost message and the include call chain.
-/// `map_pos` maps the outermost position (the caller's own source); frame positions are within include files.
+/// Splits a runtime error into the failing call site, the innermost message and the module call chain.
+/// `map_pos` maps the outermost position (the caller's own source); frame positions are within module files.
 fn runtime_error(
     mut err: rhai::EvalAltResult,
     map_pos: impl Fn(rhai::Position) -> Option<Span>,
@@ -347,7 +682,7 @@ fn runtime_error(
     };
     let message = match inner {
         rhai::EvalAltResult::ErrorStackOverflow(_) => {
-            "include call depth limit (32) exceeded; an include probably calls itself".to_string()
+            "call depth limit (32) exceeded; a function probably calls itself, directly or through others".to_string()
         }
         other => other.to_string(),
     };
@@ -393,12 +728,23 @@ fn write_value(
         Ok(())
     } else if value.is::<Html>() {
         *html = true;
-        let Html { markup, origin } = value.cast::<Html>();
+        let Html {
+            markup,
+            origins,
+            headings,
+        } = value.cast::<Html>();
         let start = out.html.len();
         out.html.push_str(&markup);
-        if let Some(origin) = origin {
-            out.origins.push((start..out.html.len(), origin));
-        }
+        out.origins.extend(
+            origins
+                .into_iter()
+                .map(|(at, origin)| (at.start + start..at.end + start, origin)),
+        );
+        out.headings
+            .extend(headings.into_iter().map(|h| IncludedHeading {
+                at: h.at.start + start..h.at.end + start,
+                ..h
+            }));
         Ok(())
     } else if value.is_array() {
         let items = value.into_array().map_err(|t| t.to_string())?;
@@ -433,21 +779,37 @@ mod tests {
                 column: 4,
             },
         };
-        engine.eval_block(&mut scope, &block, Path::new("page.md"), Escape::Html)
+        engine.eval_block(
+            &mut scope,
+            &block,
+            Path::new("page.md"),
+            Path::new("page.md"),
+            Escape::Html,
+        )
     }
-    /// An engine whose `includes/card.rhai` defines `card()` with its `raw` call on line 3.
+    fn roots(dir: &Path) -> Roots {
+        Roots {
+            site: dir.to_path_buf(),
+            theme: None,
+        }
+    }
+
+    /// An engine whose `modules/card.rhai` defines `card()` with its `raw` call on line 3.
     fn card_engine() -> (assert_fs::TempDir, ScriptEngine, PathBuf) {
         use assert_fs::prelude::*;
         let dir = assert_fs::TempDir::new().unwrap();
-        dir.child("includes/card.rhai")
+        dir.child("modules/card.rhai")
             .write_str("// a card\nfn card() {\n    raw(\"<a href='/x/'>here</a>\")\n}\n")
             .unwrap();
         let mut engine = ScriptEngine::new(dir.path());
-        engine
-            .load_includes(&[dir.path().join("includes")])
-            .unwrap();
-        let card = dir.path().join("includes/card.rhai");
+        engine.load_modules(&roots(dir.path())).unwrap();
+        let card = dir.path().join("modules/card.rhai");
         (dir, engine, card)
+    }
+
+    /// A block that imports the module `name` and runs `call` on it as `m`.
+    fn importing(name: &str, call: &str) -> String {
+        format!("{{ import \"{name}\" as m; {call} }}")
     }
 
     fn eval_in(engine: &ScriptEngine, src: &str) -> Output {
@@ -458,14 +820,20 @@ mod tests {
         };
         let mut scope = rhai::Scope::new();
         engine
-            .eval_block(&mut scope, &block, Path::new("page.md"), Escape::Html)
+            .eval_block(
+                &mut scope,
+                &block,
+                Path::new("page.md"),
+                Path::new("page.md"),
+                Escape::Html,
+            )
             .unwrap()
     }
 
     #[test]
-    fn raw_in_an_include_records_its_line() {
+    fn raw_in_a_module_records_its_line() {
         let (_dir, engine, card) = card_engine();
-        let Output::Html(m) = eval_in(&engine, "card()") else {
+        let Output::Html(m) = eval_in(&engine, &importing("card", "m::card()")) else {
             panic!("not html")
         };
         assert_eq!(
@@ -477,6 +845,118 @@ mod tests {
                     line: 3
                 }
             )]
+        );
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/modules")
+            .join(name)
+    }
+
+    /// Evaluates `src` as an output block on line 10 of a page, with `site` and `theme` as fixture roots.
+    fn eval_with(site: &str, theme: Option<&str>, src: &str) -> Result<Output, ScriptError> {
+        let roots = Roots {
+            site: fixture(site),
+            theme: theme.map(fixture),
+        };
+        let mut engine = ScriptEngine::new(&roots.site);
+        engine.load_modules(&roots).unwrap();
+        let mut scope = rhai::Scope::new();
+        let block = Block {
+            kind: BlockKind::Output,
+            source: src.into(),
+            span: Span {
+                line: 10,
+                column: 4,
+            },
+        };
+        engine.eval_block(
+            &mut scope,
+            &block,
+            Path::new("page.md"),
+            Path::new("page.md"),
+            Escape::Html,
+        )
+    }
+
+    #[test]
+    fn a_module_imports_another() {
+        let out = eval_with("theme", None, &importing("card", "m::card(\"<x>\")")).unwrap();
+        let Output::Html(m) = out else {
+            panic!("not html")
+        };
+        assert_eq!(m.html, "<article><b>theme &lt;x&gt;</b></article>");
+    }
+
+    #[test]
+    fn a_theme_module_imports_the_site_module_of_a_name() {
+        let src = importing("card", "m::card(\"y\")");
+        match eval_with("site", Some("theme"), &src).unwrap() {
+            Output::Html(m) => assert!(m.html.contains("<b>site y</b>"), "{m:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_import_works_under_a_relative_site_root() {
+        let roots = roots(Path::new("tests/fixtures/modules/relative"));
+        let mut engine = ScriptEngine::new(&roots.site);
+        engine.load_modules(&roots).unwrap();
+        let out = eval_in(&engine, &importing("price", "m::total(50)"));
+        assert_eq!(out, Output::Text("55".into()));
+    }
+
+    #[test]
+    fn runaway_recursion_is_a_clean_error() {
+        let err = eval_with("loop", None, &importing("ping", "m::ping(0)")).unwrap_err();
+        assert_eq!(
+            err.message,
+            "call depth limit (32) exceeded; a function probably calls itself, directly or through others"
+        );
+        assert_eq!(err.location.unwrap().line, 10);
+    }
+
+    #[test]
+    fn module_syntax_error_names_file_and_line() {
+        let mut engine = ScriptEngine::new(&fixture("broken"));
+        let errs = engine.load_modules(&roots(&fixture("broken"))).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].path, fixture("broken/modules/bad.rhai"));
+        match &errs[0].kind {
+            ErrorKind::Script(e) => assert_eq!(e.location.unwrap().line, 1),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn runtime_error_in_a_module_has_a_frame() {
+        let err = eval_with("errors", None, &importing("fail", "m::fail(1)")).unwrap_err();
+        assert_eq!(err.location.unwrap().line, 10);
+        let frame = &err.stack[0];
+        assert_eq!(frame.function, "fail");
+        assert!(frame.file.ends_with("fail.rhai"));
+        assert_eq!(frame.line, 3);
+    }
+
+    #[test]
+    fn leftover_include_rhai_in_the_theme_is_an_error() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("t/includes/notes.rhai").touch().unwrap();
+        dir.child("t/includes/notes.md").touch().unwrap();
+        let mut engine = ScriptEngine::new(dir.path());
+        let errs = engine
+            .load_modules(&Roots {
+                site: dir.path().to_path_buf(),
+                theme: Some(dir.path().join("t")),
+            })
+            .unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].path, dir.path().join("t/includes/notes.rhai"));
+        assert_eq!(
+            errs[0].kind.to_string(),
+            "`includes/notes.rhai` is a module now: move it to `modules/notes.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
         );
     }
 
@@ -492,7 +972,8 @@ mod tests {
     #[test]
     fn array_output_keeps_each_range() {
         let (_dir, engine, card) = card_engine();
-        let Output::Html(m) = eval_in(&engine, "[card(), \"<\", card()]") else {
+        let Output::Html(m) = eval_in(&engine, &importing("card", "[m::card(), \"<\", m::card()]"))
+        else {
             panic!("not html")
         };
         let card_len = "<a href='/x/'>here</a>".len();
@@ -521,7 +1002,13 @@ mod tests {
         };
         assert_eq!(
             engine
-                .eval_block(&mut scope, &block, Path::new("p.json"), Escape::None)
+                .eval_block(
+                    &mut scope,
+                    &block,
+                    Path::new("p.json"),
+                    Path::new("p.json"),
+                    Escape::None
+                )
                 .unwrap(),
             Output::Html("<a>1<b>".into())
         );
@@ -531,7 +1018,13 @@ mod tests {
         };
         assert_eq!(
             engine
-                .eval_block(&mut scope, &block, Path::new("p.json"), Escape::None)
+                .eval_block(
+                    &mut scope,
+                    &block,
+                    Path::new("p.json"),
+                    Path::new("p.json"),
+                    Escape::None
+                )
                 .unwrap(),
             Output::Text("<a>".into())
         );
@@ -586,13 +1079,25 @@ mod tests {
         };
         assert_eq!(
             engine
-                .eval_block(&mut scope, &setup, Path::new("p.md"), Escape::Html)
+                .eval_block(
+                    &mut scope,
+                    &setup,
+                    Path::new("p.md"),
+                    Path::new("p.md"),
+                    Escape::Html
+                )
                 .unwrap(),
             Output::Nothing
         );
         assert_eq!(
             engine
-                .eval_block(&mut scope, &out, Path::new("p.md"), Escape::Html)
+                .eval_block(
+                    &mut scope,
+                    &out,
+                    Path::new("p.md"),
+                    Path::new("p.md"),
+                    Escape::Html
+                )
                 .unwrap(),
             Output::Text("42".into())
         );
@@ -634,16 +1139,14 @@ mod tests {
         );
     }
     #[test]
-    fn eval_in_an_include_is_explained_at_the_call() {
+    fn eval_in_a_module_is_explained_at_the_call() {
         use assert_fs::prelude::*;
         let dir = assert_fs::TempDir::new().unwrap();
-        dir.child("includes/bad.rhai")
+        dir.child("modules/bad.rhai")
             .write_str("// x\nfn bad() {\n    eval(\"1\")\n}\n")
             .unwrap();
         let mut engine = ScriptEngine::new(dir.path());
-        let err = engine
-            .load_includes(&[dir.path().join("includes")])
-            .unwrap_err();
+        let err = engine.load_modules(&roots(dir.path())).unwrap_err();
         let text = format!("{err:?}");
         assert!(text.contains("visible in the site's files"), "{text}");
         assert!(!text.contains("reserved keyword"), "{text}");
@@ -658,12 +1161,136 @@ mod tests {
         assert!(!err.message.contains("visible in the site's files"));
     }
     #[test]
-    fn import_is_disabled() {
+    fn import_of_an_absolute_path_is_refused() {
         use assert_fs::prelude::*;
         let dir = assert_fs::TempDir::new().unwrap();
         dir.child("m.rhai").write_str("fn f() { 1 }").unwrap();
         let module = dir.path().join("m");
         let src = format!("import {:?} as m; m::f()", module.to_str().unwrap());
         assert!(eval(&src).is_err());
+    }
+    /// A scope holding a page's module set, binding each `(alias, name)` to the module `name` finds.
+    fn bound_scope(engine: &ScriptEngine, bindings: &[(&str, &str)]) -> rhai::Scope<'static> {
+        let set = bindings
+            .iter()
+            .map(|(alias, name)| bindings::Binding {
+                alias: (*alias).to_string(),
+                key: engine.module_registry().key_for(name, None).unwrap(),
+            })
+            .collect();
+        let mut scope = rhai::Scope::new();
+        push_modules(&mut scope, &set);
+        scope
+    }
+
+    fn eval_bound(
+        engine: &ScriptEngine,
+        scope: &mut rhai::Scope<'static>,
+        src: &str,
+    ) -> Result<Output, ScriptError> {
+        let block = Block {
+            kind: BlockKind::Output,
+            source: src.into(),
+            span: Span {
+                line: 10,
+                column: 4,
+            },
+        };
+        engine.eval_block(
+            scope,
+            &block,
+            Path::new("page.md"),
+            Path::new("page.md"),
+            Escape::Html,
+        )
+    }
+
+    #[test]
+    fn unbound_namespace_is_not_imported() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/bad.rhai")
+            .write_str("throw \"bad top level\";\nfn f() { 1 }")
+            .unwrap();
+        dir.child("modules/price.rhai")
+            .write_str("fn f() { 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let mut scope = bound_scope(&engine, &[("bad", "bad"), ("price", "price")]);
+        assert_eq!(
+            eval_bound(&engine, &mut scope, "price::f()").unwrap(),
+            Output::Text("2".into())
+        );
+        let err = eval_bound(&engine, &mut scope, "bad::f()").unwrap_err();
+        assert!(err.message.contains("bad top level"), "{}", err.message);
+    }
+
+    #[test]
+    fn first_line_columns_skip_a_non_ascii_prefix() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/café/price.rhai")
+            .write_str("fn f() { 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let mut scope = bound_scope(&engine, &[("price", "café/price")]);
+        let err = eval_bound(&engine, &mut scope, " price::nope()").unwrap_err();
+        assert_eq!(
+            err.location,
+            Some(Span {
+                line: 10,
+                column: 12
+            })
+        );
+        let err = eval_bound(&engine, &mut scope, "price::f() +\n  nope()").unwrap_err();
+        assert_eq!(
+            err.location,
+            Some(Span {
+                line: 11,
+                column: 3
+            })
+        );
+    }
+
+    #[test]
+    fn asset_miss_columns_skip_the_prefix() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/price.rhai")
+            .write_str("fn f() { 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let mut scope = bound_scope(&engine, &[("price", "price")]);
+        take_asset_misses();
+        let ctx = LinkContext {
+            index: Arc::default(),
+            page_rel: PathBuf::from("page.md"),
+            base_path: String::new(),
+            markdown: MarkdownConfig::default(),
+            assets: Arc::new(AssetMap::new(false, "")),
+        };
+        with_link_context(ctx, || {
+            eval_bound(&engine, &mut scope, "[price::f(), asset(\"nope.png\")]").unwrap()
+        });
+        let misses = take_asset_misses();
+        assert_eq!(
+            misses[0].location,
+            Some(Span {
+                line: 10,
+                column: 17
+            })
+        );
+    }
+
+    #[test]
+    fn a_block_imports_a_site_module() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/price.rhai")
+            .write_str("fn double(x) { x * 2 }")
+            .unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        let out = eval_in(&engine, "{ import \"price\" as p; p::double(21) }");
+        assert_eq!(out, Output::Text("42".into()));
     }
 }

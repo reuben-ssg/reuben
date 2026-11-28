@@ -195,10 +195,11 @@ fn scope_with_toc(
     scope.push_constant("site", scopes.site.clone());
     scope.push_constant("data", scopes.data.clone());
     scope.push_constant("collections", scopes.collections.clone());
+    crate::script::push_modules(&mut scope, &page.modules);
 
     if let Some(sidecar) = &page.sidecar {
         engine
-            .run_file(&mut scope, sidecar)
+            .run_file(&mut scope, sidecar, &page.source)
             .map_err(|e| vec![Error::new(sidecar, ErrorKind::Script(e))])?;
     }
     Ok(scope)
@@ -266,19 +267,29 @@ pub fn render_body(
 
     let mut outputs = Vec::with_capacity(extracted.blocks.len());
     let mut errors = Vec::new();
+    // A block that failed only because an include did adds no error: the include is reported once for the build.
+    let mut failed = false;
     for block in &extracted.blocks {
-        match engine.eval_block(&mut scope, block, &page.source, Escape::Html) {
+        match engine.eval_block(&mut scope, block, &page.source, &page.source, Escape::Html) {
             Ok(out) => outputs.push(out),
             Err(e) => {
-                errors.push(Error::new(&page.source, ErrorKind::Script(e)));
+                failed = true;
+                if !crate::script::failed_on_include() {
+                    errors.push(Error::new(&page.source, ErrorKind::Script(e)));
+                }
                 outputs.push(Output::Nothing);
             }
         }
     }
     // A failed block is spliced as `Output::Nothing`, so link and math errors on the page still surface.
     splice::splice(&mut doc, &outputs, &extracted.map.lines());
-    // Ids are assigned first so a heading's slug reads its LaTeX, not the MathML's annotation.
-    let toc = headings::toc_array(&headings::assign_ids(&mut doc));
+    // Ids are assigned first so a heading's slug reads its LaTeX, not the MathML's annotation. Includes are cached
+    // across pages, so the ids of their headings are made unique here, per page.
+    let toc = headings::toc_array(&headings::assign_ids_with_includes(
+        &mut doc,
+        &mut outputs,
+        false,
+    ));
     let (link_problems, anchors) = links::resolve_tree(
         &mut doc,
         &page.rel,
@@ -294,7 +305,7 @@ pub fn render_body(
             Error::new(&page.source, ErrorKind::Math { message, location })
         }));
     }
-    if !errors.is_empty() {
+    if failed || !errors.is_empty() {
         return Err(Failed { errors, anchors });
     }
 

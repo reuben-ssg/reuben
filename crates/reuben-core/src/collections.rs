@@ -278,6 +278,7 @@ mod tests {
             front_matter_sources: Default::default(),
             draft_excluded: false,
             pre_block: None,
+            modules: Default::default(),
             rules: reuben_a11y::RuleSet::all(),
         }
     }

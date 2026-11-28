@@ -314,6 +314,31 @@ pub fn source_links(doc: &Document) -> Vec<String> {
     out
 }
 
+/// Whether `url` is resolved against the page it's on: not a source link, root-relative, external, or within the page.
+pub(crate) fn is_relative_link(url: &str) -> bool {
+    !(url.is_empty()
+        || url.starts_with("@/")
+        || url.starts_with(['/', '#', '?'])
+        || has_scheme(url))
+}
+
+/// Each Markdown link and image in `doc` whose destination is relative, with its position.
+pub(crate) fn relative_links(doc: &Document) -> Vec<(Span, String)> {
+    fn collect(node: &Node, out: &mut Vec<(Span, String)>) {
+        if let NodeKind::Link { url, .. } | NodeKind::Image { url, .. } = &node.kind
+            && is_relative_link(url)
+        {
+            out.push((node.span, url.clone()));
+        }
+        for child in &node.children {
+            collect(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    collect(doc, &mut out);
+    out
+}
+
 struct Resolver<'a> {
     from_rel: &'a Path,
     index: &'a PageIndex,
@@ -634,6 +659,25 @@ mod tests {
             "",
         ] {
             assert!(parse_source_link(dest).is_none(), "{dest}");
+        }
+    }
+
+    #[test]
+    fn relative_links_are_told_apart() {
+        for dest in ["rules.md", "../img/a.png", "./b.md", "a/b.html"] {
+            assert!(is_relative_link(dest), "{dest}");
+        }
+        for dest in [
+            "@/guide/rules.md#anchor",
+            "/guide/rules/",
+            "//cdn.example.com/x.js",
+            "https://example.com",
+            "mailto:a@b.c",
+            "#section",
+            "?q=1",
+            "",
+        ] {
+            assert!(!is_relative_link(dest), "{dest}");
         }
     }
 

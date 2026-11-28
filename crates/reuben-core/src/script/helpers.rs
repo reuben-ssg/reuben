@@ -4,17 +4,18 @@ use std::path::{Path, PathBuf};
 
 use rhai::{Array, Dynamic, Engine, EvalAltResult, NativeCallContext};
 
-use super::{Html, IncludeFiles, collection, record_asset_miss, with_current_link};
+use super::include::relative_link_message;
+use super::{Html, IncludeFiles, collection, in_include, record_asset_miss, with_current_link};
 use crate::config::MarkdownConfig;
-use crate::doc::Origin;
+use crate::doc::{Document, Origin};
 use crate::html::{HtmlOptions, escape_text, render_opts};
-use crate::links::{parse_source_link, resolve_tree, source_links};
+use crate::links::{parse_source_link, relative_links, resolve_tree, source_links};
 use crate::markdown::parse_with;
 use crate::math::render_math;
 
 type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
 
-/// The include file and line a native function was called from, or `None` when the caller isn't an include.
+/// The module file and line a native function was called from, or `None` when the caller isn't a module.
 fn origin_of(ctx: &NativeCallContext, files: &IncludeFiles) -> Option<Origin> {
     let source = ctx.call_source()?;
     let known = files.read().is_ok_and(|f| f.contains(source));
@@ -40,9 +41,8 @@ pub fn register(engine: &mut Engine, site_root: &Path, include_files: &IncludeFi
     let root: PathBuf = site_root.to_path_buf();
     let raw_files = include_files.clone();
     engine
-        .register_fn("raw", move |ctx: NativeCallContext, s: &str| Html {
-            markup: s.to_string(),
-            origin: origin_of(&ctx, &raw_files),
+        .register_fn("raw", move |ctx: NativeCallContext, s: &str| {
+            Html::made_by(s.to_string(), origin_of(&ctx, &raw_files))
         })
         .register_fn("escape", |s: &str| escape_text(s).into_owned())
         .register_fn("sort_by", |items: &mut Array, key: &str| {
@@ -87,40 +87,59 @@ pub fn register_markdown(
         .register_fn(
             "markdown",
             move |ctx: NativeCallContext, s: &str| -> RhaiResult<Html> {
-                let config = with_current_link(|ctx| {
-                    ctx.map_or_else(|| default.clone(), |c| c.markdown.clone())
-                });
-                let math = config.math;
-                let mut doc = parse_with(s, 1, math);
-                if math {
-                    render_math(&mut doc).map_err(|errors| {
-                        let (span, message) = &errors[0];
-                        format!("math at {}:{}: {message}", span.line, span.column)
-                    })?;
-                }
-                // Anchors aren't checked here: the output may land anywhere on the page.
-                let messages: Vec<String> = with_current_link(|ctx| match ctx {
-                    Some(ctx) => {
-                        resolve_tree(&mut doc, &ctx.page_rel, &ctx.index, &ctx.base_path, false)
-                            .0
-                            .iter()
-                            .map(|(_, p)| p.to_string())
-                            .collect()
-                    }
-                    None => source_links(&doc)
-                        .into_iter()
-                        .map(|dest| format!("markdown: `{dest}` needs a page being built"))
-                        .collect(),
-                });
-                if !messages.is_empty() {
-                    return Err(messages.join("; ").into());
-                }
-                Ok(Html {
-                    markup: render_opts(&doc, &HtmlOptions::from(&config)),
-                    origin: origin_of(&ctx, &markdown_files),
-                })
+                let config = fragment_config(&default);
+                let doc = parse_with(s, 1, config.math);
+                Ok(Html::made_by(
+                    render_markdown_fragment(doc, &config)?,
+                    origin_of(&ctx, &markdown_files),
+                ))
             },
         );
+}
+
+/// The `[markdown]` settings a fragment renders with: the page's while one renders, otherwise `default`.
+pub(crate) fn fragment_config(default: &MarkdownConfig) -> MarkdownConfig {
+    with_current_link(|ctx| ctx.map_or_else(|| default.clone(), |c| c.markdown.clone()))
+}
+
+/// Renders a parsed fragment of Markdown to HTML with `config`: its math, and its source links resolved against the
+/// page being built.
+pub(crate) fn render_markdown_fragment(
+    mut doc: Document,
+    config: &MarkdownConfig,
+) -> Result<String, String> {
+    if config.math {
+        render_math(&mut doc).map_err(|errors| {
+            let (span, message) = &errors[0];
+            format!("math at {}:{}: {message}", span.line, span.column)
+        })?;
+    }
+    // An include's output is shared by every page that uses it, so a link in it can't depend on which page that is.
+    if in_include() {
+        let messages: Vec<String> = relative_links(&doc)
+            .into_iter()
+            .map(|(_, url)| format!("markdown: {}", relative_link_message(&url)))
+            .collect();
+        if !messages.is_empty() {
+            return Err(messages.join("; "));
+        }
+    }
+    // Anchors aren't checked here: the output may land anywhere on the page.
+    let messages: Vec<String> = with_current_link(|ctx| match ctx {
+        Some(ctx) => resolve_tree(&mut doc, &ctx.page_rel, &ctx.index, &ctx.base_path, false)
+            .0
+            .iter()
+            .map(|(_, p)| p.to_string())
+            .collect(),
+        None => source_links(&doc)
+            .into_iter()
+            .map(|dest| format!("markdown: `{dest}` needs a page being built"))
+            .collect(),
+    });
+    if !messages.is_empty() {
+        return Err(messages.join("; "));
+    }
+    Ok(render_opts(&doc, &HtmlOptions::from(config)))
 }
 
 /// Registering again replaces the earlier `url_for`, so this is also how the real `base_url` is applied.
@@ -130,6 +149,10 @@ pub fn register_url_for(engine: &mut Engine, base_url: &str) {
         let Some(parsed) = parse_source_link(path) else {
             return Ok(url_for(&base, path));
         };
+        // An include's output is shared by every page that uses it, so it has no page to resolve against.
+        if in_include() && parsed.as_ref().is_ok_and(|link| !link.rooted) {
+            return Err(format!("url_for: {}", relative_link_message(path)).into());
+        }
         let resolved = with_current_link(|ctx| {
             let ctx = ctx.ok_or_else(|| format!("url_for: `{path}` needs a page being built"))?;
             parsed
