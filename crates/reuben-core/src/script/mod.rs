@@ -113,6 +113,30 @@ thread_local! {
     static CURRENT_PAGE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     /// Whether the last block `eval_block` ran failed only because an include it called failed.
     static FAILED_ON_INCLUDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many include renders this thread is inside. While it's above zero, `url_for` and `markdown()` refuse
+    /// relative links: the include's output is shared by every page that uses it.
+    static INCLUDE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether an include is rendering on this thread.
+fn in_include() -> bool {
+    INCLUDE_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Marks this thread as rendering an include until dropped.
+struct InInclude;
+
+impl InInclude {
+    fn enter() -> Self {
+        INCLUDE_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for InInclude {
+    fn drop(&mut self) {
+        INCLUDE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 /// The page being rendered on this thread, if a block of it is running.
@@ -333,7 +357,7 @@ impl ScriptEngine {
         };
         let modules = modules::ModuleRegistry::new(roots.clone(), include_files.clone());
         engine.set_module_resolver(modules.clone());
-        let includes = Arc::new(include::IncludeRegistry::new(roots));
+        let includes = Arc::new(include::IncludeRegistry::new(roots, modules.clone()));
         include::register(&mut engine, includes.clone());
         engine.on_print(|text| {
             CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
@@ -364,7 +388,7 @@ impl ScriptEngine {
     pub(crate) fn load_modules(&mut self, roots: &Roots) -> Result<(), Vec<Error>> {
         self.modules = modules::ModuleRegistry::new(roots.clone(), self.include_files.clone());
         self.engine.set_module_resolver(self.modules.clone());
-        let includes = include::IncludeRegistry::new(roots.clone());
+        let includes = include::IncludeRegistry::new(roots.clone(), self.modules.clone());
         includes.set_markdown(self.includes.markdown());
         self.includes = Arc::new(includes);
         include::register(&mut self.engine, self.includes.clone());
@@ -511,15 +535,41 @@ impl ScriptEngine {
         missing::hint(&call, &self.modules, page)
     }
 
+    /// Runs `path`, the sidecar of `page`, in `scope`. Its code can call the modules bound in `scope`, as the page's
+    /// blocks can.
     pub fn run_file(
         &self,
         scope: &mut rhai::Scope<'static>,
         path: &Path,
+        page: &Path,
     ) -> Result<(), ScriptError> {
-        let ast = self.compile_file(path)?;
-        self.engine
-            .run_ast_with_scope(scope, &ast)
-            .map_err(|e| runtime_error(*e, file_span))
+        let path_str = path.display().to_string();
+        let start = Span { line: 1, column: 1 };
+        set_position(&path_str, start, 0);
+        let src = std::fs::read_to_string(path).map_err(|e| ScriptError {
+            message: e.to_string(),
+            location: None,
+            stack: Vec::new(),
+        })?;
+        let imports = imports_for(scope, &src);
+        let prefix = imports.chars().count();
+        let source = imports + src.as_str();
+        set_position(&path_str, start, prefix);
+        let map_pos = |pos: rhai::Position| in_file(start, prefix, pos);
+        let mut ast = self.engine.compile(&source).map_err(|e| ScriptError {
+            message: parse_message(&e),
+            location: map_pos(e.position()),
+            stack: Vec::new(),
+        })?;
+        ast.set_source(path_str);
+        self.engine.run_ast_with_scope(scope, &ast).map_err(|e| {
+            let hint = self.missing_hint(&e, &source, scope, page);
+            let mut err = runtime_error(*e, map_pos);
+            if let Some(hint) = hint {
+                err.message = hint;
+            }
+            err
+        })
     }
 
     /// Runs a whole file and returns its final expression.

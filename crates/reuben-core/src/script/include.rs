@@ -17,10 +17,11 @@ use rhai::{
 
 use super::helpers::{fragment_config, render_markdown_fragment};
 use super::lookup::{self, Kind, Roots};
-use super::modules::{cycle, from_smallest};
+use super::missing;
+use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
 use super::{
-    Frame, Html, SavedPosition, ScriptError, file_span, in_file, parse_message, runtime_error,
-    set_position, to_output,
+    Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, parse_message,
+    runtime_error, set_position, to_output,
 };
 use crate::blocks::{self, Block, BlockKind, Extracted};
 use crate::config::MarkdownConfig;
@@ -75,9 +76,42 @@ enum Parsed {
         extracted: Extracted,
         doc: Document,
         /// Each block compiled, in block order.
-        asts: Vec<Result<AST, Part>>,
+        asts: Vec<Result<BlockAst, Part>>,
     },
-    Script(AST),
+    Script {
+        ast: AST,
+        code: String,
+    },
+}
+
+/// A block of a Markdown include, compiled after the imports the blocks before it made.
+struct BlockAst {
+    ast: AST,
+    /// How many characters of imports `code` starts with, before the block's own first line.
+    prefix: usize,
+    /// What was compiled: the imports, then the block.
+    code: String,
+}
+
+/// An `import` statement for each top-level `import "path" as alias;` in `ast` after its first `prefix` characters,
+/// for the blocks after it.
+fn own_imports(ast: &AST, prefix: usize) -> String {
+    let mut out = String::new();
+    for stmt in ast.statements() {
+        let rhai::Stmt::Import(import, pos) = stmt else {
+            continue;
+        };
+        if pos.line() == Some(1) && pos.position().is_some_and(|column| column <= prefix) {
+            continue;
+        }
+        let (Expr::StringConstant(path, _), alias) = (&import.0, &import.1) else {
+            continue;
+        };
+        if !alias.name.is_empty() {
+            let _ = write!(out, "import {} as {}; ", string_literal(path), alias.name);
+        }
+    }
+    out
 }
 
 /// Why a render failed: problems in the include itself, and the includes it called that failed.
@@ -244,6 +278,8 @@ type Hook = Box<dyn Fn(&Path, bool) + Send + Sync>;
 /// Finds include files and renders them with the site's `site` and `data`.
 pub(crate) struct IncludeRegistry {
     roots: Roots,
+    /// The site's modules, for saying which one has a function an include called without importing it.
+    modules: ModuleRegistry,
     /// Each root as given, with its canonical form, so a canonical include path can be named the way the site is.
     real_roots: Vec<(PathBuf, PathBuf)>,
     /// What a render outside a page uses; a page render's link context supplies its own.
@@ -302,13 +338,14 @@ impl Drop for Cleanup<'_> {
 }
 
 impl IncludeRegistry {
-    pub(crate) fn new(roots: Roots) -> Self {
+    pub(crate) fn new(roots: Roots, modules: ModuleRegistry) -> Self {
         let real_roots = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())
             .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
             .collect();
         Self {
             roots,
+            modules,
             real_roots,
             markdown: RwLock::default(),
             site: RwLock::default(),
@@ -584,9 +621,11 @@ impl IncludeRegistry {
             .parsed(engine, real, &entry.named, &file, config.math)
             .map_err(Failure::own)?;
         let _saved = SavedPosition::save();
+        let _in_include = InInclude::enter();
         let mut scope = self.scope(args.clone());
         let include = Include {
             engine,
+            modules: &self.modules,
             named: &entry.named,
             file: &file,
             args: &args,
@@ -597,7 +636,7 @@ impl IncludeRegistry {
                 doc,
                 asts,
             } => include.markdown(extracted, doc, asts, &mut scope, &config),
-            Parsed::Script(ast) => include.script(ast, &mut scope, &config),
+            Parsed::Script { ast, code } => include.script(ast, code, &mut scope, &config),
         }
     }
 
@@ -638,7 +677,8 @@ impl IncludeRegistry {
             Ok(ast)
         };
         if real.extension().is_some_and(|e| e == "rhai") {
-            return compile(&source, &file_span).map(Parsed::Script);
+            let ast = compile(&source, &file_span)?;
+            return Ok(Parsed::Script { ast, code: source });
         }
         let first = source
             .lines()
@@ -657,11 +697,19 @@ impl IncludeRegistry {
         let extracted =
             blocks::extract(&source, 1, &ranges).map_err(|e| (Some(e.span), e.message))?;
         let doc = markdown::parse_extracted(&extracted, 1, math);
-        let asts = extracted
-            .blocks
-            .iter()
-            .map(|block| compile(&block.source, &|pos| in_file(block.span, 0, pos)))
-            .collect();
+        // Each block runs with a fresh set of imports, so the imports earlier blocks made go before it, as a page's
+        // bound modules go before its blocks.
+        let mut carried = String::new();
+        let mut asts = Vec::with_capacity(extracted.blocks.len());
+        for block in &extracted.blocks {
+            let prefix = carried.chars().count();
+            let code = format!("{carried}{}", block.source);
+            let compiled = compile(&code, &|pos| in_file(block.span, prefix, pos)).map(|ast| {
+                carried.push_str(&own_imports(&ast, prefix));
+                BlockAst { ast, prefix, code }
+            });
+            asts.push(compiled);
+        }
         Ok(Parsed::Markdown {
             extracted,
             doc,
@@ -747,6 +795,7 @@ pub(crate) fn canonical_key(args: &Map) -> Result<String, String> {
 /// One include file being rendered.
 struct Include<'a> {
     engine: &'a Engine,
+    modules: &'a ModuleRegistry,
     /// The file relative to its root, for messages.
     named: &'a str,
     /// The file as the site names it, which is the source its code runs under.
@@ -759,7 +808,7 @@ impl Include<'_> {
         &self,
         extracted: &Extracted,
         doc: &Document,
-        asts: &[Result<AST, Part>],
+        asts: &[Result<BlockAst, Part>],
         scope: &mut Scope<'static>,
         config: &MarkdownConfig,
     ) -> Result<Html, Failure> {
@@ -774,10 +823,12 @@ impl Include<'_> {
                 }
             }
         }
+        // Block output is text or ready markup, never a Markdown link, so the unspliced tree has every link, and its
+        // problems are reported with the blocks' own.
+        failure.absorb(link_failure(doc, true));
         failure.into_result()?;
         let mut doc = doc.clone();
         splice::splice(&mut doc, &outputs, &extracted.map.lines());
-        self.check_links(&doc, true)?;
         mark_lines(&mut doc);
         let html = render_with_headings(doc, &mut outputs, config)?;
         Ok(unmark_lines(html, self.file))
@@ -787,11 +838,13 @@ impl Include<'_> {
         &self,
         scope: &mut Scope<'static>,
         block: &Block,
-        ast: &Result<AST, Part>,
+        compiled: &Result<BlockAst, Part>,
     ) -> Result<Output, Failure> {
-        let ast = ast.as_ref().map_err(|part| Failure::own(part.clone()))?;
-        set_position(self.file, block.span, 0);
-        let at = |pos: Position| in_file(block.span, 0, pos);
+        let BlockAst { ast, prefix, code } = compiled
+            .as_ref()
+            .map_err(|part| Failure::own(part.clone()))?;
+        set_position(self.file, block.span, *prefix);
+        let at = |pos: Position| in_file(block.span, *prefix, pos);
         self.check_reads(ast, at)?;
         let result = match block.kind {
             BlockKind::Setup => self.engine.run_ast_with_scope(scope, ast).map(|()| None),
@@ -805,14 +858,57 @@ impl Include<'_> {
             Ok(Some(value)) => {
                 to_output(value, Escape::Html).map_err(|e| Failure::own((Some(block.span), e)))
             }
-            Err(e) => Err(failure_of(*e, at)),
+            Err(e) => Err(self.failure(*e, code, at)),
         }
+    }
+
+    /// `err`, raised by this include's `code`, as a failure, explaining a namespace the include never imported.
+    fn failure(
+        &self,
+        err: EvalAltResult,
+        code: &str,
+        at: impl Fn(Position) -> Option<Span>,
+    ) -> Failure {
+        let hint = self.import_hint(&err, code);
+        let mut failure = failure_of(err, at);
+        if let (Some(hint), [part]) = (hint, failure.parts.as_mut_slice()) {
+            part.message = hint;
+        }
+        failure
+    }
+
+    /// What to say instead of Rhai's "Module not found" when `code` calls a namespace it never imported.
+    fn import_hint(&self, err: &EvalAltResult, code: &str) -> Option<String> {
+        if !matches!(err, EvalAltResult::ErrorModuleNotFound(..)) {
+            return None;
+        }
+        let missing::Call {
+            namespace,
+            function,
+            arity,
+        } = missing::call(err, code)?;
+        let import = |name: &str| format!("`import {} as {namespace};`", string_literal(name));
+        let providers = self.modules.providers(&function, arity);
+        let imports = if providers.is_empty() {
+            import(&namespace)
+        } else {
+            providers
+                .iter()
+                .map(|p| import(&p.name))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        Some(format!(
+            "`{namespace}::{function}` isn't available here: an include gets no modules from the page; add {imports} to `{}` before the call",
+            self.named
+        ))
     }
 
     /// A script include's last expression, as markup: `raw()` output as it is, anything else as Markdown.
     fn script(
         &self,
         ast: &AST,
+        code: &str,
         scope: &mut Scope<'static>,
         config: &MarkdownConfig,
     ) -> Result<Html, Failure> {
@@ -822,7 +918,7 @@ impl Include<'_> {
         let value = self
             .engine
             .eval_ast_with_scope::<Dynamic>(scope, ast)
-            .map_err(|e| failure_of(*e, |pos| in_file(start, 0, pos)))?;
+            .map_err(|e| self.failure(*e, code, |pos| in_file(start, 0, pos)))?;
         // All of the output comes from the last expression, so that's the line it's attributed to.
         let line = ast
             .statements()
@@ -871,23 +967,7 @@ impl Include<'_> {
     /// A problem for every relative link in `doc`: an include lands on many pages, so there's nothing to be relative
     /// to.
     fn check_links(&self, doc: &Document, lines: bool) -> Result<(), Failure> {
-        let parts = relative_links(doc)
-            .into_iter()
-            .map(|(span, url)| {
-                (
-                    lines.then_some(span),
-                    format!(
-                        "link `{url}` is relative, but an include has no page of its own for it to be relative to; use a source link (`@/guide/rules.md`), a root-relative URL (`/guide/rules/`), an external URL or a `#fragment`"
-                    ),
-                )
-                    .into()
-            })
-            .collect();
-        Failure {
-            parts,
-            causes: Vec::new(),
-        }
-        .into_result()
+        link_failure(doc, lines).into_result()
     }
 
     /// A problem for the first `include.<key>` in `ast` whose key the call didn't pass, before any of it runs.
@@ -907,6 +987,25 @@ impl Include<'_> {
             }
         }
     }
+}
+
+/// A problem for every relative link in `doc`, at its line when `lines` is set.
+fn link_failure(doc: &Document, lines: bool) -> Failure {
+    let parts = relative_links(doc)
+        .into_iter()
+        .map(|(span, url)| (lines.then_some(span), relative_link_message(&url)).into())
+        .collect();
+    Failure {
+        parts,
+        causes: Vec::new(),
+    }
+}
+
+/// Why the relative link `url` can't be used in an include, and what to use instead.
+pub(super) fn relative_link_message(url: &str) -> String {
+    format!(
+        "link `{url}` is relative, but an include has no page of its own for it to be relative to; use a source link (`@/guide/rules.md`), a root-relative URL (`/guide/rules/`), an external URL or a `#fragment`"
+    )
 }
 
 /// An include's spliced tree rendered, with ids for its headings and those of the includes it holds, which the page

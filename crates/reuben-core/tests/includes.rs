@@ -636,6 +636,125 @@ fn every_bad_link_in_an_include_is_reported() {
 }
 
 #[test]
+fn relative_links_through_helpers_in_an_include_are_errors_whichever_page_renders_it() {
+    let tmp = site(&[
+        ("content/a/rules.md", "---\ntitle: A rules\n---\nA\n"),
+        ("content/b/rules.md", "---\ntitle: B rules\n---\nB\n"),
+        ("content/a/p.md", &page("{{ include(\"links.md\") }}\n")),
+        ("content/b/p.md", &page("{{ include(\"links.md\") }}\n")),
+        (
+            "includes/links.md",
+            "{{ url_for(\"rules.md\") }}\n\n{{ markdown(\"[m](rules.md)\") }}\n",
+        ),
+    ]);
+    let errors = render_file(&tmp, "a/p/index.html").unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let err = &errors[0];
+    let text = message(err);
+    assert!(err.path.ends_with("includes/links.md"), "{err:?}");
+    for part in [
+        "line 1:",
+        "line 3:",
+        "`rules.md`",
+        "`@/guide/rules.md`",
+        "2 pages",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(text.matches("is relative").count(), 2, "{text}");
+}
+
+#[test]
+fn source_links_through_helpers_in_an_include_are_the_same_from_every_folder() {
+    let tmp = site(&[
+        ("content/a/rules.md", "---\ntitle: A rules\n---\nA\n"),
+        ("content/a/p.md", &page("{{ include(\"links.md\") }}\n")),
+        ("content/b/p.md", &page("{{ include(\"links.md\") }}\n")),
+        (
+            "includes/links.md",
+            "<{{ url_for(\"@/a/rules.md\") }}>\n\n{{ markdown(\"[m](@/a/rules.md)\") }}\n",
+        ),
+    ]);
+    for file in ["a/p/index.html", "b/p/index.html"] {
+        let html = render_file(&tmp, file).unwrap();
+        assert!(html.contains("&lt;/a/rules/&gt;"), "{file}: {html}");
+        assert!(html.contains("href=\"/a/rules/\""), "{file}: {html}");
+    }
+}
+
+#[test]
+fn a_failing_block_and_a_relative_link_in_one_include_are_both_reported() {
+    let tmp = site(&[
+        ("includes/both.md", "{{ nope() }}\n\nSee [r](rules.md).\n"),
+        ("content/index.md", &page("{{ include(\"both.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(err.path.ends_with("includes/both.md"), "{err:?}");
+    for part in ["line 1:", "nope", "line 3:", "`rules.md`"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[test]
+fn an_import_in_one_include_block_serves_the_later_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}` }\n"),
+        (
+            "includes/cost.md",
+            "{{ import \"price\" as price; }}\n\nCosts {{ price::format(include.n) }}\n\nAgain {{ price::format(1) }}\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"cost.md\", #{ n: 3 }) }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("Costs $3"), "{html}");
+    assert!(html.contains("Again $1"), "{html}");
+}
+
+#[test]
+fn errors_after_a_carried_import_keep_their_columns() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}` }\n"),
+        (
+            "includes/cost.md",
+            "{{ import \"price\" as price; }}\n\nX {{ price::format(1) + nope() }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"cost.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    let at = err.location().unwrap();
+    assert_eq!((at.line, at.column), (3, 25), "{err:?}");
+}
+
+#[test]
+fn a_missing_namespace_in_an_include_says_to_import_it() {
+    let tmp = site(&[
+        ("modules/shop/price.rhai", "fn format(x) { `$${x}` }\n"),
+        ("includes/cost.md", "Intro\n\n{{ price::format(3) }}\n"),
+        ("includes/other.md", "{{ stock::count(3) }}\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"cost.md\") }}\n\n{{ include(\"other.md\") }}\n"),
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    let text = message(&errors[0]);
+    assert!(errors[0].path.ends_with("includes/cost.md"), "{errors:#?}");
+    assert_eq!(errors[0].location().unwrap().line, 3);
+    assert!(
+        text.contains("an include gets no modules from the page")
+            && text.contains("`import \"shop/price\" as price;`"),
+        "{text}"
+    );
+    let text = message(&errors[1]);
+    assert!(text.contains("`import \"stock\" as stock;`"), "{text}");
+}
+
+#[test]
 fn relative_link_from_a_script_include_is_an_error() {
     let tmp = site(&[
         ("includes/parts/link.rhai", "\"See [rules](rules.md)\"\n"),

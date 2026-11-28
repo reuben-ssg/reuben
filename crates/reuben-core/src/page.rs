@@ -199,7 +199,7 @@ fn scope_with_toc(
 
     if let Some(sidecar) = &page.sidecar {
         engine
-            .run_file(&mut scope, sidecar)
+            .run_file(&mut scope, sidecar, &page.source)
             .map_err(|e| vec![Error::new(sidecar, ErrorKind::Script(e))])?;
     }
     Ok(scope)

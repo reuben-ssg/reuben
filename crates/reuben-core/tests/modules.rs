@@ -319,6 +319,58 @@ fn sidecar_functions_are_not_visible_to_blocks() {
     assert!(text.contains("Function not found"), "{text}");
 }
 
+#[test]
+fn sidecar_top_level_code_calls_a_bound_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        ("content/index.rhai", "let shown = price::format(3);\n"),
+        ("content/index.md", "---\ntitle: Home\n---\n{{ shown }}\n"),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<p>$3.00</p>"), "{html}");
+}
+
+#[test]
+fn sidecar_errors_on_its_first_line_point_past_the_bound_imports() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        ("content/index.rhai", "let s = price::format(3); nope()\n"),
+        ("content/index.md", "---\ntitle: Home\n---\n{{ s }}\n"),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("content/index.rhai"));
+    match &errors[0].kind {
+        ErrorKind::Script(e) => assert_eq!(
+            e.location.map(|l| (l.line, l.column)),
+            Some((1, 27)),
+            "{e:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn sidecar_call_to_an_unbound_module_names_the_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
+        ("content/_dir.toml", "title = \"x\"\n"),
+        ("content/index.rhai", "\nlet shown = price::format(3);\n"),
+        ("content/index.md", "---\ntitle: Home\n---\n{{ shown }}\n"),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("content/index.rhai"));
+    assert_eq!(script_line(&errors[0]), Some(2));
+    let text = errors[0].kind.to_string();
+    assert!(
+        text.starts_with("`price::format` isn't available here: `modules/price.rhai` has it"),
+        "{text}"
+    );
+}
+
 /// Every error of a full render, sorted by file.
 fn render_errors(tmp: &TempDir) -> Vec<Error> {
     let site = Site::load(tmp.path()).unwrap();

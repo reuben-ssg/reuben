@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use rhai::{Array, Dynamic, Engine, EvalAltResult, NativeCallContext};
 
-use super::{Html, IncludeFiles, collection, record_asset_miss, with_current_link};
+use super::include::relative_link_message;
+use super::{Html, IncludeFiles, collection, in_include, record_asset_miss, with_current_link};
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Origin};
 use crate::html::{HtmlOptions, escape_text, render_opts};
-use crate::links::{parse_source_link, resolve_tree, source_links};
+use crate::links::{parse_source_link, relative_links, resolve_tree, source_links};
 use crate::markdown::parse_with;
 use crate::math::render_math;
 
@@ -113,6 +114,16 @@ pub(crate) fn render_markdown_fragment(
             format!("math at {}:{}: {message}", span.line, span.column)
         })?;
     }
+    // An include's output is shared by every page that uses it, so a link in it can't depend on which page that is.
+    if in_include() {
+        let messages: Vec<String> = relative_links(&doc)
+            .into_iter()
+            .map(|(_, url)| format!("markdown: {}", relative_link_message(&url)))
+            .collect();
+        if !messages.is_empty() {
+            return Err(messages.join("; "));
+        }
+    }
     // Anchors aren't checked here: the output may land anywhere on the page.
     let messages: Vec<String> = with_current_link(|ctx| match ctx {
         Some(ctx) => resolve_tree(&mut doc, &ctx.page_rel, &ctx.index, &ctx.base_path, false)
@@ -138,6 +149,10 @@ pub fn register_url_for(engine: &mut Engine, base_url: &str) {
         let Some(parsed) = parse_source_link(path) else {
             return Ok(url_for(&base, path));
         };
+        // An include's output is shared by every page that uses it, so it has no page to resolve against.
+        if in_include() && parsed.as_ref().is_ok_and(|link| !link.rooted) {
+            return Err(format!("url_for: {}", relative_link_message(path)).into());
+        }
         let resolved = with_current_link(|ctx| {
             let ctx = ctx.ok_or_else(|| format!("url_for: `{path}` needs a page being built"))?;
             parsed
