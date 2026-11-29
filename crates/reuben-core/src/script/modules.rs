@@ -60,15 +60,29 @@ struct State {
     waiting: HashMap<ThreadId, PathBuf>,
     /// Modules whose compile imported one already marked as failed at load.
     reach_failed: HashSet<PathBuf>,
+    /// Modules that failed on their own account, not through another failed module or an import loop, since the
+    /// last `seal_load_failures`.
+    failed_at_render: HashSet<PathBuf>,
+    /// The error of each module in `failed_at_render` that a script reached since the last `take_render_failures`.
+    render_failures: BTreeMap<PathBuf, Error>,
+    /// Modules that failed after running into an import loop, so a module importing one ran into it too, whichever
+    /// thread compiled it and whenever.
+    cycled: HashSet<PathBuf>,
 }
 
 thread_local! {
-    /// Whether this thread's script imported a module that failed at load, directly or through other modules, since
-    /// the innermost [`watch_failed_modules`] began.
+    /// Whether the module this thread is compiling ran into an import loop, directly or through modules it imports.
+    static CYCLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// Whether this thread's script imported a module whose error is reported on its own, one that failed at load or
+    /// earlier in the render, directly or through other modules, since the innermost [`watch_failed_modules`] began.
     static REACHED_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` and says whether it imported a module that failed at load, directly or through other modules.
+/// Runs `f` and says whether it imported a module whose error is reported on its own, one that failed at load or
+/// during the render, directly or through other modules.
 /// What `f` imports doesn't count toward an enclosing watch.
 pub(crate) fn watch_failed_modules<R>(f: impl FnOnce() -> R) -> (R, bool) {
     struct Restore(bool);
@@ -82,12 +96,12 @@ pub(crate) fn watch_failed_modules<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (result, REACHED_FAILED.with(std::cell::Cell::get))
 }
 
-/// Notes, for the innermost [`watch_failed_modules`], that a module that failed at load was reached.
+/// Notes, for the innermost [`watch_failed_modules`], that a module whose error is reported on its own was reached.
 pub(crate) fn note_reached_failed() {
     REACHED_FAILED.with(|r| r.set(true));
 }
 
-/// Runs `f`, one block or script, and lets a module that failed at load count toward the enclosing watch only when
+/// Runs `f`, one block or script, and lets a failed module it reached count toward the enclosing watch only when
 /// `f` fails, so a failure the script caught doesn't hide the page's later errors.
 pub(crate) fn failing_on_failed_modules<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let (result, reached) = watch_failed_modules(f);
@@ -98,6 +112,13 @@ pub(crate) fn failing_on_failed_modules<T, E>(f: impl FnOnce() -> Result<T, E>) 
 }
 
 impl State {
+    /// Notes, for the module this thread is compiling, that importing `key` ran into a loop if compiling it did.
+    fn note_cycled(&self, key: &Path) {
+        if self.cycled.contains(key) {
+            CYCLED.with(|c| c.set(true));
+        }
+    }
+
     fn cycle(&self, me: ThreadId, key: &Path) -> Option<Vec<PathBuf>> {
         cycle(&self.stacks, &self.waiting, me, &key.to_path_buf())
     }
@@ -269,9 +290,11 @@ impl ModuleRegistry {
         let (cell, owner) = {
             let mut state = self.lock();
             if let Some(done) = state.cells.get(key).and_then(|c| c.get()) {
+                state.note_cycled(key);
                 return done.clone();
             }
             if let Some(chain) = state.cycle(me, key) {
+                CYCLED.with(|c| c.set(true));
                 return Err(self.cycle_error(key, &chain));
             }
             let cell = state.cells.entry(key.to_path_buf()).or_default().clone();
@@ -299,27 +322,42 @@ impl ModuleRegistry {
         }
         // Only the thread whose stack holds `key` compiles it, so the cycle check above sees every import in progress.
         if owner {
+            let outer_cycled = CYCLED.with(|c| c.replace(false));
             let (result, reached) = watch_failed_modules(|| self.compile(engine, key));
+            let cycled = CYCLED.with(|c| c.replace(outer_cycled || c.get()));
             // Recorded before the cell is set, so a thread waiting on it sees this once it wakes.
-            if reached {
-                self.lock().reach_failed.insert(key.to_path_buf());
+            let mut state = self.lock();
+            if cycled && result.is_err() {
+                state.cycled.insert(key.to_path_buf());
             }
+            if reached {
+                state.reach_failed.insert(key.to_path_buf());
+            } else if result.is_err() && !cycled {
+                // A loop's error depends on which of its modules was asked for first, so each importer reports it.
+                state.failed_at_render.insert(key.to_path_buf());
+            }
+            drop(state);
             let _ = cell.set(result.clone());
             result
         } else {
-            cell.wait().clone()
+            let result = cell.wait().clone();
+            self.lock().note_cycled(key);
+            result
         }
     }
 
     /// Marks every module that has failed so far as failed at load, once its error has been reported.
     pub(crate) fn seal_load_failures(&self) {
-        let failed = self
-            .lock()
+        let mut state = self.lock();
+        state.failed_at_render.clear();
+        state.render_failures.clear();
+        let failed = state
             .cells
             .iter()
             .filter(|(_, cell)| matches!(cell.get(), Some(Err(_))))
             .map(|(key, _)| key.clone())
             .collect();
+        drop(state);
         *self
             .0
             .failed_at_load
@@ -336,9 +374,30 @@ impl ModuleRegistry {
             .contains(key)
     }
 
-    /// Whether importing the module at `key`, which failed, means a module that failed at load was reached.
-    fn reaches_failed(&self, key: &Path) -> bool {
-        self.failed_at_load(key) || self.lock().reach_failed.contains(key)
+    /// Whether importing the module at `key`, which failed with `err`, means a module whose error is reported on its
+    /// own was reached: one that failed at load, or one that failed during the render, whose error is kept for
+    /// `take_render_failures`.
+    fn reaches_failed(&self, key: &Path, err: &Error) -> bool {
+        if self.failed_at_load(key) {
+            return true;
+        }
+        let mut state = self.lock();
+        if state.failed_at_render.contains(key) {
+            state
+                .render_failures
+                .entry(key.to_path_buf())
+                .or_insert_with(|| err.clone());
+            return true;
+        }
+        state.reach_failed.contains(key)
+    }
+
+    /// One error for each module that failed during the render and that a script reached since the last call, in
+    /// path order.
+    pub(crate) fn take_render_failures(&self) -> Vec<Error> {
+        std::mem::take(&mut self.lock().render_failures)
+            .into_values()
+            .collect()
     }
 
     /// `key`, which is canonical, under its root as the site gave it, so a message names the file the way the site's
@@ -386,12 +445,19 @@ impl ModuleRegistry {
 
     fn shared_modules(&self) -> Vec<(Provider, Shared<Module>)> {
         let roots = &self.0.roots;
-        let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
-            .chain(roots.theme.as_ref())
-            .filter_map(|root| root.join("modules").canonicalize().ok())
+        let site_dir = roots.site.join("modules").canonicalize().ok();
+        let dirs: Vec<PathBuf> = site_dir
+            .iter()
+            .cloned()
+            .chain(
+                roots
+                    .theme
+                    .as_ref()
+                    .and_then(|root| root.join("modules").canonicalize().ok()),
+            )
             .collect();
         let state = self.lock();
-        let mut found: Vec<_> = state
+        let found: Vec<_> = state
             .cells
             .iter()
             .filter_map(|(key, cell)| {
@@ -405,12 +471,24 @@ impl ModuleRegistry {
                     .map(|c| c.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("/");
+                let from_site = site_dir.as_ref().is_some_and(|d| key.starts_with(d));
                 let provider = Provider {
                     path: PathBuf::from(self.site_relative(&self.shown(key))),
                     name,
                 };
-                Some((provider, module.clone()))
+                Some((from_site, provider, module.clone()))
             })
+            .collect::<Vec<_>>();
+        // A theme module that a site module of the same name overrides isn't a second provider.
+        let overriding: Vec<String> = found
+            .iter()
+            .filter(|(from_site, ..)| *from_site)
+            .map(|(_, provider, _)| provider.name.clone())
+            .collect();
+        let mut found: Vec<_> = found
+            .into_iter()
+            .filter(|(from_site, provider, _)| *from_site || !overriding.contains(&provider.name))
+            .map(|(_, provider, module)| (provider, module))
             .collect();
         found.sort_by(|a, b| a.0.path.cmp(&b.0.path));
         found
@@ -419,6 +497,16 @@ impl ModuleRegistry {
     /// Whether the source of any module compiled so far contains `word`.
     pub(crate) fn mention(&self, word: &str) -> bool {
         self.lock().sources.values().any(|s| s.contains(word))
+    }
+
+    /// The source of the compiled module that `file`, as a frame names it, is.
+    pub(crate) fn source_of(&self, file: &Path) -> Option<String> {
+        let state = self.lock();
+        state
+            .sources
+            .iter()
+            .find(|(key, _)| self.shown(key) == file)
+            .map(|(_, src)| src.clone())
     }
 
     /// The source of every module compiled so far, in path order.
@@ -540,7 +628,7 @@ impl rhai::ModuleResolver for ModuleRegistry {
             None => self.key_for(path, from).map_err(|e| in_module(e.0))?,
         };
         self.get(engine, &key).map_err(|e| {
-            if self.reaches_failed(&key) {
+            if self.reaches_failed(&key, &e) {
                 note_reached_failed();
             }
             in_module(e.to_string())

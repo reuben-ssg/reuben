@@ -983,9 +983,12 @@ fn module_including_an_include_that_imports_it_is_refused_not_hung() {
         .collect();
     let tmp = site(&files);
     let one = error_texts(&tmp, 1);
-    // Each importing page reports the module's error, and `j.md` reports it once for the pages that call it.
-    assert_eq!(one.len(), 9, "{one:#?}");
-    assert!(one.iter().all(|e| e.contains(REFUSAL)), "{one:#?}");
+    // The module's error is reported once, for the pages that import it and for `j.md` alike.
+    assert_eq!(one.len(), 1, "{one:#?}");
+    assert!(
+        one[0].contains("content/m.rhai") && one[0].contains(REFUSAL),
+        "{one:#?}"
+    );
     for _ in 0..5 {
         assert_eq!(one, error_texts(&tmp, 8));
     }
@@ -1027,4 +1030,21 @@ fn module_function_may_call_include_when_a_page_calls_it() {
     let html = render(&tmp).unwrap();
     assert!(html.contains("<strong>J 1</strong>"), "{html}");
     assert!(html.contains("<strong>J 2</strong>"), "{html}");
+}
+
+#[test]
+fn failing_import_in_an_include_is_reported_once() {
+    let tmp = site(&[
+        (
+            "includes/a.md",
+            "{{ import \"nope\" as n; }}\n\none {{ 1 }}\n\ntwo {{ 2 }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"a.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/a.md"), "{err:?}");
+    assert_eq!(err.location().unwrap().line, 1, "{err:?}");
+    // An include that fails in several places lists each as `line N: ...` in its one error.
+    let text = message(&err);
+    assert!(!text.starts_with("line "), "{text}");
 }

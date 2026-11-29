@@ -334,9 +334,9 @@ fn sidecar_variables_stay_flat() {
     assert!(html.contains("7 $7.00"), "{html}");
 }
 
-/// A sidecar's functions don't reach the page's blocks today, so it can't alias a shared function for them.
+/// A sidecar can alias a shared function for the page's blocks.
 #[test]
-fn sidecar_functions_are_not_visible_to_blocks() {
+fn sidecar_functions_are_visible_to_blocks() {
     let tmp = site(&[
         ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
         ("content/_dir.toml", "modules = [\"price\"]\n"),
@@ -349,10 +349,8 @@ fn sidecar_functions_are_not_visible_to_blocks() {
             "---\ntitle: Home\n---\n{{ format_price(2) }}\n",
         ),
     ]);
-    let errors = render(&tmp).unwrap_err();
-    assert_eq!(errors.len(), 1, "{errors:#?}");
-    let text = errors[0].kind.to_string();
-    assert!(text.contains("Function not found"), "{text}");
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("$2.00"), "{html}");
 }
 
 #[test]
@@ -439,7 +437,10 @@ fn unbound_function_names_the_module_and_the_dir_toml() {
     ]);
     let errors = render_errors(&tmp);
     assert_eq!(errors.len(), 1, "{errors:#?}");
-    assert_eq!(errors[0].kind.to_string(), HINT);
+    assert_eq!(
+        errors[0].kind.to_string(),
+        format!("{HINT}; add it to the `modules` in `content/shop/_dir.toml`")
+    );
     assert_eq!(script_span(&errors[0]), Some((4, 4)));
 }
 
@@ -488,7 +489,7 @@ fn two_modules_with_the_function_list_both() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`price::format` isn't available here: `modules/price.rhai`, `modules/shop/price.rhai` and `t/modules/money.rhai` have it, but no `_dir.toml` above `content/shop/cart.md` lists `price`, `shop/price` or `{ path = \"money\", as = \"price\" }`"
+        "`price::format` isn't available here: `modules/price.rhai`, `modules/shop/price.rhai` and `t/modules/money.rhai` have it, but no `_dir.toml` above `content/shop/cart.md` lists `price`, `shop/price` or `{ path = \"money\", as = \"price\" }`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }
 
@@ -506,7 +507,7 @@ fn namespace_unlike_the_file_stem_is_listed_with_as() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`x::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `{ path = \"price\", as = \"x\" }`"
+        "`x::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `{ path = \"price\", as = \"x\" }`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }
 
@@ -521,7 +522,7 @@ fn nested_module_is_listed_by_its_path() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`price::format` isn't available here: `modules/shop/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `shop/price`"
+        "`price::format` isn't available here: `modules/shop/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `shop/price`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }
 
@@ -543,7 +544,7 @@ fn closure_argument_counts_once() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`list::sort_by` isn't available here: `modules/list.rhai` has it, but no `_dir.toml` above `content/index.md` lists `list`"
+        "`list::sort_by` isn't available here: `modules/list.rhai` has it, but no `_dir.toml` above `content/index.md` lists `list`; add it to the `modules` in `content/_dir.toml`"
     );
 }
 
@@ -574,7 +575,12 @@ fn errors_across_pages_are_all_reported() {
         "content/shop/deep/c.md",
     ]
     .iter()
-    .map(|p| HINT.replace("content/shop/cart.md", p))
+    .map(|p| {
+        format!(
+            "{}; add it to the `modules` in `content/_dir.toml`",
+            HINT.replace("content/shop/cart.md", p)
+        )
+    })
     .collect();
     assert_eq!(messages, expected);
 }
@@ -922,5 +928,494 @@ fn layout_hint_names_the_page() {
     let errors = render_errors(&tmp);
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert!(errors[0].path.ends_with("layouts/default.html"));
-    assert_eq!(errors[0].kind.to_string(), HINT);
+    assert_eq!(
+        errors[0].kind.to_string(),
+        format!("{HINT}; add it to the `modules` in `content/_dir.toml`")
+    );
+}
+
+#[test]
+fn setup_block_import_serves_later_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; %}\n\nA {{ p::format(450) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("A $4"), "{html}");
+}
+
+#[test]
+fn sidecar_import_serves_the_page_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        ("content/index.rhai", "import \"price\" as p;\n"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\nB {{ p::format(100) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("B $1"), "{html}");
+}
+
+#[test]
+fn page_imports_do_not_reach_the_layout() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main>{{ p::format(1) }}",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; %}\n\nA {{ p::format(450) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].path.ends_with("layouts/default.html"),
+        "{errors:#?}"
+    );
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("`p::format` isn't available here"), "{text}");
+}
+
+#[test]
+fn sidecar_relative_import_serves_its_fn_in_the_layout() {
+    let tmp = site(&[
+        ("content/util.rhai", "fn f(x) { `<${x}>` }"),
+        (
+            "content/index.rhai",
+            "import \"./util.rhai\" as u;\nfn show(x) { u::f(x) }\n",
+        ),
+        ("content/index.md", "---\ntitle: T\n---\nA {{ show(1) }}\n"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main>{{ page.title }}{{ show(2) }}",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("&lt;1&gt;") && html.contains("&lt;2&gt;"),
+        "{html}"
+    );
+}
+
+#[test]
+fn page_block_relative_import_serves_later_blocks() {
+    let tmp = site(&[
+        ("content/util.rhai", "fn f(x) { x * 2 }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"./util.rhai\" as u; %}\n\nA {{ u::f(21) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("A 42"), "{html}");
+}
+
+#[test]
+fn sidecar_import_without_fns_reaches_the_layout() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn ok(c) { `ok${c}` }"),
+        ("content/index.rhai", "import \"price\" as p;\n"),
+        ("content/index.md", "---\ntitle: T\n---\nHi\n"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main><b>{{ p::ok(1) }}</b>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<b>ok1</b>"), "{html}");
+}
+
+#[test]
+fn layout_import_serves_later_layout_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn ok(c) { `ok${c}` }"),
+        ("content/index.md", "---\ntitle: T\n---\nHi\n"),
+        (
+            "layouts/default.html",
+            "{% import \"price\" as p; %}<main>{{ content }}</main><b>{{ p::ok(3) }}</b>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<b>ok3</b>"), "{html}");
+}
+
+#[test]
+fn nested_import_is_not_carried() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% if true { import \"price\" as p; } %}\n\nA {{ p::format(1) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(script_line(&errors[0]), Some(6), "{errors:#?}");
+}
+
+#[test]
+fn a_failed_block_carries_no_import() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; throw \"boom\"; %}\n\nA {{ p::format(1) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    let lines: Vec<_> = errors.iter().map(script_line).collect();
+    assert_eq!(lines, [Some(4), Some(6)], "{errors:#?}");
+}
+
+#[test]
+fn errors_after_a_carried_page_import_keep_their_columns() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; %}\n\nX {{ p::format(1) + nope() }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    let at = e.location.unwrap();
+    assert_eq!((at.line, at.column), (6, 21), "{errors:#?}");
+}
+
+fn price_site(page: &str, layout: &str) -> TempDir {
+    site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.rhai",
+            "fn format_price(c) { price::format(c) }\nfn label() { \"sidecar\" }\n",
+        ),
+        ("content/index.md", page),
+        ("layouts/default.html", layout),
+    ])
+}
+
+#[test]
+fn sidecar_fn_is_callable_from_a_block() {
+    let tmp = price_site(
+        "---\ntitle: T\n---\nA {{ format_price(450) }}\n",
+        "{{ content }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("$4"), "{html}");
+}
+
+#[test]
+fn sidecar_fn_is_callable_from_the_layout() {
+    let tmp = price_site(
+        "---\ntitle: T\n---\nHi\n",
+        "{{ content }}<b>{{ format_price(100) }}</b>",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<b>$1</b>"), "{html}");
+}
+
+#[test]
+fn sidecar_fn_never_replaces_a_builtin_helper() {
+    let tmp = site(&[
+        (
+            "content/index.rhai",
+            "fn escape(s) { \"SIDECAR\" }\nlet own = escape(\"x\");\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ escape(\"<\") }} {{ own }}\n",
+        ),
+        (
+            "layouts/default.html",
+            "{{ content }}<i>{{ escape(\"&\") }}</i>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("&amp;lt;") && html.contains("<i>&amp;amp;</i>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("SIDECAR"),
+        "top-level sidecar code keeps its own fn: {html}"
+    );
+    assert_eq!(html.matches("SIDECAR").count(), 1, "{html}");
+}
+
+#[test]
+fn error_inside_a_sidecar_fn_points_into_the_sidecar() {
+    let tmp = site(&[
+        (
+            "content/index.rhai",
+            "let a = 1;\nfn bad() {\n    missing_var + 1\n}\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n\n\n\n\nX {{ bad() }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    assert_eq!(e.location.map(|l| l.line), Some(8), "{errors:#?}");
+    let frame = &e.stack[0];
+    assert_eq!(frame.function, "bad");
+    assert!(frame.file.ends_with("index.rhai"), "{errors:#?}");
+    assert_eq!(frame.line, 3, "{errors:#?}");
+}
+
+#[test]
+fn block_fn_beats_sidecar_fn() {
+    let tmp = price_site(
+        "---\ntitle: T\n---\n{{ fn label() { \"block\" } label() }}\n",
+        "{{ content }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("block") && !html.contains("sidecar"),
+        "{html}"
+    );
+}
+
+#[test]
+fn no_hint_after_an_explicit_import() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ import \"price\" as price; price::nope(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn no_hint_when_the_explicit_import_is_another_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("modules/other.rhai", "fn rate(c) { c }"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ import \"other\" as price; price::format(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn no_hint_after_a_carried_import_of_another_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("modules/other.rhai", "fn rate(c) { c }"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{% import \"other\" as price; %}\n\n{{ price::format(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn no_hint_after_a_sidecar_import_of_another_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("modules/other.rhai", "fn rate(c) { c }"),
+        ("content/shop/cart.rhai", "import \"other\" as price;\n"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ price::format(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn overridden_theme_module_is_not_a_second_provider() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"t\"\n"),
+        ("t/modules/price.rhai", "fn format(c) { c }"),
+        ("modules/price.rhai", "fn format(c) { c }"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("`modules/price.rhai` has it,"), "{text}");
+    assert!(!text.contains("t/modules/price.rhai"), "{text}");
+}
+
+#[test]
+fn hint_names_the_nearest_dir_toml() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("content/_dir.toml", "title = \"x\"\n"),
+        ("content/shop/_dir.toml", "title = \"Shop\"\n"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`price::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `price`; add it to the `modules` in `content/shop/_dir.toml`"
+    );
+}
+
+#[test]
+fn reading_a_module_constant_directly_hints_global() {
+    let tmp = site(&[
+        (
+            "modules/price.rhai",
+            "const CURRENCY = \"$\";\nfn format(c) { `${CURRENCY}${c}` }\n",
+        ),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ price::format(3) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}")
+    };
+    assert!(
+        e.message
+            .ends_with("so read the constant as `global::CURRENCY`"),
+        "{}",
+        e.message
+    );
+    assert!(e.message.starts_with("Variable not found: CURRENCY"));
+}
+
+#[test]
+fn reading_an_undeclared_or_let_variable_gets_no_global_hint() {
+    for module in [
+        "fn format(c) { `${CURRENCY}${c}` }\n",
+        "let CURRENCY = \"$\";\nfn format(c) { `${CURRENCY}${c}` }\n",
+    ] {
+        let tmp = site(&[
+            ("modules/price.rhai", module),
+            ("content/_dir.toml", "modules = [\"price\"]\n"),
+            (
+                "content/index.md",
+                "---\ntitle: Home\n---\n{{ price::format(3) }}\n",
+            ),
+        ]);
+        let errors = render(&tmp).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let ErrorKind::Script(e) = &errors[0].kind else {
+            panic!("{errors:#?}")
+        };
+        assert!(
+            e.message.starts_with("Variable not found: CURRENCY"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("global::"), "{}", e.message);
+    }
+}
+
+#[test]
+fn broken_lazy_module_is_reported_once_for_all_its_importers() {
+    let mut files = vec![
+        ("content/shop/bad.rhai".to_string(), "fn f( {".to_string()),
+        (
+            "includes/x.md".to_string(),
+            "{{ import \"../content/shop/bad.rhai\" as b; }}\n".to_string(),
+        ),
+    ];
+    for i in 1..=8 {
+        let include = if i == 1 {
+            "\n{{ include(\"x.md\") }}\n"
+        } else {
+            ""
+        };
+        files.push((
+            format!("content/shop/p{i}.md"),
+            format!("---\ntitle: P{i}\n---\n{{{{ import \"./bad.rhai\" as b; 1 }}}}\n{include}"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let tmp = site(&refs);
+    let one = all_errors(&tmp, 1);
+    assert_eq!(paths(&one), ["content/shop/bad.rhai"], "{one:#?}");
+    for _ in 0..4 {
+        assert_eq!(all_errors(&tmp, 8), one);
+    }
+}
+
+#[test]
+fn module_importing_a_loop_reports_the_same_errors_whichever_page_goes_first() {
+    let mut counts = Vec::new();
+    for loop_page in ["content/shop/a0.md", "content/shop/z9.md"] {
+        let tmp = site(&[
+            (
+                "content/shop/a.rhai",
+                "import \"./b.rhai\" as b;\nfn h() { 1 }\n",
+            ),
+            (
+                "content/shop/b.rhai",
+                "import \"./c.rhai\" as c;\nfn f() { 1 }\n",
+            ),
+            (
+                "content/shop/c.rhai",
+                "import \"./b.rhai\" as b;\nfn g() { 1 }\n",
+            ),
+            (
+                loop_page,
+                "---\ntitle: L\n---\n{{ import \"./b.rhai\" as b; 1 }}\n",
+            ),
+            (
+                "content/shop/m1.md",
+                "---\ntitle: M1\n---\n{{ import \"./a.rhai\" as a; 1 }}\n",
+            ),
+            (
+                "content/shop/m2.md",
+                "---\ntitle: M2\n---\n{{ import \"./a.rhai\" as a; 1 }}\n",
+            ),
+            (
+                "content/shop/m3.md",
+                "---\ntitle: M3\n---\n{{ import \"./a.rhai\" as a; 1 }}\n",
+            ),
+        ]);
+        let one = all_errors(&tmp, 1);
+        for _ in 0..4 {
+            assert_eq!(all_errors(&tmp, 8), one);
+        }
+        counts.push(one.len());
+    }
+    // A loop's error depends on which of its modules was asked for first, so every importer reports its own.
+    assert_eq!(counts, [4, 4]);
 }

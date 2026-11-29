@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Changed scripting
+
+An `import` at the top level of a block, or of a page's sidecar, now serves every later block of the same page or layout, as it already did in includes.
+A layout gets the imports of the page's sidecar, whether or not the sidecar defines functions, but never the imports of the page's blocks.
+
+### Changed output
+
+The missing-function hint names the nearest `_dir.toml`, lists a module the site overrides once, and stays out of the way after an explicit `import`.
+An error inside a module function now says ``in function `format` `` instead of ``in module `format` ``.
+It also suggests `global::NAME` when a function reads one of its module's constants directly.
+`reuben explain` lists only the module functions the page can call, each under its namespace, such as `price::format/1`.
+
+### Added
+
+A function defined in a page's sidecar can be called from the page's blocks and its layout, so `fn format_price(c) { price::format(c) }` gives a module function a short name.
+Called from a block or layout, a sidecar function can't read the sidecar's constants through `global::`, and a block function of the same name replaces it in calls from other sidecar functions.
+`reuben explain` lists the sidecar's functions as `name/arity`, such as `format_price/1`.
+
+### Fixed
+
+An include import that names no module is reported once, at its own line, instead of again for every block after it.
+A `./` module that fails to compile while pages render is reported once, not once per page or include that imports it.
+
+### Library API
+
+This change to `reuben-core` breaks code that matches on `Source::Include`.
+`explain::Source::Include` is renamed `Source::Module`.
+
 ## 0.4.0 (2026-11-28)
 
 ### Changed scripting
