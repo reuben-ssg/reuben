@@ -642,6 +642,7 @@ impl ScriptEngine {
                     if let Some(hint) = hint {
                         err.message = hint;
                     }
+                    self.add_global_hint(&mut err);
                     if let Some(fns) = &sidecar_fns {
                         for frame in &mut err.stack {
                             if frame.file == file && !shadowing.contains(&frame.function) {
@@ -679,6 +680,36 @@ impl ScriptEngine {
             return None;
         }
         missing::hint(&call, &self.modules, page)
+    }
+
+    /// Adds to `err`'s message, when a module function failed to find a variable its module declares as a top-level
+    /// `const`, that the function has to read it as `global::NAME`.
+    fn add_global_hint(&self, err: &mut ScriptError) {
+        let Some(frame) = err.stack.last() else {
+            return;
+        };
+        let Some(name) = err
+            .message
+            .strip_prefix("Variable not found: ")
+            .and_then(|rest| rest.split_whitespace().next())
+        else {
+            return;
+        };
+        let Some(source) = self.modules.source_of(&frame.file) else {
+            return;
+        };
+        let declared = self.engine.compile(&source).is_ok_and(|ast| {
+            ast.statements().iter().any(|stmt| {
+                matches!(stmt, rhai::Stmt::Var(var, flags, _)
+                    if flags.intersects(rhai::ASTFlags::CONSTANT) && var.0.name == name)
+            })
+        });
+        if declared {
+            err.message = format!(
+                "{}; a module function can't see the module's top-level variables, so read the constant as `global::{name}`",
+                err.message
+            );
+        }
     }
 
     /// Whether `source` imports a module as `alias` at its top level.
@@ -724,6 +755,7 @@ impl ScriptEngine {
                 if let Some(hint) = hint {
                     err.message = hint;
                 }
+                self.add_global_hint(&mut err);
                 err
             })
         })?;

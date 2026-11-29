@@ -10,6 +10,8 @@ A layout doesn't inherit the page's imports.
 ### Changed output
 
 The missing-function hint names the nearest `_dir.toml`, lists a module the site overrides once, and stays out of the way after an explicit `import`.
+An error inside a module function now says ``in function `format` `` instead of ``in module `format` ``.
+It also suggests `global::NAME` when a function reads one of its module's constants directly.
 
 ### Added
 

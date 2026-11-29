@@ -440,6 +440,16 @@ impl ModuleRegistry {
         self.lock().sources.values().any(|s| s.contains(word))
     }
 
+    /// The source of the compiled module that `file`, as a frame names it, is.
+    pub(crate) fn source_of(&self, file: &Path) -> Option<String> {
+        let state = self.lock();
+        state
+            .sources
+            .iter()
+            .find(|(key, _)| self.shown(key) == file)
+            .map(|(_, src)| src.clone())
+    }
+
     /// The source of every module compiled so far, in path order.
     #[cfg(test)]
     pub(crate) fn sources(&self) -> Vec<String> {

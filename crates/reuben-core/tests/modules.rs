@@ -1191,3 +1191,29 @@ fn hint_names_the_nearest_dir_toml() {
         "`price::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `price`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }
+
+#[test]
+fn reading_a_module_constant_directly_hints_global() {
+    let tmp = site(&[
+        (
+            "modules/price.rhai",
+            "const CURRENCY = \"$\";\nfn format(c) { `${CURRENCY}${c}` }\n",
+        ),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ price::format(3) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}")
+    };
+    assert!(
+        e.message
+            .ends_with("so read the constant as `global::CURRENCY`"),
+        "{}",
+        e.message
+    );
+    assert!(e.message.starts_with("Variable not found: CURRENCY"));
+}

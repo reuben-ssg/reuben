@@ -129,7 +129,7 @@ fn diagnostics_name_files_relative_to_the_root() {
         "= note: from modules/card.rhai:2",
         "--> content/b.md (built as b/index.html, line ",
         "--> content/c.md:6:",
-        "= in module `fail` (modules/fail.rhai:2:",
+        "= in function `fail` (modules/fail.rhai:2:",
         "error: content/d.md: front matter: `title` is required",
     ] {
         assert!(stderr.contains(expected), "{expected:?} in:\n{stderr}");
@@ -175,7 +175,7 @@ fn check_attributes_an_a11y_finding_in_include_output_to_the_include_line() {
 }
 
 #[test]
-fn cli_shows_in_module_frames() {
+fn cli_shows_in_function_frames() {
     let tmp = site(&[
         ("modules/fail.rhai", "fn fail() {\n    throw \"boom\";\n}\n"),
         ("content/_dir.toml", "modules = [\"fail\"]\n"),
@@ -197,13 +197,13 @@ fn cli_shows_in_module_frames() {
     for expected in [
         "--> content/a.md:6:",
         "--> includes/risky.md:3:",
-        "= in module `fail` (modules/fail.rhai:2:",
+        "= in function `fail` (modules/fail.rhai:2:",
     ] {
         assert!(stderr.contains(expected), "{expected:?} in:\n{stderr}");
     }
     assert_eq!(
         stderr
-            .matches("= in module `fail` (modules/fail.rhai:2:")
+            .matches("= in function `fail` (modules/fail.rhai:2:")
             .count(),
         2,
         "{stderr}"

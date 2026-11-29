@@ -48,7 +48,7 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
     let (mut out, pad) = located("error", message, &error.path, span, source, root);
     for f in stack {
         out += &format!(
-            "{pad}= in module `{}` ({}:{}:{})\n",
+            "{pad}= in function `{}` ({}:{}:{})\n",
             f.function,
             shown(&f.file, root),
             f.line,
@@ -235,7 +235,7 @@ mod tests {
         );
         assert!(
             render(&err, Some("x\n"), Path::new("/site"))
-                .ends_with("  = in module `fail` (modules/fail.rhai:3:5)\n")
+                .ends_with("  = in function `fail` (modules/fail.rhai:3:5)\n")
         );
     }
 
