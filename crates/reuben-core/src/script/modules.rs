@@ -386,12 +386,19 @@ impl ModuleRegistry {
 
     fn shared_modules(&self) -> Vec<(Provider, Shared<Module>)> {
         let roots = &self.0.roots;
-        let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
-            .chain(roots.theme.as_ref())
-            .filter_map(|root| root.join("modules").canonicalize().ok())
+        let site_dir = roots.site.join("modules").canonicalize().ok();
+        let dirs: Vec<PathBuf> = site_dir
+            .iter()
+            .cloned()
+            .chain(
+                roots
+                    .theme
+                    .as_ref()
+                    .and_then(|root| root.join("modules").canonicalize().ok()),
+            )
             .collect();
         let state = self.lock();
-        let mut found: Vec<_> = state
+        let found: Vec<_> = state
             .cells
             .iter()
             .filter_map(|(key, cell)| {
@@ -405,12 +412,24 @@ impl ModuleRegistry {
                     .map(|c| c.as_os_str().to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("/");
+                let from_site = site_dir.as_ref().is_some_and(|d| key.starts_with(d));
                 let provider = Provider {
                     path: PathBuf::from(self.site_relative(&self.shown(key))),
                     name,
                 };
-                Some((provider, module.clone()))
+                Some((from_site, provider, module.clone()))
             })
+            .collect::<Vec<_>>();
+        // A theme module that a site module of the same name overrides isn't a second provider.
+        let overriding: Vec<String> = found
+            .iter()
+            .filter(|(from_site, ..)| *from_site)
+            .map(|(_, provider, _)| provider.name.clone())
+            .collect();
+        let mut found: Vec<_> = found
+            .into_iter()
+            .filter(|(from_site, provider, _)| *from_site || !overriding.contains(&provider.name))
+            .map(|(_, provider, module)| (provider, module))
             .collect();
         found.sort_by(|a, b| a.0.path.cmp(&b.0.path));
         found

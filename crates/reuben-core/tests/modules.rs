@@ -437,7 +437,10 @@ fn unbound_function_names_the_module_and_the_dir_toml() {
     ]);
     let errors = render_errors(&tmp);
     assert_eq!(errors.len(), 1, "{errors:#?}");
-    assert_eq!(errors[0].kind.to_string(), HINT);
+    assert_eq!(
+        errors[0].kind.to_string(),
+        format!("{HINT}; add it to the `modules` in `content/shop/_dir.toml`")
+    );
     assert_eq!(script_span(&errors[0]), Some((4, 4)));
 }
 
@@ -486,7 +489,7 @@ fn two_modules_with_the_function_list_both() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`price::format` isn't available here: `modules/price.rhai`, `modules/shop/price.rhai` and `t/modules/money.rhai` have it, but no `_dir.toml` above `content/shop/cart.md` lists `price`, `shop/price` or `{ path = \"money\", as = \"price\" }`"
+        "`price::format` isn't available here: `modules/price.rhai`, `modules/shop/price.rhai` and `t/modules/money.rhai` have it, but no `_dir.toml` above `content/shop/cart.md` lists `price`, `shop/price` or `{ path = \"money\", as = \"price\" }`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }
 
@@ -504,7 +507,7 @@ fn namespace_unlike_the_file_stem_is_listed_with_as() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`x::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `{ path = \"price\", as = \"x\" }`"
+        "`x::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `{ path = \"price\", as = \"x\" }`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }
 
@@ -519,7 +522,7 @@ fn nested_module_is_listed_by_its_path() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`price::format` isn't available here: `modules/shop/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `shop/price`"
+        "`price::format` isn't available here: `modules/shop/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `shop/price`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }
 
@@ -541,7 +544,7 @@ fn closure_argument_counts_once() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(
         errors[0].kind.to_string(),
-        "`list::sort_by` isn't available here: `modules/list.rhai` has it, but no `_dir.toml` above `content/index.md` lists `list`"
+        "`list::sort_by` isn't available here: `modules/list.rhai` has it, but no `_dir.toml` above `content/index.md` lists `list`; add it to the `modules` in `content/_dir.toml`"
     );
 }
 
@@ -572,7 +575,12 @@ fn errors_across_pages_are_all_reported() {
         "content/shop/deep/c.md",
     ]
     .iter()
-    .map(|p| HINT.replace("content/shop/cart.md", p))
+    .map(|p| {
+        format!(
+            "{}; add it to the `modules` in `content/_dir.toml`",
+            HINT.replace("content/shop/cart.md", p)
+        )
+    })
     .collect();
     assert_eq!(messages, expected);
 }
@@ -920,7 +928,10 @@ fn layout_hint_names_the_page() {
     let errors = render_errors(&tmp);
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert!(errors[0].path.ends_with("layouts/default.html"));
-    assert_eq!(errors[0].kind.to_string(), HINT);
+    assert_eq!(
+        errors[0].kind.to_string(),
+        format!("{HINT}; add it to the `modules` in `content/_dir.toml`")
+    );
 }
 
 #[test]
@@ -1114,5 +1125,69 @@ fn block_fn_beats_sidecar_fn() {
     assert!(
         html.contains("block") && !html.contains("sidecar"),
         "{html}"
+    );
+}
+
+#[test]
+fn no_hint_after_an_explicit_import() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ import \"price\" as price; price::nope(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn no_hint_when_the_explicit_import_is_another_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("modules/other.rhai", "fn rate(c) { c }"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ import \"other\" as price; price::format(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn overridden_theme_module_is_not_a_second_provider() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"t\"\n"),
+        ("t/modules/price.rhai", "fn format(c) { c }"),
+        ("modules/price.rhai", "fn format(c) { c }"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("`modules/price.rhai` has it,"), "{text}");
+    assert!(!text.contains("t/modules/price.rhai"), "{text}");
+}
+
+#[test]
+fn hint_names_the_nearest_dir_toml() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("content/_dir.toml", "title = \"x\"\n"),
+        ("content/shop/_dir.toml", "title = \"Shop\"\n"),
+        CART,
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(
+        errors[0].kind.to_string(),
+        "`price::format` isn't available here: `modules/price.rhai` has it, but no `_dir.toml` above `content/shop/cart.md` lists `price`; add it to the `modules` in `content/shop/_dir.toml`"
     );
 }

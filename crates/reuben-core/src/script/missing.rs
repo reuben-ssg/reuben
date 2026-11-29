@@ -65,13 +65,17 @@ pub(super) fn hint(call: &Call, registry: &ModuleRegistry, page: &Path) -> Optio
     };
     let fix = if !in_content {
         format!("but `{page_text}` doesn't list {entries} in its front matter `modules`")
-    } else if page
+    } else if let Some(nearest) = page
         .ancestors()
         .skip(1)
         .take_while(|dir| dir.starts_with(&content))
-        .any(|dir| dir.join("_dir.toml").is_file())
+        .map(|dir| dir.join("_dir.toml"))
+        .find(|toml| toml.is_file())
     {
-        format!("but no `_dir.toml` above `{page_text}` lists {entries}")
+        let nearest = registry.site_relative(&nearest);
+        format!(
+            "but no `_dir.toml` above `{page_text}` lists {entries}; add it to the `modules` in `{nearest}`"
+        )
     } else {
         let folder = page
             .parent()
@@ -91,11 +95,19 @@ fn entry(name: &str, namespace: &str, toml: bool) -> String {
     let stem = name.rsplit('/').next().unwrap_or(name);
     if stem == namespace {
         name.to_string()
-    } else if toml {
-        format!("{{ path = \"{name}\", as = \"{namespace}\" }}")
     } else {
-        format!("{{ path: \"{name}\", as: \"{namespace}\" }}")
+        let (name, namespace) = (escaped(name), escaped(namespace));
+        if toml {
+            format!("{{ path = \"{name}\", as = \"{namespace}\" }}")
+        } else {
+            format!("{{ path: \"{name}\", as: \"{namespace}\" }}")
+        }
     }
+}
+
+/// `text` for the inside of a double-quoted TOML or YAML string.
+fn escaped(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// From Rhai's signature for a missing namespaced function, `price::format (i64, map)`.
@@ -269,5 +281,18 @@ mod tests {
     fn offset_counts_characters() {
         assert_eq!(offset("ab\ncé x", 2, 4), Some(7));
         assert_eq!(offset("ab", 3, 1), None);
+    }
+
+    #[test]
+    fn entry_escapes_quotes_and_backslashes() {
+        assert_eq!(
+            entry("we\"ird", "x", true),
+            r#"{ path = "we\"ird", as = "x" }"#
+        );
+        assert_eq!(
+            entry("we\"ird", "x", false),
+            r#"{ path: "we\"ird", as: "x" }"#
+        );
+        assert_eq!(entry("a\\b", "x", true), r#"{ path = "a\\b", as = "x" }"#);
     }
 }

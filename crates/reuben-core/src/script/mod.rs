@@ -673,10 +673,21 @@ impl ScriptEngine {
         let bound = with_modules(scope, |set| {
             set.is_some_and(|set| set.iter().any(|b| b.alias == call.namespace))
         });
-        if bound {
+        // An alias the block imported itself, or carries from an earlier block, is bound, and the function just
+        // isn't in it, which Rhai's own message says.
+        if bound || self.imports_alias(source, &call.namespace) {
             return None;
         }
         missing::hint(&call, &self.modules, page)
+    }
+
+    /// Whether `source` imports a module as `alias` at its top level.
+    fn imports_alias(&self, source: &str, alias: &str) -> bool {
+        self.engine.compile(source).is_ok_and(|ast| {
+            ast.statements()
+                .iter()
+                .any(|stmt| matches!(stmt, rhai::Stmt::Import(import, _) if import.1.name == alias))
+        })
     }
 
     /// Runs `path`, the sidecar of `page`, in `scope`. Its code can call the modules bound in `scope`, as the page's
