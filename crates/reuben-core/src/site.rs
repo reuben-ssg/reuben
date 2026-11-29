@@ -756,6 +756,8 @@ impl Site {
         }
         // Pages whose blocks failed only on an include added no error of their own; each include is reported here.
         m.errors.extend(self.engine.take_include_failures());
+        // So did blocks that failed only on a module that failed to compile during the render.
+        m.errors.extend(self.engine.take_module_failures());
         let Merged {
             mut output,
             mut errors,

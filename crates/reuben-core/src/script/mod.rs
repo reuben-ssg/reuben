@@ -548,6 +548,11 @@ impl ScriptEngine {
         self.includes.take_failures()
     }
 
+    /// One error for each `./` module that failed to compile in the renders since the last call, in path order.
+    pub(crate) fn take_module_failures(&self) -> Vec<Error> {
+        self.modules.take_render_failures()
+    }
+
     #[doc(hidden)]
     pub fn include_stats(&self) -> IncludeStats {
         self.includes.stats()

@@ -123,6 +123,8 @@ impl Site {
                 }
                 Err(e) => errors.extend(e),
             }
+            // A sidecar or block that failed only on a module that failed to compile added no error of its own.
+            errors.extend(self.engine.take_module_failures());
         }
         self.include_entries(&mut entries);
         entries.push(Entry {

@@ -1367,14 +1367,17 @@ mod tests {
             .collect();
         results.sort_by_key(|(i, ..)| *i);
         let refusal = "`content/m.rhai` calls `include(\"j.md\")` while it loads";
-        // The page importing `m` reports the refusal itself; the page calling `j.md` defers to the include's error.
+        // The block importing `m` fails with the refusal; the block calling `j.md` defers to the include's error.
         match &results[0] {
             (_, Err(message), false) => assert!(message.contains(refusal), "{message}"),
             other => panic!("{other:?}"),
         }
         assert!(matches!(results[1], (_, Err(_), true)), "{:?}", results[1]);
-        let failures = engine.take_include_failures();
+        // `j.md` failed only on `m`, which failed to compile, so `m` is reported in its place.
+        assert!(engine.take_include_failures().is_empty());
+        let failures = engine.take_module_failures();
         assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].path, dir.path().join("content/m.rhai"));
         let text = failures[0].kind.to_string();
         assert!(text.contains(refusal), "{text}");
     }

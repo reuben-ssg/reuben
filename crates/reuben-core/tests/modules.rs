@@ -1217,3 +1217,35 @@ fn reading_a_module_constant_directly_hints_global() {
     );
     assert!(e.message.starts_with("Variable not found: CURRENCY"));
 }
+
+#[test]
+fn broken_lazy_module_is_reported_once_for_all_its_importers() {
+    let mut files = vec![
+        ("content/shop/bad.rhai".to_string(), "fn f( {".to_string()),
+        (
+            "includes/x.md".to_string(),
+            "{{ import \"../content/shop/bad.rhai\" as b; }}\n".to_string(),
+        ),
+    ];
+    for i in 1..=8 {
+        let include = if i == 1 {
+            "\n{{ include(\"x.md\") }}\n"
+        } else {
+            ""
+        };
+        files.push((
+            format!("content/shop/p{i}.md"),
+            format!("---\ntitle: P{i}\n---\n{{{{ import \"./bad.rhai\" as b; 1 }}}}\n{include}"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let tmp = site(&refs);
+    let one = all_errors(&tmp, 1);
+    assert_eq!(paths(&one), ["content/shop/bad.rhai"], "{one:#?}");
+    for _ in 0..4 {
+        assert_eq!(all_errors(&tmp, 8), one);
+    }
+}

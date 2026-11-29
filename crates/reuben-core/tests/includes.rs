@@ -983,9 +983,12 @@ fn module_including_an_include_that_imports_it_is_refused_not_hung() {
         .collect();
     let tmp = site(&files);
     let one = error_texts(&tmp, 1);
-    // Each importing page reports the module's error, and `j.md` reports it once for the pages that call it.
-    assert_eq!(one.len(), 9, "{one:#?}");
-    assert!(one.iter().all(|e| e.contains(REFUSAL)), "{one:#?}");
+    // The module's error is reported once, for the pages that import it and for `j.md` alike.
+    assert_eq!(one.len(), 1, "{one:#?}");
+    assert!(
+        one[0].contains("content/m.rhai") && one[0].contains(REFUSAL),
+        "{one:#?}"
+    );
     for _ in 0..5 {
         assert_eq!(one, error_texts(&tmp, 8));
     }

@@ -20,6 +20,7 @@ A function defined in a page's sidecar can be called from the page's blocks and 
 ### Fixed
 
 An include import that names no module is reported once, at its own line, instead of again for every block after it.
+A `./` module that fails to compile while pages render is reported once, not once per page or include that imports it.
 
 ## 0.4.0 (2026-11-28)
 
