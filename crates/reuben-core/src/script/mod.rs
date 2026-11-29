@@ -326,6 +326,19 @@ pub(crate) struct CarriedImports {
     pub(crate) text: String,
 }
 
+/// The name the [`SidecarFns`] of the page being evaluated have in its scope. Like [`MODULES_VAR`], no script can read
+/// or shadow it.
+pub(crate) const SIDECAR_FNS_VAR: &str = "<sidecar fns>";
+
+/// The functions of a page's sidecar, which its blocks and its layout's blocks can call. A function sees the imports
+/// made at the top level of the script it is compiled with, so `imports` goes with them: a layout doesn't inherit the
+/// page's carried imports, and a sidecar function that calls `price::format` still needs `price`.
+#[derive(Clone)]
+pub(crate) struct SidecarFns {
+    ast: std::sync::Arc<rhai::AST>,
+    imports: std::sync::Arc<str>,
+}
+
 /// The imports carried in `scope` for `file`'s blocks.
 fn carried_imports(scope: &rhai::Scope<'static>, file: &Path) -> String {
     scope
@@ -574,7 +587,17 @@ impl ScriptEngine {
         let file_str = file.display().to_string();
         let carried = carried_imports(scope, file);
         // The carried imports go after the bound ones, so an explicit import wins, as it does within a block.
-        let imports = imports_for(scope, &block.source) + carried.as_str();
+        let mut imports = imports_for(scope, &block.source) + carried.as_str();
+        let sidecar_fns = scope
+            .get(SIDECAR_FNS_VAR)
+            .and_then(rhai::Dynamic::read_lock::<SidecarFns>)
+            .map(|fns| fns.clone());
+        if let Some(fns) = &sidecar_fns
+            && file != page
+        {
+            // The page's blocks carry the sidecar's imports already; a layout doesn't.
+            imports.insert_str(0, &fns.imports);
+        }
         let prefix = imports.chars().count();
         let source = if imports.is_empty() {
             std::borrow::Cow::Borrowed(block.source.as_str())
@@ -589,6 +612,10 @@ impl ScriptEngine {
             stack: Vec::new(),
         })?;
         ast.set_source(file_str);
+        if let Some(fns) = &sidecar_fns {
+            // The block's own functions win over the sidecar's of the same name and arity.
+            ast = fns.ast.merge(&ast);
+        }
         let output = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
@@ -680,8 +707,18 @@ impl ScriptEngine {
         })?;
         // The page's blocks get what the sidecar imported, and the bound modules it used, as a block of the page would.
         let own = own_imports(&ast, prefix, &self.modules, path);
-        if !own.is_empty() || !imports.is_empty() {
-            carry_imports(scope, page, imports + own.as_str());
+        let carried = imports + own.as_str();
+        if ast.iter_functions().next().is_some() {
+            scope.set_or_push(
+                SIDECAR_FNS_VAR,
+                SidecarFns {
+                    ast: std::sync::Arc::new(ast.clone_functions_only()),
+                    imports: carried.as_str().into(),
+                },
+            );
+        }
+        if !carried.is_empty() {
+            carry_imports(scope, page, carried);
         }
         Ok(())
     }

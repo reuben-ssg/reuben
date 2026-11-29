@@ -7,6 +7,10 @@
 An `import` at the top level of a block, or of a page's sidecar, now serves every later block of the same page or layout, as it already did in includes.
 A layout doesn't inherit the page's imports.
 
+### Added
+
+A function defined in a page's sidecar can be called from the page's blocks and its layout, so `fn format_price(c) { price::format(c) }` gives a module function a short name.
+
 ### Fixed
 
 An include import that names no module is reported once, at its own line, instead of again for every block after it.

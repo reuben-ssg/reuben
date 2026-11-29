@@ -265,6 +265,26 @@ fn long_values_are_cut() {
 }
 
 #[test]
+fn sidecar_functions_are_listed_by_arity() {
+    let tmp = site(&[
+        ("content/a.md", "---\ntitle: A\n---\nA\n"),
+        (
+            "content/a.rhai",
+            "let x = 1;\nfn show(c, d) { c }\nprivate fn hidden() { 1 }\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    let show = entry(&ex, "show/2");
+    assert_eq!(show.value, "(c, d)");
+    assert!(matches!(
+        &show.source,
+        Source::Sidecar { line: Some(2), .. }
+    ));
+    assert!(ex.entries.iter().all(|e| e.name != "hidden/0"));
+    assert!(ex.entries.iter().all(|e| !e.name.starts_with('<')));
+}
+
+#[test]
 fn sidecar_error_is_reported() {
     let tmp = site(&[
         ("content/a.md", "---\ntitle: A\n---\nA\n"),

@@ -17,7 +17,9 @@ use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
 use crate::script::modules::watch_failed_modules;
-use crate::script::{IMPORTS_VAR, MODULES_VAR, helpers, list_rhai_tree, with_link_context};
+use crate::script::{
+    IMPORTS_VAR, MODULES_VAR, SIDECAR_FNS_VAR, helpers, list_rhai_tree, with_link_context,
+};
 use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
@@ -291,10 +293,9 @@ impl Site {
         // The scope starts with `page`, `site`, `data`, `collections` and maybe the module set. A name declared twice
         // keeps its last value.
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
-        let sidecar = scope
-            .iter()
-            .skip(4)
-            .filter(|(name, ..)| *name != MODULES_VAR && *name != IMPORTS_VAR);
+        let sidecar = scope.iter().skip(4).filter(|(name, ..)| {
+            *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR
+        });
         for (name, _, value) in sidecar {
             variables.retain(|(earlier, _)| *earlier != name);
             variables.push((name, value));
@@ -306,6 +307,18 @@ impl Site {
                 line,
             };
             out.push(entry(name.to_string(), &value, source));
+        }
+        if let Some(text) = texts.get(file) {
+            for decl in locate::fn_decls(text) {
+                out.push(Entry {
+                    name: format!("{}/{}", decl.name, decl.params.len()),
+                    value: format!("({})", decl.params.join(", ")),
+                    source: Source::Sidecar {
+                        file: file.clone(),
+                        line: Some(decl.line),
+                    },
+                });
+            }
         }
     }
 

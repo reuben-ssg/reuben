@@ -334,9 +334,9 @@ fn sidecar_variables_stay_flat() {
     assert!(html.contains("7 $7.00"), "{html}");
 }
 
-/// A sidecar's functions don't reach the page's blocks today, so it can't alias a shared function for them.
+/// A sidecar can alias a shared function for the page's blocks.
 #[test]
-fn sidecar_functions_are_not_visible_to_blocks() {
+fn sidecar_functions_are_visible_to_blocks() {
     let tmp = site(&[
         ("modules/price.rhai", "fn format(x) { `$${x}.00` }"),
         ("content/_dir.toml", "modules = [\"price\"]\n"),
@@ -349,10 +349,8 @@ fn sidecar_functions_are_not_visible_to_blocks() {
             "---\ntitle: Home\n---\n{{ format_price(2) }}\n",
         ),
     ]);
-    let errors = render(&tmp).unwrap_err();
-    assert_eq!(errors.len(), 1, "{errors:#?}");
-    let text = errors[0].kind.to_string();
-    assert!(text.contains("Function not found"), "{text}");
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("$2.00"), "{html}");
 }
 
 #[test]
@@ -1019,4 +1017,50 @@ fn errors_after_a_carried_page_import_keep_their_columns() {
     };
     let at = e.location.unwrap();
     assert_eq!((at.line, at.column), (6, 21), "{errors:#?}");
+}
+
+fn price_site(page: &str, layout: &str) -> TempDir {
+    site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "content/index.rhai",
+            "fn format_price(c) { price::format(c) }\nfn label() { \"sidecar\" }\n",
+        ),
+        ("content/index.md", page),
+        ("layouts/default.html", layout),
+    ])
+}
+
+#[test]
+fn sidecar_fn_is_callable_from_a_block() {
+    let tmp = price_site(
+        "---\ntitle: T\n---\nA {{ format_price(450) }}\n",
+        "{{ content }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("$4"), "{html}");
+}
+
+#[test]
+fn sidecar_fn_is_callable_from_the_layout() {
+    let tmp = price_site(
+        "---\ntitle: T\n---\nHi\n",
+        "{{ content }}<b>{{ format_price(100) }}</b>",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<b>$1</b>"), "{html}");
+}
+
+#[test]
+fn block_fn_beats_sidecar_fn() {
+    let tmp = price_site(
+        "---\ntitle: T\n---\n{{ fn label() { \"block\" } label() }}\n",
+        "{{ content }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("block") && !html.contains("sidecar"),
+        "{html}"
+    );
 }
