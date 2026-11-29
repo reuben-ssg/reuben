@@ -313,6 +313,66 @@ fn with_modules<R>(
     f(set.as_deref())
 }
 
+/// The name the [`CarriedImports`] of the file being evaluated have in its scope. Like [`MODULES_VAR`], no script can
+/// read or shadow it.
+pub(crate) const IMPORTS_VAR: &str = "<imports>";
+
+/// The imports the blocks of `file` run so far made at their top level, as `import` statements, which go before each
+/// later block of `file`. A sidecar's imports are its page's. A layout shares its page's scope but is another `file`,
+/// so it starts with none.
+#[derive(Clone)]
+pub(crate) struct CarriedImports {
+    pub(crate) file: PathBuf,
+    pub(crate) text: String,
+}
+
+/// The imports carried in `scope` for `file`'s blocks.
+fn carried_imports(scope: &rhai::Scope<'static>, file: &Path) -> String {
+    scope
+        .get(IMPORTS_VAR)
+        .and_then(rhai::Dynamic::read_lock::<CarriedImports>)
+        .filter(|carried| carried.file == file)
+        .map(|carried| carried.text.clone())
+        .unwrap_or_default()
+}
+
+/// Makes `text` the imports carried in `scope` for `file`'s blocks.
+fn carry_imports(scope: &mut rhai::Scope<'static>, file: &Path, text: String) {
+    let carried = CarriedImports {
+        file: file.to_path_buf(),
+        text,
+    };
+    scope.set_or_push(IMPORTS_VAR, carried);
+}
+
+/// An `import` statement for each top-level `import "path" as alias;` in `ast` after its first `prefix` characters,
+/// for the blocks after it. An import whose path names no module from `from` is left out, so its error is reported
+/// once, where it's written.
+pub(crate) fn own_imports(
+    ast: &rhai::AST,
+    prefix: usize,
+    registry: &modules::ModuleRegistry,
+    from: &Path,
+) -> String {
+    let mut out = String::new();
+    for stmt in ast.statements() {
+        let rhai::Stmt::Import(import, pos) = stmt else {
+            continue;
+        };
+        if pos.line() == Some(1) && pos.position().is_some_and(|column| column <= prefix) {
+            continue;
+        }
+        let (rhai::Expr::StringConstant(path, _), alias) = (&import.0, &import.1) else {
+            continue;
+        };
+        if !alias.name.is_empty() && registry.key_for(path, Some(from)).is_ok() {
+            let path = modules::string_literal(path);
+            out.push_str(&format!("import {path} as {}; ", alias.name));
+        }
+    }
+    out
+}
+
 /// The imports to put before `source`: one for each binding in `scope` whose `alias::` appears in it.
 fn imports_for(scope: &rhai::Scope<'static>, source: &str) -> String {
     with_modules(scope, |set| {
@@ -512,7 +572,9 @@ impl ScriptEngine {
         FAILED_ON_INCLUDE.with(|f| f.set(false));
         include::forget_raised();
         let file_str = file.display().to_string();
-        let imports = imports_for(scope, &block.source);
+        let carried = carried_imports(scope, file);
+        // The carried imports go after the bound ones, so an explicit import wins, as it does within a block.
+        let imports = imports_for(scope, &block.source) + carried.as_str();
         let prefix = imports.chars().count();
         let source = if imports.is_empty() {
             std::borrow::Cow::Borrowed(block.source.as_str())
@@ -527,7 +589,7 @@ impl ScriptEngine {
             stack: Vec::new(),
         })?;
         ast.set_source(file_str);
-        modules::failing_on_failed_modules(|| {
+        let output = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
                 BlockKind::Output => self
@@ -552,7 +614,12 @@ impl ScriptEngine {
                     Err(err)
                 }
             }
-        })
+        })?;
+        let own = own_imports(&ast, prefix, &self.modules, file);
+        if !own.is_empty() {
+            carry_imports(scope, file, carried + own.as_str());
+        }
+        Ok(output)
     }
 
     /// What to say instead of Rhai's message when `err` is a call, made in `source`, to a namespace the page's scope
@@ -592,7 +659,7 @@ impl ScriptEngine {
         })?;
         let imports = imports_for(scope, &src);
         let prefix = imports.chars().count();
-        let source = imports + src.as_str();
+        let source = imports.clone() + src.as_str();
         set_position(&path_str, start, prefix);
         let map_pos = |pos: rhai::Position| in_file(start, prefix, pos);
         let mut ast = self.engine.compile(&source).map_err(|e| ScriptError {
@@ -610,7 +677,13 @@ impl ScriptEngine {
                 }
                 err
             })
-        })
+        })?;
+        // The page's blocks get what the sidecar imported, and the bound modules it used, as a block of the page would.
+        let own = own_imports(&ast, prefix, &self.modules, path);
+        if !own.is_empty() || !imports.is_empty() {
+            carry_imports(scope, page, imports + own.as_str());
+        }
+        Ok(())
     }
 
     /// Runs a whole file and returns its final expression.

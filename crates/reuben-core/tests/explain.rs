@@ -206,6 +206,25 @@ fn bound_module_set_is_not_a_sidecar_variable() {
 }
 
 #[test]
+fn carried_imports_are_not_a_sidecar_variable() {
+    let tmp = site(&[
+        ("content/blog/post.md", POST),
+        (
+            "content/blog/post.rhai",
+            "import \"card\" as c;\nlet a = 1;\n",
+        ),
+        ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
+    ]);
+    let ex = explain(&tmp, "content/blog/post.md");
+    assert_eq!(entry(&ex, "a").value, "1");
+    assert!(
+        ex.entries.iter().all(|e| !e.name.contains('<')),
+        "{:?}",
+        ex.entries
+    );
+}
+
+#[test]
 fn lookup_by_path_or_url() {
     let tmp = site(&[("content/blog/post.md", POST)]);
     let site = Site::load(tmp.path()).unwrap();

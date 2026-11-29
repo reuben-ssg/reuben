@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed scripting
+
+An `import` at the top level of a block, or of a page's sidecar, now serves every later block of the same page or layout, as it already did in includes.
+A layout doesn't inherit the page's imports.
+
+### Fixed
+
+An include import that names no module is reported once, at its own line, instead of again for every block after it.
+
 ## 0.4.0 (2026-11-28)
 
 ### Changed scripting

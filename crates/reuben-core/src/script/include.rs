@@ -20,8 +20,8 @@ use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
 use super::{
-    Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, parse_message,
-    runtime_error, set_position, to_output,
+    Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, own_imports,
+    parse_message, runtime_error, set_position, to_output,
 };
 use crate::blocks::{self, Block, BlockKind, Extracted};
 use crate::config::MarkdownConfig;
@@ -91,27 +91,6 @@ struct BlockAst {
     prefix: usize,
     /// What was compiled: the imports, then the block.
     code: String,
-}
-
-/// An `import` statement for each top-level `import "path" as alias;` in `ast` after its first `prefix` characters,
-/// for the blocks after it.
-fn own_imports(ast: &AST, prefix: usize) -> String {
-    let mut out = String::new();
-    for stmt in ast.statements() {
-        let rhai::Stmt::Import(import, pos) = stmt else {
-            continue;
-        };
-        if pos.line() == Some(1) && pos.position().is_some_and(|column| column <= prefix) {
-            continue;
-        }
-        let (Expr::StringConstant(path, _), alias) = (&import.0, &import.1) else {
-            continue;
-        };
-        if !alias.name.is_empty() {
-            let _ = write!(out, "import {} as {}; ", string_literal(path), alias.name);
-        }
-    }
-    out
 }
 
 /// Why a render failed: problems in the include itself, and the includes it called that failed.
@@ -717,7 +696,7 @@ impl IncludeRegistry {
             let prefix = carried.chars().count();
             let code = format!("{carried}{}", block.source);
             let compiled = compile(&code, &|pos| in_file(block.span, prefix, pos)).map(|ast| {
-                carried.push_str(&own_imports(&ast, prefix));
+                carried.push_str(&own_imports(&ast, prefix, &self.modules, Path::new(file)));
                 BlockAst { ast, prefix, code }
             });
             asts.push(compiled);

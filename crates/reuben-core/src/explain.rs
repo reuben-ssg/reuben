@@ -17,7 +17,7 @@ use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
 use crate::script::modules::watch_failed_modules;
-use crate::script::{MODULES_VAR, helpers, list_rhai_tree, with_link_context};
+use crate::script::{IMPORTS_VAR, MODULES_VAR, helpers, list_rhai_tree, with_link_context};
 use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
@@ -294,7 +294,7 @@ impl Site {
         let sidecar = scope
             .iter()
             .skip(4)
-            .filter(|(name, ..)| *name != MODULES_VAR);
+            .filter(|(name, ..)| *name != MODULES_VAR && *name != IMPORTS_VAR);
         for (name, _, value) in sidecar {
             variables.retain(|(earlier, _)| *earlier != name);
             variables.push((name, value));

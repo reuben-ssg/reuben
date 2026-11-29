@@ -924,3 +924,99 @@ fn layout_hint_names_the_page() {
     assert!(errors[0].path.ends_with("layouts/default.html"));
     assert_eq!(errors[0].kind.to_string(), HINT);
 }
+
+#[test]
+fn setup_block_import_serves_later_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; %}\n\nA {{ p::format(450) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("A $4"), "{html}");
+}
+
+#[test]
+fn sidecar_import_serves_the_page_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        ("content/index.rhai", "import \"price\" as p;\n"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\nB {{ p::format(100) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("B $1"), "{html}");
+}
+
+#[test]
+fn page_imports_do_not_reach_the_layout() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main>{{ p::format(1) }}",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; %}\n\nA {{ p::format(450) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].path.ends_with("layouts/default.html"),
+        "{errors:#?}"
+    );
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("`p::format` isn't available here"), "{text}");
+}
+
+#[test]
+fn nested_import_is_not_carried() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% if true { import \"price\" as p; } %}\n\nA {{ p::format(1) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_eq!(script_line(&errors[0]), Some(6), "{errors:#?}");
+}
+
+#[test]
+fn a_failed_block_carries_no_import() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; throw \"boom\"; %}\n\nA {{ p::format(1) }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    let lines: Vec<_> = errors.iter().map(script_line).collect();
+    assert_eq!(lines, [Some(4), Some(6)], "{errors:#?}");
+}
+
+#[test]
+fn errors_after_a_carried_page_import_keep_their_columns() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"price\" as p; %}\n\nX {{ p::format(1) + nope() }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    let at = e.location.unwrap();
+    assert_eq!((at.line, at.column), (6, 21), "{errors:#?}");
+}
