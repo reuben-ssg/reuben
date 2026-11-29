@@ -76,12 +76,13 @@ thread_local! {
 }
 
 thread_local! {
-    /// Whether this thread's script imported a module that failed at load, directly or through other modules, since
-    /// the innermost [`watch_failed_modules`] began.
+    /// Whether this thread's script imported a module whose error is reported on its own, one that failed at load or
+    /// earlier in the render, directly or through other modules, since the innermost [`watch_failed_modules`] began.
     static REACHED_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` and says whether it imported a module that failed at load, directly or through other modules.
+/// Runs `f` and says whether it imported a module whose error is reported on its own, one that failed at load or
+/// during the render, directly or through other modules.
 /// What `f` imports doesn't count toward an enclosing watch.
 pub(crate) fn watch_failed_modules<R>(f: impl FnOnce() -> R) -> (R, bool) {
     struct Restore(bool);
@@ -95,12 +96,12 @@ pub(crate) fn watch_failed_modules<R>(f: impl FnOnce() -> R) -> (R, bool) {
     (result, REACHED_FAILED.with(std::cell::Cell::get))
 }
 
-/// Notes, for the innermost [`watch_failed_modules`], that a module that failed at load was reached.
+/// Notes, for the innermost [`watch_failed_modules`], that a module whose error is reported on its own was reached.
 pub(crate) fn note_reached_failed() {
     REACHED_FAILED.with(|r| r.set(true));
 }
 
-/// Runs `f`, one block or script, and lets a module that failed at load count toward the enclosing watch only when
+/// Runs `f`, one block or script, and lets a failed module it reached count toward the enclosing watch only when
 /// `f` fails, so a failure the script caught doesn't hide the page's later errors.
 pub(crate) fn failing_on_failed_modules<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let (result, reached) = watch_failed_modules(f);

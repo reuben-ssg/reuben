@@ -287,6 +287,40 @@ fn sidecar_functions_are_listed_by_arity() {
 }
 
 #[test]
+fn sidecar_functions_named_like_helpers_are_not_listed() {
+    let tmp = site(&[
+        ("content/a.md", "---\ntitle: A\n---\nA\n"),
+        ("content/a.rhai", "fn escape(s) { s }\nfn show(c) { c }\n"),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    assert_eq!(entry(&ex, "show/1").value, "(c)");
+    assert!(
+        ex.entries.iter().all(|e| e.name != "escape/1"),
+        "{:?}",
+        ex.entries
+    );
+}
+
+#[test]
+fn a_lazily_broken_relative_module_is_one_of_the_pages_errors() {
+    let tmp = site(&[
+        ("content/lib/bad.rhai", "fn f( {\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ import \"./lib/bad.rhai\" as b; b::f() }}\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    let paths: Vec<_> = ex.errors.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(
+        paths,
+        [tmp.path().join("content/lib/bad.rhai")],
+        "{:#?}",
+        ex.errors
+    );
+}
+
+#[test]
 fn sidecar_error_is_reported() {
     let tmp = site(&[
         ("content/a.md", "---\ntitle: A\n---\nA\n"),

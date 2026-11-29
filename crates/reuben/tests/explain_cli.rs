@@ -66,6 +66,28 @@ fn explain_prints_aligned_rows() {
 }
 
 #[test]
+fn explain_prints_a_module_function_row() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c, unit) {\n    c\n}\n"),
+        (
+            "content/_dir.toml",
+            "modules = [{ path = \"price\", as = \"p\" }]\n",
+        ),
+        ("content/a.md", "---\ntitle: A\n---\nA\n"),
+    ]);
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "a.md", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    let row =
+        predicates::str::is_match(r"^p::format/2\s+\(c, unit\)\s+modules/price\.rhai:1$").unwrap();
+    assert!(out.lines().any(|l| row.eval(l)), "{out}");
+}
+
+#[test]
 fn explain_reports_errors_and_exits_1() {
     let tmp = site(&[
         ("content/a.md", "---\ntitle: A\n---\nA\n"),

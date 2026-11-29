@@ -309,7 +309,11 @@ impl Site {
             out.push(entry(name.to_string(), &value, source));
         }
         if let Some(text) = texts.get(file) {
-            for decl in locate::fn_decls(text) {
+            // A sidecar fn named like a built-in helper stays with the sidecar's own code, so no block can call it.
+            let callable = locate::fn_decls(text)
+                .into_iter()
+                .filter(|decl| !helpers::NAMES.contains(&decl.name.as_str()));
+            for decl in callable {
                 out.push(Entry {
                     name: format!("{}/{}", decl.name, decl.params.len()),
                     value: format!("({})", decl.params.join(", ")),
