@@ -87,6 +87,7 @@ fn names_come_in_the_documented_order() {
         ("reuben.toml", "title = \"T\"\n"),
         ("data/info.toml", "name = \"Rye\"\n"),
         ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
         ("content/blog/post.md", POST),
         ("content/blog/other.md", "---\ntitle: Other\n---\n"),
     ]);
@@ -97,7 +98,7 @@ fn names_come_in_the_documented_order() {
     assert!(position("page.toc") < position("site.title"));
     assert!(position("site.base_url") < position("data.info"));
     assert!(position("data.info") < position("collections.blog"));
-    assert!(position("collections.blog") < position("card/1"));
+    assert!(position("collections.blog") < position("card::card/1"));
     assert_eq!(names.last(), Some(&"helpers"));
     assert_eq!(entry(&ex, "collections.blog").value, "2 pages");
     assert_eq!(
@@ -168,6 +169,7 @@ fn sidecar_and_include_origins() {
             "// sidecar\nlet a = 1;\nlet posts = [1,2,3];\n",
         ),
         ("modules/card.rhai", "fn card(p) {\n    p\n}\n"),
+        ("content/_dir.toml", "modules = [\"card\"]\n"),
     ]);
     let ex = explain(&tmp, "content/blog/post.md");
     let posts = entry(&ex, "posts");
@@ -180,8 +182,8 @@ fn sidecar_and_include_origins() {
         }
     );
     assert_eq!(
-        entry(&ex, "card/1").source,
-        Source::Include {
+        entry(&ex, "card::card/1").source,
+        Source::Module {
             file: tmp.path().join("modules/card.rhai"),
             line: Some(1)
         }
@@ -393,6 +395,89 @@ fn explain_reports_a_broken_module_beside_the_pages_folder() {
         paths,
         [tmp.path().join("content/shop/discounts.rhai")],
         "{:#?}",
+        ex.errors
+    );
+}
+
+fn function_rows(ex: &Explanation) -> Vec<&str> {
+    ex.entries
+        .iter()
+        .filter(|e| matches!(e.source, Source::Module { .. }))
+        .map(|e| e.name.as_str())
+        .collect()
+}
+
+#[test]
+fn explain_lists_bound_module_functions_by_namespace() {
+    let tmp = site(&[
+        (
+            "modules/price.rhai",
+            "fn format(c) { c }\nfn total(items) { 0 }\nprivate fn helper() { 1 }\n",
+        ),
+        ("modules/card.rhai", "fn card(t, u) { t }\n"),
+        ("modules/unused.rhai", "fn nope() { 1 }\n"),
+        (
+            "content/shop/_dir.toml",
+            "modules = [\"price\", { path = \"card\", as = \"cards\" }]\n",
+        ),
+        ("content/shop/cart.md", POST),
+    ]);
+    let ex = explain(&tmp, "shop/cart.md");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+    assert_eq!(
+        function_rows(&ex),
+        ["cards::card/2", "price::format/1", "price::total/1"]
+    );
+    assert_eq!(entry(&ex, "cards::card/2").value, "(t, u)");
+}
+
+#[test]
+fn same_named_functions_in_two_modules_both_appear() {
+    let tmp = site(&[
+        ("modules/a.rhai", "fn format(x) { x }\n"),
+        ("modules/b.rhai", "fn format(x) { x }\n"),
+        ("content/_dir.toml", "modules = [\"a\", \"b\"]\n"),
+        ("content/p.md", POST),
+    ]);
+    let ex = explain(&tmp, "p.md");
+    assert_eq!(function_rows(&ex), ["a::format/1", "b::format/1"]);
+}
+
+#[test]
+fn overridden_theme_function_is_not_listed() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"theme\"\n"),
+        (
+            "theme/modules/footer.rhai",
+            "fn footer() { 1 }\nfn credit() { 2 }\n",
+        ),
+        ("modules/footer.rhai", "fn footer() { 3 }\n"),
+        ("content/_dir.toml", "modules = [\"footer\"]\n"),
+        ("content/p.md", POST),
+    ]);
+    let ex = explain(&tmp, "p.md");
+    assert_eq!(function_rows(&ex), ["footer::footer/0"]);
+    assert_eq!(
+        entry(&ex, "footer::footer/0").source,
+        Source::Module {
+            file: tmp.path().join("modules/footer.rhai"),
+            line: Some(1)
+        }
+    );
+}
+
+#[test]
+fn explain_lists_entries_when_a_bound_module_is_broken() {
+    let tmp = site(&[
+        ("modules/bad.rhai", "fn f( {\n"),
+        ("content/_dir.toml", "modules = [\"bad\"]\n"),
+        ("content/p.md", POST),
+    ]);
+    let ex = explain(&tmp, "p.md");
+    entry(&ex, "page.title");
+    assert!(
+        ex.errors.iter().any(|e| e.path.ends_with("bad.rhai")),
+        "{:?}",
         ex.errors
     );
 }

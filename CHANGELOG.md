@@ -12,6 +12,11 @@ A layout doesn't inherit the page's imports.
 The missing-function hint names the nearest `_dir.toml`, lists a module the site overrides once, and stays out of the way after an explicit `import`.
 An error inside a module function now says ``in function `format` `` instead of ``in module `format` ``.
 It also suggests `global::NAME` when a function reads one of its module's constants directly.
+`reuben explain` lists only the module functions the page can call, each under its namespace, such as `price::format/1`.
+
+### Library API
+
+`explain::Source::Include` is renamed `Source::Module`.
 
 ### Added
 

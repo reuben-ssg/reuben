@@ -17,9 +17,7 @@ use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
 use crate::script::modules::watch_failed_modules;
-use crate::script::{
-    IMPORTS_VAR, MODULES_VAR, SIDECAR_FNS_VAR, helpers, list_rhai_tree, with_link_context,
-};
+use crate::script::{IMPORTS_VAR, MODULES_VAR, SIDECAR_FNS_VAR, helpers, with_link_context};
 use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
@@ -30,7 +28,7 @@ pub enum Source {
     Config { file: PathBuf, line: Option<usize> },
     Data { file: PathBuf, line: Option<usize> },
     Sidecar { file: PathBuf, line: Option<usize> },
-    Include { file: PathBuf, line: Option<usize> },
+    Module { file: PathBuf, line: Option<usize> },
     Computed,
     Collection { name: String },
     Helper,
@@ -126,7 +124,7 @@ impl Site {
             // A sidecar or block that failed only on a module that failed to compile added no error of its own.
             errors.extend(self.engine.take_module_failures());
         }
-        self.include_entries(&mut entries);
+        self.module_entries(found, &mut entries);
         entries.push(Entry {
             name: "helpers".into(),
             value: helpers::NAMES.join(", "),
@@ -324,31 +322,31 @@ impl Site {
         }
     }
 
-    /// The functions of the files in `modules/`, as `name/arity`. A site module's function replaces a theme one of
-    /// the same name and arity.
-    fn include_entries(&self, out: &mut Vec<Entry>) {
-        let mut functions: BTreeMap<(String, usize), (PathBuf, locate::FnDecl)> = BTreeMap::new();
-        for dir in shared_dirs(&self.root, &self.config, "modules") {
-            for rel in list_rhai_tree(&dir).unwrap_or_default() {
-                let file = dir.join(rel);
-                let Ok(text) = fs::read_to_string(&file) else {
-                    continue;
+    /// The public functions of the modules the page binds, as `alias::name/arity`. A module the site overrides is read
+    /// from the file that wins, and one the page doesn't bind isn't listed.
+    fn module_entries(&self, page: &Page, out: &mut Vec<Entry>) {
+        let registry = self.engine.module_registry();
+        let mut functions: Vec<(String, String, usize, Entry)> = Vec::new();
+        for binding in page.modules.iter() {
+            let file = registry.shown(&binding.key);
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            for decl in locate::fn_decls(&text) {
+                let arity = decl.params.len();
+                let entry = Entry {
+                    name: format!("{}::{}/{arity}", binding.alias, decl.name),
+                    value: format!("({})", decl.params.join(", ")),
+                    source: Source::Module {
+                        file: file.clone(),
+                        line: Some(decl.line),
+                    },
                 };
-                for decl in locate::fn_decls(&text) {
-                    functions.insert((decl.name.clone(), decl.params.len()), (file.clone(), decl));
-                }
+                functions.push((binding.alias.clone(), decl.name, arity, entry));
             }
         }
-        for ((name, arity), (file, decl)) in functions {
-            out.push(Entry {
-                name: format!("{name}/{arity}"),
-                value: format!("({})", decl.params.join(", ")),
-                source: Source::Include {
-                    file,
-                    line: Some(decl.line),
-                },
-            });
-        }
+        functions.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
+        out.extend(functions.into_iter().map(|(.., entry)| entry));
     }
 }
 

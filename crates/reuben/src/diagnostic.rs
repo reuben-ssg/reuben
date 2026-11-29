@@ -122,7 +122,7 @@ pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
         | Source::Config { file, line }
         | Source::Data { file, line }
         | Source::Sidecar { file, line }
-        | Source::Include { file, line } => match line {
+        | Source::Module { file, line } => match line {
             Some(line) => format!("{}:{line}", relative(file)),
             None => relative(file),
         },
