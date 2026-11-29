@@ -337,6 +337,8 @@ pub(crate) const SIDECAR_FNS_VAR: &str = "<sidecar fns>";
 pub(crate) struct SidecarFns {
     ast: std::sync::Arc<rhai::AST>,
     imports: std::sync::Arc<str>,
+    /// The sidecar, which Rhai can't tell a call frame's file is: it names the file of the merged AST.
+    file: PathBuf,
 }
 
 /// The imports carried in `scope` for `file`'s blocks.
@@ -612,7 +614,9 @@ impl ScriptEngine {
             stack: Vec::new(),
         })?;
         ast.set_source(file_str);
+        let mut shadowing: Vec<String> = Vec::new();
         if let Some(fns) = &sidecar_fns {
+            shadowing = ast.iter_functions().map(|f| f.name.to_string()).collect();
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns.ast.merge(&ast);
         }
@@ -637,6 +641,13 @@ impl ScriptEngine {
                     let mut err = runtime_error(*e, map_pos);
                     if let Some(hint) = hint {
                         err.message = hint;
+                    }
+                    if let Some(fns) = &sidecar_fns {
+                        for frame in &mut err.stack {
+                            if frame.file == file && !shadowing.contains(&frame.function) {
+                                frame.file.clone_from(&fns.file);
+                            }
+                        }
                     }
                     Err(err)
                 }
@@ -708,12 +719,17 @@ impl ScriptEngine {
         // The page's blocks get what the sidecar imported, and the bound modules it used, as a block of the page would.
         let own = own_imports(&ast, prefix, &self.modules, path);
         let carried = imports + own.as_str();
-        if ast.iter_functions().next().is_some() {
+        // A sidecar function never replaces a built-in helper: Rhai prefers a script function to a native one of the
+        // same name, so those stay with the sidecar's own code.
+        let mut fns = ast.clone_functions_only();
+        fns.retain_functions(|_, _, name, _| !helpers::NAMES.contains(&name));
+        if fns.has_functions() {
             scope.set_or_push(
                 SIDECAR_FNS_VAR,
                 SidecarFns {
-                    ast: std::sync::Arc::new(ast.clone_functions_only()),
+                    ast: std::sync::Arc::new(fns),
                     imports: carried.as_str().into(),
+                    file: path.to_path_buf(),
                 },
             );
         }

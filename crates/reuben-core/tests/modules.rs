@@ -1053,6 +1053,58 @@ fn sidecar_fn_is_callable_from_the_layout() {
 }
 
 #[test]
+fn sidecar_fn_never_replaces_a_builtin_helper() {
+    let tmp = site(&[
+        (
+            "content/index.rhai",
+            "fn escape(s) { \"SIDECAR\" }\nlet own = escape(\"x\");\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ escape(\"<\") }} {{ own }}\n",
+        ),
+        (
+            "layouts/default.html",
+            "{{ content }}<i>{{ escape(\"&\") }}</i>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("&amp;lt;") && html.contains("<i>&amp;amp;</i>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("SIDECAR"),
+        "top-level sidecar code keeps its own fn: {html}"
+    );
+    assert_eq!(html.matches("SIDECAR").count(), 1, "{html}");
+}
+
+#[test]
+fn error_inside_a_sidecar_fn_points_into_the_sidecar() {
+    let tmp = site(&[
+        (
+            "content/index.rhai",
+            "let a = 1;\nfn bad() {\n    missing_var + 1\n}\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n\n\n\n\nX {{ bad() }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    assert_eq!(e.location.map(|l| l.line), Some(8), "{errors:#?}");
+    let frame = &e.stack[0];
+    assert_eq!(frame.function, "bad");
+    assert!(frame.file.ends_with("index.rhai"), "{errors:#?}");
+    assert_eq!(frame.line, 3, "{errors:#?}");
+}
+
+#[test]
 fn block_fn_beats_sidecar_fn() {
     let tmp = price_site(
         "---\ntitle: T\n---\n{{ fn label() { \"block\" } label() }}\n",
