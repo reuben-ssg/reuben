@@ -65,6 +65,9 @@ struct State {
     failed_at_render: HashSet<PathBuf>,
     /// The error of each module in `failed_at_render` that a script reached since the last `take_render_failures`.
     render_failures: BTreeMap<PathBuf, Error>,
+    /// Modules that failed after running into an import loop, so a module importing one ran into it too, whichever
+    /// thread compiled it and whenever.
+    cycled: HashSet<PathBuf>,
 }
 
 thread_local! {
@@ -108,6 +111,13 @@ pub(crate) fn failing_on_failed_modules<T, E>(f: impl FnOnce() -> Result<T, E>) 
 }
 
 impl State {
+    /// Notes, for the module this thread is compiling, that importing `key` ran into a loop if compiling it did.
+    fn note_cycled(&self, key: &Path) {
+        if self.cycled.contains(key) {
+            CYCLED.with(|c| c.set(true));
+        }
+    }
+
     fn cycle(&self, me: ThreadId, key: &Path) -> Option<Vec<PathBuf>> {
         cycle(&self.stacks, &self.waiting, me, &key.to_path_buf())
     }
@@ -279,6 +289,7 @@ impl ModuleRegistry {
         let (cell, owner) = {
             let mut state = self.lock();
             if let Some(done) = state.cells.get(key).and_then(|c| c.get()) {
+                state.note_cycled(key);
                 return done.clone();
             }
             if let Some(chain) = state.cycle(me, key) {
@@ -314,16 +325,23 @@ impl ModuleRegistry {
             let (result, reached) = watch_failed_modules(|| self.compile(engine, key));
             let cycled = CYCLED.with(|c| c.replace(outer_cycled || c.get()));
             // Recorded before the cell is set, so a thread waiting on it sees this once it wakes.
+            let mut state = self.lock();
+            if cycled && result.is_err() {
+                state.cycled.insert(key.to_path_buf());
+            }
             if reached {
-                self.lock().reach_failed.insert(key.to_path_buf());
+                state.reach_failed.insert(key.to_path_buf());
             } else if result.is_err() && !cycled {
                 // A loop's error depends on which of its modules was asked for first, so each importer reports it.
-                self.lock().failed_at_render.insert(key.to_path_buf());
+                state.failed_at_render.insert(key.to_path_buf());
             }
+            drop(state);
             let _ = cell.set(result.clone());
             result
         } else {
-            cell.wait().clone()
+            let result = cell.wait().clone();
+            self.lock().note_cycled(key);
+            result
         }
     }
 

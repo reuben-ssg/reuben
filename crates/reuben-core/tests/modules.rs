@@ -1249,3 +1249,47 @@ fn broken_lazy_module_is_reported_once_for_all_its_importers() {
         assert_eq!(all_errors(&tmp, 8), one);
     }
 }
+
+#[test]
+fn module_importing_a_loop_reports_the_same_errors_whichever_page_goes_first() {
+    let mut counts = Vec::new();
+    for loop_page in ["content/shop/a0.md", "content/shop/z9.md"] {
+        let tmp = site(&[
+            (
+                "content/shop/a.rhai",
+                "import \"./b.rhai\" as b;\nfn h() { 1 }\n",
+            ),
+            (
+                "content/shop/b.rhai",
+                "import \"./c.rhai\" as c;\nfn f() { 1 }\n",
+            ),
+            (
+                "content/shop/c.rhai",
+                "import \"./b.rhai\" as b;\nfn g() { 1 }\n",
+            ),
+            (
+                loop_page,
+                "---\ntitle: L\n---\n{{ import \"./b.rhai\" as b; 1 }}\n",
+            ),
+            (
+                "content/shop/m1.md",
+                "---\ntitle: M1\n---\n{{ import \"./a.rhai\" as a; 1 }}\n",
+            ),
+            (
+                "content/shop/m2.md",
+                "---\ntitle: M2\n---\n{{ import \"./a.rhai\" as a; 1 }}\n",
+            ),
+            (
+                "content/shop/m3.md",
+                "---\ntitle: M3\n---\n{{ import \"./a.rhai\" as a; 1 }}\n",
+            ),
+        ]);
+        let one = all_errors(&tmp, 1);
+        for _ in 0..4 {
+            assert_eq!(all_errors(&tmp, 8), one);
+        }
+        counts.push(one.len());
+    }
+    // A loop's error depends on which of its modules was asked for first, so every importer reports its own.
+    assert_eq!(counts, [4, 4]);
+}
