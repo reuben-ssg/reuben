@@ -985,6 +985,69 @@ fn page_imports_do_not_reach_the_layout() {
 }
 
 #[test]
+fn sidecar_relative_import_serves_its_fn_in_the_layout() {
+    let tmp = site(&[
+        ("content/util.rhai", "fn f(x) { `<${x}>` }"),
+        (
+            "content/index.rhai",
+            "import \"./util.rhai\" as u;\nfn show(x) { u::f(x) }\n",
+        ),
+        ("content/index.md", "---\ntitle: T\n---\nA {{ show(1) }}\n"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main>{{ page.title }}{{ show(2) }}",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("&lt;1&gt;") && html.contains("&lt;2&gt;"),
+        "{html}"
+    );
+}
+
+#[test]
+fn page_block_relative_import_serves_later_blocks() {
+    let tmp = site(&[
+        ("content/util.rhai", "fn f(x) { x * 2 }"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{% import \"./util.rhai\" as u; %}\n\nA {{ u::f(21) }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("A 42"), "{html}");
+}
+
+#[test]
+fn sidecar_import_without_fns_reaches_the_layout() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn ok(c) { `ok${c}` }"),
+        ("content/index.rhai", "import \"price\" as p;\n"),
+        ("content/index.md", "---\ntitle: T\n---\nHi\n"),
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main><b>{{ p::ok(1) }}</b>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<b>ok1</b>"), "{html}");
+}
+
+#[test]
+fn layout_import_serves_later_layout_blocks() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn ok(c) { `ok${c}` }"),
+        ("content/index.md", "---\ntitle: T\n---\nHi\n"),
+        (
+            "layouts/default.html",
+            "{% import \"price\" as p; %}<main>{{ content }}</main><b>{{ p::ok(3) }}</b>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<b>ok3</b>"), "{html}");
+}
+
+#[test]
 fn nested_import_is_not_carried() {
     let tmp = site(&[
         ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
@@ -1162,6 +1225,41 @@ fn no_hint_when_the_explicit_import_is_another_module() {
 }
 
 #[test]
+fn no_hint_after_a_carried_import_of_another_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("modules/other.rhai", "fn rate(c) { c }"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{% import \"other\" as price; %}\n\n{{ price::format(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
+fn no_hint_after_a_sidecar_import_of_another_module() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { c }"),
+        ("modules/other.rhai", "fn rate(c) { c }"),
+        ("content/shop/cart.rhai", "import \"other\" as price;\n"),
+        (
+            "content/shop/cart.md",
+            "---\ntitle: Cart\n---\n{{ price::format(1) }}\n",
+        ),
+    ]);
+    let errors = render_errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let text = errors[0].kind.to_string();
+    assert!(text.contains("Function not found"), "{text}");
+    assert!(!text.contains("isn't available here"), "{text}");
+}
+
+#[test]
 fn overridden_theme_module_is_not_a_second_provider() {
     let tmp = site(&[
         ("reuben.toml", "theme = \"t\"\n"),
@@ -1216,6 +1314,34 @@ fn reading_a_module_constant_directly_hints_global() {
         e.message
     );
     assert!(e.message.starts_with("Variable not found: CURRENCY"));
+}
+
+#[test]
+fn reading_an_undeclared_or_let_variable_gets_no_global_hint() {
+    for module in [
+        "fn format(c) { `${CURRENCY}${c}` }\n",
+        "let CURRENCY = \"$\";\nfn format(c) { `${CURRENCY}${c}` }\n",
+    ] {
+        let tmp = site(&[
+            ("modules/price.rhai", module),
+            ("content/_dir.toml", "modules = [\"price\"]\n"),
+            (
+                "content/index.md",
+                "---\ntitle: Home\n---\n{{ price::format(3) }}\n",
+            ),
+        ]);
+        let errors = render(&tmp).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let ErrorKind::Script(e) = &errors[0].kind else {
+            panic!("{errors:#?}")
+        };
+        assert!(
+            e.message.starts_with("Variable not found: CURRENCY"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("global::"), "{}", e.message);
+    }
 }
 
 #[test]

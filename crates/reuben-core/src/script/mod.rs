@@ -319,7 +319,7 @@ pub(crate) const IMPORTS_VAR: &str = "<imports>";
 
 /// The imports the blocks of `file` run so far made at their top level, as `import` statements, which go before each
 /// later block of `file`. A sidecar's imports are its page's. A layout shares its page's scope but is another `file`,
-/// so it starts with none.
+/// so it gets only the sidecar's imports, through [`SidecarFns`], never the imports of the page's blocks.
 #[derive(Clone)]
 pub(crate) struct CarriedImports {
     pub(crate) file: PathBuf,
@@ -330,12 +330,13 @@ pub(crate) struct CarriedImports {
 /// or shadow it.
 pub(crate) const SIDECAR_FNS_VAR: &str = "<sidecar fns>";
 
-/// The functions of a page's sidecar, which its blocks and its layout's blocks can call. A function sees the imports
-/// made at the top level of the script it is compiled with, so `imports` goes with them: a layout doesn't inherit the
-/// page's carried imports, and a sidecar function that calls `price::format` still needs `price`.
+/// The functions and imports of a page's sidecar, which its blocks and its layout's blocks can use. A function sees
+/// the imports made at the top level of the script it is compiled with, so `imports` goes with them, and a layout gets
+/// them even when the sidecar has no functions. A layout never gets the imports of the page's blocks.
 #[derive(Clone)]
 pub(crate) struct SidecarFns {
-    ast: std::sync::Arc<rhai::AST>,
+    /// `None` when the sidecar defines no function a block can call.
+    ast: Option<std::sync::Arc<rhai::AST>>,
     imports: std::sync::Arc<str>,
     /// The sidecar, which Rhai can't tell a call frame's file is: it names the file of the merged AST.
     file: PathBuf,
@@ -361,7 +362,8 @@ fn carry_imports(scope: &mut rhai::Scope<'static>, file: &Path, text: String) {
 }
 
 /// An `import` statement for each top-level `import "path" as alias;` in `ast` after its first `prefix` characters,
-/// for the blocks after it. An import whose path names no module from `from` is left out, so its error is reported
+/// for the blocks after it. Each names the module's key, as a bound import does, so it finds the same module from a
+/// layout as from `from`. An import whose path names no module from `from` is left out, so its error is reported
 /// once, where it's written.
 pub(crate) fn own_imports(
     ast: &rhai::AST,
@@ -369,6 +371,7 @@ pub(crate) fn own_imports(
     registry: &modules::ModuleRegistry,
     from: &Path,
 ) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     for stmt in ast.statements() {
         let rhai::Stmt::Import(import, pos) = stmt else {
@@ -380,9 +383,12 @@ pub(crate) fn own_imports(
         let (rhai::Expr::StringConstant(path, _), alias) = (&import.0, &import.1) else {
             continue;
         };
-        if !alias.name.is_empty() && registry.key_for(path, Some(from)).is_ok() {
-            let path = modules::string_literal(path);
-            out.push_str(&format!("import {path} as {}; ", alias.name));
+        if alias.name.is_empty() {
+            continue;
+        }
+        if let Ok(key) = registry.key_for(path, Some(from)) {
+            let key = modules::string_literal(&key.to_string_lossy());
+            let _ = write!(out, "import {key} as {}; ", alias.name);
         }
     }
     out
@@ -620,10 +626,11 @@ impl ScriptEngine {
         })?;
         ast.set_source(file_str);
         let mut shadowing: Vec<String> = Vec::new();
-        if let Some(fns) = &sidecar_fns {
+        let merged = sidecar_fns.as_ref().and_then(|fns| fns.ast.as_ref());
+        if let Some(fns_ast) = merged {
             shadowing = ast.iter_functions().map(|f| f.name.to_string()).collect();
             // The block's own functions win over the sidecar's of the same name and arity.
-            ast = fns.ast.merge(&ast);
+            ast = fns_ast.merge(&ast);
         }
         let output = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
@@ -648,7 +655,7 @@ impl ScriptEngine {
                         err.message = hint;
                     }
                     self.add_global_hint(&mut err);
-                    if let Some(fns) = &sidecar_fns {
+                    if let Some(fns) = sidecar_fns.as_ref().filter(|fns| fns.ast.is_some()) {
                         for frame in &mut err.stack {
                             if frame.file == file && !shadowing.contains(&frame.function) {
                                 frame.file.clone_from(&fns.file);
@@ -771,11 +778,12 @@ impl ScriptEngine {
         // same name, so those stay with the sidecar's own code.
         let mut fns = ast.clone_functions_only();
         fns.retain_functions(|_, _, name, _| !helpers::NAMES.contains(&name));
-        if fns.has_functions() {
+        // The layout gets the sidecar's imports whether or not the sidecar has functions, as it gets its variables.
+        if fns.has_functions() || !carried.is_empty() {
             scope.set_or_push(
                 SIDECAR_FNS_VAR,
                 SidecarFns {
-                    ast: std::sync::Arc::new(fns),
+                    ast: fns.has_functions().then(|| std::sync::Arc::new(fns)),
                     imports: carried.as_str().into(),
                     file: path.to_path_buf(),
                 },
