@@ -63,6 +63,18 @@ Both `reuben --version` outputs must print the new version.
 The npm package's command is `reuben`, which is why the check names the package with `-p`.
 An npm config with `minimum-release-age` refuses a version until it is that old, so the npm check may have to wait or run elsewhere.
 
+## Update the docs site
+
+The docs site, reuben-ssg.dev, lives in `reuben-ssg/docs` and pins the exact version of Reuben it builds with.
+Update it in one pull request to that repo:
+
+1. Pin the new version with `npm install --save-exact @reuben-ssg/reuben@X.Y.Z`.
+   With `minimum-release-age` set, add `--before=<tomorrow's date>` so npm accepts the fresh version.
+2. Set `version` in `data/release.toml` to `X.Y.Z`.
+   The home page's "Now serving" ticket and the Theming page print it, and nothing checks that it matches the pinned version.
+3. Update the guides for each user-facing change in the changelog, and regenerate every output sample they quote with the new version.
+4. Run `npx reuben check`, and open the pull request.
+
 ## After the first release (needs Nick's yes)
 
 1. On npmjs.com, open the `@reuben-ssg/reuben` package settings and add a trusted publisher with these values:
