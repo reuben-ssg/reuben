@@ -6,6 +6,10 @@
 
 A block that fails at runtime still carries its top-level imports to the blocks after it, as includes already did, so a later block that calls the module no longer reports a second error.
 
+### Changed output
+
+`reuben explain` lists a sidecar's `private` functions too, marked `(private)`, because the page's blocks and layout can call them.
+
 ## 0.5.0 (2026-11-29)
 
 ### Changed scripting

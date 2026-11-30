@@ -316,7 +316,11 @@ impl Site {
             for decl in callable {
                 out.push(Entry {
                     name: format!("{}/{}", decl.name, decl.params.len()),
-                    value: format!("({})", decl.params.join(", ")),
+                    value: if decl.private {
+                        format!("({}) (private)", decl.params.join(", "))
+                    } else {
+                        format!("({})", decl.params.join(", "))
+                    },
                     source: Source::Sidecar {
                         file: file.clone(),
                         line: Some(decl.line),
@@ -336,7 +340,10 @@ impl Site {
             let Ok(text) = fs::read_to_string(&file) else {
                 continue;
             };
-            for decl in locate::fn_decls(&text) {
+            for decl in locate::fn_decls(&text)
+                .into_iter()
+                .filter(|decl| !decl.private)
+            {
                 let arity = decl.params.len();
                 let entry = Entry {
                     name: format!("{}::{}/{arity}", binding.alias, decl.name),

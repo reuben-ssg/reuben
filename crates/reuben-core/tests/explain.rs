@@ -282,7 +282,7 @@ fn sidecar_functions_are_listed_by_arity() {
         &show.source,
         Source::Sidecar { line: Some(2), .. }
     ));
-    assert!(ex.entries.iter().all(|e| e.name != "hidden/0"));
+    assert_eq!(entry(&ex, "hidden/0").value, "() (private)");
     assert!(ex.entries.iter().all(|e| !e.name.starts_with('<')));
 }
 
@@ -513,5 +513,52 @@ fn explain_lists_entries_when_a_bound_module_is_broken() {
         ex.errors.iter().any(|e| e.path.ends_with("bad.rhai")),
         "{:?}",
         ex.errors
+    );
+}
+
+#[test]
+fn explain_lists_private_sidecar_functions_marked() {
+    let tmp = site(&[
+        ("content/p.md", POST),
+        (
+            "content/p.rhai",
+            "private fn helper(x) { x }\nfn title() { helper(1) }\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "content/p.md");
+    assert_eq!(entry(&ex, "helper/1").value, "(x) (private)");
+    assert_eq!(entry(&ex, "title/0").value, "()");
+}
+
+#[test]
+fn explain_leaves_out_private_module_functions() {
+    let tmp = site(&[
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        ("content/p.md", POST),
+        (
+            "modules/price.rhai",
+            "private fn cents(c) { c }\nfn format(c) { cents(c) }\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "content/p.md");
+    assert!(ex.entries.iter().any(|e| e.name == "price::format/1"));
+    assert!(
+        !ex.entries.iter().any(|e| e.name.contains("cents")),
+        "{:?}",
+        ex.entries
+    );
+}
+
+#[test]
+fn explain_leaves_out_a_private_sidecar_function_named_like_a_helper() {
+    let tmp = site(&[
+        ("content/p.md", POST),
+        ("content/p.rhai", "private fn escape(x) { x }\n"),
+    ]);
+    let ex = explain(&tmp, "content/p.md");
+    assert!(
+        !ex.entries.iter().any(|e| e.name == "escape/1"),
+        "{:?}",
+        ex.entries
     );
 }
