@@ -24,7 +24,13 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
     let (message, span, stack, pages): (&str, Span, &[Frame], &[PathBuf]) = match &error.kind {
         ErrorKind::Script(e) => match e.location {
             Some(span) => (&e.message, span, &e.stack, &e.pages),
-            None => return plain(error, root),
+            None => {
+                let mut out = plain(error, root);
+                if !e.pages.is_empty() {
+                    out += &format!("  = while rendering {}\n", page_list(&e.pages, root));
+                }
+                return out;
+            }
         },
         ErrorKind::Block(e) => (&e.message, e.span, &[], &[]),
         ErrorKind::Math { message, location } => (message, *location, &[], &[]),
@@ -70,11 +76,12 @@ fn page_list(pages: &[PathBuf], root: &Path) -> String {
         [a, b] => format!("{} and {}", name(a), name(b)),
         [a, b, c] => format!("{}, {} and {}", name(a), name(b), name(c)),
         [a, b, c, rest @ ..] => format!(
-            "{}, {}, {} and {} more pages",
+            "{}, {}, {} and {} more page{}",
             name(a),
             name(b),
             name(c),
-            rest.len()
+            rest.len(),
+            if rest.len() == 1 { "" } else { "s" }
         ),
     }
 }
@@ -415,6 +422,35 @@ mod tests {
         assert_eq!(
             rendered_pages(&names(3)[..]),
             "  = while rendering content/p0.md, content/p1.md and content/p2.md"
+        );
+    }
+
+    #[test]
+    fn four_pages_say_one_more_page() {
+        assert_eq!(
+            rendered_pages(&names(4)[..]),
+            "  = while rendering content/p0.md, content/p1.md, content/p2.md and 1 more page"
+        );
+    }
+
+    #[test]
+    fn pages_are_kept_when_the_error_has_no_location() {
+        let err = Error::new(
+            "/site/layouts/default.html",
+            ErrorKind::Script(ScriptError {
+                message: "boom".into(),
+                location: None,
+                stack: vec![],
+                pages: vec![
+                    PathBuf::from("/site/content/a.md"),
+                    PathBuf::from("/site/content/b.md"),
+                ],
+            }),
+        );
+        let out = render(&err, None, Path::new("/site"));
+        assert_eq!(
+            out.lines().last().unwrap(),
+            "  = while rendering content/a.md and content/b.md"
         );
     }
 
