@@ -2,18 +2,30 @@
 
 pub(crate) mod bindings;
 pub mod collection;
+mod error;
 pub(crate) mod helpers;
+mod hints;
+mod imports;
 pub(crate) mod include;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
+mod sidecar;
 
+pub use error::{Frame, ScriptError};
+use error::{file_span, in_file, parse_message, runtime_error, script_message};
+pub(crate) use imports::{IMPORTS_VAR, MODULES_VAR, push_modules};
+use imports::{carried_imports, carry_imports, imports_for, own_imports};
 pub(crate) use lookup::{Roots, list_rhai, list_rhai_tree};
+pub(crate) use sidecar::SIDECAR_FNS_VAR;
+use sidecar::SidecarFns;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::error::{Error, ErrorKind};
+use crate::error::Error;
+#[cfg(test)]
+use crate::error::ErrorKind;
 
 use crate::assets::{AssetMap, AssetMiss};
 use crate::blocks::{Block, BlockKind};
@@ -102,27 +114,6 @@ pub struct IncludedHeading {
 
 /// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
 pub(crate) type IncludeFiles = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Frame {
-    pub function: String,
-    pub file: PathBuf,
-    pub line: usize,
-    pub column: usize,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScriptError {
-    pub message: String,
-    pub location: Option<Span>,
-    pub stack: Vec<Frame>,
-}
-
-impl std::fmt::Display for ScriptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
 
 pub struct ScriptEngine {
     engine: rhai::Engine,
@@ -273,147 +264,6 @@ fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, mis
             location,
         });
     });
-}
-
-/// Where `pos`, in code that starts at `start` in its file, is in the file. `prefix` characters were put before the
-/// code's first line, so a position there is counted from after them.
-fn in_file(start: Span, prefix: usize, pos: rhai::Position) -> Option<Span> {
-    let (line, col) = (pos.line()?, pos.position().unwrap_or(1));
-    Some(Span {
-        line: start.line + line - 1,
-        column: if line == 1 {
-            // A position inside the prefix (a failing import) is reported at the block's start.
-            start.column + col.saturating_sub(prefix).max(1) - 1
-        } else {
-            col
-        },
-    })
-}
-
-/// The name the page's [`bindings::ModuleSet`] has in its scope. It isn't a Rhai name, so no script can read or
-/// shadow it.
-pub(crate) const MODULES_VAR: &str = "<modules>";
-
-/// Puts `set` in `scope`, so blocks evaluated in it can call the bound modules by namespace.
-/// An empty set adds nothing, so a page without bindings pays nothing.
-pub(crate) fn push_modules(scope: &mut rhai::Scope<'static>, set: &bindings::ModuleSet) {
-    if !set.is_empty() {
-        scope.push_constant(MODULES_VAR, set.clone());
-    }
-}
-
-/// Calls `f` with the module set `push_modules` put in `scope`, or `None` when it put none.
-fn with_modules<R>(
-    scope: &rhai::Scope<'static>,
-    f: impl FnOnce(Option<&bindings::ModuleSet>) -> R,
-) -> R {
-    let set = scope
-        .get(MODULES_VAR)
-        .and_then(rhai::Dynamic::read_lock::<bindings::ModuleSet>);
-    f(set.as_deref())
-}
-
-/// The name the [`CarriedImports`] of the file being evaluated have in its scope. Like [`MODULES_VAR`], no script can
-/// read or shadow it.
-pub(crate) const IMPORTS_VAR: &str = "<imports>";
-
-/// The imports the blocks of `file` run so far made at their top level, as `import` statements, which go before each
-/// later block of `file`. A sidecar's imports are its page's. A layout shares its page's scope but is another `file`,
-/// so it gets only the sidecar's imports, through [`SidecarFns`], never the imports of the page's blocks.
-#[derive(Clone)]
-pub(crate) struct CarriedImports {
-    pub(crate) file: PathBuf,
-    pub(crate) text: String,
-}
-
-/// The name the [`SidecarFns`] of the page being evaluated have in its scope. Like [`MODULES_VAR`], no script can read
-/// or shadow it.
-pub(crate) const SIDECAR_FNS_VAR: &str = "<sidecar fns>";
-
-/// The functions and imports of a page's sidecar, which its blocks and its layout's blocks can use. A function sees
-/// the imports made at the top level of the script it is compiled with, so `imports` goes with them, and a layout gets
-/// them even when the sidecar has no functions. A layout never gets the imports of the page's blocks.
-#[derive(Clone)]
-pub(crate) struct SidecarFns {
-    /// `None` when the sidecar defines no function a block can call.
-    ast: Option<std::sync::Arc<rhai::AST>>,
-    imports: std::sync::Arc<str>,
-    /// The sidecar, which Rhai can't tell a call frame's file is: it names the file of the merged AST.
-    file: PathBuf,
-}
-
-/// The imports carried in `scope` for `file`'s blocks.
-fn carried_imports(scope: &rhai::Scope<'static>, file: &Path) -> String {
-    scope
-        .get(IMPORTS_VAR)
-        .and_then(rhai::Dynamic::read_lock::<CarriedImports>)
-        .filter(|carried| carried.file == file)
-        .map(|carried| carried.text.clone())
-        .unwrap_or_default()
-}
-
-/// Makes `text` the imports carried in `scope` for `file`'s blocks.
-fn carry_imports(scope: &mut rhai::Scope<'static>, file: &Path, text: String) {
-    let carried = CarriedImports {
-        file: file.to_path_buf(),
-        text,
-    };
-    scope.set_or_push(IMPORTS_VAR, carried);
-}
-
-/// An `import` statement for each top-level `import "path" as alias;` in `ast` after its first `prefix` characters,
-/// for the blocks after it. Each names the module's key, as a bound import does, so it finds the same module from a
-/// layout as from `from`. An import whose path names no module from `from` is left out, so its error is reported
-/// once, where it's written.
-pub(crate) fn own_imports(
-    ast: &rhai::AST,
-    prefix: usize,
-    registry: &modules::ModuleRegistry,
-    from: &Path,
-) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    for stmt in ast.statements() {
-        let rhai::Stmt::Import(import, pos) = stmt else {
-            continue;
-        };
-        if pos.line() == Some(1) && pos.position().is_some_and(|column| column <= prefix) {
-            continue;
-        }
-        let (rhai::Expr::StringConstant(path, _), alias) = (&import.0, &import.1) else {
-            continue;
-        };
-        if alias.name.is_empty() {
-            continue;
-        }
-        if let Ok(key) = registry.key_for(path, Some(from)) {
-            let key = modules::string_literal(&key.to_string_lossy());
-            let _ = write!(out, "import {key} as {}; ", alias.name);
-        }
-    }
-    out
-}
-
-/// The imports to put before `source`: one for each binding in `scope` whose `alias::` appears in it.
-fn imports_for(scope: &rhai::Scope<'static>, source: &str) -> String {
-    with_modules(scope, |set| {
-        set.map(|set| imports(set, source)).unwrap_or_default()
-    })
-}
-
-fn imports(set: &bindings::ModuleSet, source: &str) -> String {
-    let mut out = String::new();
-    for binding in set.iter() {
-        let alias = binding.alias.as_str();
-        let named = source
-            .match_indices(alias)
-            .any(|(i, _)| source[i + alias.len()..].starts_with("::"));
-        if named {
-            let key = modules::string_literal(&binding.key.to_string_lossy());
-            out.push_str(&format!("import {key} as {alias}; "));
-        }
-    }
-    out
 }
 
 /// The `asset()` misses since the last call, in call order. Drains this thread's list.
@@ -673,128 +523,6 @@ impl ScriptEngine {
         Ok(output)
     }
 
-    /// What to say instead of Rhai's message when `err` is a call, made in `source`, to a namespace the page's scope
-    /// doesn't bind and a shared module has the function.
-    fn missing_hint(
-        &self,
-        err: &rhai::EvalAltResult,
-        source: &str,
-        scope: &rhai::Scope<'static>,
-        page: &Path,
-    ) -> Option<String> {
-        let call = missing::call(err, source)?;
-        let bound = with_modules(scope, |set| {
-            set.is_some_and(|set| set.iter().any(|b| b.alias == call.namespace))
-        });
-        // An alias the block imported itself, or carries from an earlier block, is bound, and the function just
-        // isn't in it, which Rhai's own message says.
-        if bound || self.imports_alias(source, &call.namespace) {
-            return None;
-        }
-        missing::hint(&call, &self.modules, page)
-    }
-
-    /// Adds to `err`'s message, when a module function failed to find a variable its module declares as a top-level
-    /// `const`, that the function has to read it as `global::NAME`.
-    fn add_global_hint(&self, err: &mut ScriptError) {
-        let Some(frame) = err.stack.last() else {
-            return;
-        };
-        let Some(name) = err
-            .message
-            .strip_prefix("Variable not found: ")
-            .and_then(|rest| rest.split_whitespace().next())
-        else {
-            return;
-        };
-        let Some(source) = self.modules.source_of(&frame.file) else {
-            return;
-        };
-        let declared = self.engine.compile(&source).is_ok_and(|ast| {
-            ast.statements().iter().any(|stmt| {
-                matches!(stmt, rhai::Stmt::Var(var, flags, _)
-                    if flags.intersects(rhai::ASTFlags::CONSTANT) && var.0.name == name)
-            })
-        });
-        if declared {
-            err.message = format!(
-                "{}; a module function can't see the module's top-level variables, so read the constant as `global::{name}`",
-                err.message
-            );
-        }
-    }
-
-    /// Whether `source` imports a module as `alias` at its top level.
-    fn imports_alias(&self, source: &str, alias: &str) -> bool {
-        self.engine.compile(source).is_ok_and(|ast| {
-            ast.statements()
-                .iter()
-                .any(|stmt| matches!(stmt, rhai::Stmt::Import(import, _) if import.1.name == alias))
-        })
-    }
-
-    /// Runs `path`, the sidecar of `page`, in `scope`. Its code can call the modules bound in `scope`, as the page's
-    /// blocks can.
-    pub fn run_file(
-        &self,
-        scope: &mut rhai::Scope<'static>,
-        path: &Path,
-        page: &Path,
-    ) -> Result<(), ScriptError> {
-        let path_str = path.display().to_string();
-        let start = Span { line: 1, column: 1 };
-        set_position(&path_str, start, 0);
-        let src = std::fs::read_to_string(path).map_err(|e| ScriptError {
-            message: e.to_string(),
-            location: None,
-            stack: Vec::new(),
-        })?;
-        let imports = imports_for(scope, &src);
-        let prefix = imports.chars().count();
-        let source = imports.clone() + src.as_str();
-        set_position(&path_str, start, prefix);
-        let map_pos = |pos: rhai::Position| in_file(start, prefix, pos);
-        let mut ast = self.engine.compile(&source).map_err(|e| ScriptError {
-            message: parse_message(&e),
-            location: map_pos(e.position()),
-            stack: Vec::new(),
-        })?;
-        ast.set_source(path_str);
-        modules::failing_on_failed_modules(|| {
-            self.engine.run_ast_with_scope(scope, &ast).map_err(|e| {
-                let hint = self.missing_hint(&e, &source, scope, page);
-                let mut err = runtime_error(*e, map_pos);
-                if let Some(hint) = hint {
-                    err.message = hint;
-                }
-                self.add_global_hint(&mut err);
-                err
-            })
-        })?;
-        // The page's blocks get what the sidecar imported, and the bound modules it used, as a block of the page would.
-        let own = own_imports(&ast, prefix, &self.modules, path);
-        let carried = imports + own.as_str();
-        // A sidecar function never replaces a built-in helper: Rhai prefers a script function to a native one of the
-        // same name, so those stay with the sidecar's own code.
-        let mut fns = ast.clone_functions_only();
-        fns.retain_functions(|_, _, name, _| !helpers::NAMES.contains(&name));
-        // The layout gets the sidecar's imports whether or not the sidecar has functions, as it gets its variables.
-        if fns.has_functions() || !carried.is_empty() {
-            scope.set_or_push(
-                SIDECAR_FNS_VAR,
-                SidecarFns {
-                    ast: fns.has_functions().then(|| std::sync::Arc::new(fns)),
-                    imports: carried.as_str().into(),
-                    file: path.to_path_buf(),
-                },
-            );
-        }
-        if !carried.is_empty() {
-            carry_imports(scope, page, carried);
-        }
-        Ok(())
-    }
-
     /// Runs a whole file and returns its final expression.
     pub fn eval_file(
         &self,
@@ -828,14 +556,6 @@ impl ScriptEngine {
     }
 }
 
-fn script_message(message: String) -> ErrorKind {
-    ErrorKind::Script(ScriptError {
-        message,
-        location: None,
-        stack: Vec::new(),
-    })
-}
-
 /// An error for each `.rhai` file directly in the site's or the theme's `includes/`, which holds only includes now.
 fn leftover_includes(roots: &Roots) -> Vec<Error> {
     let mut errors = Vec::new();
@@ -859,63 +579,6 @@ fn leftover_includes(roots: &Roots) -> Vec<Error> {
         }
     }
     errors
-}
-
-/// The message for a Rhai parse error; Rhai's wording for the disabled `eval` doesn't say why it's disabled.
-fn parse_message(err: &rhai::ParseError) -> String {
-    match err.err_type() {
-        rhai::ParseErrorType::BadInput(rhai::LexError::ImproperSymbol(symbol, _)) if symbol == "eval" => {
-            "`eval` isn't available in Reuben scripts, so that every script that runs is visible in the site's files; write the code directly instead".to_string()
-        }
-        other => other.to_string(),
-    }
-}
-
-fn file_span(pos: rhai::Position) -> Option<Span> {
-    pos.line().map(|line| Span {
-        line,
-        column: pos.position().unwrap_or(1),
-    })
-}
-
-/// Splits a runtime error into the failing call site, the innermost message and the module call chain.
-/// `map_pos` maps the outermost position (the caller's own source); frame positions are within module files.
-fn runtime_error(
-    mut err: rhai::EvalAltResult,
-    map_pos: impl Fn(rhai::Position) -> Option<Span>,
-) -> ScriptError {
-    let location = map_pos(err.take_position());
-    let mut calls: Vec<(String, String, rhai::Position)> = Vec::new();
-    let mut inner = err;
-    while let rhai::EvalAltResult::ErrorInFunctionCall(name, source, next, _) = inner {
-        calls.push((name, source, next.position()));
-        inner = *next;
-    }
-    let overflowed = matches!(inner, rhai::EvalAltResult::ErrorStackOverflow(_));
-    let stack = if overflowed {
-        Vec::new()
-    } else {
-        calls
-            .into_iter()
-            .map(|(function, file, pos)| Frame {
-                function,
-                file: PathBuf::from(file),
-                line: pos.line().unwrap_or(0),
-                column: pos.position().unwrap_or(1),
-            })
-            .collect()
-    };
-    let message = match inner {
-        rhai::EvalAltResult::ErrorStackOverflow(_) => {
-            "call depth limit (32) exceeded; a function probably calls itself, directly or through others".to_string()
-        }
-        other => other.to_string(),
-    };
-    ScriptError {
-        message,
-        location,
-        stack,
-    }
 }
 
 /// Applies the output rules: strings are escaped unless `escape` is `None`, `Html` is raw, arrays concatenate,
