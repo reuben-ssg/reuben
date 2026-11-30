@@ -218,6 +218,7 @@ impl Drop for Cleanup<'_> {
                     message: "compiling this module stopped unexpectedly".to_string(),
                     location: None,
                     stack: Vec::new(),
+                    pages: Vec::new(),
                 }),
             )));
         }
@@ -539,6 +540,7 @@ impl ModuleRegistry {
                     message,
                     location: file_span(pos),
                     stack: Vec::new(),
+                    pages: Vec::new(),
                 }),
             )
         };
@@ -576,6 +578,7 @@ impl ModuleRegistry {
                 message: format!("modules import each other in a loop: {chain}"),
                 location: None,
                 stack: Vec::new(),
+                pages: Vec::new(),
             }),
         )
     }

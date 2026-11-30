@@ -146,9 +146,18 @@ impl Error {
             )
         });
         errors.dedup_by(|a, b| {
-            a.path == b.path
+            let same = a.path == b.path
                 && a.location() == b.location()
-                && a.kind.to_string() == b.kind.to_string()
+                && a.kind.to_string() == b.kind.to_string();
+            if same
+                && let (ErrorKind::Script(dropped), ErrorKind::Script(kept)) =
+                    (&mut a.kind, &mut b.kind)
+            {
+                kept.pages.append(&mut dropped.pages);
+                kept.pages.sort();
+                kept.pages.dedup();
+            }
+            same
         });
     }
 
@@ -171,5 +180,28 @@ mod tests {
         Error::sort(&mut errors);
         let messages: Vec<_> = errors.iter().map(ToString::to_string).collect();
         assert_eq!(messages, ["a.md: config: A", "a.md: config: B"]);
+    }
+
+    #[test]
+    fn sort_merges_the_pages_of_collapsed_script_errors() {
+        let e = |pages: &[&str]| {
+            Error::new(
+                "layout.html",
+                ErrorKind::Script(crate::script::ScriptError {
+                    message: "boom".into(),
+                    location: Some(crate::doc::Span { line: 1, column: 1 }),
+                    stack: vec![],
+                    pages: pages.iter().map(std::path::PathBuf::from).collect(),
+                }),
+            )
+        };
+        let mut errors = vec![e(&["c"]), e(&["a"]), e(&["c", "b"])];
+        Error::sort(&mut errors);
+        assert_eq!(errors.len(), 1);
+        let ErrorKind::Script(script) = &errors[0].kind else {
+            panic!("expected a script error");
+        };
+        let expected: Vec<std::path::PathBuf> = ["a", "b", "c"].iter().map(Into::into).collect();
+        assert_eq!(script.pages, expected);
     }
 }

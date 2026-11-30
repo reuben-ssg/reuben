@@ -1048,3 +1048,17 @@ fn failing_import_in_an_include_is_reported_once() {
     let text = message(&err);
     assert!(!text.starts_with("line "), "{text}");
 }
+
+#[test]
+fn a_failed_include_block_still_carries_its_imports() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c / 100}` }"),
+        (
+            "includes/card.md",
+            "{% import \"price\" as p; throw \"boom\"; %}\n\nA {{ p::format(100) }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"card.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    assert!(message(&err).contains("boom"), "{err:?}");
+}

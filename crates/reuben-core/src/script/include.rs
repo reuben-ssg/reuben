@@ -420,6 +420,7 @@ impl IncludeRegistry {
                 message,
                 location: located.and_then(|p| p.span),
                 stack: located.map(|p| p.stack.clone()).unwrap_or_default(),
+                pages: Vec::new(),
             }),
         ))
     }

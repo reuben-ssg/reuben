@@ -320,14 +320,15 @@ pub struct FnDecl {
     pub name: String,
     pub params: Vec<String>,
     pub line: usize,
+    pub private: bool,
 }
 
-/// The public top-level functions of a Rhai script.
+/// The top-level functions of a Rhai script, `private` ones included and marked.
 pub fn fn_decls(src: &str) -> Vec<FnDecl> {
     let tokens = top_level_tokens(src);
     let mut decls = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
-        if token.text != "fn" || (i > 0 && tokens[i - 1].text == "private") {
+        if token.text != "fn" {
             continue;
         }
         let (Some(name), Some(open)) = (tokens.get(i + 1), tokens.get(i + 2)) else {
@@ -345,6 +346,7 @@ pub fn fn_decls(src: &str) -> Vec<FnDecl> {
             name: name.text.clone(),
             params,
             line: token.line,
+            private: i > 0 && tokens[i - 1].text == "private",
         });
     }
     decls
@@ -419,12 +421,20 @@ mod tests {
                 FnDecl {
                     name: "card".into(),
                     params: vec!["p".into(), "q".into()],
-                    line: 2
+                    line: 2,
+                    private: false,
+                },
+                FnDecl {
+                    name: "secret".into(),
+                    params: vec![],
+                    line: 5,
+                    private: true,
                 },
                 FnDecl {
                     name: "none".into(),
                     params: vec![],
-                    line: 6
+                    line: 6,
+                    private: false,
                 },
             ]
         );
