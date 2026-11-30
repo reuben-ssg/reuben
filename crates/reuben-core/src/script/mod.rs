@@ -482,7 +482,7 @@ impl ScriptEngine {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
-        let output = modules::failing_on_failed_modules(|| {
+        let result = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
                 BlockKind::Output => self
@@ -515,12 +515,13 @@ impl ScriptEngine {
                     Err(err)
                 }
             }
-        })?;
+        });
+        // A block that failed still carries its imports, so one failure doesn't cascade into the later blocks.
         let own = own_imports(&ast, prefix, &self.modules, file);
         if !own.is_empty() {
             carry_imports(scope, file, carried + own.as_str());
         }
-        Ok(output)
+        result
     }
 
     /// Runs a whole file and returns its final expression.

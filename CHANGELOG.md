@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed scripting
+
+A block that fails at runtime still carries its top-level imports to the blocks after it, as includes already did, so a later block that calls the module no longer reports a second error.
+
 ## 0.5.0 (2026-11-29)
 
 ### Changed scripting
