@@ -473,6 +473,7 @@ impl ScriptEngine {
             message: parse_message(&e),
             location: map_pos(e.position()),
             stack: Vec::new(),
+            pages: Vec::new(),
         })?;
         ast.set_source(file_str);
         let mut shadowing: Vec<String> = Vec::new();
@@ -496,6 +497,7 @@ impl ScriptEngine {
                     message,
                     location: Some(block.span),
                     stack: Vec::new(),
+                    pages: Vec::new(),
                 }),
                 Err(e) => {
                     FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
@@ -545,6 +547,7 @@ impl ScriptEngine {
             message,
             location: file_span(pos),
             stack: Vec::new(),
+            pages: Vec::new(),
         };
         let src = std::fs::read_to_string(path)
             .map_err(|e| plain(e.to_string(), rhai::Position::NONE))?;

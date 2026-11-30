@@ -1,6 +1,6 @@
 //! Rust-style rendering of build errors with source snippets.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use reuben_core::check::Finding;
 use reuben_core::doc::Span;
@@ -21,13 +21,13 @@ fn shown(path: &Path, root: &Path) -> String {
 /// Formats `error`; `source` is the text of `error.path`, when it could be read. Files are named relative to the
 /// site `root`.
 pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
-    let (message, span, stack): (&str, Span, &[Frame]) = match &error.kind {
+    let (message, span, stack, pages): (&str, Span, &[Frame], &[PathBuf]) = match &error.kind {
         ErrorKind::Script(e) => match e.location {
-            Some(span) => (&e.message, span, &e.stack),
+            Some(span) => (&e.message, span, &e.stack, &e.pages),
             None => return plain(error, root),
         },
-        ErrorKind::Block(e) => (&e.message, e.span, &[]),
-        ErrorKind::Math { message, location } => (message, *location, &[]),
+        ErrorKind::Block(e) => (&e.message, e.span, &[], &[]),
+        ErrorKind::Math { message, location } => (message, *location, &[], &[]),
         ErrorKind::Link { problem, location } => {
             let message = problem.to_string();
             return located("error", &message, &error.path, *location, source, root).0;
@@ -35,7 +35,7 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
         ErrorKind::Css {
             message,
             location: Some(location),
-        } => (message, *location, &[]),
+        } => (message, *location, &[], &[]),
         ErrorKind::Asset {
             location: Some(location),
             ..
@@ -55,7 +55,28 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
             f.column
         );
     }
+    if !pages.is_empty() {
+        out += &format!("{pad}= while rendering {}\n", page_list(pages, root));
+    }
     out
+}
+
+/// `a`, `a and b`, `a, b and c`, or the first three and a count of the rest.
+fn page_list(pages: &[PathBuf], root: &Path) -> String {
+    let name = |p: &PathBuf| shown(p, root);
+    match pages {
+        [] => String::new(),
+        [a] => name(a),
+        [a, b] => format!("{} and {}", name(a), name(b)),
+        [a, b, c] => format!("{}, {} and {}", name(a), name(b), name(c)),
+        [a, b, c, rest @ ..] => format!(
+            "{}, {}, {} and {} more pages",
+            name(a),
+            name(b),
+            name(c),
+            rest.len()
+        ),
+    }
 }
 
 /// The heading, `-->` line and source snippet shared by errors and findings, plus the gutter padding for lines
@@ -169,6 +190,7 @@ mod tests {
                 message: "unexpected end of input".into(),
                 location: Some(Span { line: 3, column: 4 }),
                 stack: vec![],
+                pages: vec![],
             }),
         );
         assert_eq!(
@@ -231,6 +253,7 @@ mod tests {
                     line: 3,
                     column: 5,
                 }],
+                pages: vec![],
             }),
         );
         assert!(
@@ -342,8 +365,78 @@ mod tests {
                 message: "m".into(),
                 location: Some(Span { line: 1, column: 3 }),
                 stack: vec![],
+                pages: vec![],
             }),
         );
         assert!(render(&err, Some("éé{{\n"), Path::new("")).contains("1 | éé{{\n  |   ^\n"));
+    }
+
+    fn rendered_pages(pages: &[String]) -> String {
+        let err = Error::new(
+            "/site/layouts/default.html",
+            ErrorKind::Script(ScriptError {
+                message: "boom".into(),
+                location: Some(Span { line: 1, column: 1 }),
+                stack: vec![],
+                pages: pages
+                    .iter()
+                    .map(|p| PathBuf::from("/site").join(p))
+                    .collect(),
+            }),
+        );
+        let out = render(&err, Some("x\n"), Path::new("/site"));
+        out.lines().last().unwrap().to_string()
+    }
+
+    fn names(n: usize) -> Vec<String> {
+        let mut names: Vec<String> = (0..n).map(|i| format!("content/p{i}.md")).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn one_page_is_named_after_the_error() {
+        assert_eq!(
+            rendered_pages(&["content/a.md".into()]),
+            "  = while rendering content/a.md"
+        );
+    }
+
+    #[test]
+    fn two_pages_are_joined_with_and() {
+        assert_eq!(
+            rendered_pages(&names(2)[..]),
+            "  = while rendering content/p0.md and content/p1.md"
+        );
+    }
+
+    #[test]
+    fn three_pages_are_listed_with_a_final_and() {
+        assert_eq!(
+            rendered_pages(&names(3)[..]),
+            "  = while rendering content/p0.md, content/p1.md and content/p2.md"
+        );
+    }
+
+    #[test]
+    fn many_pages_are_counted_after_the_first_three() {
+        assert_eq!(
+            rendered_pages(&names(1000)[..]),
+            "  = while rendering content/p0.md, content/p1.md, content/p10.md and 997 more pages"
+        );
+    }
+
+    #[test]
+    fn no_pages_adds_no_line() {
+        let err = Error::new(
+            "p.md",
+            ErrorKind::Script(ScriptError {
+                message: "m".into(),
+                location: Some(Span { line: 1, column: 1 }),
+                stack: vec![],
+                pages: vec![],
+            }),
+        );
+        assert!(!render(&err, Some("x\n"), Path::new("")).contains("while rendering"));
     }
 }

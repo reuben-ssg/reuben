@@ -146,9 +146,18 @@ impl Error {
             )
         });
         errors.dedup_by(|a, b| {
-            a.path == b.path
+            let same = a.path == b.path
                 && a.location() == b.location()
-                && a.kind.to_string() == b.kind.to_string()
+                && a.kind.to_string() == b.kind.to_string();
+            if same
+                && let (ErrorKind::Script(dropped), ErrorKind::Script(kept)) =
+                    (&mut a.kind, &mut b.kind)
+            {
+                kept.pages.append(&mut dropped.pages);
+                kept.pages.sort();
+                kept.pages.dedup();
+            }
+            same
         });
     }
 

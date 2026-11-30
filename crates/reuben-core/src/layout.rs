@@ -108,9 +108,10 @@ pub fn render_layout(
     for block in &extracted.blocks {
         match engine.eval_block(scope, block, path, page, Escape::Html) {
             Ok(out) => outputs.push(out),
-            Err(e) => {
+            Err(mut e) => {
                 failed = true;
                 if !crate::script::failed_on_include() {
+                    e.pages = vec![page.to_path_buf()];
                     errors.push(Error::new(path, ErrorKind::Script(e)));
                 }
                 outputs.push(Output::Nothing);

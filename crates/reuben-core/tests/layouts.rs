@@ -256,3 +256,63 @@ fn an_unreadable_layout_is_reported_once_for_every_page() {
         matches!(&errors[0].kind, ErrorKind::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
     );
 }
+
+fn script_pages(error: &reuben_core::error::Error) -> &[std::path::PathBuf] {
+    match &error.kind {
+        ErrorKind::Script(e) => &e.pages,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn ends_with_all(pages: &[std::path::PathBuf], expected: &[&str]) -> bool {
+    pages.len() == expected.len() && pages.iter().zip(expected).all(|(p, e)| p.ends_with(e))
+}
+
+#[test]
+fn a_layout_error_names_every_page_that_hit_it() {
+    let page = "---\ntitle: T\n---\nHi\n";
+    let tmp = site_with(&[
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main><p>{{ shout() }}</p>",
+        ),
+        ("content/a.md", page),
+        ("content/b.md", page),
+        ("content/c.md", page),
+        ("content/a.rhai", "fn shout() { \"hi\" }"),
+    ]);
+    let errors = build(tmp.path()).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].path.ends_with("layouts/default.html"));
+    let pages = script_pages(&errors[0]);
+    assert!(
+        pages.len() == 2
+            && pages[0].ends_with("content/b.md")
+            && pages[1].ends_with("content/c.md"),
+        "{pages:?}"
+    );
+}
+
+#[test]
+fn a_page_block_error_names_no_pages() {
+    let tmp = site_with(&[("content/a.md", "---\ntitle: T\n---\n{{ nope() }}\n")]);
+    let errors = build(tmp.path()).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(script_pages(&errors[0]).is_empty());
+}
+
+#[test]
+fn different_messages_at_one_layout_line_stay_separate() {
+    let tmp = site_with(&[
+        (
+            "layouts/default.html",
+            "<main>{{ content }}</main>{{ throw page.title; }}",
+        ),
+        ("content/a.md", "---\ntitle: A\n---\nHi\n"),
+        ("content/b.md", "---\ntitle: B\n---\nHi\n"),
+    ]);
+    let errors = build(tmp.path()).unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(ends_with_all(script_pages(&errors[0]), &["content/a.md"]));
+    assert!(ends_with_all(script_pages(&errors[1]), &["content/b.md"]));
+}

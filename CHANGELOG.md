@@ -9,6 +9,7 @@ A block that fails at runtime still carries its top-level imports to the blocks 
 ### Changed output
 
 `reuben explain` lists a sidecar's `private` functions too, marked `(private)`, because the page's blocks and layout can call them.
+An error in a layout names the pages being rendered when it happened, as `= while rendering content/a.md`, and pages that fail the same way at the same place are listed in one error.
 
 ## 0.5.0 (2026-11-29)
 

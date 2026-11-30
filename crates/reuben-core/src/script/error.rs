@@ -18,6 +18,7 @@ pub struct ScriptError {
     pub message: String,
     pub location: Option<Span>,
     pub stack: Vec<Frame>,
+    pub pages: Vec<PathBuf>,
 }
 
 impl std::fmt::Display for ScriptError {
@@ -46,6 +47,7 @@ pub(super) fn script_message(message: String) -> ErrorKind {
         message,
         location: None,
         stack: Vec::new(),
+        pages: Vec::new(),
     })
 }
 
@@ -103,5 +105,6 @@ pub(super) fn runtime_error(
         message,
         location,
         stack,
+        pages: Vec::new(),
     }
 }

@@ -36,6 +36,7 @@ impl ScriptEngine {
             message: e.to_string(),
             location: None,
             stack: Vec::new(),
+            pages: Vec::new(),
         })?;
         let imports = imports_for(scope, &src);
         let prefix = imports.chars().count();
@@ -46,6 +47,7 @@ impl ScriptEngine {
             message: parse_message(&e),
             location: map_pos(e.position()),
             stack: Vec::new(),
+            pages: Vec::new(),
         })?;
         ast.set_source(path_str);
         modules::failing_on_failed_modules(|| {
