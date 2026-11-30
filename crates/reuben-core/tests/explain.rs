@@ -562,3 +562,45 @@ fn explain_leaves_out_a_private_sidecar_function_named_like_a_helper() {
         ex.entries
     );
 }
+
+#[test]
+fn explain_lists_a_module_bound_twice_under_both_aliases() {
+    let tmp = site(&[
+        (
+            "content/_dir.toml",
+            "modules = [\"price\", { path = \"price\", as = \"money\" }]\n",
+        ),
+        ("modules/price.rhai", "fn format(c) { c }\n"),
+        ("content/a.md", POST),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    entry(&ex, "price::format/1");
+    entry(&ex, "money::format/1");
+}
+
+#[test]
+fn explain_lists_each_arity_of_a_function() {
+    let tmp = site(&[
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        (
+            "modules/price.rhai",
+            "fn format(c) { c }\nfn format(c, cur) { c }\n",
+        ),
+        ("content/a.md", POST),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    entry(&ex, "price::format/1");
+    entry(&ex, "price::format/2");
+}
+
+#[test]
+fn explain_lists_functions_of_a_module_that_fails_to_compile() {
+    let tmp = site(&[
+        ("content/_dir.toml", "modules = [\"price\"]\n"),
+        ("modules/price.rhai", "fn format(c) { c }\nfn broken( {\n"),
+        ("content/a.md", POST),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    entry(&ex, "price::format/1");
+    assert!(!ex.errors.is_empty(), "{:?}", ex.errors);
+}

@@ -1457,3 +1457,43 @@ fn module_importing_a_loop_reports_the_same_errors_whichever_page_goes_first() {
     // A loop's error depends on which of its modules was asked for first, so every importer reports its own.
     assert_eq!(counts, [4, 4]);
 }
+
+#[test]
+fn a_sidecar_frame_matches_shadowing_by_name_only() {
+    let tmp = site(&[
+        ("content/index.rhai", "fn label() { throw \"x\" }\n"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ fn label(x) { x } label() }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    let frame = e.stack.last().unwrap_or_else(|| panic!("{errors:#?}"));
+    // The rewrite matches by name only, so a block `label(x)` keeps the sidecar's `label()` frame on the page's file; #106 removes the rewrite.
+    assert!(frame.file.ends_with("content/index.md"), "{errors:#?}");
+    assert!(!frame.file.ends_with("index.rhai"), "{errors:#?}");
+}
+
+#[test]
+fn a_sidecar_function_with_a_helper_name_is_never_callable() {
+    let tmp = site(&[
+        ("content/index.rhai", "fn escape(a, b) { a + b }\n"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ escape(\"a\", \"b\") }}\n",
+        ),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    assert!(
+        e.message.starts_with("Function not found: escape"),
+        "{errors:#?}"
+    );
+}
