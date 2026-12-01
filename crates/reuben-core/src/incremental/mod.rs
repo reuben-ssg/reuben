@@ -118,6 +118,9 @@ impl Incremental {
     /// change; their content is compared even when their size and time look the same. Other files are compared by
     /// size and time first, so a rescan after missed events needs nothing more.
     pub fn rebuild(&mut self, reported: &BTreeSet<PathBuf>) -> Rebuilt {
+        // The watcher reports canonical paths; pages name their files under the root as given.
+        let reported = self.as_given(reported);
+        let reported = &reported;
         // Taken until the rebuild finishes, so a panic part way leaves a session that renders everything next time.
         let previous = self.state.take();
         let site = match Site::load_with(&self.root, &self.load) {
@@ -194,6 +197,21 @@ impl Incremental {
             result,
             stats,
         }
+    }
+
+    /// `paths` both as reported and under the root as given, where they're under the canonical root.
+    fn as_given(&self, paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+        let real = self.root.canonicalize().ok();
+        let mut out = paths.clone();
+        if let Some(real) = real {
+            out.extend(
+                paths
+                    .iter()
+                    .filter_map(|p| p.strip_prefix(&real).ok())
+                    .map(|rest| self.root.join(rest)),
+            );
+        }
+        out
     }
 
     /// Which pages must render, comparing `site` with the last rebuild's.

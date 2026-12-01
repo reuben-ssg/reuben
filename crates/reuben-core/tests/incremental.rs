@@ -713,3 +713,19 @@ fn a_panicking_rebuild_resets_the_session() {
     // The edit's event was consumed by the rebuild that panicked; the next renders everything regardless.
     assert_eq!(h.rescan().rendered, all);
 }
+
+#[test]
+fn reported_canonical_paths_are_matched_under_the_root_as_given() {
+    let mut h = Harness::new(&sites::blog());
+    let path = h.path("content/blog/one.md");
+    let text = fs::read_to_string(&path).unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    // Same length and modification time: only a content comparison can see the edit.
+    let edited = text.replacen("Later text.", "Later TEXT.", 1);
+    fs::write(&path, &edited).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(meta.modified().unwrap()).unwrap();
+    drop(file);
+    let reported = BTreeSet::from([path.canonicalize().unwrap()]);
+    assert_eq!(h.rebuild_reporting(&reported).rendered, 1);
+}
