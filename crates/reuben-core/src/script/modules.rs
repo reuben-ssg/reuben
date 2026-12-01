@@ -71,6 +71,9 @@ struct State {
     cycled: HashSet<PathBuf>,
     /// The modules each module imported while it compiled, by key.
     imports: HashMap<PathBuf, BTreeSet<PathBuf>>,
+    /// What each module's top-level code resolved while it compiled (a `load_data` file, an include), with what
+    /// the modules it imported resolved, so every page that imports it records the same.
+    deps: HashMap<PathBuf, record::Deps>,
 }
 
 thread_local! {
@@ -335,12 +338,16 @@ impl ModuleRegistry {
         // Only the thread whose stack holds `key` compiles it, so the cycle check above sees every import in progress.
         if owner {
             let outer_cycled = CYCLED.with(|c| c.replace(false));
-            let (result, reached) = watch_failed_modules(|| self.compile(engine, key));
+            let ((result, reached), deps) =
+                record::capture(|| watch_failed_modules(|| self.compile(engine, key)));
             let cycled = CYCLED.with(|c| c.replace(outer_cycled || c.get()));
             // Recorded before the cell is set, so a thread waiting on it sees this once it wakes.
             let mut state = self.lock();
             if cycled && result.is_err() {
                 state.cycled.insert(key.to_path_buf());
+            }
+            if deps != record::Deps::default() {
+                state.deps.insert(key.to_path_buf(), deps);
             }
             if reached {
                 state.reach_failed.insert(key.to_path_buf());
@@ -666,7 +673,13 @@ impl rhai::ModuleResolver for ModuleRegistry {
             None => self.key_for(path, from).map_err(|e| in_module(e.0))?,
         };
         record::note_file(&key);
-        self.get(engine, &key).map_err(|e| {
+        let got = self.get(engine, &key);
+        if record::recording()
+            && let Some(deps) = self.lock().deps.get(&key)
+        {
+            record::merge(deps);
+        }
+        got.map_err(|e| {
             if self.reaches_failed(&key, &e) {
                 note_reached_failed();
                 record::note_failed();

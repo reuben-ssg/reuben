@@ -227,7 +227,9 @@ impl PageIndex {
         let target: PathBuf = parts.iter().collect();
         let found = self.pages.get(&target);
         let suggestion = found.is_none().then(|| self.suggest(&target)).flatten();
-        record::note_link(&target, LinkSeen::new(found, suggestion.clone()));
+        if record::recording() {
+            record::note_link(&target, LinkSeen::new(found, suggestion.clone()));
+        }
         match found {
             Some(t) if t.excluded_draft => Err(LinkProblem::Draft { target }),
             Some(t) => Ok(Resolved {

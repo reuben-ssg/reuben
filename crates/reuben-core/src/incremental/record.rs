@@ -31,10 +31,17 @@ impl LinkSeen {
 }
 
 /// The inputs one render resolved, beyond the page's own files.
+///
+/// What isn't here the incremental session compares itself: the page's source, sidecar and `_dir.toml` files, the
+/// config, `data`, `site` and `collections`, which files exist in `layouts/`, `includes/` and `modules/` (so a site
+/// file appearing over a theme one is seen), stylesheets and their imports, which every rebuild processes again, and
+/// the targets of plain `#anchor` links, which are checked again from each page's stored requests.
+/// A render that failed records what it got to, and the session renders a failed page again whatever changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deps {
-    /// Layouts, includes, modules and `load_data` files, as the paths Reuben read them from. A path that didn't
-    /// exist when it was looked for is recorded too, so the file appearing counts as a change.
+    /// Layouts, includes, modules and `load_data` files, as the paths Reuben read them from. A `load_data` path
+    /// that didn't exist is recorded too, so the file appearing counts as a change; a missing layout, include or
+    /// module is a change to its folder's list of files.
     pub files: BTreeSet<PathBuf>,
     /// Each `asset()` spec looked up, with the URL it gave, or `None` for a miss.
     pub assets: BTreeMap<String, Option<String>>,
@@ -302,7 +309,8 @@ mod render_tests {
         let registry = site.engine.module_registry();
         for (source, ok, deps) in pages {
             assert!(ok, "{}", source.display());
-            assert_eq!(deps.files.len(), 1, "{deps:?}");
+            // What `a` imported while it compiled comes with it.
+            assert_eq!(deps.files.len(), 2, "{deps:?}");
             let closure = registry.import_closure(deps.files.iter().cloned());
             let names: Vec<_> = closure
                 .iter()
@@ -379,5 +387,65 @@ mod render_tests {
         assert!(a.1, "the page caught the failure");
         assert!(a.2.failed);
         assert!(!pages[1].2.failed);
+    }
+
+    #[test]
+    fn a_module_records_what_its_top_level_code_read_for_every_importer() {
+        let tmp = site(&[
+            ("data/x.json", "{\"n\": 1}"),
+            (
+                "modules/m.rhai",
+                "export const N = load_data(\"data/x.json\").n;\nfn n() { 1 }\n",
+            ),
+            ("content/a.md", &page("{{ import \"m\" as m; m::N }}\n")),
+            ("content/b.md", &page("{{ import \"m\" as m; m::N }}\n")),
+        ]);
+        // The module compiles while the site loads, before any page records.
+        for (rel, ok, deps) in recorded(tmp.path()) {
+            assert!(ok, "{rel}");
+            assert!(
+                files(&deps).contains(&"data/x.json".to_string()),
+                "{rel}: {deps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_include_first_rendered_without_recording_still_hands_on_what_it_read() {
+        let tmp = site(&[
+            ("includes/v.md", "{{ load_data(\"data/x.json\").n }}\n"),
+            ("data/x.json", "{\"n\": 1}"),
+            ("content/a.md", &page("{{ include(\"v.md\") }}\n")),
+        ]);
+        let site = Site::load(tmp.path()).unwrap();
+        // Render once without recording, then again with: the include's cache is per build, so render twice in one.
+        let first = site.render_recorded();
+        assert!(first[0].1);
+        let names: Vec<String> = first[0]
+            .2
+            .files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"x.json".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn a_second_page_catching_the_same_failed_include_is_marked_too() {
+        let tmp = site(&[
+            ("includes/bad.md", "{{ nope() }}\n"),
+            (
+                "content/a.md",
+                &page("{{ try { include(\"bad.md\") } catch { \"x\" } }}\n"),
+            ),
+            (
+                "content/b.md",
+                &page("{{ try { include(\"bad.md\") } catch { \"y\" } }}\n"),
+            ),
+        ]);
+        for (rel, ok, deps) in recorded(tmp.path()) {
+            assert!(ok, "{rel}");
+            assert!(deps.failed, "{rel}");
+        }
     }
 }

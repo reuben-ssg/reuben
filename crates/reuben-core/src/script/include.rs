@@ -551,13 +551,15 @@ impl IncludeRegistry {
         if owner {
             let collector = CallCollector::start();
             // Kept on the entry rather than this thread, so every use of it counts the same whichever page rendered it.
-            let ((result, reached), deps) = record::nested(|| {
+            // Captured whether or not this thread is recording: the entry is reused by every page of the build,
+            // and the first to render it may be one that isn't, such as a data script's.
+            let ((result, reached), deps) = record::capture(|| {
                 super::modules::watch_failed_modules(|| self.render(engine, &key.0, args, &entry))
             });
             entry
                 .on_failed_module
                 .store(reached && result.is_err(), Ordering::Release);
-            let _ = entry.deps.set(deps.unwrap_or_default());
+            let _ = entry.deps.set(deps);
             let _ = entry.failed_calls.set(collector.finish());
             let _ = entry.rendered.set(result);
         } else {

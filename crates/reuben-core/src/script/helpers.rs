@@ -203,7 +203,9 @@ fn format_date(date: &str, fmt: &str) -> RhaiResult<String> {
 
 fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {
     // Recorded before the checks, so a file that's missing now counts as changed once it appears.
-    crate::incremental::record::note_file(&root.join(path));
+    if crate::incremental::record::recording() {
+        crate::incremental::record::note_file(&root.join(path));
+    }
     let fail = |msg: String| -> Box<EvalAltResult> { msg.into() };
     let canonical_root = root
         .canonicalize()
@@ -217,6 +219,7 @@ fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {
             "load_data(\"{path}\"): path is outside the site"
         )));
     }
+    crate::incremental::record::note_file(&full);
     let text =
         std::fs::read_to_string(&full).map_err(|e| fail(format!("load_data(\"{path}\"): {e}")))?;
     let parse_err = |e: String| fail(format!("load_data(\"{path}\"): {e}"));
