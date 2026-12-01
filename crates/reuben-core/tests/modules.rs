@@ -1034,6 +1034,22 @@ fn sidecar_import_without_fns_reaches_the_layout() {
 }
 
 #[test]
+fn a_data_only_sidecar_still_hands_its_imports_to_the_layout() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c}` }"),
+        (
+            "content/index.rhai",
+            "import \"price\" as p;\nlet greeting = \"hi\";\n",
+        ),
+        ("content/index.md", "---\ntitle: T\n---\n{{ greeting }}\n"),
+        ("layouts/default.html", "{{ content }}{{ p::format(5) }}"),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("hi"), "{html}");
+    assert!(html.contains("$5"), "{html}");
+}
+
+#[test]
 fn layout_import_serves_later_layout_blocks() {
     let tmp = site(&[
         ("modules/price.rhai", "fn ok(c) { `ok${c}` }"),
@@ -1459,7 +1475,7 @@ fn module_importing_a_loop_reports_the_same_errors_whichever_page_goes_first() {
 }
 
 #[test]
-fn a_sidecar_frame_matches_shadowing_by_name_only() {
+fn a_sidecar_frame_names_the_sidecar_when_a_block_shadows_the_name() {
     let tmp = site(&[
         ("content/index.rhai", "fn label() { throw \"x\" }\n"),
         (
@@ -1473,9 +1489,25 @@ fn a_sidecar_frame_matches_shadowing_by_name_only() {
         panic!("{errors:#?}");
     };
     let frame = e.stack.last().unwrap_or_else(|| panic!("{errors:#?}"));
-    // The rewrite matches by name only, so a block `label(x)` keeps the sidecar's `label()` frame on the page's file; #106 removes the rewrite.
-    assert!(frame.file.ends_with("content/index.md"), "{errors:#?}");
-    assert!(!frame.file.ends_with("index.rhai"), "{errors:#?}");
+    // Rhai names the sidecar in the frame itself, whatever the block defines.
+    assert!(frame.file.ends_with("content/index.rhai"), "{errors:#?}");
+}
+
+#[test]
+fn a_sidecar_frame_inside_a_layout_names_the_sidecar() {
+    let tmp = site(&[
+        ("content/index.rhai", "fn boom() { throw \"x\" }\n"),
+        ("content/index.md", "---\ntitle: T\n---\nHi\n"),
+        ("layouts/default.html", "{{ boom() }}"),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("layouts/default.html"));
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    let frame = e.stack.last().unwrap_or_else(|| panic!("{errors:#?}"));
+    assert!(frame.file.ends_with("content/index.rhai"), "{errors:#?}");
 }
 
 #[test]
@@ -1496,4 +1528,139 @@ fn a_sidecar_function_with_a_helper_name_is_never_callable() {
         e.message.starts_with("Function not found: escape"),
         "{errors:#?}"
     );
+}
+
+fn sidecar_site(sidecar: &str, page: &str, layout: &str) -> TempDir {
+    site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c}` }"),
+        ("content/index.rhai", sidecar),
+        ("content/index.md", page),
+        ("layouts/default.html", layout),
+    ])
+}
+
+const CUR_SIDECAR: &str = "const CUR = \"EUR\";\nfn money(c) { global::CUR + c }\n";
+const PRIVATE_SIDECAR: &str = "private fn cents(c) { c * 100 }\nfn total(c) { cents(c) }\n";
+
+fn assert_fn_not_found(tmp: &TempDir, name: &str) {
+    let errors = render_errors(tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    assert!(
+        e.message
+            .starts_with(&format!("Function not found: {name}")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_sidecar_constant_is_seen_from_a_block() {
+    let tmp = sidecar_site(
+        CUR_SIDECAR,
+        "---\ntitle: T\n---\n{{ money(\"5\") }}\n",
+        "{{ content }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("EUR5"), "{html}");
+}
+
+#[test]
+fn a_sidecar_constant_is_seen_from_the_layout() {
+    let tmp = sidecar_site(CUR_SIDECAR, "---\ntitle: T\n---\nx\n", "{{ money(\"7\") }}");
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("EUR7"), "{html}");
+}
+
+#[test]
+fn a_sidecar_constant_from_the_page_reaches_the_layout() {
+    let tmp = sidecar_site(
+        "const T = page.title;\nfn heading() { global::T }\n",
+        "---\ntitle: Hello\n---\nx\n",
+        "<h1>{{ heading() }}</h1>",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<h1>Hello</h1>"), "{html}");
+}
+
+#[test]
+fn a_sidecar_call_resolves_in_the_sidecar() {
+    let tmp = sidecar_site(
+        "fn label() { \"sidecar\" }\nfn title() { label() }\n",
+        "---\ntitle: T\n---\n{{ fn label() { \"block\" } title() }}\n",
+        "{{ content }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(
+        html.contains("sidecar") && !html.contains("block"),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_sidecar_import_serves_its_functions_from_the_layout() {
+    let tmp = sidecar_site(
+        "import \"price\" as p;\nfn cost(c) { p::format(c) }\n",
+        "---\ntitle: T\n---\nx\n",
+        "{{ cost(3) }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("$3"), "{html}");
+}
+
+#[test]
+fn a_private_sidecar_function_serves_the_sidecar() {
+    let tmp = sidecar_site(
+        PRIVATE_SIDECAR,
+        "---\ntitle: T\n---\n{{ total(2) }}\n",
+        "{{ content }}",
+    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("200"), "{html}");
+}
+
+#[test]
+fn a_private_sidecar_function_is_not_callable_from_a_block() {
+    let tmp = sidecar_site(
+        PRIVATE_SIDECAR,
+        "---\ntitle: T\n---\n{{ cents(2) }}\n",
+        "{{ content }}",
+    );
+    assert_fn_not_found(&tmp, "cents");
+}
+
+#[test]
+fn a_private_sidecar_function_is_not_callable_from_the_layout() {
+    let tmp = sidecar_site(PRIVATE_SIDECAR, "---\ntitle: T\n---\nx\n", "{{ cents(2) }}");
+    assert_fn_not_found(&tmp, "cents");
+}
+
+#[test]
+fn a_sidecar_with_only_private_functions_hands_over_no_functions() {
+    let sidecar = "import \"price\" as p;\nconst X = 1;\nprivate fn f() { 1 }\n";
+    let tmp = sidecar_site(sidecar, "---\ntitle: T\n---\nx\n", "{{ p::format(4) }}");
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("$4"), "{html}");
+
+    let tmp = sidecar_site(sidecar, "---\ntitle: T\n---\nx\n", "{{ f() }}");
+    assert_fn_not_found(&tmp, "f");
+}
+
+#[test]
+fn only_constants_the_sidecar_adds_are_captured() {
+    let tmp = site(&[
+        ("content/_dir.toml", ""),
+        (
+            "content/index.rhai",
+            "let a = 1;\nconst A = 2;\nconst B = a + A;\nfn sum() { global::A + global::B }\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ sum() }} {{ a }}\n",
+        ),
+        ("layouts/default.html", "{{ content }}"),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("5 1"), "{html}");
 }

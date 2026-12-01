@@ -476,10 +476,8 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(file_str);
-        let mut shadowing: Vec<String> = Vec::new();
         let merged = sidecar_fns.as_ref().and_then(|fns| fns.ast.as_ref());
         if let Some(fns_ast) = merged {
-            shadowing = ast.iter_functions().map(|f| f.name.to_string()).collect();
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
@@ -507,13 +505,6 @@ impl ScriptEngine {
                         err.message = hint;
                     }
                     self.add_global_hint(&mut err);
-                    if let Some(fns) = sidecar_fns.as_ref().filter(|fns| fns.ast.is_some()) {
-                        for frame in &mut err.stack {
-                            if frame.file == file && !shadowing.contains(&frame.function) {
-                                frame.file.clone_from(&fns.file);
-                            }
-                        }
-                    }
                     Err(err)
                 }
             }
