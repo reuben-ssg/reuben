@@ -16,6 +16,14 @@ An error in a layout names the pages being rendered when it happened, as `= whil
 A change to a stylesheet alone swaps it in place, so the page keeps its scroll position and form input.
 A rebuild that changes no output reloads nothing.
 
+### Added
+
+`reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.
+
+### Library API
+
+`serve::DevServer::start` takes a `serve::LiveReload`, and `serve::watch::debounce` yields a `serve::watch::Batch` of the changed paths.
+
 ## 0.5.0 (2026-11-29)
 
 ### Changed scripting

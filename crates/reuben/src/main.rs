@@ -17,8 +17,8 @@ use reuben_core::check::Finding;
 use reuben_core::config::Config;
 use reuben_core::highlight;
 use reuben_core::output::Output;
-use reuben_core::serve::DevServer;
 use reuben_core::serve::watch::{Watcher, debounce};
+use reuben_core::serve::{DevServer, LiveReload};
 use reuben_core::site::{BuildOptions, BuildReport, Failure, LoadOptions, RenderOptions, Site};
 
 /// The tastiest SSG.
@@ -76,6 +76,9 @@ enum Command {
         /// per core elsewhere.
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
+        /// Rebuild on change, but don't inject the reload script or open the event stream.
+        #[arg(long)]
+        no_reload: bool,
     },
     /// Check the site for errors and accessibility findings without writing anything.
     Check {
@@ -135,7 +138,8 @@ fn main() -> ExitCode {
             drafts,
             env,
             jobs,
-        } => serve(&root, port, drafts, env, resolve(jobs)),
+            no_reload,
+        } => serve(&root, port, drafts, env, resolve(jobs), no_reload),
         Command::Check {
             root,
             drafts,
@@ -373,6 +377,7 @@ fn serve(
     drafts: bool,
     env: Option<String>,
     jobs: Option<usize>,
+    no_reload: bool,
 ) -> ExitCode {
     let (config, first) = rebuild(root, &env, drafts, jobs);
     let output = match first {
@@ -385,7 +390,12 @@ fn serve(
             return ExitCode::FAILURE;
         }
     };
-    let server = match DevServer::start(&format!("127.0.0.1:{port}"), output) {
+    let live = if no_reload {
+        LiveReload::Off
+    } else {
+        LiveReload::On
+    };
+    let server = match DevServer::start(&format!("127.0.0.1:{port}"), output, live) {
         Ok(server) => server,
         Err(e) => {
             eprintln!("error: cannot listen on 127.0.0.1:{port}: {e}");

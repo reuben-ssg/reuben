@@ -23,7 +23,15 @@ use http::{LIVE_EVENTS_PATH, LIVE_SCRIPT, LIVE_SCRIPT_PATH, Route};
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(100);
 
+/// Whether the server tells browsers to reload: `Off` injects no script and serves no event stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveReload {
+    On,
+    Off,
+}
+
 struct Shared {
+    live: LiveReload,
     output: RwLock<Arc<Output>>,
     clients: Mutex<Vec<Sender<Arc<[u8]>>>>,
     prints: Mutex<Fingerprints>,
@@ -43,14 +51,18 @@ const WORKERS: usize = 4;
 
 impl DevServer {
     /// Binds `addr` (port `0` picks a free one) and serves `output` on background threads.
-    pub fn start(addr: &str, output: Output) -> io::Result<DevServer> {
+    pub fn start(addr: &str, output: Output, live: LiveReload) -> io::Result<DevServer> {
         let server = Server::http(addr).map_err(io::Error::other)?;
         let addr = server.server_addr().to_ip().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "server is not on an IP socket")
         })?;
         let server = Arc::new(server);
-        let prints = Fingerprints::new(&output);
+        let prints = match live {
+            LiveReload::On => Fingerprints::new(&output),
+            LiveReload::Off => Fingerprints::default(),
+        };
         let shared = Arc::new(Shared {
+            live,
             output: RwLock::new(Arc::new(output)),
             clients: Mutex::new(Vec::new()),
             prints: Mutex::new(prints),
@@ -75,6 +87,7 @@ impl DevServer {
     }
 
     /// Swaps the served output and tells every connected browser what changed, unless nothing did.
+    /// Call it from one thread at a time, because the fingerprints assume rebuilds apply in order.
     pub fn replace(&self, output: Output) {
         let new = Arc::new(output);
         let old = std::mem::replace(
@@ -85,6 +98,9 @@ impl DevServer {
                 .unwrap_or_else(|e| e.into_inner()),
             Arc::clone(&new),
         );
+        if self.shared.live == LiveReload::Off {
+            return;
+        }
         let changed = {
             let mut prints = self.shared.prints.lock().unwrap_or_else(|e| e.into_inner());
             changes(&old, &new, &mut prints)
@@ -147,7 +163,8 @@ fn handle(request: Request, shared: &Arc<Shared>) {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let query = url.find('?').map_or("", |i| &url[i..]);
 
-    if path == LIVE_EVENTS_PATH {
+    let live = shared.live == LiveReload::On;
+    if live && path == LIVE_EVENTS_PATH {
         if method == Method::Get {
             let shared = Arc::clone(shared);
             thread::spawn(move || stream_events(request, &shared));
@@ -159,7 +176,7 @@ fn handle(request: Request, shared: &Arc<Shared>) {
         }
         return;
     }
-    if path == LIVE_SCRIPT_PATH {
+    if live && path == LIVE_SCRIPT_PATH {
         let response = Response::from_string(LIVE_SCRIPT)
             .with_header(header("Content-Type", "text/javascript; charset=utf-8"))
             .with_header(header("Cache-Control", "no-store"));
@@ -200,7 +217,7 @@ fn handle(request: Request, shared: &Arc<Shared>) {
     };
     let ct = http::content_type(&key);
     let is_html = ct.starts_with("text/html");
-    let body = if is_html {
+    let body = if is_html && live {
         http::inject_live_script(&body, page)
     } else {
         body
