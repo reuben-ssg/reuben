@@ -15,6 +15,9 @@ An error in a layout names the pages being rendered when it happened, as `= whil
 `reuben serve` reloads only the tabs whose page changed, or that use a changed image or script, after a rebuild.
 A change to a stylesheet alone swaps it in place, so the page keeps its scroll position and form input.
 A rebuild that changes no output reloads nothing.
+`reuben serve` renders again only the pages a change can affect, and reuses every other page's output and diagnostics from the last rebuild, so they match a clean build exactly.
+Editing a page's body renders that page alone; editing a title renders the pages whose scripts can read titles; editing an include, layout or module renders the pages that use it.
+The rebuild line says how many pages rendered, as `Rebuilt 1 of 18 pages in 12 ms`.
 
 ### Added
 
@@ -23,6 +26,8 @@ A rebuild that changes no output reloads nothing.
 ### Library API
 
 `serve::DevServer::start` takes a `serve::LiveReload`, and `serve::watch::debounce` yields a `serve::watch::Batch` of the changed paths.
+New module `incremental`: `Incremental` is the session `serve` keeps between rebuilds, with `rebuild`, `reset` and the `Rebuilt` and `RebuildStats` it returns.
+`incremental::graph` holds what the static analysis of a page's scripts found (`Reads`, `Fields`, `DataReads`, `Receiver`, `ReadSite`), and `incremental::changes` the file fingerprints and value comparisons a rebuild uses.
 
 ## 0.5.0 (2026-11-29)
 
