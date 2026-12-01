@@ -1034,6 +1034,22 @@ fn sidecar_import_without_fns_reaches_the_layout() {
 }
 
 #[test]
+fn a_data_only_sidecar_still_hands_its_imports_to_the_layout() {
+    let tmp = site(&[
+        ("modules/price.rhai", "fn format(c) { `$${c}` }"),
+        (
+            "content/index.rhai",
+            "import \"price\" as p;\nlet greeting = \"hi\";\n",
+        ),
+        ("content/index.md", "---\ntitle: T\n---\n{{ greeting }}\n"),
+        ("layouts/default.html", "{{ content }}{{ p::format(5) }}"),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("hi"), "{html}");
+    assert!(html.contains("$5"), "{html}");
+}
+
+#[test]
 fn layout_import_serves_later_layout_blocks() {
     let tmp = site(&[
         ("modules/price.rhai", "fn ok(c) { `ok${c}` }"),

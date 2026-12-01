@@ -6,7 +6,7 @@
 
 A block that fails at runtime still carries its top-level imports to the blocks after it, as includes already did, so a later block that calls the module no longer reports a second error.
 A page's sidecar functions keep the sidecar's constants, imports and other functions when its blocks or layout call them, so `global::NAME` works and a block function of the same name no longer replaces one in calls from the sidecar.
-A `private` sidecar function can now be called only from the sidecar's own functions, as in a module; a block or layout calling it gets `Function not found`.
+A `private` sidecar function can now be called only from the sidecar's own functions, as in a module; a block or layout calling it, directly or through `Fn`, gets `Function not found`.
 
 ### Changed output
 

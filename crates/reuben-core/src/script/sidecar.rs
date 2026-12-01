@@ -63,7 +63,13 @@ impl ScriptEngine {
         // The page's blocks get what the sidecar imported, and the bound modules it used, as a block of the page would.
         let own = own_imports(&ast, prefix, &self.modules, path);
         let carried = imports + own.as_str();
-        let fns = self.encapsulate(&ast, scope, scope.len() - before, &carried, path)?;
+        // A function reads constants only through `global::`, so a sidecar without it needs none captured.
+        let added = if src.contains("global::") {
+            scope.len() - before
+        } else {
+            0
+        };
+        let fns = self.encapsulate(&ast, scope, added, &carried, path)?;
         // The layout gets the sidecar's imports whether or not the sidecar has functions, as it gets its variables.
         if fns.is_some() || !carried.is_empty() {
             scope.set_or_push(
@@ -90,6 +96,12 @@ impl ScriptEngine {
         carried: &str,
         path: &Path,
     ) -> Result<Option<rhai::AST>, ScriptError> {
+        if !ast
+            .iter_functions()
+            .any(|f| f.access != rhai::FnAccess::Private && !helpers::NAMES.contains(&f.name))
+        {
+            return Ok(None);
+        }
         let mut consts = rhai::Scope::new();
         let mut text = carried.to_string();
         for (name, is_constant, value) in scope.iter_raw().take(added) {
@@ -98,6 +110,8 @@ impl ScriptEngine {
                 consts.push_constant(name.to_string(), value.clone());
             }
         }
+        // Unreachable after a successful run: the carried imports are registry keys that already resolved there, and
+        // the `const` lines read only names in the constants scope.
         let mut stub = self.engine.compile(&text).map_err(|e| ScriptError {
             message: parse_message(&e),
             location: None,
