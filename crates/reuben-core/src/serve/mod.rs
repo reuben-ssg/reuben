@@ -12,8 +12,11 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::output::{Output, OutputFile};
 
+mod diff;
 mod http;
 pub mod watch;
+
+pub use diff::{Changes, Fingerprints, changes, url_of};
 
 use http::{LIVE_EVENTS_PATH, LIVE_SCRIPT, LIVE_SCRIPT_PATH, Route};
 
