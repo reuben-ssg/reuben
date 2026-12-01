@@ -173,6 +173,8 @@ impl PageIndex {
     /// The page a plain root-relative `dest` with a `#fragment` points at, and that fragment. `base` is the path of
     /// `base_url` without its trailing slash. Links to anything else, such as static files or other sites, are `None`.
     fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PathBuf, String)> {
+        // Which page a URL names depends on every page's URL.
+        record::note_by_url();
         let (before, fragment) = dest.split_once('#')?;
         let fragment = percent_decode(fragment);
         if fragment.is_empty() || !before.starts_with('/') || before.starts_with("//") {
@@ -241,8 +243,12 @@ impl PageIndex {
         }
     }
 
+    /// Every page a link can name, by its path under `content/`.
+    pub(crate) fn entries(&self) -> &BTreeMap<PathBuf, Target> {
+        &self.pages
+    }
+
     /// What a link to `rel` sees now, to compare with what an earlier render's link saw.
-    #[allow(dead_code)] // Used by the incremental session.
     pub(crate) fn seen(&self, rel: &Path) -> LinkSeen {
         let found = self.pages.get(rel);
         LinkSeen::new(found, found.is_none().then(|| self.suggest(rel)).flatten())

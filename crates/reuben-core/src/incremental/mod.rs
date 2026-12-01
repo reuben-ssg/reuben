@@ -1,9 +1,504 @@
 //! Incremental rebuilds: what each page's render depends on, and re-rendering only the pages a change can affect.
+//!
+//! [`Incremental`] is the session `reuben serve` keeps between rebuilds. Each rebuild loads the site again, works out
+//! which pages a change can reach, renders only those, and takes every other page's result and diagnostics from the
+//! last rebuild. What looks across pages (collisions, collections, stylesheets, hashing, the sitemap, `_headers`,
+//! anchors and `link-target`) is worked out afresh each time from the merged results, so the output and diagnostics
+//! are the ones a clean render of the same files gives.
 
-// Used by the hooks and the session added next.
-// Used by the session added next.
-#[allow(dead_code)]
 pub(crate) mod analysis;
+pub mod changes;
 pub mod graph;
-#[allow(dead_code)]
 pub(crate) mod record;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
+use crate::assets::AssetMap;
+use crate::config::Config;
+use crate::doc::Span;
+use crate::links::PageIndex;
+use crate::site::{
+    Done, LoadOptions, Page, PageKind, RenderOptions, RenderResult, Rendered, Reuse, Site,
+};
+use analysis::Unit;
+use changes::{ItemChanges, Prints};
+use graph::Reads;
+use record::Deps;
+
+/// What one page's last render depended on.
+#[derive(Debug, Clone)]
+struct PageNode {
+    /// The page's own files: its source, sidecar and every `_dir.toml` that could sit above it, present or not.
+    own: Vec<PathBuf>,
+    draft_excluded: bool,
+    deps: Deps,
+    reads: Reads,
+    /// The render failed, or reached a failure reported elsewhere. Such a page renders again next time.
+    failed: bool,
+    ids_now: bool,
+}
+
+/// What a rebuild did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RebuildStats {
+    /// Pages rendered by this rebuild.
+    pub rendered: usize,
+    /// Pages whose last result was reused.
+    pub reused: usize,
+}
+
+/// The result of one rebuild: the config, when the site loaded, and the render.
+pub struct Rebuilt {
+    pub config: Option<Config>,
+    pub result: RenderResult,
+    pub stats: RebuildStats,
+}
+
+/// Everything kept from the last rebuild.
+struct State {
+    site: Site,
+    /// Everything that decides how every page renders: the config, and whether scripts can read collections.
+    config_key: String,
+    /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
+    code_files: BTreeSet<PathBuf>,
+    nodes: HashMap<PathBuf, PageNode>,
+    results: HashMap<PathBuf, Rendered>,
+}
+
+/// Parsed code files, kept between rebuilds while their content stays the same.
+#[derive(Default)]
+struct Parsed {
+    files: HashMap<PathBuf, (u64, Option<Arc<Unit>>)>,
+}
+
+/// An incremental build session. See the module documentation.
+pub struct Incremental {
+    root: PathBuf,
+    load: LoadOptions,
+    render: RenderOptions,
+    state: Option<State>,
+    prints: Prints,
+    parsed: Parsed,
+}
+
+impl Incremental {
+    pub fn new(root: &Path, load: LoadOptions, render: RenderOptions) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            load,
+            render,
+            state: None,
+            prints: Prints::default(),
+            parsed: Parsed::default(),
+        }
+    }
+
+    /// Forgets everything, so the next rebuild renders every page. For a rebuild that panicked, which may have
+    /// left the session half updated.
+    pub fn reset(&mut self) {
+        self.state = None;
+        self.prints = Prints::default();
+        self.parsed = Parsed::default();
+    }
+
+    /// Loads the site and renders what changed since the last rebuild. `reported` are the paths the watcher saw
+    /// change; their content is compared even when their size and time look the same. Other files are compared by
+    /// size and time first, so a rescan after missed events needs nothing more.
+    pub fn rebuild(&mut self, reported: &BTreeSet<PathBuf>) -> Rebuilt {
+        // Taken until the rebuild finishes, so a panic part way leaves a session that renders everything next time.
+        let previous = self.state.take();
+        let site = match Site::load_with(&self.root, &self.load) {
+            Ok(site) => site,
+            Err(errors) => {
+                self.state = previous;
+                return Rebuilt {
+                    config: None,
+                    result: Err(errors.into()),
+                    stats: RebuildStats::default(),
+                };
+            }
+        };
+        let config_key = format!("{:?}|{}", site.config, site.collections_named);
+        let code_files = code_files(&site);
+        let previous =
+            previous.filter(|p| p.config_key == config_key && p.code_files == code_files);
+        let plan = match &previous {
+            Some(state) => self.plan(state, &site, reported),
+            None => Plan::everything(),
+        };
+        let index = site.page_index(self.render.drafts);
+        let empty = HashMap::new();
+        let reuser = Reuser {
+            plan: &plan,
+            nodes: previous.as_ref().map_or(&empty, |s| &s.nodes),
+            results: previous.as_ref().map(|s| &s.results),
+            index: &index,
+        };
+        let (result, done) = site.render_reusing(&self.render, &reuser);
+        let built: HashSet<PathBuf> = site
+            .pages
+            .iter()
+            .filter(|p| self.render.drafts || !p.draft_excluded)
+            .map(|p| p.source.clone())
+            .collect();
+        let stats = RebuildStats {
+            rendered: done.len(),
+            reused: built.len().saturating_sub(done.len()),
+        };
+        let (mut nodes, mut results) = match previous {
+            Some(state) => (state.nodes, state.results),
+            None => (HashMap::new(), HashMap::new()),
+        };
+        for (source, node, rendered) in self.record(&site, done) {
+            match rendered {
+                Some(r) => results.insert(source.clone(), r),
+                None => results.remove(&source),
+            };
+            nodes.insert(source, node);
+        }
+        // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back.
+        nodes.retain(|s, _| built.contains(s));
+        results.retain(|s, _| built.contains(s));
+        let keep: BTreeSet<&Path> = nodes
+            .values()
+            .flat_map(|n| n.own.iter().chain(&n.deps.files))
+            .map(PathBuf::as_path)
+            .collect();
+        self.prints.retain(&keep);
+        let config = site.config.clone();
+        self.state = Some(State {
+            site,
+            config_key,
+            code_files,
+            nodes,
+            results,
+        });
+        Rebuilt {
+            config: Some(config),
+            result,
+            stats,
+        }
+    }
+
+    /// Which pages must render, comparing `site` with the last rebuild's.
+    fn plan(&mut self, state: &State, site: &Site, reported: &BTreeSet<PathBuf>) -> Plan {
+        let drafts = self.render.drafts;
+        let mut checked: HashMap<PathBuf, bool> = HashMap::new();
+        let prints = &mut self.prints;
+        let mut changed = |path: &Path| -> bool {
+            *checked
+                .entry(path.to_path_buf())
+                .or_insert_with(|| prints.changed(path, reported.contains(path)))
+        };
+        let old_pages: HashMap<&Path, &Page> = state
+            .site
+            .pages
+            .iter()
+            .map(|p| (p.source.as_path(), p))
+            .collect();
+        // Pages whose own files changed, that are new, or whose draft state changed. Only their items can differ.
+        let mut dirty = HashSet::new();
+        let mut candidates = BTreeSet::new();
+        for page in &site.pages {
+            let own = own_files(site, page);
+            let own_changed = match state.nodes.get(&page.source) {
+                Some(node) => {
+                    node.own != own
+                        || node.draft_excluded != page.draft_excluded
+                        || own.iter().any(|f| changed(f))
+                }
+                None => true,
+            };
+            let old_differs = old_pages
+                .get(page.source.as_path())
+                .is_none_or(|old| old.draft_excluded != page.draft_excluded);
+            if own_changed || old_differs {
+                candidates.insert(page.source.clone());
+                dirty.insert(page.source.clone());
+            }
+        }
+        let new_sources: HashSet<&Path> = site.pages.iter().map(|p| p.source.as_path()).collect();
+        for page in &state.site.pages {
+            if !new_sources.contains(page.source.as_path()) {
+                candidates.insert(page.source.clone());
+            }
+        }
+        let items = if site.collections_named {
+            changes::item_changes(&state.site, site, &candidates, drafts)
+        } else {
+            ItemChanges::default()
+        };
+        let data = changes::changed_data_keys(&state.site.data.value, &site.data.value);
+        let urls_changed =
+            state.site.page_index(drafts).entries() != site.page_index(drafts).entries();
+        for page in &site.pages {
+            if dirty.contains(&page.source) {
+                continue;
+            }
+            let Some(node) = state.nodes.get(&page.source) else {
+                dirty.insert(page.source.clone());
+                continue;
+            };
+            let reads = &node.reads;
+            let files_changed = node.deps.files.iter().any(|f| changed(f));
+            let render = node.failed
+                || files_changed
+                || (node.deps.by_url && urls_changed)
+                || reads.data.touches(data.iter())
+                || (reads.collections
+                    && (items.membership
+                        || reads.fields.touches(items.fields.iter())
+                        || (reads.presence && items.presence)));
+            if render {
+                dirty.insert(page.source.clone());
+            }
+        }
+        Plan { all: false, dirty }
+    }
+
+    /// Analyses each page that rendered and builds its node.
+    fn record(
+        &mut self,
+        site: &Site,
+        done: Vec<Done>,
+    ) -> Vec<(PathBuf, PageNode, Option<Rendered>)> {
+        let pages: HashMap<&Path, &Page> =
+            site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
+        let registry = site.engine.module_registry();
+        let mut done: Vec<(Done, &Page)> = done
+            .into_iter()
+            .filter_map(|d| {
+                let page = *pages.get(d.source.as_path())?;
+                Some((d, page))
+            })
+            .collect();
+        // Modules come with the modules they import.
+        for (d, _) in &mut done {
+            let modules: Vec<PathBuf> = d
+                .deps
+                .files
+                .iter()
+                .filter(|f| registry.is_module(f))
+                .cloned()
+                .collect();
+            d.deps.files.extend(registry.import_closure(modules));
+        }
+        // Every file is printed as it is now, before the next rebuild compares it, and every code file is parsed
+        // once for all the pages that used it.
+        let shared: BTreeSet<PathBuf> = done
+            .iter()
+            .flat_map(|(d, p)| d.deps.files.iter().cloned().chain(p.sidecar.clone()))
+            .collect();
+        for file in &shared {
+            self.prints.take(file);
+            self.parsed.load(site, file);
+        }
+        for (_, page) in &done {
+            for file in own_files(site, page) {
+                self.prints.take(&file);
+            }
+        }
+        let parsed = &self.parsed;
+        done.into_par_iter()
+            .map(|(d, page)| {
+                let reads = analyse_page(site, page, &d.deps, parsed);
+                let failed = d.result.is_none() || d.deps.failed;
+                let node = PageNode {
+                    own: own_files(site, page),
+                    draft_excluded: page.draft_excluded,
+                    deps: d.deps,
+                    reads,
+                    failed,
+                    ids_now: d.ids_now,
+                };
+                (d.source, node, d.result)
+            })
+            .collect()
+    }
+}
+
+/// A page's own files: its source, its sidecar if any, and the `_dir.toml` of every folder above it, which may or may
+/// not exist.
+fn own_files(site: &Site, page: &Page) -> Vec<PathBuf> {
+    let mut files = vec![page.source.clone()];
+    files.extend(page.sidecar.clone());
+    if !page.from_static {
+        let mut dir = site.root.join("content");
+        files.push(dir.join("_dir.toml"));
+        if let Some(parent) = page.rel.parent() {
+            for part in parent.components() {
+                dir.push(part);
+                files.push(dir.join("_dir.toml"));
+            }
+        }
+    }
+    files
+}
+
+/// Every file under the site's and the theme's `layouts/`, `includes/` and `modules/`.
+fn code_files(site: &Site) -> BTreeSet<PathBuf> {
+    let roots = std::iter::once(site.root.as_path()).chain(site.config.theme.as_deref());
+    let mut files = BTreeSet::new();
+    for root in roots {
+        for folder in ["layouts", "includes", "modules"] {
+            for entry in walkdir::WalkDir::new(root.join(folder))
+                .into_iter()
+                .flatten()
+            {
+                files.insert(entry.into_path());
+            }
+        }
+    }
+    files
+}
+
+/// Which pages must render this time.
+struct Plan {
+    all: bool,
+    dirty: HashSet<PathBuf>,
+}
+
+impl Plan {
+    fn everything() -> Self {
+        Self {
+            all: true,
+            dirty: HashSet::new(),
+        }
+    }
+}
+
+/// Answers the render's question for each page: render it, or reuse its last result.
+struct Reuser<'a> {
+    plan: &'a Plan,
+    nodes: &'a HashMap<PathBuf, PageNode>,
+    results: Option<&'a HashMap<PathBuf, Rendered>>,
+    index: &'a PageIndex,
+}
+
+impl Reuse for Reuser<'_> {
+    fn reuse(&self, page: &Page, assets: &AssetMap, ids_now: bool) -> Option<Rendered> {
+        if self.plan.all || self.plan.dirty.contains(&page.source) {
+            return None;
+        }
+        let node = self.nodes.get(&page.source)?;
+        if node.ids_now != ids_now {
+            return None;
+        }
+        // An `asset()` name or a source link that now resolves differently.
+        let assets_same = node
+            .deps
+            .assets
+            .iter()
+            .all(|(spec, url)| assets.url(spec).ok().as_ref() == url.as_ref());
+        let links_same = node
+            .deps
+            .links
+            .iter()
+            .all(|(rel, seen)| &self.index.seen(rel) == seen);
+        if !(assets_same && links_same) {
+            return None;
+        }
+        self.results?.get(&page.source).cloned()
+    }
+}
+
+impl Parsed {
+    /// Parses `file` unless its content is what was parsed last time.
+    fn load(&mut self, site: &Site, file: &Path) {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            self.files.insert(file.to_path_buf(), (0, None));
+            return;
+        };
+        let hash = xxhash_rust::xxh3::xxh3_64(text.as_bytes());
+        if self.files.get(file).is_some_and(|(h, _)| *h == hash) {
+            return;
+        }
+        let unit = parse_file(site, file, &text);
+        self.files
+            .insert(file.to_path_buf(), (hash, unit.map(Arc::new)));
+    }
+
+    fn get(&self, file: &Path) -> Option<&Option<Arc<Unit>>> {
+        self.files.get(file).map(|(_, unit)| unit)
+    }
+}
+
+/// What a file contributes to the analysis: a module or script include whole, or the blocks of a Markdown include
+/// or a layout. `None` when it doesn't parse. Any other file, such as data a script loaded, is an empty unit.
+fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
+    let blocks = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "rhai" => {
+            let ast = site.engine.parse(text).ok()?;
+            return Some(Unit {
+                file: file.to_path_buf(),
+                asts: vec![(ast, Span { line: 1, column: 1 })],
+            });
+        }
+        "md" => {
+            let ranges = crate::page::code_ranges(text, site.config.markdown.math);
+            crate::blocks::extract(text, 1, &ranges).ok()?.blocks
+        }
+        "html" => crate::blocks::extract_all(text, 1).ok()?.blocks,
+        _ => Vec::new(),
+    };
+    let asts = blocks
+        .iter()
+        .map(|b| site.engine.parse(&b.source).ok().map(|ast| (ast, b.span)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Unit {
+        file: file.to_path_buf(),
+        asts,
+    })
+}
+
+/// Analyses all the code `page` ran: its blocks, its sidecar, and every layout, include and module it used.
+fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads {
+    let blocks = match page.kind {
+        PageKind::Markdown => {
+            let ranges = page.code_ranges(site.config.markdown.math);
+            crate::blocks::extract(&page.body, page.body_line, &ranges).map(|e| e.blocks)
+        }
+        PageKind::Template { .. } => {
+            crate::blocks::extract_all(&page.body, page.body_line).map(|e| e.blocks)
+        }
+    };
+    let Ok(blocks) = blocks else {
+        return Reads::everything();
+    };
+    let asts: Option<Vec<_>> = blocks
+        .iter()
+        .map(|b| site.engine.parse(&b.source).ok().map(|ast| (ast, b.span)))
+        .collect();
+    let Some(asts) = asts else {
+        return Reads::everything();
+    };
+    let own = Unit {
+        file: page.source.clone(),
+        asts,
+    };
+    let mut units: Vec<&Unit> = vec![&own];
+    for file in deps.files.iter().chain(&page.sidecar) {
+        match parsed.get(file) {
+            Some(Some(unit)) => units.push(unit),
+            // Code that's gone or doesn't parse: what the page ran can't be analysed.
+            Some(None) if is_code(file) => return Reads::everything(),
+            Some(None) => {}
+            None => return Reads::everything(),
+        }
+    }
+    if units.iter().all(|u| u.asts.is_empty()) {
+        return Reads::nothing();
+    }
+    analysis::analyse(&units)
+}
+
+fn is_code(file: &Path) -> bool {
+    matches!(
+        file.extension().and_then(|e| e.to_str()),
+        Some("rhai" | "md" | "html")
+    )
+}

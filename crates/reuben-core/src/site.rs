@@ -204,7 +204,6 @@ pub(crate) trait Reuse: Sync {
 
 /// One page a render rendered rather than reused.
 #[derive(Debug)]
-#[allow(dead_code)] // Read by the incremental session.
 pub(crate) struct Done {
     pub source: PathBuf,
     /// The result when the page rendered, `None` when it failed.
@@ -524,7 +523,6 @@ impl Site {
     /// recording what it resolved, and comes back in the list, in no particular order. Everything that looks across
     /// pages (collisions, collections, stylesheets, hashing, the sitemap, anchors and `link-target`) is worked out
     /// afresh from the merged results, as a clean render does.
-    #[allow(dead_code)] // Used by the incremental session.
     pub(crate) fn render_reusing(
         &self,
         opts: &RenderOptions,

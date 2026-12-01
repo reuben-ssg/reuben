@@ -50,6 +50,8 @@ pub struct Deps {
     /// The render reached a failure that is reported elsewhere, once for the build: a failing include, or a module
     /// that failed to compile during the render. Such a page is rendered again next time, so the report names it.
     pub failed: bool,
+    /// A plain link with a `#fragment` was looked up by URL, so which page it names depends on every page's URL.
+    pub by_url: bool,
 }
 
 impl Deps {
@@ -62,6 +64,7 @@ impl Deps {
             self.links.insert(rel.clone(), seen.clone());
         }
         self.failed |= other.failed;
+        self.by_url |= other.by_url;
     }
 }
 
@@ -96,17 +99,6 @@ pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Deps) {
     let frame = Frame::push();
     let result = f();
     (result, frame.finish())
-}
-
-/// [`capture`], but only when a frame is already running on this thread: an include rendered for a page that is
-/// recording keeps what it resolved, so every later use of it can add the same.
-pub(crate) fn nested<R>(f: impl FnOnce() -> R) -> (R, Option<Deps>) {
-    if recording() {
-        let (result, deps) = capture(f);
-        (result, Some(deps))
-    } else {
-        (f(), None)
-    }
 }
 
 /// Whether a frame is running on this thread.
@@ -145,6 +137,11 @@ pub(crate) fn note_link(rel: &Path, seen: LinkSeen) {
     });
 }
 
+/// Notes a lookup of a page by its URL.
+pub(crate) fn note_by_url() {
+    note(|d| d.by_url = true);
+}
+
 /// Notes that the render reached a failure reported elsewhere.
 pub(crate) fn note_failed() {
     note(|d| d.failed = true);
@@ -172,15 +169,12 @@ mod tests {
     fn nested_frames_keep_their_own_notes() {
         let ((), outer) = capture(|| {
             note_file(Path::new("outer"));
-            let ((), inner) = nested(|| note_file(Path::new("inner")));
-            let inner = inner.expect("a frame is running");
+            let ((), inner) = capture(|| note_file(Path::new("inner")));
             assert_eq!(inner.files, BTreeSet::from([PathBuf::from("inner")]));
             note_asset("x.css", Some("/x.css"));
         });
         assert_eq!(outer.files, BTreeSet::from([PathBuf::from("outer")]));
         assert_eq!(outer.assets["x.css"].as_deref(), Some("/x.css"));
-        let ((), none) = nested(|| note_file(Path::new("lost")));
-        assert!(none.is_none());
     }
 
     #[test]

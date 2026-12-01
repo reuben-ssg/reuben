@@ -412,7 +412,6 @@ impl ModuleRegistry {
     }
 
     /// `keys` and every module they import, directly or through others, as far as their compiles found.
-    #[allow(dead_code)] // Used by the incremental session.
     pub(crate) fn import_closure(
         &self,
         keys: impl IntoIterator<Item = PathBuf>,
@@ -430,7 +429,6 @@ impl ModuleRegistry {
     }
 
     /// Whether `key` is a module this registry was asked for.
-    #[allow(dead_code)] // Used by the incremental session.
     pub(crate) fn is_module(&self, key: &Path) -> bool {
         self.lock().cells.contains_key(key)
     }

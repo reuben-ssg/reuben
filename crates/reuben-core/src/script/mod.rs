@@ -518,7 +518,6 @@ impl ScriptEngine {
     }
 
     /// Parses `source` as this engine does before running it, for the incremental build's static analysis.
-    #[allow(dead_code)] // Used by the incremental session.
     pub(crate) fn parse(&self, source: &str) -> Result<rhai::AST, rhai::ParseError> {
         self.engine.compile(source)
     }
