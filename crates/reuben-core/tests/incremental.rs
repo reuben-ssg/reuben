@@ -348,3 +348,354 @@ fn renaming_a_linked_page_renders_the_pages_that_link_to_it() {
     h.rename("content/team.md", "content/about.md");
     h.rebuild();
 }
+
+// ----- the docs site -----
+
+impl Harness {
+    /// A copy of the fixture site at `tests/fixtures/<name>`.
+    fn fixture(name: &str) -> Self {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let mut files = Vec::new();
+        for entry in walkdir::WalkDir::new(&from) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let rel = entry.path().strip_prefix(&from).unwrap().to_path_buf();
+                files.push((rel, fs::read(entry.path()).unwrap()));
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        for (rel, bytes) in &files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let root = dir.path().to_path_buf();
+        let session = Incremental::new(&root, LoadOptions::default(), options(false));
+        let mut h = Self {
+            _dir: dir,
+            root,
+            session,
+            drafts: false,
+            touched: BTreeSet::new(),
+        };
+        h.rebuild();
+        h
+    }
+
+    fn append(&mut self, rel: &str, text: &str) {
+        let old = fs::read_to_string(self.path(rel)).unwrap();
+        self.write(rel, &format!("{old}{text}"));
+    }
+}
+
+#[test]
+fn docs_body_edit_renders_one_page() {
+    let mut h = Harness::fixture("docs_like");
+    assert_eq!(h.pages(), 18);
+    h.append(
+        "content/guide/collections.md",
+        "\nOne more sentence at the end.\n",
+    );
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 1, "{stats:?}");
+    h.append("content/quickstart.md", "\nAnd one here.\n");
+    assert_eq!(h.rebuild().rendered, 1);
+}
+
+#[test]
+fn docs_title_edit_renders_every_page() {
+    let mut h = Harness::fixture("docs_like");
+    h.edit(
+        "content/guide/collections.md",
+        "title: Collections",
+        "title: Gathering",
+    );
+    let stats = h.rebuild();
+    // Every page shows the guide's titles: the sidebar on most, the home page's own navigation on the other.
+    assert_eq!(stats.rendered, 18, "{stats:?}");
+}
+
+#[test]
+fn docs_description_edit_renders_only_its_page() {
+    let mut h = Harness::fixture("docs_like");
+    h.edit(
+        "content/guide/collections.md",
+        "description: Turn",
+        "description: Make",
+    );
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 1, "{stats:?}");
+}
+
+#[test]
+fn docs_module_edit_renders_its_users() {
+    let mut h = Harness::fixture("docs_like");
+    h.edit(
+        "theme/modules/logo.rhai",
+        "role=\"img\"",
+        "role=\"img\" data-x=\"1\"",
+    );
+    let stats = h.rebuild();
+    assert!(stats.rendered > 0, "{stats:?}");
+    h.edit(
+        "theme/modules/page_chrome.rhai",
+        "Edit this page on GitHub",
+        "Edit this page",
+    );
+    h.rebuild();
+}
+
+// ----- randomized edit sequences -----
+
+/// A small deterministic generator, so a failing sequence can be replayed from its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+impl Harness {
+    fn owned(files: &[(&'static str, String)]) -> Self {
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        Self::new(&refs)
+    }
+
+    /// The Markdown pages under `content/`, relative to the site.
+    fn markdown(&self) -> Vec<String> {
+        let mut pages = Vec::new();
+        for entry in walkdir::WalkDir::new(self.path("content")) {
+            let entry = entry.unwrap();
+            if entry.path().extension().is_some_and(|e| e == "md") {
+                let rel = entry.path().strip_prefix(&self.root).unwrap();
+                pages.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        pages.sort();
+        pages
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.path(rel)).unwrap_or_default()
+    }
+
+    /// One random edit, described for the failure message.
+    fn random_edit(&mut self, rng: &mut Rng, n: usize) -> String {
+        let pages = self.markdown();
+        let page = rng.pick(&pages).clone();
+        let text = self.read(&page);
+        match rng.below(18) {
+            0 => {
+                self.write(&page, &format!("{text}\nMore text {n}.\n"));
+                format!("append to {page}")
+            }
+            1 => {
+                let title = format!("Title {n}");
+                let new = replace_line(&text, "title:", &format!("title: {title}"));
+                self.write(&page, &new);
+                format!("retitle {page}")
+            }
+            2 => {
+                let new = if text.contains("description:") {
+                    replace_line(&text, "description:", &format!("description: Desc {n}"))
+                } else {
+                    text.replacen("---\n", &format!("---\ndescription: Desc {n}\n"), 1)
+                };
+                self.write(&page, &new);
+                format!("describe {page}")
+            }
+            3 => {
+                let new = if text.contains("draft: true") {
+                    text.replace("draft: true\n", "")
+                } else {
+                    text.replacen("---\n", "---\ndraft: true\n", 1)
+                };
+                self.write(&page, &new);
+                format!("toggle draft of {page}")
+            }
+            4 => {
+                self.write(
+                    "includes/note.md",
+                    &format!("Note {n}: {{{{ include.text }}}}\n"),
+                );
+                "edit include".into()
+            }
+            5 => {
+                self.write(
+                    "data/menu.toml",
+                    &format!("[[items]]\nlabel = \"Home {n}\"\nurl = \"/\"\n"),
+                );
+                "edit data".into()
+            }
+            6 => {
+                let rel = format!("content/blog/new-{n}.md");
+                self.write(
+                    &rel,
+                    &format!(
+                        "---\ntitle: New {n}\ndate: 2026-0{}-15\n---\n# New\n\nNew page.\n",
+                        1 + n % 9
+                    ),
+                );
+                format!("add {rel}")
+            }
+            7 => {
+                if page.ends_with("index.md") {
+                    return "skip remove".into();
+                }
+                self.remove(&page);
+                format!("remove {page}")
+            }
+            8 => {
+                let layout = self.read("layouts/default.html");
+                self.write(
+                    "layouts/default.html",
+                    &layout.replacen("<main>", &format!("<main data-n=\"{n}\">"), 1),
+                );
+                "edit layout".into()
+            }
+            9 => {
+                self.write(
+                    "content/blog/three.rhai",
+                    &format!("let greeting = \"hi {n}\";\n"),
+                );
+                "edit sidecar".into()
+            }
+            10 => {
+                let dir = self.read("content/blog/_dir.toml");
+                let new = if dir.contains("news") {
+                    "tags = [\"old\", \"new\"]\n".to_string()
+                } else {
+                    "tags = [\"news\"]\n".to_string()
+                };
+                self.write("content/blog/_dir.toml", &new);
+                "edit _dir.toml".into()
+            }
+            11 => {
+                self.write("static/img/a.png", &format!("png-{n}"));
+                "edit image".into()
+            }
+            12 => {
+                self.write(
+                    "static/css/_parts.css",
+                    &format!("p {{ margin: {}px }}\n", n % 7),
+                );
+                "edit css partial".into()
+            }
+            13 => {
+                self.write(
+                    "modules/fmt.rhai",
+                    &format!("fn up(s) {{ s.to_upper() + \"{n}\" }}\n"),
+                );
+                "edit module".into()
+            }
+            14 => {
+                let new = if text.contains("{{ broken() }}") {
+                    text.replace("{{ broken() }}", "")
+                } else {
+                    format!("{text}\n{{{{ broken() }}}}\n")
+                };
+                self.write(&page, &new);
+                format!("break or fix {page}")
+            }
+            15 => {
+                self.write("data/count.rhai", &format!("40 + {n}\n"));
+                "edit data script".into()
+            }
+            16 => {
+                self.write(&page, &format!("{text}\n## Heading {n}\n\nText.\n"));
+                format!("add a heading to {page}")
+            }
+            _ => {
+                if page.ends_with("index.md") {
+                    return "skip rename".into();
+                }
+                let to = page.replace(".md", &format!("-{n}.md"));
+                self.rename(&page, &to);
+                format!("rename {page}")
+            }
+        }
+    }
+}
+
+/// `text` with the first line starting with `prefix` replaced by `line`.
+fn replace_line(text: &str, prefix: &str, line: &str) -> String {
+    let mut done = false;
+    text.lines()
+        .map(|l| {
+            if !done && l.starts_with(prefix) {
+                done = true;
+                line.to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn random_sequences(hash: bool) {
+    for seed in 1..=8u64 {
+        let mut h = Harness::owned(&sites::rich(hash));
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut log = Vec::new();
+        for n in 0..30 {
+            let edits = 1 + rng.below(2);
+            for _ in 0..edits {
+                log.push(h.random_edit(&mut rng, n));
+            }
+            let missed = rng.below(6) == 0;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if missed { h.rescan() } else { h.rebuild() }
+            }));
+            if let Err(e) = result {
+                let message = e.downcast_ref::<String>().cloned().unwrap_or_default();
+                panic!("seed {seed}, hash {hash}, after {log:#?}\n{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn randomized_edit_sequences() {
+    random_sequences(false);
+}
+
+#[test]
+fn randomized_edit_sequences_with_hashing() {
+    random_sequences(true);
+}
+
+#[test]
+fn the_rich_fixture_builds_cleanly_and_reuses_pages() {
+    for hash in [false, true] {
+        let tmp = Harness::owned(&sites::rich(hash));
+        let rendered = Site::load_and_render(&tmp.root, &LoadOptions::default(), &options(false))
+            .unwrap()
+            .1;
+        if let Err(failure) = &rendered {
+            panic!("hash = {hash}: {failure:#?}");
+        }
+        let mut h = tmp;
+        h.append("content/blog/two.md", "\nMore.\n");
+        let stats = h.rebuild();
+        assert_eq!(stats.rendered, 1, "hash = {hash}: {stats:?}");
+        assert!(stats.reused >= 7, "{stats:?}");
+    }
+}

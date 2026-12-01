@@ -65,3 +65,45 @@ pub fn themed() -> Vec<(&'static str, &'static str)> {
         ),
     ]
 }
+
+/// The blog with every other kind of input too: a sidecar, `_dir.toml`, a data script, a module, a stylesheet with
+/// a partial and an image, a CSS template, and `[assets] hash` when `hash` is set.
+pub fn rich(hash: bool) -> Vec<(&'static str, String)> {
+    let mut files: Vec<(&'static str, String)> = blog()
+        .into_iter()
+        .filter(|(p, _)| *p != "reuben.toml" && *p != "layouts/default.html")
+        .map(|(p, t)| (p, t.to_string()))
+        .collect();
+    files.extend([
+        (
+            "reuben.toml",
+            format!(
+                "title = \"Blog\"\nbase_url = \"https://x.dev/\"\n\n[collections.blog]\nsort = \"-date\"\n\n[assets]\nhash = {hash}\nheaders = {hash}\n"
+            ),
+        ),
+        (
+            "layouts/default.html",
+            "<!doctype html>\n<html lang=\"en\">\n<head><title>{{ page.title }} | {{ site.title }}</title><link rel=\"stylesheet\" href=\"{{ asset(\"css/site.css\") }}\"></head>\n<body>\n<nav>{{ data.menu.items.map(|i| `<a href=\"${i.url}\">${i.label}</a>`) }}</nav>\n<main>\n{{ content }}\n</main>\n<footer>{{ data.count }}</footer>\n</body>\n</html>\n".into(),
+        ),
+        ("content/blog/_dir.toml", "tags = [\"news\"]\n".into()),
+        ("content/blog/three.rhai", "let greeting = \"hi\";\n".into()),
+        (
+            "content/blog/three.md",
+            "---\ntitle: Three\ndate: 2026-03-01\n---\n# Three\n\n{{ greeting }} {{ page.tags.len() }}\n\n![logo](/img/a.png)\n".into(),
+        ),
+        ("data/count.rhai", "40 + 2\n".into()),
+        ("modules/fmt.rhai", "fn up(s) { s.to_upper() }\n".into()),
+        (
+            "content/shop/index.md",
+            "---\ntitle: Shop\nmodules: [fmt]\n---\n# Shop\n\n{{ fmt::up(\"open\") }}\n".into(),
+        ),
+        ("static/css/site.css", "@import \"_parts.css\";\nbody { background: url(../img/a.png) }\n".into()),
+        ("static/css/_parts.css", "p { margin: 0 }\n".into()),
+        ("static/img/a.png", "png-1".into()),
+        (
+            "static/css/theme.css",
+            "---\ntitle: theme\n---\nh1 { color: {{ \"red\" }} }\n".into(),
+        ),
+    ]);
+    files
+}
