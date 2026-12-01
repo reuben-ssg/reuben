@@ -405,7 +405,7 @@ fn serve(
     }
     println!("Serving at http://{}", server.local_addr());
 
-    for () in debounce(events, Duration::from_millis(150), Duration::from_secs(1)) {
+    for _batch in debounce(events, Duration::from_millis(150), Duration::from_secs(1)) {
         // Adding a watch can drop events for a moment (macOS restarts its event stream), so when the watches
         // change, one more rebuild picks up anything saved meanwhile.
         let mut again = true;

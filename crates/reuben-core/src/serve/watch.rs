@@ -87,26 +87,50 @@ fn include_mode(root: &Path, dir: &Path, exists: bool, deep: bool) -> RecursiveM
     }
 }
 
-/// Collapses a burst of events into one signal once no event has arrived for `quiet`, or once `max_wait` has
+/// What a burst of watcher events touched.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Batch {
+    /// Every path of every event in the burst.
+    pub paths: BTreeSet<PathBuf>,
+    /// Some event was an error, asked for a rescan or named no path, so any file may have changed.
+    pub rescan: bool,
+}
+
+impl Batch {
+    fn add(&mut self, event: notify::Result<Event>) {
+        match event {
+            Ok(event) => {
+                if event.need_rescan() || event.paths.is_empty() {
+                    self.rescan = true;
+                }
+                self.paths.extend(event.paths);
+            }
+            Err(_) => self.rescan = true,
+        }
+    }
+}
+
+/// Collapses a burst of events into one [`Batch`] once no event has arrived for `quiet`, or once `max_wait` has
 /// passed since the burst's first event, so a steady stream of changes still rebuilds.
 /// Ends when the sender is gone and nothing is pending.
 pub fn debounce(
     rx: Receiver<notify::Result<Event>>,
     quiet: Duration,
     max_wait: Duration,
-) -> impl Iterator<Item = ()> {
+) -> impl Iterator<Item = Batch> {
     std::iter::from_fn(move || {
-        let _first = rx.recv().ok()?;
+        let mut batch = Batch::default();
+        batch.add(rx.recv().ok()?);
         let deadline = Instant::now() + max_wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Some(());
+                return Some(batch);
             }
             match rx.recv_timeout(quiet.min(left)) {
-                Ok(_) => {}
+                Ok(event) => batch.add(event),
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                    return Some(());
+                    return Some(batch);
                 }
             }
         }
@@ -358,10 +382,52 @@ mod tests {
             tx.send(Ok(Event::default())).unwrap();
             // Dropping `tx` ends the iterator after the final burst.
         });
-        assert_eq!(signals.next(), Some(()), "first burst");
-        assert_eq!(signals.next(), Some(()), "second burst");
+        assert!(signals.next().is_some(), "first burst");
+        assert!(signals.next().is_some(), "second burst");
         assert_eq!(signals.next(), None, "channel closed");
         sender.join().unwrap();
+    }
+
+    fn event_for(path: &str) -> notify::Result<Event> {
+        Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(PathBuf::from(path)))
+    }
+
+    #[test]
+    fn debounce_collects_paths() {
+        let (tx, rx) = mpsc::channel();
+        for p in ["/s/a", "/s/b", "/s/a"] {
+            tx.send(event_for(p)).unwrap();
+        }
+        drop(tx);
+        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1));
+        let batch = batches.next().unwrap();
+        assert_eq!(
+            batch.paths,
+            BTreeSet::from([PathBuf::from("/s/a"), PathBuf::from("/s/b")])
+        );
+        assert!(!batch.rescan);
+        assert_eq!(batches.next(), None);
+    }
+
+    #[test]
+    fn debounce_flags_a_rescan() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err(notify::Error::generic("x"))).unwrap();
+        tx.send(event_for("/s/a")).unwrap();
+        drop(tx);
+        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1));
+        let batch = batches.next().unwrap();
+        assert!(batch.rescan);
+        assert_eq!(batch.paths, BTreeSet::from([PathBuf::from("/s/a")]));
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Event::new(EventKind::Other))).unwrap();
+        drop(tx);
+        let batch = debounce(rx, Duration::from_millis(50), Duration::from_secs(1))
+            .next()
+            .unwrap();
+        assert!(batch.rescan);
+        assert!(batch.paths.is_empty());
     }
 
     #[test]
@@ -376,7 +442,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
         });
-        assert_eq!(signals.next(), Some(()));
+        assert!(signals.next().is_some());
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "no signal until the stream stopped: {:?}",
