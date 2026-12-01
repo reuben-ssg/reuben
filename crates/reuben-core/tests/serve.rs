@@ -123,18 +123,51 @@ fn read_until(s: &mut TcpStream, needle: &str, within: Duration) -> String {
 }
 
 #[test]
-fn replace_sends_reload_event() {
-    let server = DevServer::start("127.0.0.1:0", output(&[("index.html", "old")])).unwrap();
+fn replace_sends_the_changes() {
+    let server = DevServer::start(
+        "127.0.0.1:0",
+        output(&[
+            ("index.html", "old"),
+            ("a/index.html", "same"),
+            ("s.css", "x"),
+        ]),
+    )
+    .unwrap();
     let addr = server.local_addr();
     let mut sse = TcpStream::connect(addr).unwrap();
     write!(sse, "GET /__reuben/live HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     let head = read_until(&mut sse, "\r\n\r\n", Duration::from_secs(2));
     assert!(head.contains("text/event-stream"), "{head}");
 
-    server.replace(output(&[("index.html", "new")]));
-    let got = read_until(&mut sse, "event: reload", Duration::from_secs(2));
-    assert!(got.contains("event: reload"), "{got}");
+    server.replace(output(&[
+        ("index.html", "new"),
+        ("a/index.html", "same"),
+        ("s.css", "y"),
+    ]));
+    let want = "event: change\ndata: {\"pages\":[\"/\"],\"removed\":[],\"styles\":[\"/s.css\"],\"assets\":[]}\n\n";
+    let got = read_until(&mut sse, "\"assets\":[]}", Duration::from_secs(2));
+    assert!(got.contains(want), "{got}");
     assert!(get(addr, "GET", "/").2.starts_with("new"));
+}
+
+#[test]
+fn an_unchanged_rebuild_sends_nothing() {
+    let files = [("index.html", "same"), ("s.css", "x")];
+    let server = DevServer::start("127.0.0.1:0", output(&files)).unwrap();
+    let mut sse = TcpStream::connect(server.local_addr()).unwrap();
+    write!(sse, "GET /__reuben/live HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    read_until(&mut sse, "\r\n\r\n", Duration::from_secs(2));
+    server.replace(output(&files));
+    let got = read_until(&mut sse, "event:", Duration::from_millis(500));
+    assert!(!got.contains("event:"), "{got}");
+}
+
+#[test]
+fn the_404_fallback_names_itself() {
+    let server = DevServer::start("127.0.0.1:0", site()).unwrap();
+    let (status, _, body) = get(server.local_addr(), "GET", "/missing");
+    assert_eq!(status, 404);
+    assert!(body.contains("data-page=\"/404.html\""), "{body}");
 }
 
 #[test]
@@ -145,8 +178,8 @@ fn notify_error_keeps_output_and_does_not_reload() {
     write!(sse, "GET /__reuben/live HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     read_until(&mut sse, "\r\n\r\n", Duration::from_secs(2));
     server.notify_error();
-    let got = read_until(&mut sse, "event: reload", Duration::from_millis(500));
-    assert!(!got.contains("event: reload"));
+    let got = read_until(&mut sse, "event:", Duration::from_millis(500));
+    assert!(!got.contains("event:"));
     assert!(get(addr, "GET", "/").2.starts_with("kept"));
 }
 

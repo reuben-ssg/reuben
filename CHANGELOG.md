@@ -12,6 +12,9 @@ A `private` sidecar function can now be called only from the sidecar's own funct
 
 `reuben explain` lists a sidecar's `private` functions too, marked `(private)`, which only the sidecar's own functions can call.
 An error in a layout names the pages being rendered when it happened, as `= while rendering content/a.md`, and pages that fail the same way at the same place are listed in one error.
+`reuben serve` reloads only the tabs whose page changed, or that use a changed image or script, after a rebuild.
+A change to a stylesheet alone swaps it in place, so the page keeps its scroll position and form input.
+A rebuild that changes no output reloads nothing.
 
 ## 0.5.0 (2026-11-29)
 
