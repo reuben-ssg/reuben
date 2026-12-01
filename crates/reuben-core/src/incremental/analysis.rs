@@ -73,7 +73,6 @@ pub(crate) struct Unit {
 /// A script function as the analysis sees it.
 struct FnDef {
     name: String,
-    params: Vec<String>,
     /// An AST holding only this function, since Rhai gives no direct access to a function's body; walking it visits
     /// the body.
     ast: AST,
@@ -96,20 +95,20 @@ fn each_body_stmt(def: &FnDef, mut f: impl FnMut(&Stmt, bool)) {
 }
 
 /// Analyses `units`, all the code one page runs, as one program.
-pub(crate) fn analyse(units: &[Unit]) -> Reads {
+pub(crate) fn analyse(units: &[&Unit]) -> Reads {
     Analyzer::run(units).finish()
 }
 
 /// Why `units` analyse to a wildcard, for tests.
 #[cfg(test)]
-pub(crate) fn why_any(units: &[Unit]) -> Vec<String> {
+pub(crate) fn why_any(units: &[&Unit]) -> Vec<String> {
     let mut why = Analyzer::run(units).why;
     why.dedup();
     why
 }
 
 impl<'a> Analyzer<'a> {
-    fn run(units: &'a [Unit]) -> Self {
+    fn run(units: &'a [&'a Unit]) -> Self {
         let mut a = Analyzer::new(units);
         // Every pass only adds flags, and there are finitely many, so this ends; the bound guards against a bug.
         for _ in 0..64 {
@@ -149,6 +148,9 @@ struct Analyzer<'a> {
     receivers: BTreeMap<ReadSite, Receiver>,
     /// The function whose body is being walked, for `return`.
     current_fn: Option<String>,
+    /// The function (or top-level code, `None`) each closure was written in. A closure shares the variables it
+    /// captures with that code, writes included, so its variables are kept in that code's scope.
+    closure_scope: HashMap<String, Option<String>>,
     /// Why the field set became a wildcard, for tests.
     #[cfg(test)]
     why: Vec<String>,
@@ -158,7 +160,7 @@ struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
-    fn new(units: &'a [Unit]) -> Self {
+    fn new(units: &'a [&'a Unit]) -> Self {
         let mut defs = Vec::new();
         let mut fns: HashMap<String, Vec<Vec<String>>> = HashMap::new();
         for unit in units {
@@ -174,12 +176,9 @@ impl<'a> Analyzer<'a> {
                         true
                     });
                     let params: Vec<String> = def.params.iter().map(ToString::to_string).collect();
-                    fns.entry(def.name.to_string())
-                        .or_default()
-                        .push(params.clone());
+                    fns.entry(def.name.to_string()).or_default().push(params);
                     defs.push(FnDef {
                         name: def.name.to_string(),
-                        params,
                         ast: only,
                         len,
                         file: unit.file.clone(),
@@ -209,6 +208,7 @@ impl<'a> Analyzer<'a> {
             any_data: false,
             receivers: BTreeMap::new(),
             current_fn: None,
+            closure_scope: HashMap::new(),
             #[cfg(test)]
             why: Vec::new(),
             file: PathBuf::new(),
@@ -235,7 +235,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn pass(&mut self, units: &'a [Unit]) {
+    fn pass(&mut self, units: &'a [&'a Unit]) {
         // Receivers are recorded afresh each pass, so the last pass, where every variable is complete, decides them.
         self.receivers.clear();
         for unit in units {
@@ -311,6 +311,7 @@ impl<'a> Analyzer<'a> {
     /// `kind` is used whole: turned into text, compared, serialized, or handed to code that may read any part of it.
     #[track_caller]
     fn consume(&mut self, kind: Kind) {
+        let kind = widen(kind);
         if kind & FIELDS != 0 {
             self.any_field(std::panic::Location::caller().line());
         }
@@ -349,8 +350,30 @@ impl<'a> Analyzer<'a> {
     /// sidecar, blocks and layout do.
     fn key(&self, name: &str) -> String {
         match &self.current_fn {
-            Some(f) if !name.starts_with(INCLUDE_KEY) => format!("{f}\0{name}"),
+            Some(f) if !name.starts_with(INCLUDE_KEY) => self.scoped(f, name),
             _ => name.to_string(),
+        }
+    }
+
+    /// The key of `name` in the scope of the function `f`: a closure's is the scope it was written in.
+    fn scoped(&self, f: &str, name: &str) -> String {
+        let mut f = f;
+        for _ in 0..64 {
+            match self.closure_scope.get(f) {
+                Some(Some(outer)) => f = outer,
+                Some(None) => return name.to_string(),
+                None => break,
+            }
+        }
+        format!("{f}\0{name}")
+    }
+
+    /// Notes that the closure `f` is written in the code being walked.
+    fn written_here(&mut self, f: &str) {
+        if f.starts_with("anon$") && !self.closure_scope.contains_key(f) {
+            self.closure_scope
+                .insert(f.to_string(), self.current_fn.clone());
+            self.changed = true;
         }
     }
 
@@ -361,7 +384,8 @@ impl<'a> Analyzer<'a> {
 
     /// Joins `kind` into the parameter `param` of every function named `f`.
     fn join_param(&mut self, f: &str, param: &str, kind: Kind) {
-        self.join_key(format!("{f}\0{param}"), kind);
+        let key = self.scoped(f, param);
+        self.join_key(key, kind);
     }
 
     fn join_key(&mut self, key: String, kind: Kind) {
@@ -574,6 +598,7 @@ impl<'a> Analyzer<'a> {
                 if let Some(ptr) = value.read_lock::<rhai::FnPtr>() {
                     let name = ptr.fn_name().to_string();
                     drop(ptr);
+                    self.written_here(&name);
                     self.escape_fn(&name);
                 }
                 0
@@ -609,8 +634,8 @@ impl<'a> Analyzer<'a> {
             }
             Expr::Variable(var, ..) => {
                 if !var.2.is_empty() {
-                    // A module's variable, which module code set without access to any page.
-                    return 0;
+                    // A module's constant, set without access to any page, or `global::NAME`, a top-level constant.
+                    return self.vars.get(var.1.as_str()).copied().unwrap_or(0);
                 }
                 if var.1 == "collections" {
                     self.collections = true;
@@ -623,12 +648,13 @@ impl<'a> Analyzer<'a> {
             Expr::Dot(chain, flags, _) => {
                 let base = self.expr(&chain.lhs);
                 let root = root_name(&chain.lhs);
-                self.chain(base, root.as_deref(), &chain.rhs, *flags, false)
+                let bare = matches!(chain.lhs, Expr::Variable(..) | Expr::ThisPtr(_));
+                self.chain(base, root.as_deref(), &chain.rhs, *flags, false, bare)
             }
             Expr::Index(chain, flags, _) => {
                 let base = self.expr(&chain.lhs);
                 let root = root_name(&chain.lhs);
-                self.chain(base, root.as_deref(), &chain.rhs, *flags, true)
+                self.chain(base, root.as_deref(), &chain.rhs, *flags, true, false)
             }
             Expr::And(parts, _) | Expr::Or(parts, _) => {
                 for part in parts.iter() {
@@ -684,6 +710,7 @@ impl<'a> Analyzer<'a> {
         rest: &Expr,
         flags: ASTFlags,
         index: bool,
+        bare: bool,
     ) -> Kind {
         if index {
             if flags.intersects(ASTFlags::BREAK) {
@@ -692,34 +719,34 @@ impl<'a> Analyzer<'a> {
             match rest {
                 Expr::Dot(next, f, _) => {
                     let kind = self.index(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, false)
+                    self.chain(kind, root, &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
                     let kind = self.index(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, true)
+                    self.chain(kind, root, &next.rhs, *f, true, false)
                 }
                 other => self.index(base, root, other),
             }
         } else {
             match rest {
                 Expr::Dot(next, f, _) => {
-                    let kind = self.term(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, false)
+                    let kind = self.term(base, root, &next.lhs, bare);
+                    self.chain(kind, root, &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
-                    let kind = self.term(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, true)
+                    let kind = self.term(base, root, &next.lhs, bare);
+                    self.chain(kind, root, &next.rhs, *f, true, false)
                 }
-                term => self.term(base, root, term),
+                term => self.term(base, root, term, bare),
             }
         }
     }
 
-    /// One `.name` or `.method(...)` step.
-    fn term(&mut self, base: Kind, root: Option<&str>, term: &Expr) -> Kind {
+    /// One `.name` or `.method(...)` step. `bare` says the step is called right on a variable.
+    fn term(&mut self, base: Kind, root: Option<&str>, term: &Expr, bare: bool) -> Kind {
         match term {
             Expr::Property(prop, pos) => self.property(base, root, &prop.2, *pos),
-            Expr::MethodCall(call, _) => self.method(base, root, call),
+            Expr::MethodCall(call, _) => self.call(call, Some((base, root, bare))),
             _ => {
                 self.any_field(line!());
                 self.any_data = true;
@@ -731,6 +758,7 @@ impl<'a> Analyzer<'a> {
     /// Reading the property `name` of a value of `base`.
     fn property(&mut self, base: Kind, root: Option<&str>, name: &str, pos: Position) -> Kind {
         self.receiver(pos, root, base);
+        let base = widen(base);
         let mut out = 0;
         if base & ITEM != 0 {
             self.field(name);
@@ -778,6 +806,13 @@ impl<'a> Analyzer<'a> {
             Expr::IntegerConstant(..) => (None, true),
             _ => (None, false),
         };
+        self.index_by(base, text, int)
+    }
+
+    /// Indexing, or `get`, on a value of `base` by the string key `text` when it's a literal, else by an integer
+    /// literal when `int`, else by a key that may be anything.
+    fn index_by(&mut self, base: Kind, text: Option<String>, int: bool) -> Kind {
+        let base = widen(base);
         let mut out = 0;
         if base & ITEM != 0 {
             match &text {
@@ -834,19 +869,21 @@ impl<'a> Analyzer<'a> {
         out
     }
 
-    fn method(&mut self, base: Kind, root: Option<&str>, call: &FnCallExpr) -> Kind {
-        self.call(call, Some((base, root)))
-    }
-
     /// A function or method call. `receiver` is the kind of the value a method is called on, and the variable its
     /// chain starts from.
-    fn call(&mut self, call: &FnCallExpr, receiver: Option<(Kind, Option<&str>)>) -> Kind {
+    fn call(&mut self, call: &FnCallExpr, receiver: Option<(Kind, Option<&str>, bool)>) -> Kind {
         let name = call.name.as_str();
-        let script = !name.starts_with("anon$") && self.fns.contains_key(name);
+        // Rhai calls a script function only when one has the call's arity; otherwise the native one runs.
+        let arity = call.args.len();
+        let script = !name.starts_with("anon$")
+            && self
+                .fns
+                .get(name)
+                .is_some_and(|defs| defs.iter().any(|p| p.len() == arity));
         // Closures passed straight to a native method that calls them on each element.
         let each = each_method(name).filter(|_| !script);
         let mut args: Vec<Kind> = Vec::with_capacity(call.args.len() + 1);
-        args.extend(receiver.map(|(kind, _)| kind));
+        args.extend(receiver.map(|(kind, ..)| kind));
         let mut closures = Vec::new();
         for (i, arg) in call.args.iter().enumerate() {
             if name == "include"
@@ -865,6 +902,7 @@ impl<'a> Analyzer<'a> {
             match (each.is_some(), closure_of(arg)) {
                 (true, Some((fn_name, captured))) => {
                     // Captured variables are passed first, ahead of the closure's own parameters.
+                    self.written_here(&fn_name);
                     self.curry(&fn_name, captured_args(arg));
                     closures.push((fn_name, captured));
                     args.push(0);
@@ -892,18 +930,30 @@ impl<'a> Analyzer<'a> {
 
         // A script function from any unit, called by its name.
         if script {
-            return self.script_call(name, receiver.map(|(kind, _)| kind), &args);
+            return self.script_call(name, receiver.map(|(kind, ..)| kind), &args);
         }
 
         // A method that adds to the array or map it's called on: the variable that holds it may now hold what was
         // added.
-        let target = match receiver {
-            Some((_, root)) => root.map(str::to_string),
-            None => call.args.first().and_then(root_name),
+        let (target, bare) = match receiver {
+            Some((_, root, bare)) => (root.map(str::to_string), bare),
+            None => (
+                call.args.first().and_then(root_name),
+                matches!(
+                    call.args.first(),
+                    Some(Expr::Variable(..) | Expr::ThisPtr(_))
+                ),
+            ),
         };
         if let Some(target) = target {
             let added = args.iter().skip(1).fold(0, |acc, k| acc | k);
             let kind = match name {
+                // Added to something inside the variable, not the variable itself: it may now hold anything.
+                "push" | "insert" | "pad" | "append" | "+=" | "mixin" | "fill_with" | "set"
+                    if !bare =>
+                {
+                    self.stored(added)
+                }
                 "push" | "insert" | "pad" => self.lifted(added),
                 "append" | "+=" | "mixin" | "fill_with" | "set" => {
                     (added & (COLL | TREE)) | self.stored(added & !(COLL | TREE))
@@ -915,7 +965,28 @@ impl<'a> Analyzer<'a> {
 
         let first = args.first().copied().unwrap_or(0);
         if let Some(each) = each {
-            let element = self.element(first) | (first & ITEM);
+            // On a map, these call the function with each key and value, the value also as `this`.
+            let wide = widen(first);
+            if wide & (ITEM | TREE | TOP) != 0 {
+                self.any_field(line!());
+            }
+            if wide & DATA != 0 {
+                self.any_data = true;
+            }
+            let mut element = self.element(first);
+            if wide & ROOT != 0 {
+                element |= COLL;
+            }
+            if wide & INC != 0 {
+                let passed = self.include_values();
+                self.consume(passed & !INC);
+                element |= passed & !INC;
+            }
+            if closures.is_empty() && matches!(name, "dedup" | "index_of" | "sort") {
+                // Without a function these compare whole elements.
+                self.consume(first);
+            }
+            let mut returned_all = 0;
             for (fn_name, captured) in closures {
                 let params: Vec<String> = self
                     .fns
@@ -924,26 +995,32 @@ impl<'a> Analyzer<'a> {
                     .flatten()
                     .flat_map(|params| params.iter().skip(captured).cloned())
                     .collect();
+                let kind = if name.starts_with("reduce") {
+                    TOP
+                } else {
+                    element
+                };
                 for p in params {
-                    let kind = if name.starts_with("reduce") {
-                        TOP
-                    } else {
-                        element
-                    };
                     self.join_param(&fn_name, &p, kind);
                 }
-                let returned = self.returns.get(&fn_name).copied().unwrap_or(0);
-                if matches!(each, Each::Returned) {
-                    return self.lifted(returned) | (returned & TOP);
-                }
+                self.join_param(&fn_name, "this", kind);
+                returned_all |= self.returns.get(&fn_name).copied().unwrap_or(0);
             }
             for k in args.iter().skip(1) {
                 self.consume(*k);
             }
             return match each {
-                Each::Same => first & (COLL | TREE | TOP),
+                Each::Same => first,
                 Each::One => element,
-                Each::Returned => TOP,
+                Each::Returned if name == "map" => {
+                    let mut out = self.lifted(returned_all) | (returned_all & TOP);
+                    if wide & !(COLL | TREE) != 0 && returned_all != 0 {
+                        out |= TOP;
+                    }
+                    out
+                }
+                Each::Returned if name.starts_with("reduce") => returned_all | TOP,
+                Each::Returned => returned_all,
                 Each::Nothing => 0,
             };
         }
@@ -1016,6 +1093,7 @@ impl<'a> Analyzer<'a> {
                 TOP
             }
             "len" | "is_empty" => {
+                let first = widen(first);
                 if first & (ITEM | TOP) != 0 {
                     self.presence = true;
                 }
@@ -1025,6 +1103,7 @@ impl<'a> Analyzer<'a> {
                 0
             }
             "keys" => {
+                let first = widen(first);
                 if first & (ITEM | TOP) != 0 {
                     self.presence = true;
                 }
@@ -1034,8 +1113,13 @@ impl<'a> Analyzer<'a> {
                 0
             }
             "contains" => {
+                let first = widen(first);
                 let value = args.get(1).copied().unwrap_or(0);
                 self.consume(value);
+                if literal(1).is_none() && first & (COLL | TREE | TOP) != 0 {
+                    // An array compares each element with the value.
+                    self.any_field(line!());
+                }
                 match literal(1) {
                     Some(name) => {
                         if first & (ITEM | TREE | TOP) != 0 {
@@ -1075,17 +1159,16 @@ impl<'a> Analyzer<'a> {
                 args.iter().skip(1).for_each(|k| self.consume(*k));
                 first & (COLL | TREE | TOP)
             }
-            "get" | "pop" | "shift" | "remove" => {
+            "pop" | "shift" => self.element(first) | (first & TOP),
+            "get" | "remove" => {
                 args.iter().skip(1).for_each(|k| self.consume(*k));
-                // On a map these read one key, which may not be a literal.
-                if first & (ITEM | TOP) != 0 {
-                    match literal(1) {
-                        Some(key) => self.field(&key),
-                        None if name == "pop" || name == "shift" => {}
-                        None => self.any_field(line!()),
-                    }
-                }
-                self.element(first) | (first & TOP)
+                // The same as indexing: by position on an array, by key on a map.
+                let offset = args.len() - call.args.len();
+                let int = matches!(
+                    call.args.get(1usize.saturating_sub(offset)),
+                    Some(Expr::IntegerConstant(..))
+                ) && offset <= 1;
+                self.index_by(first, literal(1), int)
             }
             // What's added is kept, not looked into: `call` merges it into the variable called on.
             "push" | "insert" | "append" | "pad" | "mixin" | "fill_with" | "set" => 0,
@@ -1142,6 +1225,15 @@ fn is_operator(name: &str) -> bool {
             | ".."
             | "..="
     )
+}
+
+/// What a value of `kind` may be read as: anything may also be `data` or an include's map.
+fn widen(kind: Kind) -> Kind {
+    if kind & TOP != 0 {
+        kind | DATA | INC
+    } else {
+        kind
+    }
 }
 
 /// The variable a `.` or `[]` chain starts from.

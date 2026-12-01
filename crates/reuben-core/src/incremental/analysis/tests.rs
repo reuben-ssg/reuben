@@ -17,7 +17,8 @@ fn units(scripts: &[&str]) -> Vec<Unit> {
 }
 
 fn reads(scripts: &[&str]) -> Reads {
-    analyse(&units(scripts))
+    let units = units(scripts);
+    analyse(&units.iter().collect::<Vec<_>>())
 }
 
 fn names(list: &[&str]) -> Fields {
@@ -281,6 +282,7 @@ fn docs_theme_navigation_is_precise() {
             })
             .collect(),
     });
+    let all: Vec<&Unit> = all.iter().collect();
     let r = analyse(&all);
     assert!(r.collections);
     let Fields::Names(fields) = &r.fields else {
@@ -326,4 +328,77 @@ fn a_method_on_this_reads_the_item() {
         "let s = \"\"; for p in collections.blog { s += p.label(); } s",
     ]);
     assert_eq!(r.fields, names(&["title"]));
+}
+
+/// Scripts that read a field or a data key in ways an earlier version of the analysis missed. Each must report
+/// what it reads: the field `secret` or the data key `secretkey`, or a wildcard.
+#[test]
+fn reads_found_in_review() {
+    let has_secret = |r: &Reads| match &r.fields {
+        Fields::Any => true,
+        Fields::Names(n) => n.contains("secret"),
+    };
+    let has_key = |r: &Reads| match &r.data {
+        DataReads::Any => true,
+        DataReads::Keys(k) => k.contains("secretkey"),
+    };
+    let fields = [
+        // A closure that writes a variable it captured.
+        "let out = []; collections.blog.pages.for_each(|| out.push(this)); out[0].secret",
+        "let pages = collections.blog.pages; let x = (); pages.map(|p| { x = p; }); x.secret",
+        "let x = (); let f = || { x = collections.blog.pages[0]; }; f.call(); x.secret",
+        // `this` bound to each element.
+        "collections.blog.pages.filter(|| this.secret == 1).len()",
+        // A map's own `map` and `filter`.
+        "collections.map(|k, c| c.pages[0].secret)",
+        "let p = collections.blog[0]; p.filter(|k, v| true).to_json()",
+        "let p = collections.blog[0]; p.map(|k, v| v).secret",
+        "let p = collections.blog[0]; p.filter(|k| this == 1)",
+        // `get` on a map.
+        "collections.get(\"blog\").pages[0].secret",
+        "collections.blog.tree.get(\"secret\").len()",
+        // Whole elements compared.
+        "let ps = collections.blog.pages; ps.dedup(); ps.len()",
+        "collections.blog.pages.index_of(#{ title: \"A\" })",
+        "collections.blog.pages.contains(#{ title: \"A\" })",
+        "#{ title: \"A\" } in collections.blog.pages",
+        // One value back from the function, not an array.
+        "collections.blog.pages.find_map(|p| p).secret",
+        // Added to something inside a variable.
+        "let a = #{ b: [] }; for p in collections.blog { a.b.push(p); } a.b[0].secret",
+        "let a = #{ b: [] }; a.b.append(collections.blog.pages); a.b[0].secret",
+        "let a = #{ b: [] }; for p in collections.blog { push(a.b, p); } a.b[0].secret",
+        // A top-level constant read from a function.
+        "const P = collections.blog.pages[0]; fn f() { global::P.secret } f()",
+        // A script function of another arity doesn't stop the native one.
+        "fn to_json(a, b) { a } collections.blog[0].to_json()",
+    ];
+    for script in fields {
+        let r = reads(&[script]);
+        assert!(has_secret(&r), "{script}: {r:?}");
+    }
+    let includes = [[
+        "fn include(a, b, c) {} for p in collections.blog { include(\"card.md\", #{ post: p }) }",
+        "include.post.secret",
+    ]];
+    for scripts in includes {
+        let r = reads(&scripts);
+        assert!(has_secret(&r), "{scripts:?}: {r:?}");
+    }
+    let data = [
+        "data.filter(|k, v| v.x == 1).len()",
+        "let f = |d| d.secretkey; f.call(data)",
+        "let f = || data; f.call().secretkey",
+        "fn g(d, x) { d.secretkey } Fn(\"g\").curry(data).call(1)",
+        "data.get(\"secretkey\")",
+    ];
+    for script in data {
+        let r = reads(&[script]);
+        assert!(has_key(&r), "{script}: {r:?}");
+    }
+    let r = reads(&[
+        "for p in collections.blog { include(\"card.md\", #{ post: p }) }",
+        "include.get(\"post\").secret",
+    ]);
+    assert!(has_secret(&r), "{r:?}");
 }
