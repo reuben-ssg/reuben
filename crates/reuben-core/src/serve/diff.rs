@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::output::{Output, OutputFile};
 
@@ -31,12 +32,14 @@ impl Changes {
     }
 }
 
-/// What was last seen of a copied file's source: its length, modification time and content hash.
+/// What was last seen of a copied file's source: where it was, its length and modification time, and, once a change
+/// made it worth reading, its content hash.
 #[derive(Debug, Clone)]
 struct Print {
+    src: PathBuf,
     len: u64,
     mtime: Option<SystemTime>,
-    hash: u64,
+    hash: Option<u64>,
 }
 
 /// Fingerprints of the sources of an output's `Copy` entries, so an unchanged source isn't read again on every rebuild.
@@ -46,45 +49,82 @@ pub struct Fingerprints {
 }
 
 impl Fingerprints {
-    /// Fingerprints every `Copy` entry of `output`. A source that can't be read has no fingerprint.
+    /// Records the size and modification time of every `Copy` entry of `output`, reading no file.
+    /// A source whose metadata can't be read has no fingerprint.
     pub fn new(output: &Output) -> Fingerprints {
         let mut prints = Fingerprints::default();
         for (key, file) in &output.files {
             if let OutputFile::Copy(src) = file {
-                prints.refresh(key, src);
+                prints.record(key, src);
             }
         }
         prints
     }
 
-    /// Fingerprints `src` for `key`, reusing the stored hash when its length and modification time are unchanged.
-    /// Returns the hash, or `None` (and forgets `key`) when the source can't be read.
-    fn refresh(&mut self, key: &Path, src: &Path) -> Option<u64> {
-        let meta = fs::metadata(src).ok();
-        let len = meta.as_ref().map(fs::Metadata::len);
-        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let known = self.prints.get(key);
-        if let (Some(len), Some(mtime), Some(p)) = (len, mtime, known)
-            && p.len == len
-            && p.mtime == Some(mtime)
-        {
-            return Some(p.hash);
-        }
-        match fs::read(src) {
-            Ok(bytes) => {
-                let hash = xxh3_64(&bytes);
+    /// Stores `src`'s metadata for `key` without a hash, or forgets `key` when the metadata can't be read.
+    fn record(&mut self, key: &Path, src: &Path) {
+        match fs::metadata(src) {
+            Ok(meta) => {
                 let print = Print {
-                    len: bytes.len() as u64,
-                    mtime,
-                    hash,
+                    src: src.to_path_buf(),
+                    len: meta.len(),
+                    mtime: meta.modified().ok(),
+                    hash: None,
                 };
                 self.prints.insert(key.to_path_buf(), print);
-                Some(hash)
             }
             Err(_) => {
                 self.prints.remove(key);
-                None
             }
+        }
+    }
+
+    /// Whether the source of `key` differs from what was last seen, updating the stored print.
+    /// Matching `src`, length and modification time count as unchanged without a read; otherwise the file is hashed,
+    /// and counts as unchanged only when the stored print has the same hash. An unreadable source is changed and
+    /// forgotten.
+    fn differs(&mut self, key: &Path, src: &Path) -> bool {
+        let Ok(meta) = fs::metadata(src) else {
+            self.prints.remove(key);
+            return true;
+        };
+        let len = meta.len();
+        let mtime = meta.modified().ok();
+        let known = self.prints.get(key);
+        if let (Some(mtime), Some(p)) = (mtime, known)
+            && p.src == src
+            && p.len == len
+            && p.mtime == Some(mtime)
+        {
+            return false;
+        }
+        let Some(hash) = hash_file(src) else {
+            self.prints.remove(key);
+            return true;
+        };
+        let same = known.is_some_and(|p| p.src == src && p.hash == Some(hash));
+        let print = Print {
+            src: src.to_path_buf(),
+            len,
+            mtime,
+            hash: Some(hash),
+        };
+        self.prints.insert(key.to_path_buf(), print);
+        !same
+    }
+}
+
+/// The hash of a file's bytes, read in chunks, or `None` when it can't be read.
+fn hash_file(src: &Path) -> Option<u64> {
+    let mut file = fs::File::open(src).ok()?;
+    let mut hasher = Xxh3::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Some(hasher.digest()),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
         }
     }
 }
@@ -120,13 +160,9 @@ pub fn changes(old: &Output, new: &Output, prints: &mut Fingerprints) -> Changes
         let before = old.files.get(key);
         let changed = match (before, file) {
             (Some(OutputFile::Bytes(a)), OutputFile::Bytes(b)) => a != b,
-            (Some(OutputFile::Copy(_)), OutputFile::Copy(src)) => {
-                let was = prints.prints.get(key).map(|p| p.hash);
-                let now = prints.refresh(key, src);
-                was.is_none() || now.is_none() || was != now
-            }
+            (Some(OutputFile::Copy(_)), OutputFile::Copy(src)) => prints.differs(key, src),
             (_, OutputFile::Copy(src)) => {
-                prints.refresh(key, src);
+                prints.record(key, src);
                 true
             }
             _ => true,
@@ -248,10 +284,45 @@ mod tests {
     fn a_touched_copy_with_the_same_bytes_is_no_change() {
         let tmp = TempDir::new().unwrap();
         let src = tmp.child("img.png");
-        src.write_str("same").unwrap();
+        src.write_str("one").unwrap();
         let (old, new) = (copied(src.path()), copied(src.path()));
         let mut prints = Fingerprints::new(&old);
-        src.write_str("same").unwrap();
+        src.write_str("same!").unwrap();
+        assert_eq!(changes(&old, &new, &mut prints).assets, ["/img.png"]);
+        src.write_str("same!").unwrap();
+        assert!(changes(&new, &new, &mut prints).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_reads_no_static_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.child("img.png");
+        src.write_str("data").unwrap();
+        let (old, new) = (copied(src.path()), copied(src.path()));
+        fs::set_permissions(src.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        let mut prints = Fingerprints::new(&old);
         assert!(changes(&old, &new, &mut prints).is_empty());
+        fs::set_permissions(src.path(), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn a_moved_copy_source_is_a_change() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (tmp.child("a.png"), tmp.child("b.png"));
+        a.write_str("same").unwrap();
+        b.write_str("same").unwrap();
+        let (old, new) = (copied(a.path()), copied(b.path()));
+        let mut prints = Fingerprints::new(&old);
+        assert_eq!(changes(&old, &new, &mut prints).assets, ["/img.png"]);
+    }
+
+    #[test]
+    fn a_removed_stylesheet_is_an_asset() {
+        let old = output(&[("s.css", "a")]);
+        let got = diff(&old, &output(&[]));
+        assert_eq!(got.assets, ["/s.css"]);
+        assert!(got.styles.is_empty());
     }
 }
