@@ -1473,7 +1473,24 @@ fn a_sidecar_frame_names_the_sidecar_when_a_block_shadows_the_name() {
         panic!("{errors:#?}");
     };
     let frame = e.stack.last().unwrap_or_else(|| panic!("{errors:#?}"));
-    // The block's `label(x)` has another arity, so the call reaches the sidecar's `label()`, and its frame names the sidecar.
+    // Rhai names the sidecar in the frame itself, whatever the block defines.
+    assert!(frame.file.ends_with("content/index.rhai"), "{errors:#?}");
+}
+
+#[test]
+fn a_sidecar_frame_inside_a_layout_names_the_sidecar() {
+    let tmp = site(&[
+        ("content/index.rhai", "fn boom() { throw \"x\" }\n"),
+        ("content/index.md", "---\ntitle: T\n---\nHi\n"),
+        ("layouts/default.html", "{{ boom() }}"),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].path.ends_with("layouts/default.html"));
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    let frame = e.stack.last().unwrap_or_else(|| panic!("{errors:#?}"));
     assert!(frame.file.ends_with("content/index.rhai"), "{errors:#?}");
 }
 

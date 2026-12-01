@@ -1,6 +1,6 @@
 //! A page's sidecar script, and the functions and imports it hands its blocks and layout.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::*;
 
@@ -16,8 +16,6 @@ pub(crate) struct SidecarFns {
     /// `None` when the sidecar defines no function a block can call.
     pub(super) ast: Option<std::sync::Arc<rhai::AST>>,
     pub(super) imports: std::sync::Arc<str>,
-    /// The sidecar, which Rhai can't tell a call frame's file is: it names the file of the merged AST.
-    pub(super) file: PathBuf,
 }
 
 impl ScriptEngine {
@@ -73,7 +71,6 @@ impl ScriptEngine {
                 SidecarFns {
                     ast: fns.map(std::sync::Arc::new),
                     imports: carried.as_str().into(),
-                    file: path.to_path_buf(),
                 },
             );
         }
