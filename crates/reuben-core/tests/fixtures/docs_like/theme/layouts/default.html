@@ -1,0 +1,25 @@
+{% import "page_chrome" as chrome; import "header" as header; %}<!doctype html>
+<html lang="en">
+<head>
+{{ chrome::head(page, site) }}
+</head>
+<body>
+{{ header::skip_link() }}
+{{ header::header(page, data) }}
+<div class="page has-sidebar">
+{{ chrome::site_nav(page, site, collections) }}
+<main id="main" tabindex="-1">
+{{ chrome::breadcrumb(page, collections) }}
+{{ chrome::title_heading(page, content) }}
+<div class="page-body">
+{{ chrome::on_this_page(page) }}
+<div class="prose">
+{{ content }}
+</div>
+</div>
+{{ chrome::edit_link(page, site) }}
+</main>
+</div>
+{{ chrome::footer(site) }}
+</body>
+</html>

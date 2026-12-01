@@ -1,0 +1,867 @@
+/* The deli theme: page chrome, components and art. Colours come from tokens.css. */
+
+/* ---------- Base ---------- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--mustard);
+  color: var(--pumpernickel);
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  overflow-wrap: break-word;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-weight: 900;
+  line-height: 1.15;
+  margin: 1.6em 0 0.5em;
+}
+
+h1 {
+  font-size: clamp(2rem, 1.4rem + 2.5vw, 2.75rem);
+  margin-top: 0.4em;
+  text-shadow: 3px 3px 0 var(--white);
+}
+
+h2 {
+  font-size: 1.6rem;
+}
+
+h3 {
+  font-size: 1.25rem;
+}
+
+a {
+  color: var(--deep-magenta);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+
+a:hover {
+  text-decoration-thickness: 3px;
+}
+
+/* One visible focus style for everything that takes focus. */
+:focus-visible {
+  outline: 3px solid var(--deep-magenta);
+  outline-offset: 3px;
+}
+
+main:focus {
+  outline: none;
+}
+
+strong,
+b {
+  font-weight: 900;
+}
+
+img,
+svg {
+  max-width: 100%;
+}
+
+/* ---------- Skip link ---------- */
+
+.skip-link {
+  position: absolute;
+  left: 1rem;
+  top: -100px;
+  z-index: 10;
+  padding: 0.6rem 1rem;
+  background: var(--white);
+  color: var(--pumpernickel);
+  font-weight: 900;
+  border: 3px solid var(--pumpernickel);
+  border-radius: 10px;
+  box-shadow: 4px 4px 0 var(--pumpernickel);
+}
+
+.skip-link:focus {
+  top: 1rem;
+}
+
+/* ---------- Header ---------- */
+
+.site-header {
+  margin-bottom: 1rem;
+}
+
+.awning {
+  display: block;
+  height: 76px;
+  filter: drop-shadow(0 5px 0 rgb(42 20 32 / 22%));
+}
+
+.masthead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1.25rem;
+  max-width: 82rem;
+  margin: 0 auto;
+  padding: 0.5rem 1rem 0;
+}
+
+.brand {
+  display: inline-block;
+  width: 9rem;
+  line-height: 0;
+}
+
+.brand .logo {
+  width: 100%;
+  height: auto;
+}
+
+.ticket {
+  margin: 0;
+  background: var(--white);
+  border: 2px dashed var(--pumpernickel);
+  border-radius: 8px;
+  padding: 3px 10px;
+  font-weight: 900;
+  font-size: 0.875rem;
+  box-shadow: 3px 3px 0 var(--pumpernickel);
+}
+
+.ticket b {
+  color: var(--deep-magenta);
+}
+
+/* ---------- Page layout ---------- */
+
+.page {
+  max-width: 82rem;
+  margin: 0 auto;
+  padding: 0 1rem 3rem;
+}
+
+.has-sidebar {
+  display: grid;
+  gap: 1rem 2.5rem;
+}
+
+/* Sidebar beside the content from 64rem, which leaves the content column about 46rem. */
+@media (min-width: 64rem) {
+  .has-sidebar {
+    grid-template-columns: 13rem minmax(0, 1fr);
+    align-items: start;
+  }
+}
+
+main {
+  min-width: 0;
+}
+
+.prose {
+  min-width: 0;
+  max-width: 46rem;
+}
+
+.prose > :first-child {
+  margin-top: 0;
+}
+
+/* "On this page" becomes a third column once the content column still gets about 47rem beside it. */
+@media (min-width: 80rem) {
+  .page-body:has(> .toc) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 13rem;
+    gap: 2.5rem;
+    align-items: start;
+  }
+
+  .page-body > .toc {
+    grid-column: 2;
+    grid-row: 1;
+    position: sticky;
+    top: 1rem;
+    max-height: calc(100vh - 2rem);
+    overflow-y: auto;
+  }
+}
+
+/* ---------- Site sidebar, breadcrumb, on this page ---------- */
+
+.site-nav,
+.toc {
+  background: var(--white);
+  border: 3px solid var(--pumpernickel);
+  border-radius: 14px;
+  box-shadow: 5px 5px 0 var(--pumpernickel);
+  font-size: 0.9375rem;
+}
+
+.toc {
+  padding: 0.75rem 1rem;
+}
+
+.toc-title {
+  margin: 0 0 0.4rem;
+  font-weight: 900;
+}
+
+.site-nav ul,
+.toc ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.site-nav a,
+.toc a {
+  display: block;
+  min-height: 1.5rem;
+  padding: 0.2rem 0.5rem;
+  margin-left: -0.5rem;
+  border-left: 4px solid transparent;
+  border-radius: 4px;
+  color: var(--deep-magenta);
+  overflow-wrap: anywhere;
+}
+
+/* Narrow screens: a collapsed "Pages" disclosure above the content. */
+.site-nav summary {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0.4rem 1rem;
+  border-radius: 11px;
+  font-weight: 900;
+  cursor: pointer;
+  list-style: none;
+}
+
+.site-nav summary::-webkit-details-marker {
+  display: none;
+}
+
+/* A chevron drawn with borders, pointing down when closed and up when open. */
+.site-nav summary::before {
+  content: "";
+  width: 0.5rem;
+  height: 0.5rem;
+  margin-top: -0.2rem;
+  border-right: 3px solid currentcolor;
+  border-bottom: 3px solid currentcolor;
+  transform: rotate(45deg);
+  transition: transform 0.15s ease;
+}
+
+.site-nav details[open] > summary::before {
+  margin-top: 0.2rem;
+  transform: rotate(-135deg);
+}
+
+.site-nav .site-nav-list {
+  padding: 0.25rem 1rem 0.75rem;
+}
+
+.site-nav details[open] > .site-nav-list {
+  border-top: 2px dashed var(--pumpernickel);
+  padding-top: 0.6rem;
+}
+
+.site-nav-list > li + li {
+  margin-top: 0.15rem;
+}
+
+.site-nav-heading {
+  display: block;
+  margin-top: 0.4rem;
+  font-weight: 900;
+}
+
+.site-nav a.site-nav-heading {
+  color: var(--pumpernickel);
+}
+
+.site-nav-section ul {
+  padding-left: 0.9rem;
+}
+
+/* The section holding the current page. */
+.site-nav-section.is-current {
+  margin: 0.3rem -0.5rem;
+  padding: 0 0.5rem 0.35rem;
+  background: var(--swiss);
+  border: 2px solid var(--pumpernickel);
+  border-radius: 8px;
+}
+
+.site-nav a[aria-current="page"] {
+  border-left-color: var(--magenta);
+  color: var(--pumpernickel);
+  font-weight: 900;
+  text-decoration: none;
+}
+
+/* The ring sits inside the link so the scrolling sidebar never clips it. */
+.site-nav a:focus-visible,
+.site-nav summary:focus-visible {
+  outline-offset: -3px;
+}
+
+/* Wide screens: the same list as a sticky sidebar that scrolls on its own. Where `::details-content` isn't
+   supported, the summary stays and the sidebar is a disclosure there too. */
+@media (min-width: 64rem) {
+  .site-nav {
+    position: sticky;
+    top: 1rem;
+    max-height: calc(100vh - 2rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  @supports selector(::details-content) {
+    .site-nav summary {
+      display: none;
+    }
+
+    .site-nav details::details-content {
+      display: block;
+      content-visibility: visible;
+    }
+
+    .site-nav .site-nav-list,
+    .site-nav details[open] > .site-nav-list {
+      padding-top: 0.6rem;
+      border-top: 0;
+    }
+  }
+}
+
+.toc .toc-l3 a {
+  padding-left: 1.25rem;
+}
+
+.toc {
+  margin-bottom: 1.5rem;
+}
+
+.breadcrumb ol {
+  display: flex;
+  flex-wrap: wrap;
+  margin: 0 0 0.25rem;
+  padding: 0;
+  list-style: none;
+  font-size: 0.9375rem;
+  color: var(--caraway);
+}
+
+.breadcrumb li + li::before {
+  content: "›";
+  padding: 0 0.5rem;
+}
+
+.breadcrumb a {
+  display: inline-block;
+  min-height: 1.5rem;
+}
+
+/* ---------- Prose ---------- */
+
+.prose ul,
+.prose ol {
+  padding-left: 1.4rem;
+}
+
+.prose li + li {
+  margin-top: 0.25rem;
+}
+
+.prose blockquote {
+  margin: 1.5rem 0;
+  padding: 0.5rem 1.25rem;
+  background: var(--white);
+  border: 3px solid var(--pumpernickel);
+  border-radius: 14px;
+  box-shadow: 5px 5px 0 var(--pumpernickel);
+}
+
+/* Reuben wraps each Markdown table in a focusable `.table-wrap`; the wrapper scrolls, so keyboard users can reach it. */
+.prose .table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  background: var(--white);
+  border: 3px solid var(--pumpernickel);
+  border-radius: 14px;
+  box-shadow: 5px 5px 0 var(--pumpernickel);
+}
+
+.prose table {
+  border-collapse: collapse;
+}
+
+.prose th,
+.prose td {
+  padding: 0.45rem 0.75rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 2px solid var(--swiss);
+}
+
+.prose th {
+  font-weight: 900;
+}
+
+.prose hr {
+  border: 0;
+  border-top: 3px dashed var(--pumpernickel);
+  margin: 2rem 0;
+}
+
+/* ---------- Code ---------- */
+
+code,
+kbd,
+samp,
+pre {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  font-weight: 500;
+}
+
+:not(pre) > code {
+  background: var(--swiss);
+  color: var(--pumpernickel);
+  padding: 0.1em 0.35em;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.prose td code,
+.prose th code {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+
+pre {
+  margin: 1.25rem 0;
+  padding: 0.9rem 1.1rem;
+  background: var(--pumpernickel);
+  color: var(--swiss);
+  border-radius: 12px;
+  box-shadow: 5px 5px 0 var(--magenta);
+  overflow-x: auto;
+  line-height: 1.5;
+  tab-size: 4;
+}
+
+pre code {
+  font-size: inherit;
+}
+
+/* ---------- Buttons ---------- */
+
+.btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin: 1rem 0;
+}
+
+.btn {
+  display: inline-block;
+  min-height: 2.75rem;
+  padding: 11px 18px;
+  background: var(--button-bg);
+  color: var(--white);
+  font-weight: 900;
+  line-height: 1.2;
+  text-decoration: none;
+  border: 3px solid var(--pumpernickel);
+  border-radius: 14px;
+  box-shadow: 5px 5px 0 var(--pumpernickel);
+  transition:
+    transform 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.btn-alt {
+  background: var(--white);
+  color: var(--pumpernickel);
+}
+
+.btn:hover {
+  transform: translate(-2px, -3px) rotate(-1.5deg);
+  box-shadow: 8px 9px 0 var(--pumpernickel);
+  animation: wiggle 0.5s ease 0.15s;
+}
+
+/* Keyboard focus does not lift the button, and the ring clears the 5px shadow. */
+.btn:focus-visible {
+  outline-offset: 10px;
+}
+
+.btn:active {
+  transform: translate(4px, 4px) rotate(0);
+  box-shadow: 1px 1px 0 var(--pumpernickel);
+  animation: none;
+}
+
+@keyframes wiggle {
+  0%,
+  100% {
+    rotate: 0deg;
+  }
+
+  30% {
+    rotate: 2deg;
+  }
+
+  60% {
+    rotate: -2deg;
+  }
+}
+
+/* ---------- Cards, install command ---------- */
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 14px;
+  margin: 1.75rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card {
+  background: var(--white);
+  border: 3px solid var(--pumpernickel);
+  border-radius: 14px;
+  padding: 12px 14px;
+  box-shadow: 5px 5px 0 var(--pumpernickel);
+  font-weight: 600;
+}
+
+.card > :first-child {
+  margin-top: 0;
+}
+
+.card > :last-child {
+  margin-bottom: 0;
+}
+
+.card h2,
+.card h3,
+.card b:first-child,
+.card strong:first-child {
+  display: block;
+  margin: 0 0 0.25rem;
+  color: var(--deep-magenta);
+  font-size: 1.05rem;
+  font-weight: 900;
+  text-shadow: none;
+}
+
+.order-label {
+  margin: 1.25rem 0 0.4rem;
+  font-weight: 800;
+}
+
+/* Pitch and order side by side; the order block drops below when the row runs out of room. */
+.hero-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 2.5rem;
+}
+
+.hero-pitch {
+  flex: 1 1 20rem;
+  min-width: 0;
+}
+
+.hero-order {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.hero-order .order-label {
+  margin-top: 0;
+}
+
+.install {
+  display: inline-block;
+  max-width: 100%;
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--pumpernickel);
+  color: var(--swiss);
+  font-family: var(--font-mono);
+  font-size: 0.9375rem;
+  border-radius: 10px;
+  box-shadow: 4px 4px 0 var(--magenta);
+  /* One line always; on narrow screens the box scrolls instead of wrapping. */
+  white-space: nowrap;
+  overflow-x: auto;
+}
+
+/* Narrow phones: shrink the text so the whole command still fits on one line.
+   DM Mono is 0.6em per character, so 41 characters at 3.3vw plus 16px of
+   padding fit inside a 320px screen's content column. */
+@media (max-width: 480px) {
+  .install {
+    padding: 8px;
+    font-size: clamp(0.625rem, 3.3vw, 0.9375rem);
+  }
+}
+
+.install code {
+  background: none;
+  color: inherit;
+  padding: 0;
+  font-size: inherit;
+}
+
+/* ---------- Hero ---------- */
+
+.hero {
+  display: grid;
+  gap: 0 1.5rem;
+  align-items: center;
+  margin-top: 0.5rem;
+}
+
+.hero-art {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  max-width: 36rem;
+}
+
+.hero-art .logo {
+  flex: 2 1 0;
+  min-width: 0;
+}
+
+.hero-art .sandwich {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.hero p {
+  max-width: 36ch;
+}
+
+/* The install command is code, not prose: it gets the full width and one line. */
+.hero .install {
+  max-width: 100%;
+}
+
+.hero-order .install + .install {
+  margin-top: 8px;
+}
+
+/* ---------- Logo ---------- */
+
+.logo {
+  display: block;
+  overflow: visible;
+  transform-origin: 30% 70%;
+}
+
+.logo .wm-border {
+  fill: var(--white);
+  stroke: var(--white);
+  stroke-width: 22px;
+  stroke-linejoin: round;
+}
+
+.logo .wm-shadow {
+  fill: var(--pumpernickel);
+  stroke: var(--pumpernickel);
+  stroke-width: 22px;
+  stroke-linejoin: round;
+}
+
+.logo .wm-fill {
+  fill: var(--magenta);
+  stroke: var(--magenta);
+  stroke-width: 5px;
+  stroke-linejoin: round;
+}
+
+.logo .shine {
+  fill: var(--white);
+}
+
+.logo:hover,
+a:focus-visible > .logo {
+  animation: jelly 0.7s cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+
+.logo:hover .shines,
+a:focus-visible > .logo .shines {
+  animation: twinkle 0.7s ease;
+}
+
+@keyframes jelly {
+  0% {
+    transform: scale(1, 1);
+  }
+
+  25% {
+    transform: scale(1.06, 0.94) rotate(-2deg);
+  }
+
+  50% {
+    transform: scale(0.97, 1.04) rotate(1deg);
+  }
+
+  75% {
+    transform: scale(1.02, 0.99);
+  }
+
+  100% {
+    transform: scale(1, 1);
+  }
+}
+
+@keyframes twinkle {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  40% {
+    opacity: 0.35;
+  }
+
+  60% {
+    opacity: 1;
+  }
+}
+
+/* ---------- Sandwich ---------- */
+
+.sandwich {
+  display: block;
+  width: 100%;
+  max-width: 190px;
+  overflow: visible;
+  filter: drop-shadow(5px 6px 0 rgb(42 20 32 / 85%));
+}
+
+.sandwich .o {
+  stroke: var(--pumpernickel);
+  stroke-width: 3.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.sandwich .lid,
+.sandwich .filling,
+.sandwich .dress-drips {
+  transition: transform 0.45s cubic-bezier(0.34, 1.56, 0.64, 1);
+  transform-box: view-box;
+}
+
+.sandwich .lid {
+  transform-origin: 300px 146px;
+}
+
+.sandwich .filling {
+  transform-origin: 170px 200px;
+}
+
+.sandwich .dress-drips {
+  transform-origin: 0 190px;
+}
+
+.sandwich:hover .lid,
+.sandwich:focus .lid {
+  transform: translate(-4px, -26px) rotate(-7deg);
+}
+
+.sandwich:hover .filling,
+.sandwich:focus .filling {
+  transform: translateY(-6px) scaleY(1.08);
+}
+
+.sandwich:hover .dress-drips,
+.sandwich:focus .dress-drips {
+  transform: scaleY(1.35);
+}
+
+.sandwich:focus-visible {
+  outline: 3px solid var(--deep-magenta);
+  outline-offset: 6px;
+  border-radius: 8px;
+}
+
+/* ---------- Edit link ---------- */
+
+.edit-page {
+  margin: 2.5rem 0 0;
+  font-size: 0.9375rem;
+}
+
+.edit-page a {
+  display: inline-block;
+  min-height: 1.5rem;
+}
+
+/* ---------- Footer ---------- */
+
+.site-footer {
+  max-width: 82rem;
+  margin: 0 auto;
+  padding: 1.25rem 1rem 2rem;
+  border-top: 3px dashed var(--pumpernickel);
+  font-size: 0.9375rem;
+}
+
+.site-footer p {
+  margin: 0;
+}
+
+.site-footer a {
+  display: inline-block;
+  min-height: 1.5rem;
+}
+
+/* ---------- Reduced motion: everything holds still ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+
+  .btn:hover,
+  .btn:focus-visible,
+  .btn:active,
+  .logo:hover,
+  a:focus-visible > .logo,
+  .sandwich:hover .lid,
+  .sandwich:focus .lid,
+  .sandwich:hover .filling,
+  .sandwich:focus .filling,
+  .sandwich:hover .dress-drips,
+  .sandwich:focus .dress-drips {
+    transform: none;
+  }
+}
