@@ -83,6 +83,8 @@ pub struct Incremental {
     state: Option<State>,
     prints: Prints,
     parsed: Parsed,
+    /// Panic part way through the next rebuild, for tests of what a panic leaves behind.
+    panic_next: bool,
 }
 
 impl Incremental {
@@ -94,7 +96,14 @@ impl Incremental {
             state: None,
             prints: Prints::default(),
             parsed: Parsed::default(),
+            panic_next: false,
         }
+    }
+
+    /// Makes the next rebuild panic after it has compared the site, before it renders.
+    #[doc(hidden)]
+    pub fn panic_next_rebuild(&mut self) {
+        self.panic_next = true;
     }
 
     /// Forgets everything, so the next rebuild renders every page. For a rebuild that panicked, which may have
@@ -130,6 +139,9 @@ impl Incremental {
             Some(state) => self.plan(state, &site, reported),
             None => Plan::everything(),
         };
+        if std::mem::take(&mut self.panic_next) {
+            panic!("rebuild panicked on request");
+        }
         let index = site.page_index(self.render.drafts);
         let empty = HashMap::new();
         let reuser = Reuser {

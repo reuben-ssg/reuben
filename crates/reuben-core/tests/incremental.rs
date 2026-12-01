@@ -699,3 +699,17 @@ fn the_rich_fixture_builds_cleanly_and_reuses_pages() {
         assert!(stats.reused >= 7, "{stats:?}");
     }
 }
+
+#[test]
+fn a_panicking_rebuild_resets_the_session() {
+    let mut h = Harness::new(&sites::blog());
+    let all = h.pages();
+    h.edit("content/blog/one.md", "Later text.", "Edited.");
+    h.session.panic_next_rebuild();
+    let touched = h.touched.clone();
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.session.rebuild(&touched)));
+    assert!(panicked.is_err());
+    // The edit's event was consumed by the rebuild that panicked; the next renders everything regardless.
+    assert_eq!(h.rescan().rendered, all);
+}

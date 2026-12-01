@@ -5,7 +5,7 @@ mod diagnostic;
 mod jobs;
 mod new;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,6 +16,7 @@ use reuben_core::Error;
 use reuben_core::check::Finding;
 use reuben_core::config::Config;
 use reuben_core::highlight;
+use reuben_core::incremental::{Incremental, Rebuilt};
 use reuben_core::output::Output;
 use reuben_core::serve::watch::{Watcher, debounce};
 use reuben_core::serve::{DevServer, LiveReload};
@@ -379,7 +380,17 @@ fn serve(
     jobs: Option<usize>,
     no_reload: bool,
 ) -> ExitCode {
-    let (config, first) = rebuild(root, &env, drafts, jobs);
+    // The session keeps every page's render between rebuilds and renders again only what a change can affect.
+    let mut session = Incremental::new(
+        root,
+        LoadOptions { env: env.clone() },
+        RenderOptions { drafts, jobs },
+    );
+    let Rebuilt {
+        config,
+        result: first,
+        ..
+    } = session.rebuild(&BTreeSet::new());
     let output = match first {
         Ok((output, report)) => {
             print_warnings(&report, root);
@@ -415,13 +426,20 @@ fn serve(
     }
     println!("Serving at http://{}", server.local_addr());
 
-    for _batch in debounce(events, Duration::from_millis(150), Duration::from_secs(1)) {
+    for batch in debounce(events, Duration::from_millis(150), Duration::from_secs(1)) {
         // Adding a watch can drop events for a moment (macOS restarts its event stream), so when the watches
-        // change, one more rebuild picks up anything saved meanwhile.
+        // change, one more rebuild picks up anything saved meanwhile: the session compares every file it depends
+        // on, reported or not, so a missed event (`batch.rescan`) needs nothing more.
         let mut again = true;
         loop {
-            let watches_changed =
-                rebuild_and_serve(root, &env, drafts, jobs, &server, &mut watcher);
+            let watches_changed = rebuild_and_serve(
+                &mut session,
+                &batch.paths,
+                &env,
+                root,
+                &server,
+                &mut watcher,
+            );
             if !(watches_changed && again) {
                 break;
             }
@@ -434,26 +452,30 @@ fn serve(
 /// One rebuild in the serve loop: the watches follow the new config before its output goes live, so an edit
 /// made right after a page appears is never missed. Returns whether the watches changed.
 fn rebuild_and_serve(
-    root: &Path,
+    session: &mut Incremental,
+    changed: &BTreeSet<PathBuf>,
     env: &Option<String>,
-    drafts: bool,
-    jobs: Option<usize>,
+    root: &Path,
     server: &DevServer,
     watcher: &mut Watcher,
 ) -> bool {
     let started = Instant::now();
-    // A panic in a rebuild is a failed rebuild, not the end of the server.
-    let (config, result) =
-        std::panic::catch_unwind(AssertUnwindSafe(|| rebuild(root, env, drafts, jobs)))
-            .unwrap_or_else(|panic| {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".into());
-                eprintln!("error: rebuild panicked: {message}");
-                (None, Err(Vec::new().into()))
-            });
+    // A panic in a rebuild is a failed rebuild, not the end of the server. The session may be half updated, so it
+    // starts over and the next rebuild renders everything.
+    let rebuilt = std::panic::catch_unwind(AssertUnwindSafe(|| session.rebuild(changed)));
+    let (config, result, stats) = match rebuilt {
+        Ok(rebuilt) => (rebuilt.config, rebuilt.result, rebuilt.stats),
+        Err(panic) => {
+            session.reset();
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            eprintln!("error: rebuild panicked: {message}");
+            (None, Err(Vec::new().into()), Default::default())
+        }
+    };
     let synced = watcher.sync(config.as_ref(), env.as_deref());
     for problem in &synced.problems {
         eprintln!("warning: {problem}");
@@ -463,8 +485,9 @@ fn rebuild_and_serve(
             server.replace(output);
             print_warnings(&report, root);
             println!(
-                "Rebuilt {} in {} ms",
-                plural(report.pages_written, "page", "pages"),
+                "Rebuilt {} of {} in {} ms",
+                stats.rendered,
+                plural(stats.rendered + stats.reused, "page", "pages"),
                 started.elapsed().as_millis()
             );
         }
