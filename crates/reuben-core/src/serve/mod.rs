@@ -12,17 +12,29 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::output::{Output, OutputFile};
 
+mod diff;
 mod http;
 pub mod watch;
+
+use diff::{Fingerprints, changes};
 
 use http::{LIVE_EVENTS_PATH, LIVE_SCRIPT, LIVE_SCRIPT_PATH, Route};
 
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(100);
 
+/// Whether the server tells browsers to reload: `Off` injects no script and serves no event stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveReload {
+    On,
+    Off,
+}
+
 struct Shared {
+    live: LiveReload,
     output: RwLock<Arc<Output>>,
-    clients: Mutex<Vec<Sender<&'static [u8]>>>,
+    clients: Mutex<Vec<Sender<Arc<[u8]>>>>,
+    prints: Mutex<Fingerprints>,
     stopping: AtomicBool,
 }
 
@@ -39,15 +51,21 @@ const WORKERS: usize = 4;
 
 impl DevServer {
     /// Binds `addr` (port `0` picks a free one) and serves `output` on background threads.
-    pub fn start(addr: &str, output: Output) -> io::Result<DevServer> {
+    pub fn start(addr: &str, output: Output, live: LiveReload) -> io::Result<DevServer> {
         let server = Server::http(addr).map_err(io::Error::other)?;
         let addr = server.server_addr().to_ip().ok_or_else(|| {
             io::Error::new(io::ErrorKind::Unsupported, "server is not on an IP socket")
         })?;
         let server = Arc::new(server);
+        let prints = match live {
+            LiveReload::On => Fingerprints::new(&output),
+            LiveReload::Off => Fingerprints::default(),
+        };
         let shared = Arc::new(Shared {
+            live,
             output: RwLock::new(Arc::new(output)),
             clients: Mutex::new(Vec::new()),
+            prints: Mutex::new(prints),
             stopping: AtomicBool::new(false),
         });
         let threads = (0..WORKERS)
@@ -68,19 +86,38 @@ impl DevServer {
         self.addr
     }
 
-    /// Swaps the served output and tells every connected browser to reload.
+    /// Swaps the served output and tells every connected browser what changed, unless nothing did.
+    /// Call it from one thread at a time, because the fingerprints assume rebuilds apply in order.
     pub fn replace(&self, output: Output) {
-        *self
-            .shared
-            .output
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Arc::new(output);
+        let new = Arc::new(output);
+        let old = std::mem::replace(
+            &mut *self
+                .shared
+                .output
+                .write()
+                .unwrap_or_else(|e| e.into_inner()),
+            Arc::clone(&new),
+        );
+        if self.shared.live == LiveReload::Off {
+            return;
+        }
+        let changed = {
+            let mut prints = self.shared.prints.lock().unwrap_or_else(|e| e.into_inner());
+            changes(&old, &new, &mut prints)
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let data = serde_json::to_string(&changed).expect("changes serialize");
+        let event: Arc<[u8]> = format!("event: change\ndata: {data}\n\n")
+            .into_bytes()
+            .into();
         let mut clients = self
             .shared
             .clients
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        clients.retain(|c| c.send(RELOAD_EVENT).is_ok());
+        clients.retain(|c| c.send(Arc::clone(&event)).is_ok());
     }
 
     /// Keeps the current output and sends no reload.
@@ -103,7 +140,6 @@ impl Drop for DevServer {
     }
 }
 
-const RELOAD_EVENT: &[u8] = b"event: reload\ndata: reload\n\n";
 const PING: &[u8] = b": ping\n\n";
 
 fn accept_loop(server: &Server, shared: &Arc<Shared>) {
@@ -127,7 +163,8 @@ fn handle(request: Request, shared: &Arc<Shared>) {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let query = url.find('?').map_or("", |i| &url[i..]);
 
-    if path == LIVE_EVENTS_PATH {
+    let live = shared.live == LiveReload::On;
+    if live && path == LIVE_EVENTS_PATH {
         if method == Method::Get {
             let shared = Arc::clone(shared);
             thread::spawn(move || stream_events(request, &shared));
@@ -139,7 +176,7 @@ fn handle(request: Request, shared: &Arc<Shared>) {
         }
         return;
     }
-    if path == LIVE_SCRIPT_PATH {
+    if live && path == LIVE_SCRIPT_PATH {
         let response = Response::from_string(LIVE_SCRIPT)
             .with_header(header("Content-Type", "text/javascript; charset=utf-8"))
             .with_header(header("Cache-Control", "no-store"));
@@ -148,6 +185,7 @@ fn handle(request: Request, shared: &Arc<Shared>) {
     }
 
     let output = Arc::clone(&shared.output.read().unwrap_or_else(|e| e.into_inner()));
+    let mut page = None;
     let (status, key, body) = match http::route(path, &output.files) {
         Route::Redirect(to) => {
             let response = Response::from_data(Vec::new())
@@ -166,7 +204,10 @@ fn handle(request: Request, shared: &Arc<Shared>) {
         Route::NotFound | Route::Rejected => {
             let key = std::path::PathBuf::from("404.html");
             match read(&output, &key) {
-                Ok(body) => (404, key, body),
+                Ok(body) => {
+                    page = Some("/404.html");
+                    (404, key, body)
+                }
                 Err(_) => {
                     let _ = request.respond(text(404, "404 not found"));
                     return;
@@ -176,8 +217,8 @@ fn handle(request: Request, shared: &Arc<Shared>) {
     };
     let ct = http::content_type(&key);
     let is_html = ct.starts_with("text/html");
-    let body = if is_html {
-        http::inject_live_script(&body)
+    let body = if is_html && live {
+        http::inject_live_script(&body, page)
     } else {
         body
     };
@@ -221,10 +262,10 @@ fn stream_events(request: Request, shared: &Shared) {
     loop {
         let msg = match rx.recv_timeout(HEARTBEAT) {
             Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) => PING,
+            Err(RecvTimeoutError::Timeout) => Arc::from(PING),
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        if send_chunk(&mut w, msg).is_err() {
+        if send_chunk(&mut w, &msg).is_err() {
             return;
         }
     }

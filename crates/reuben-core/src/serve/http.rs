@@ -9,7 +9,76 @@ pub const LIVE_SCRIPT_PATH: &str = "/__reuben/live.js";
 pub const LIVE_EVENTS_PATH: &str = "/__reuben/live";
 const LIVE_SCRIPT_TAG: &str = "<script src=\"/__reuben/live.js\"></script>";
 
-pub const LIVE_SCRIPT: &str = "new EventSource('/__reuben/live').addEventListener('reload', function () { location.reload(); });\n";
+/// Each tab decides from the `change` event whether it reloads, swaps its stylesheets, or does nothing.
+///
+/// A changed asset reloads the tab when the document references it through one of these attributes:
+/// `src` on any element, each URL of `srcset`, `poster`, `data` on `<object>`, `href` and `xlink:href` on SVG `<use>`
+/// and `<image>`, and `href` on a `<link>` whose `rel` renders (`icon`, `apple-touch-icon`, `mask-icon`, `manifest`,
+/// `preload`, `modulepreload`).
+/// Assets that a stylesheet references through CSS `url()`, and ES-module imports, are not covered.
+pub const LIVE_SCRIPT: &str = r#"(function () {
+  var tag = document.currentScript, also = tag && tag.getAttribute('data-page');
+  function norm(p) { try { p = decodeURI(p); } catch (e) {} return p.replace(/\/index\.html?$/, '/'); }
+  function local(u) {
+    try {
+      u = new URL(u, location.href);
+      return u.origin === location.origin ? norm(u.pathname) : null;
+    } catch (e) { return null; }
+  }
+  var here = norm(location.pathname);
+  var RENDERED = ['icon', 'apple-touch-icon', 'mask-icon', 'manifest', 'preload', 'modulepreload'];
+  function renders(link) {
+    var rels = (link.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+    for (var i = 0; i < rels.length; i++) { if (RENDERED.indexOf(rels[i]) >= 0) { return true; } }
+    return false;
+  }
+  function urls(el) {
+    var out = [], name = el.localName, i, parts, bits;
+    function add(v) { if (v) { out.push(v); } }
+    add(el.getAttribute('src'));
+    add(el.getAttribute('poster'));
+    if (name === 'object') { add(el.getAttribute('data')); }
+    if (name === 'use' || name === 'image') { add(el.getAttribute('href')); add(el.getAttribute('xlink:href')); }
+    if (name === 'link' && renders(el)) { add(el.getAttribute('href')); }
+    parts = (el.getAttribute('srcset') || '').split(',');
+    for (i = 0; i < parts.length; i++) {
+      bits = parts[i].replace(/^\s+/, '').split(/\s+/);
+      add(bits[0]);
+    }
+    return out;
+  }
+  function swap(link) {
+    try {
+      var u = new URL(link.getAttribute('href'), location.href);
+      u.searchParams.set('__reuben', Date.now());
+      var copy = link.cloneNode();
+      copy.setAttribute('href', u.href);
+      var drop = function () { if (link.parentNode) { link.parentNode.removeChild(link); } };
+      copy.addEventListener('load', drop);
+      copy.addEventListener('error', drop);
+      link.parentNode.insertBefore(copy, link.nextSibling);
+    } catch (e) {}
+  }
+  new EventSource('/__reuben/live').addEventListener('change', function (e) {
+    var c = JSON.parse(e.data);
+    function has(list, p) { return p !== null && list.indexOf(p) >= 0; }
+    if (has(c.pages, here) || has(c.removed, here) || has(c.pages, also)) { location.reload(); return; }
+    if (also && has(c.pages, here + '/')) { location.reload(); return; }
+    var used = document.querySelectorAll('[src],[srcset],[poster],object[data],link[href],use,image');
+    for (var i = 0; i < used.length; i++) {
+      var found = urls(used[i]);
+      for (var k = 0; k < found.length; k++) {
+        if (has(c.assets, local(found[k]))) { location.reload(); return; }
+      }
+    }
+    var links = document.querySelectorAll('link[rel~="stylesheet"][href]');
+    for (var j = 0; j < links.length; j++) {
+      var p = local(links[j].getAttribute('href'));
+      if (has(c.styles, p) || has(c.assets, p)) { swap(links[j]); }
+    }
+  });
+})();
+"#;
 
 /// Where a request path lands.
 #[derive(Debug, PartialEq, Eq)]
@@ -116,15 +185,20 @@ pub fn content_type(key: &Path) -> &'static str {
 }
 
 /// Adds the live-reload script before the last `</body>`, or at the end when there is none.
-pub fn inject_live_script(html: &[u8]) -> Vec<u8> {
+/// `page` is the URL of the output page this response really is, when that differs from the requested URL.
+pub fn inject_live_script(html: &[u8], page: Option<&str>) -> Vec<u8> {
     const CLOSE: &[u8] = b"</body>";
     let at = html
         .windows(CLOSE.len())
         .rposition(|w| w.eq_ignore_ascii_case(CLOSE))
         .unwrap_or(html.len());
-    let mut out = Vec::with_capacity(html.len() + LIVE_SCRIPT_TAG.len());
+    let tag = match page {
+        Some(url) => format!("<script src=\"{LIVE_SCRIPT_PATH}\" data-page=\"{url}\"></script>"),
+        None => LIVE_SCRIPT_TAG.to_string(),
+    };
+    let mut out = Vec::with_capacity(html.len() + tag.len());
     out.extend_from_slice(&html[..at]);
-    out.extend_from_slice(LIVE_SCRIPT_TAG.as_bytes());
+    out.extend_from_slice(tag.as_bytes());
     out.extend_from_slice(&html[at..]);
     out
 }
@@ -188,15 +262,20 @@ mod tests {
 
     #[test]
     fn inject_live_script() {
-        let out = super::inject_live_script(b"<html><body>x</body></html>");
+        let out = super::inject_live_script(b"<html><body>x</body></html>", None);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!("<html><body>x{LIVE_SCRIPT_TAG}</body></html>")
         );
-        let out = super::inject_live_script(b"<p>x</p>");
+        let out = super::inject_live_script(b"<p>x</p>", None);
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!("<p>x</p>{LIVE_SCRIPT_TAG}")
+        );
+        let out = super::inject_live_script(b"<p>x</p>", Some("/404.html"));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "<p>x</p><script src=\"/__reuben/live.js\" data-page=\"/404.html\"></script>"
         );
     }
 
