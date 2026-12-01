@@ -5,10 +5,12 @@
 ### Changed scripting
 
 A block that fails at runtime still carries its top-level imports to the blocks after it, as includes already did, so a later block that calls the module no longer reports a second error.
+A page's sidecar functions keep the sidecar's constants, imports and other functions when its blocks or layout call them, so `global::NAME` works and a block function of the same name no longer replaces one in calls from the sidecar.
+A `private` sidecar function can now be called only from the sidecar's own functions, as in a module; a block or layout calling it gets `Function not found`.
 
 ### Changed output
 
-`reuben explain` lists a sidecar's `private` functions too, marked `(private)`, because the page's blocks and layout can call them.
+`reuben explain` lists a sidecar's `private` functions too, marked `(private)`, which only the sidecar's own functions can call.
 An error in a layout names the pages being rendered when it happened, as `= while rendering content/a.md`, and pages that fail the same way at the same place are listed in one error.
 
 ## 0.5.0 (2026-11-29)

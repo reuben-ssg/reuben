@@ -50,6 +50,7 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(path_str);
+        let before = scope.len();
         modules::failing_on_failed_modules(|| {
             self.engine.run_ast_with_scope(scope, &ast).map_err(|e| {
                 let hint = self.missing_hint(&e, &source, scope, page);
@@ -64,16 +65,13 @@ impl ScriptEngine {
         // The page's blocks get what the sidecar imported, and the bound modules it used, as a block of the page would.
         let own = own_imports(&ast, prefix, &self.modules, path);
         let carried = imports + own.as_str();
-        // A sidecar function never replaces a built-in helper: Rhai prefers a script function to a native one of the
-        // same name, so those stay with the sidecar's own code.
-        let mut fns = ast.clone_functions_only();
-        fns.retain_functions(|_, _, name, _| !helpers::NAMES.contains(&name));
+        let fns = self.encapsulate(&ast, scope, scope.len() - before, &carried, path)?;
         // The layout gets the sidecar's imports whether or not the sidecar has functions, as it gets its variables.
-        if fns.has_functions() || !carried.is_empty() {
+        if fns.is_some() || !carried.is_empty() {
             scope.set_or_push(
                 SIDECAR_FNS_VAR,
                 SidecarFns {
-                    ast: fns.has_functions().then(|| std::sync::Arc::new(fns)),
+                    ast: fns.map(std::sync::Arc::new),
                     imports: carried.as_str().into(),
                     file: path.to_path_buf(),
                 },
@@ -83,5 +81,42 @@ impl ScriptEngine {
             carry_imports(scope, page, carried);
         }
         Ok(())
+    }
+
+    /// Builds the sidecar's public functions into a module, so each keeps the sidecar's imports, the constants it
+    /// declared and its own calls when a block or layout calls it. `added` is how many scope entries the run added.
+    fn encapsulate(
+        &self,
+        ast: &rhai::AST,
+        scope: &rhai::Scope<'static>,
+        added: usize,
+        carried: &str,
+        path: &Path,
+    ) -> Result<Option<rhai::AST>, ScriptError> {
+        let mut consts = rhai::Scope::new();
+        let mut text = carried.to_string();
+        for (name, is_constant, value) in scope.iter_raw().take(added) {
+            if is_constant {
+                text.push_str(&format!("const {name} = {name};\n"));
+                consts.push_constant(name.to_string(), value.clone());
+            }
+        }
+        let mut stub = self.engine.compile(&text).map_err(|e| ScriptError {
+            message: parse_message(&e),
+            location: None,
+            stack: Vec::new(),
+            pages: Vec::new(),
+        })?;
+        stub.set_source(path.display().to_string());
+        let stub = stub.combine(ast.clone_functions_only());
+        let module = modules::failing_on_failed_modules(|| {
+            rhai::Module::eval_ast_as_new(consts, stub, &self.engine)
+                .map_err(|e| runtime_error(*e, |_| None))
+        })?;
+        let mut fns = rhai::AST::new_from_module(module);
+        // A sidecar function never replaces a built-in helper: Rhai prefers a script function to a native one of the
+        // same name, so those stay with the sidecar's own code.
+        fns.retain_functions(|_, _, name, _| !helpers::NAMES.contains(&name));
+        Ok(fns.has_functions().then_some(fns))
     }
 }
