@@ -138,6 +138,12 @@ impl Incremental {
         let code_files = code_files(&site);
         let previous =
             previous.filter(|p| p.config_key == config_key && p.code_files == code_files);
+        if previous.is_none() {
+            // Every page renders and is printed and parsed afresh; nothing from before may linger, a parse made
+            // with other `[markdown]` settings included.
+            self.prints = Prints::default();
+            self.parsed = Parsed::default();
+        }
         let plan = match &previous {
             Some(state) => self.plan(state, &site, reported),
             None => Plan::everything(),
@@ -153,6 +159,7 @@ impl Incremental {
             results: previous.as_ref().map(|s| &s.results),
             index: &index,
         };
+        let started = std::time::SystemTime::now();
         let (result, done) = site.render_reusing(&self.render, &reuser);
         let built: HashSet<PathBuf> = site
             .pages
@@ -168,7 +175,7 @@ impl Incremental {
             Some(state) => (state.nodes, state.results),
             None => (HashMap::new(), HashMap::new()),
         };
-        for (source, node, rendered) in self.record(&site, done) {
+        for (source, node, rendered) in self.record(&site, done, started) {
             match rendered {
                 Some(r) => results.insert(source.clone(), r),
                 None => results.remove(&source),
@@ -184,6 +191,7 @@ impl Incremental {
             .map(PathBuf::as_path)
             .collect();
         self.prints.retain(&keep);
+        self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
         let config = site.config.clone();
         self.state = Some(State {
             site,
@@ -295,6 +303,7 @@ impl Incremental {
         &mut self,
         site: &Site,
         done: Vec<Done>,
+        started: std::time::SystemTime,
     ) -> Vec<(PathBuf, PageNode, Option<Rendered>)> {
         let pages: HashMap<&Path, &Page> =
             site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
@@ -317,19 +326,19 @@ impl Incremental {
                 .collect();
             d.deps.files.extend(registry.import_closure(modules));
         }
-        // Every file is printed as it is now, before the next rebuild compares it, and every code file is parsed
-        // once for all the pages that used it.
+        // Every file a rendered page used is printed afresh, racy if it changed after the render began, and every
+        // code file is parsed once for all the pages that used it.
         let shared: BTreeSet<PathBuf> = done
             .iter()
             .flat_map(|(d, p)| d.deps.files.iter().cloned().chain(p.sidecar.clone()))
             .collect();
         for file in &shared {
-            self.prints.take(file);
+            self.prints.take(file, started);
             self.parsed.load(site, file);
         }
         for (_, page) in &done {
             for file in own_files(site, page) {
-                self.prints.take(&file);
+                self.prints.take(&file, started);
             }
         }
         let parsed = &self.parsed;

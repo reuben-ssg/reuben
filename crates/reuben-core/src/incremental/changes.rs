@@ -22,8 +22,8 @@ pub enum Print {
         len: u64,
         modified: Option<SystemTime>,
         hash: u64,
-        /// Modified no earlier than the print was taken, so a later write in the same clock tick could leave the
-        /// size and time unchanged: the next look hashes it again.
+        /// Modified no earlier than the print was taken, or than the render that read it began: the file may have
+        /// changed unseen, so the next look counts it as changed.
         racy: bool,
     },
 }
@@ -37,13 +37,12 @@ pub struct Prints {
 }
 
 impl Prints {
-    /// Whether `path` differs from its print, updating the print. A path never seen before counts as changed.
-    /// `reported` forces a content comparison.
+    /// Whether `path` differs from its print, updating the print. A path never seen before, or whose print was
+    /// racy, counts as changed. `reported` forces a content comparison.
     pub fn changed(&mut self, path: &Path, reported: bool) -> bool {
-        let now = SystemTime::now();
-        let old = self.files.get(path);
+        let old = self.files.get(path).cloned();
         let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file);
-        let new = match (old, meta) {
+        let new = match (&old, meta) {
             (_, None) => Print::Missing,
             (
                 Some(Print::File {
@@ -61,21 +60,10 @@ impl Prints {
                     racy: false,
                 }
             }
-            (_, Some(meta)) => match hash_file(path) {
-                Ok(hash) => {
-                    let modified = meta.modified().ok();
-                    Print::File {
-                        len: meta.len(),
-                        modified,
-                        hash,
-                        racy: modified.is_none_or(|m| m >= now),
-                    }
-                }
-                Err(_) => Print::Missing,
-            },
+            (_, Some(_)) => print_of(path, SystemTime::now()),
         };
-        let changed = match (old, &new) {
-            (None, _) => true,
+        let changed = match (&old, &new) {
+            (None, _) | (Some(Print::File { racy: true, .. }), _) => true,
             (Some(Print::Missing), Print::Missing) => false,
             (Some(Print::File { hash: a, .. }), Print::File { hash: b, .. }) => a != b,
             _ => true,
@@ -84,17 +72,34 @@ impl Prints {
         changed
     }
 
-    /// Takes a print of `path` now, taken before the render that reads it, so an edit made during that render
-    /// shows up as a change next time.
-    pub fn take(&mut self, path: &Path) {
-        if !self.files.contains_key(path) {
-            self.changed(path, false);
-        }
+    /// Prints `path` as it is after a render that started at `since` and read it. A file modified since then may
+    /// have been read before or after the edit, so its print is racy and it counts as changed next time.
+    pub fn take(&mut self, path: &Path, since: SystemTime) {
+        self.files.insert(path.to_path_buf(), print_of(path, since));
     }
 
     /// Forgets every print not in `keep`.
     pub fn retain(&mut self, keep: &BTreeSet<&Path>) {
         self.files.retain(|p, _| keep.contains(p.as_path()));
+    }
+}
+
+/// `path` hashed now; racy when it was modified no earlier than `since`.
+fn print_of(path: &Path, since: SystemTime) -> Print {
+    let Some(meta) = fs::metadata(path).ok().filter(fs::Metadata::is_file) else {
+        return Print::Missing;
+    };
+    match hash_file(path) {
+        Ok(hash) => {
+            let modified = meta.modified().ok();
+            Print::File {
+                len: meta.len(),
+                modified,
+                hash,
+                racy: modified.is_none_or(|m| m >= since),
+            }
+        }
+        Err(_) => Print::Missing,
     }
 }
 

@@ -173,13 +173,13 @@ impl PageIndex {
     /// The page a plain root-relative `dest` with a `#fragment` points at, and that fragment. `base` is the path of
     /// `base_url` without its trailing slash. Links to anything else, such as static files or other sites, are `None`.
     fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PathBuf, String)> {
-        // Which page a URL names depends on every page's URL.
-        record::note_by_url();
         let (before, fragment) = dest.split_once('#')?;
         let fragment = percent_decode(fragment);
         if fragment.is_empty() || !before.starts_with('/') || before.starts_with("//") {
             return None;
         }
+        // Which page a URL names depends on every page's URL.
+        record::note_by_url();
         let path = before.split('?').next().unwrap_or(before);
         let path = path.strip_prefix(base)?;
         if !path.is_empty() && !path.starts_with('/') {

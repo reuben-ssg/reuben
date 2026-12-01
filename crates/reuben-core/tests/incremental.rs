@@ -729,3 +729,106 @@ fn reported_canonical_paths_are_matched_under_the_root_as_given() {
     let reported = BTreeSet::from([path.canonicalize().unwrap()]);
     assert_eq!(h.rebuild_reporting(&reported).rendered, 1);
 }
+
+// ----- reverting one of several edits, and settings a parse depends on -----
+
+#[test]
+fn revert_two_deps_edited_then_second_reverted() {
+    let mut h = Harness::new(&[
+        ("data/x.json", "{\"n\": 1}"),
+        ("includes/x.md", "X one\n"),
+        (
+            "content/a.md",
+            &page(
+                "A",
+                "{{ load_data(\"data/x.json\").n }}\n\n{{ include(\"x.md\") }}\n",
+            ),
+        ),
+    ]);
+    h.write("data/x.json", "{\"n\": 2}");
+    h.write("includes/x.md", "X two\n");
+    h.rebuild();
+    h.write("includes/x.md", "X one\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_include_and_page_edited_together_then_include_reverted() {
+    let mut h = Harness::new(&[
+        ("includes/x.md", "X one\n"),
+        ("content/a.md", &page("A", "{{ include(\"x.md\") }}\n")),
+        ("content/b.md", &page("B", "B\n")),
+    ]);
+    h.edit("content/a.md", "title: A", "title: A2");
+    h.write("includes/x.md", "X two\n");
+    h.rebuild();
+    h.write("includes/x.md", "X one\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_sidecar_and_page_edited_together_then_sidecar_reverted() {
+    let mut h = Harness::new(&[
+        ("content/a.rhai", "let g = \"one\";\n"),
+        ("content/a.md", &page("A", "{{ g }}\n")),
+    ]);
+    h.edit("content/a.md", "title: A", "title: A2");
+    h.write("content/a.rhai", "let g = \"two\";\n");
+    h.rebuild();
+    h.write("content/a.rhai", "let g = \"one\";\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_config_edit_with_include_edit_then_revert() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"T\"\n"),
+        ("includes/x.md", "X one\n"),
+        ("content/a.md", &page("A", "{{ include(\"x.md\") }}\n")),
+    ]);
+    h.edit("reuben.toml", "title = \"T\"", "title = \"T2\"");
+    h.write("includes/x.md", "X two\n");
+    h.rebuild();
+    h.write("includes/x.md", "X one\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_new_layout_file_with_data_file_edit_then_revert() {
+    let mut h = Harness::new(&[
+        ("data/x.json", "{\"n\": 1}"),
+        (
+            "content/a.md",
+            &page("A", "{{ load_data(\"data/x.json\").n }}\n"),
+        ),
+    ]);
+    h.write("layouts/unused.html", "<p>{{ content }}</p>");
+    h.write("data/x.json", "{\"n\": 2}");
+    h.rebuild();
+    h.write("data/x.json", "{\"n\": 1}");
+    h.rebuild();
+}
+
+#[test]
+fn toggling_math_parses_includes_again() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"T\"\n[markdown]\nmath = true\n"),
+        ("includes/x.md", "$$\n{{ include.c[0].title }}\n$$\n"),
+        ("content/blog/a.md", &page("A", "A\n")),
+        (
+            "content/index.md",
+            &page(
+                "I",
+                "{{ include(\"x.md\", #{ c: collections.blog.pages }) }}\n",
+            ),
+        ),
+    ]);
+    h.edit("reuben.toml", "math = true", "math = false");
+    h.rebuild();
+    let r = Site::load_and_render(&h.root, &LoadOptions::default(), &options(false))
+        .unwrap()
+        .1;
+    eprintln!("AFTER {}", comparable(&r, &h.root));
+    h.edit("content/blog/a.md", "title: A", "title: A2");
+    h.rebuild();
+}
