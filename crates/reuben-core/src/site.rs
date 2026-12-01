@@ -1378,6 +1378,34 @@ impl Site {
     }
 }
 
+impl Site {
+    /// Renders every page in the build, one after another on this thread, each under its own recording frame, and
+    /// returns each page's source, whether it rendered, and what it resolved.
+    #[cfg(test)]
+    pub(crate) fn render_recorded(&self) -> Vec<(PathBuf, bool, crate::incremental::record::Deps)> {
+        let pages: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
+        let (collections, _) = collections::build_with(&pages, &self.config, true);
+        let index = Arc::new(self.page_index(false));
+        let scopes = page::SiteScopes {
+            site: &self.site_map,
+            data: &self.data.value,
+            collections: &collections,
+            pages: &index,
+        };
+        let assets = self.asset_map(false);
+        let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
+        pages
+            .iter()
+            .map(|page| {
+                let (result, deps) = crate::incremental::record::capture(|| {
+                    self.render_page(page, &scopes, &assets, &layouts)
+                });
+                (page.source.clone(), result.is_ok(), deps)
+            })
+            .collect()
+    }
+}
+
 /// Runs the HTML pass on a page's finished text, with the tree pass's findings. Only HTML pages are checked:
 /// Markdown pages and `.html` templates. Other templates are CSS, XML and the like.
 ///

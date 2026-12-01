@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
 
+use crate::incremental::record;
+
 /// `rel` with an 8-hex-digit content hash inserted before the final extension.
 pub(crate) fn hashed_name(rel: &Path, bytes: &[u8]) -> PathBuf {
     name_with_hash(rel, xxh3_64(bytes))
@@ -134,8 +136,12 @@ impl AssetMap {
             spec: spec.to_string(),
             stylesheet: self.pending.contains(&rel),
         };
-        let out = self.files.get(&rel).ok_or_else(miss)?;
-        Ok(format!("{}{suffix}", self.site_url(&rel, out)))
+        let url = match self.files.get(&rel) {
+            Some(out) => Ok(format!("{}{suffix}", self.site_url(&rel, out))),
+            None => Err(miss()),
+        };
+        record::note_asset(spec, url.as_deref().ok());
+        url
     }
 }
 

@@ -202,6 +202,8 @@ fn format_date(date: &str, fmt: &str) -> RhaiResult<String> {
 }
 
 fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {
+    // Recorded before the checks, so a file that's missing now counts as changed once it appears.
+    crate::incremental::record::note_file(&root.join(path));
     let fail = |msg: String| -> Box<EvalAltResult> { msg.into() };
     let canonical_root = root
         .canonicalize()

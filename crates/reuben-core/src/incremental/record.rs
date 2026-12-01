@@ -207,3 +207,177 @@ mod tests {
         assert!(!recording());
     }
 }
+
+/// What rendering a page records, on small sites.
+#[cfg(test)]
+mod render_tests {
+    use std::path::{Path, PathBuf};
+
+    use assert_fs::TempDir;
+    use assert_fs::prelude::*;
+
+    use super::Deps;
+    use crate::site::Site;
+
+    fn site(files: &[(&str, &str)]) -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        for (path, text) in files {
+            tmp.child(path).write_str(text).unwrap();
+        }
+        tmp
+    }
+
+    fn page(body: &str) -> String {
+        format!("---\ntitle: T\n---\n{body}")
+    }
+
+    /// Each page's recording, by its path under the site, and whether it rendered.
+    fn recorded(dir: &Path) -> Vec<(String, bool, Deps)> {
+        let site = Site::load(dir).unwrap();
+        assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+        let real = dir.canonicalize().unwrap();
+        site.render_recorded()
+            .into_iter()
+            .map(|(source, ok, mut deps)| {
+                let strip = |p: PathBuf| {
+                    p.strip_prefix(&real)
+                        .or_else(|_| p.strip_prefix(dir))
+                        .map_or(p.clone(), Path::to_path_buf)
+                };
+                deps.files = deps.files.into_iter().map(strip).collect();
+                let rel = source.strip_prefix(dir).unwrap().display().to_string();
+                (rel, ok, deps)
+            })
+            .collect()
+    }
+
+    fn files(deps: &Deps) -> Vec<String> {
+        deps.files.iter().map(|p| p.display().to_string()).collect()
+    }
+
+    #[test]
+    fn a_render_records_its_layout() {
+        let tmp = site(&[
+            ("layouts/default.html", "<main>{{ content }}</main>"),
+            ("content/a.md", &page("A\n")),
+        ]);
+        let pages = recorded(tmp.path());
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].1);
+        assert_eq!(files(&pages[0].2), ["layouts/default.html"]);
+    }
+
+    #[test]
+    fn an_include_used_twice_is_recorded_for_both_pages() {
+        let tmp = site(&[
+            ("includes/card.md", "Card {{ include(\"inner.md\") }}\n"),
+            ("includes/inner.md", "Inner {{ asset(\"x.png\") }}\n"),
+            ("static/x.png", "png"),
+            ("content/a.md", &page("{{ include(\"card.md\") }}\n")),
+            ("content/b.md", &page("{{ include(\"card.md\") }}\n")),
+        ]);
+        let pages = recorded(tmp.path());
+        // The second page finds both includes rendered already, and still records them and what they used.
+        for (rel, ok, deps) in &pages {
+            assert!(ok, "{rel}");
+            assert_eq!(
+                files(deps),
+                ["includes/card.md", "includes/inner.md"],
+                "{rel}"
+            );
+            assert_eq!(deps.assets["x.png"].as_deref(), Some("/x.png"), "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_module_import_records_the_module_and_its_imports_are_known() {
+        let tmp = site(&[
+            ("modules/a.rhai", "import \"b\" as b;\nfn f() { b::g() }\n"),
+            ("modules/b.rhai", "fn g() { 1 }\n"),
+            ("content/p.md", &page("{{ import \"a\" as a; a::f() }}\n")),
+            ("content/q.md", &page("{{ import \"a\" as a; a::f() }}\n")),
+        ]);
+        let site = Site::load(tmp.path()).unwrap();
+        let pages = site.render_recorded();
+        let registry = site.engine.module_registry();
+        for (source, ok, deps) in pages {
+            assert!(ok, "{}", source.display());
+            assert_eq!(deps.files.len(), 1, "{deps:?}");
+            let closure = registry.import_closure(deps.files.iter().cloned());
+            let names: Vec<_> = closure
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["a.rhai", "b.rhai"]);
+        }
+    }
+
+    #[test]
+    fn asset_lookups_record_their_url_or_miss() {
+        let tmp = site(&[
+            ("static/x.css", "a{}"),
+            (
+                "content/a.md",
+                &page("{{ asset(\"x.css\") }} {{ try { asset(\"nope.png\") } catch { \"\" } }}\n"),
+            ),
+        ]);
+        let pages = recorded(tmp.path());
+        let deps = &pages[0].2;
+        assert_eq!(deps.assets["x.css"].as_deref(), Some("/x.css"));
+        assert_eq!(deps.assets["nope.png"], None);
+    }
+
+    #[test]
+    fn a_source_link_records_its_target() {
+        let tmp = site(&[
+            ("content/a.md", &page("[B](@/b.md) and [C](@/c.md)\n")),
+            ("content/b.md", &page("B\n")),
+            ("content/d.md", &page("D\n")),
+        ]);
+        let pages = recorded(tmp.path());
+        let (_, ok, deps) = &pages[0];
+        assert!(!ok, "the link to c.md is broken");
+        assert_eq!(
+            deps.links[Path::new("b.md")].target,
+            Some(("/b/".to_string(), false))
+        );
+        let c = &deps.links[Path::new("c.md")];
+        assert_eq!(c.target, None);
+        // The suggestion depends on the other pages in the folder, so it's kept too.
+        assert_eq!(c.suggestion.as_deref(), Some(Path::new("a.md")));
+    }
+
+    #[test]
+    fn load_data_records_its_file_even_when_missing() {
+        let tmp = site(&[
+            ("data/x.json", "{\"n\": 1}"),
+            (
+                "content/a.md",
+                &page(
+                    "{{ load_data(\"data/x.json\").n }} {{ try { load_data(\"data/y.json\") } catch { \"\" } }}\n",
+                ),
+            ),
+        ]);
+        let pages = recorded(tmp.path());
+        let (_, ok, deps) = &pages[0];
+        assert!(ok);
+        assert_eq!(files(deps), ["data/x.json", "data/y.json"]);
+    }
+
+    #[test]
+    fn a_caught_include_failure_marks_the_page_failed() {
+        let tmp = site(&[
+            ("includes/bad.md", "{{ nope() }}\n"),
+            (
+                "content/a.md",
+                &page("{{ try { include(\"bad.md\") } catch { \"fallback\" } }}\n"),
+            ),
+            ("content/b.md", &page("B\n")),
+        ]);
+        let pages = recorded(tmp.path());
+        let a = &pages[0];
+        assert!(a.1, "the page caught the failure");
+        assert!(a.2.failed);
+        assert!(!pages[1].2.failed);
+    }
+}

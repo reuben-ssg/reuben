@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::doc::{Document, Fill, Node, NodeKind, Span};
+use crate::incremental::record::{self, LinkSeen};
 
 /// A link destination that names a Markdown source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,18 +225,25 @@ impl PageIndex {
             }
         }
         let target: PathBuf = parts.iter().collect();
-        match self.pages.get(&target) {
+        let found = self.pages.get(&target);
+        let suggestion = found.is_none().then(|| self.suggest(&target)).flatten();
+        record::note_link(&target, LinkSeen::new(found, suggestion.clone()));
+        match found {
             Some(t) if t.excluded_draft => Err(LinkProblem::Draft { target }),
             Some(t) => Ok(Resolved {
                 route_url: t.url.clone(),
                 target,
                 suffix: link.suffix.clone(),
             }),
-            None => {
-                let suggestion = self.suggest(&target);
-                Err(LinkProblem::Missing { target, suggestion })
-            }
+            None => Err(LinkProblem::Missing { target, suggestion }),
         }
+    }
+
+    /// What a link to `rel` sees now, to compare with what an earlier render's link saw.
+    #[allow(dead_code)] // Used by the incremental session.
+    pub(crate) fn seen(&self, rel: &Path) -> LinkSeen {
+        let found = self.pages.get(rel);
+        LinkSeen::new(found, found.is_none().then(|| self.suggest(rel)).flatten())
     }
 
     fn suggest(&self, target: &Path) -> Option<PathBuf> {

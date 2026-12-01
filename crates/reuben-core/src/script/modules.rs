@@ -1,6 +1,6 @@
 //! Finds and compiles each module file once per build, and serves Rhai's `import` from that cache.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
@@ -11,6 +11,7 @@ use rhai::{Engine, EvalAltResult, Module, Position, Shared};
 use super::lookup::{self, Kind, LookupError, Roots};
 use super::{IncludeFiles, ScriptError, file_span, parse_message};
 use crate::error::{Error, ErrorKind};
+use crate::incremental::record;
 
 type Compiled = Result<Shared<Module>, Error>;
 
@@ -68,6 +69,8 @@ struct State {
     /// Modules that failed after running into an import loop, so a module importing one ran into it too, whichever
     /// thread compiled it and whenever.
     cycled: HashSet<PathBuf>,
+    /// The modules each module imported while it compiled, by key.
+    imports: HashMap<PathBuf, BTreeSet<PathBuf>>,
 }
 
 thread_local! {
@@ -290,6 +293,14 @@ impl ModuleRegistry {
         let me = std::thread::current().id();
         let (cell, owner) = {
             let mut state = self.lock();
+            // A module imported while another compiles on this thread is one of that module's imports.
+            if let Some(parent) = state.stacks.get(&me).and_then(|s| s.last()).cloned() {
+                state
+                    .imports
+                    .entry(parent)
+                    .or_default()
+                    .insert(key.to_path_buf());
+            }
             if let Some(done) = state.cells.get(key).and_then(|c| c.get()) {
                 state.note_cycled(key);
                 return done.clone();
@@ -391,6 +402,30 @@ impl ModuleRegistry {
             return true;
         }
         state.reach_failed.contains(key)
+    }
+
+    /// `keys` and every module they import, directly or through others, as far as their compiles found.
+    #[allow(dead_code)] // Used by the incremental session.
+    pub(crate) fn import_closure(
+        &self,
+        keys: impl IntoIterator<Item = PathBuf>,
+    ) -> BTreeSet<PathBuf> {
+        let state = self.lock();
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<PathBuf> = keys.into_iter().collect();
+        while let Some(key) = todo.pop() {
+            if let Some(imports) = state.imports.get(&key) {
+                todo.extend(imports.iter().filter(|k| !seen.contains(*k)).cloned());
+            }
+            seen.insert(key);
+        }
+        seen
+    }
+
+    /// Whether `key` is a module this registry was asked for.
+    #[allow(dead_code)] // Used by the incremental session.
+    pub(crate) fn is_module(&self, key: &Path) -> bool {
+        self.lock().cells.contains_key(key)
     }
 
     /// One error for each module that failed during the render and that a script reached since the last call, in
@@ -630,9 +665,11 @@ impl rhai::ModuleResolver for ModuleRegistry {
             Some(key) => key,
             None => self.key_for(path, from).map_err(|e| in_module(e.0))?,
         };
+        record::note_file(&key);
         self.get(engine, &key).map_err(|e| {
             if self.reaches_failed(&key, &e) {
                 note_reached_failed();
+                record::note_failed();
             }
             in_module(e.to_string())
         })
