@@ -825,10 +825,81 @@ fn toggling_math_parses_includes_again() {
     ]);
     h.edit("reuben.toml", "math = true", "math = false");
     h.rebuild();
-    let r = Site::load_and_render(&h.root, &LoadOptions::default(), &options(false))
-        .unwrap()
-        .1;
-    eprintln!("AFTER {}", comparable(&r, &h.root));
     h.edit("content/blog/a.md", "title: A", "title: A2");
+    h.rebuild();
+}
+
+// ----- inputs found in the final review -----
+
+#[test]
+fn a_bound_module_that_breaks_skips_the_page() {
+    let mut h = Harness::new(&[
+        ("modules/m.rhai", "fn f() { 1 }\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\nmodules: [m]\n---\n# A\n\nText [x](@/b.md#nope)\n",
+        ),
+        ("content/b.md", &page("B", "# B\n\nB text\n")),
+    ]);
+    h.write("modules/m.rhai", "fn f( { 1 }\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_caught_relative_include_that_appears() {
+    let mut h = Harness::new(&[(
+        "content/a.md",
+        &page(
+            "A",
+            "{{ try { include(\"./_note.md\") } catch { \"none\" } }}\n",
+        ),
+    )]);
+    h.write("content/_note.md", "Hello note\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_caught_relative_import_that_appears() {
+    let mut h = Harness::new(&[(
+        "content/a.md",
+        &page(
+            "A",
+            "{{ try { import \"./m\" as m; m::f() } catch { \"none\" } }}\n",
+        ),
+    )]);
+    h.write("content/m.rhai", "fn f() { \"from m\" }\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_module_function_does_not_hide_a_native_one() {
+    let mut h = Harness::new(&[
+        ("modules/util.rhai", "fn get(k) { k }\n"),
+        ("content/blog/one.md", &page("One", "One\n")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "{{ import \"util\" as u; u::get(1); let x = collections.blog.pages[0].get(\"title\"); x }}\n",
+            ),
+        ),
+    ]);
+    h.edit("content/blog/one.md", "title: One", "title: Uno");
+    h.rebuild();
+}
+
+#[test]
+fn a_pointer_to_a_native_function_reads_its_arguments() {
+    let mut h = Harness::new(&[
+        ("content/blog/one.md", &page("One", "One\n")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "{{ let f = Fn(\"to_string\"); let s = f.call(collections.blog.pages[0]); s.len() }}\n",
+            ),
+        ),
+    ]);
+    h.edit("content/blog/one.md", "title: One", "title: Uno longer");
     h.rebuild();
 }

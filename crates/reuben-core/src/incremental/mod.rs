@@ -7,8 +7,8 @@
 //! are the ones a clean render of the same files gives.
 
 pub(crate) mod analysis;
-pub mod changes;
-pub mod graph;
+pub(crate) mod changes;
+pub(crate) mod graph;
 pub(crate) mod record;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -60,9 +60,8 @@ pub struct Rebuilt {
 
 /// Everything kept from the last rebuild.
 struct State {
+    /// The last load. A change to its config, or to whether scripts can read collections, renders everything.
     site: Site,
-    /// Everything that decides how every page renders: the config, and whether scripts can read collections.
-    config_key: String,
     /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
     code_files: BTreeSet<PathBuf>,
     nodes: HashMap<PathBuf, PageNode>,
@@ -123,6 +122,8 @@ impl Incremental {
         let reported = &reported;
         // Taken until the rebuild finishes, so a panic part way leaves a session that renders everything next time.
         let previous = self.state.take();
+        // Before the load reads any file: a file saved after this may have been read either side of the save.
+        let started = std::time::SystemTime::now();
         let site = match Site::load_with(&self.root, &self.load) {
             Ok(site) => site,
             Err(errors) => {
@@ -134,10 +135,12 @@ impl Incremental {
                 };
             }
         };
-        let config_key = format!("{:?}|{}", site.config, site.collections_named);
         let code_files = code_files(&site);
-        let previous =
-            previous.filter(|p| p.config_key == config_key && p.code_files == code_files);
+        let previous = previous.filter(|p| {
+            p.site.config == site.config
+                && p.site.collections_named == site.collections_named
+                && p.code_files == code_files
+        });
         if previous.is_none() {
             // Every page renders and is printed and parsed afresh; nothing from before may linger, a parse made
             // with other `[markdown]` settings included.
@@ -159,7 +162,6 @@ impl Incremental {
             results: previous.as_ref().map(|s| &s.results),
             index: &index,
         };
-        let started = std::time::SystemTime::now();
         let (result, done) = site.render_reusing(&self.render, &reuser);
         let built: HashSet<PathBuf> = site
             .pages
@@ -195,7 +197,6 @@ impl Incremental {
         let config = site.config.clone();
         self.state = Some(State {
             site,
-            config_key,
             code_files,
             nodes,
             results,
@@ -475,6 +476,7 @@ fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
             return Some(Unit {
                 file: file.to_path_buf(),
                 asts: vec![(ast, Span { line: 1, column: 1 })],
+                module: site.engine.module_registry().is_module(file),
             });
         }
         "md" => {
@@ -491,6 +493,7 @@ fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
     Some(Unit {
         file: file.to_path_buf(),
         asts,
+        module: false,
     })
 }
 
@@ -518,6 +521,7 @@ fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads
     let own = Unit {
         file: page.source.clone(),
         asts,
+        module: false,
     };
     let mut units: Vec<&Unit> = vec![&own];
     for file in deps.files.iter().chain(&page.sidecar) {

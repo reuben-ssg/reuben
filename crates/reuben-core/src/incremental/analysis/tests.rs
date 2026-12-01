@@ -12,6 +12,7 @@ fn units(scripts: &[&str]) -> Vec<Unit> {
         .map(|(i, src)| Unit {
             file: PathBuf::from(format!("u{i}.rhai")),
             asts: vec![(engine.parse(src).unwrap(), Span { line: 1, column: 1 })],
+            module: false,
         })
         .collect()
 }
@@ -264,11 +265,13 @@ fn docs_theme_navigation_is_precise() {
         all.push(Unit {
             file: format!("m{i}.rhai").into(),
             asts: vec![(engine.parse(m).unwrap(), Span { line: 1, column: 1 })],
+            module: true,
         });
     }
     let blocks = crate::blocks::extract_all(&layout, 1).unwrap();
     all.push(Unit {
         file: "default.html".into(),
+        module: false,
         asts: blocks
             .blocks
             .iter()
@@ -401,4 +404,33 @@ fn reads_found_in_review() {
         "include.get(\"post\").secret",
     ]);
     assert!(has_secret(&r), "{r:?}");
+}
+
+#[test]
+fn reads_found_in_the_final_review() {
+    // A pointer to a native function passes the item whole.
+    let r = reads(&["let f = Fn(\"to_string\"); f.call(collections.blog.pages[0]).len()"]);
+    assert_eq!(r.fields, Fields::Any);
+    // A module's `get` doesn't stand in for the native `get` in an unqualified call outside the module.
+    let engine = crate::script::ScriptEngine::new(Path::new("."));
+    let module = Unit {
+        file: "util.rhai".into(),
+        asts: vec![(
+            engine.parse("fn get(k) { k }").unwrap(),
+            Span { line: 1, column: 1 },
+        )],
+        module: true,
+    };
+    let page = Unit {
+        file: "page.md".into(),
+        asts: vec![(
+            engine
+                .parse("let x = collections.blog.pages[0].get(\"title\"); x")
+                .unwrap(),
+            Span { line: 1, column: 1 },
+        )],
+        module: false,
+    };
+    let r = analyse(&[&module, &page]);
+    assert_eq!(r.fields, names(&["title"]));
 }

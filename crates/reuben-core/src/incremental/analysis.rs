@@ -68,6 +68,9 @@ fn each_method(name: &str) -> Option<Each> {
 pub(crate) struct Unit {
     pub file: PathBuf,
     pub asts: Vec<(AST, Span)>,
+    /// A module's functions are reached only through its namespace, so they never replace a native function in an
+    /// unqualified call.
+    pub module: bool,
 }
 
 /// A script function as the analysis sees it.
@@ -79,6 +82,7 @@ struct FnDef {
     /// How many statements the body has, so the walk knows which one gives its value.
     len: usize,
     file: PathBuf,
+    unit: usize,
     start: Span,
 }
 
@@ -132,6 +136,12 @@ struct Analyzer<'a> {
     defs: Vec<FnDef>,
     /// The parameters of every script function, by name.
     fns: HashMap<String, Vec<Vec<String>>>,
+    /// The names of script functions an unqualified call can reach from anywhere: those not defined only in modules.
+    unqualified: HashSet<String>,
+    /// The functions each unit defines, which its own code can call unqualified, a module's included.
+    unit_fns: Vec<HashSet<String>>,
+    /// The unit whose code is being walked.
+    current_unit: usize,
     /// What each script function may return, by name.
     returns: HashMap<String, Kind>,
     /// Functions reachable through a function pointer the analysis can't follow: their parameters may be anything.
@@ -163,9 +173,16 @@ impl<'a> Analyzer<'a> {
     fn new(units: &'a [&'a Unit]) -> Self {
         let mut defs = Vec::new();
         let mut fns: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-        for unit in units {
+        let mut unqualified = HashSet::new();
+        let mut unit_fns = Vec::with_capacity(units.len());
+        for (index, unit) in units.iter().enumerate() {
+            let mut own = HashSet::new();
             for (ast, start) in &unit.asts {
                 for def in ast.iter_fn_def() {
+                    own.insert(def.name.to_string());
+                    if !unit.module {
+                        unqualified.insert(def.name.to_string());
+                    }
                     let (name, arity) = (def.name.clone(), def.params.len());
                     // `clone_functions_only_filtered` keeps every script function, so filter after cloning.
                     let mut only = ast.clone_functions_only();
@@ -182,10 +199,12 @@ impl<'a> Analyzer<'a> {
                         ast: only,
                         len,
                         file: unit.file.clone(),
+                        unit: index,
                         start: *start,
                     });
                 }
             }
+            unit_fns.push(own);
         }
         let vars = HashMap::from([
             ("collections".to_string(), ROOT),
@@ -196,6 +215,9 @@ impl<'a> Analyzer<'a> {
             vars,
             defs,
             fns,
+            unqualified,
+            unit_fns,
+            current_unit: 0,
             returns: HashMap::new(),
             escaped: HashSet::new(),
             all_escaped: false,
@@ -238,7 +260,8 @@ impl<'a> Analyzer<'a> {
     fn pass(&mut self, units: &'a [&'a Unit]) {
         // Receivers are recorded afresh each pass, so the last pass, where every variable is complete, decides them.
         self.receivers.clear();
-        for unit in units {
+        for (index, unit) in units.iter().enumerate() {
+            self.current_unit = index;
             self.file.clone_from(&unit.file);
             for (ast, start) in &unit.asts {
                 self.start = *start;
@@ -251,6 +274,7 @@ impl<'a> Analyzer<'a> {
         let defs = std::mem::take(&mut self.defs);
         for def in &defs {
             self.file.clone_from(&def.file);
+            self.current_unit = def.unit;
             self.start = def.start;
             self.current_fn = Some(def.name.clone());
             let mut value = 0;
@@ -880,6 +904,26 @@ impl<'a> Analyzer<'a> {
                 .fns
                 .get(name)
                 .is_some_and(|defs| defs.iter().any(|p| p.len() == arity));
+        // An unqualified call can't reach a module's function, so where only modules define the name the native
+        // function may run instead: count both.
+        let native_too = script
+            && call.namespace.is_empty()
+            && !self.unqualified.contains(name)
+            && !self.unit_fns[self.current_unit].contains(name);
+        if native_too {
+            return self.call_as(call, receiver, true) | self.call_as(call, receiver, false);
+        }
+        self.call_as(call, receiver, script)
+    }
+
+    /// [`Analyzer::call`], as a call to a script function when `script`, else to a native one.
+    fn call_as(
+        &mut self,
+        call: &FnCallExpr,
+        receiver: Option<(Kind, Option<&str>, bool)>,
+        script: bool,
+    ) -> Kind {
+        let name = call.name.as_str();
         // Closures passed straight to a native method that calls them on each element.
         let each = each_method(name).filter(|_| !script);
         let mut args: Vec<Kind> = Vec::with_capacity(call.args.len() + 1);
@@ -1083,13 +1127,19 @@ impl<'a> Analyzer<'a> {
             "curry" => {
                 // A closure that captures variables, made into a pointer that can be called with anything: its
                 // pointer constant was escaped as the first argument was walked.
-                if let Some((fn_name, _)) = call.args.first().and_then(closure_of) {
-                    self.curry(&fn_name, &call.args[1..]);
+                match call.args.first().and_then(closure_of) {
+                    Some((fn_name, _)) if self.fns.contains_key(&fn_name) => {
+                        self.curry(&fn_name, &call.args[1..]);
+                    }
+                    // Bound to a native function, or to a pointer the analysis can't follow.
+                    _ => args.iter().skip(1).for_each(|k| self.consume(*k)),
                 }
                 0
             }
             "call" => {
-                // Function pointers' targets are escaped where they're made, so their parameters are anything already.
+                // A script function's parameters are anything already, as its pointer escaped where it was made; a
+                // native function's pointer can't be followed, so what it's given counts as used whole.
+                args.iter().skip(1).for_each(|k| self.consume(*k));
                 TOP
             }
             "len" | "is_empty" => {

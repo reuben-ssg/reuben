@@ -1217,6 +1217,10 @@ impl Site {
         assets: &Arc<AssetMap>,
         layouts: &Layouts,
     ) -> Result<(String, Option<TreeReport>, Vec<AnchorRequest>), Failed> {
+        // A module the page binds is an input even if no block calls it: it failing to compile skips the page.
+        for binding in page.modules.iter() {
+            crate::incremental::record::note_file(&binding.key);
+        }
         if self.binds_failed_module(page) {
             return Err(Failed::default());
         }
