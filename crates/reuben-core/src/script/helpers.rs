@@ -202,8 +202,15 @@ fn format_date(date: &str, fmt: &str) -> RhaiResult<String> {
 }
 
 fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {
-    // Recorded before the checks, so a file that's missing now counts as changed once it appears.
-    if crate::incremental::record::recording() {
+    // Recorded before the checks, so a file that's missing now counts as changed once it appears. Only a path that
+    // stays inside the site: anything else fails below, and never becomes a dependency.
+    let inside = Path::new(path).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    });
+    if inside && crate::incremental::record::recording() {
         crate::incremental::record::note_file(&root.join(path));
     }
     let fail = |msg: String| -> Box<EvalAltResult> { msg.into() };

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rhai::{Dynamic, Map};
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,7 @@ impl Prints {
     }
 }
 
-/// `path` hashed now; racy when it was modified no earlier than `since`.
+/// `path` hashed now; racy when it may have been modified after `since`.
 fn print_of(path: &Path, since: SystemTime) -> Print {
     let Some(meta) = fs::metadata(path).ok().filter(fs::Metadata::is_file) else {
         return Print::Missing;
@@ -96,12 +96,40 @@ fn print_of(path: &Path, since: SystemTime) -> Print {
                 len: meta.len(),
                 modified,
                 hash,
-                racy: modified.is_none_or(|m| m >= since),
+                racy: racy(modified, since, SystemTime::now()),
             }
         }
         Err(_) => Print::Missing,
     }
 }
+
+/// Whether a file last modified at `modified` may have changed after `since`. A file's time can trail the write by
+/// up to [`slack`], so a time that far before `since` still counts. A time in the future says nothing about `since`
+/// (the file came from an archive, or a server whose clock runs ahead), and treating it as racy would make every
+/// page that uses it render on every rebuild.
+fn racy(modified: Option<SystemTime>, since: SystemTime, now: SystemTime) -> bool {
+    let Some(m) = modified else {
+        return true;
+    };
+    m + slack(m) >= since && m <= now + WHOLE_SECONDS
+}
+
+/// How far a file system's times can trail a write: [`WHOLE_SECONDS`] where it keeps whole seconds (FAT keeps even
+/// ones), or the tick of the coarse clock that finer file systems take their times from (a jiffy, at most 10 ms, on
+/// Linux, and about 16 ms on Windows). `serve` waits longer than that after a save before it rebuilds, so an edit
+/// isn't racy there unless its file system keeps whole seconds.
+fn slack(modified: SystemTime) -> Duration {
+    let whole = modified
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_nanos() == 0);
+    if whole {
+        WHOLE_SECONDS
+    } else {
+        Duration::from_millis(20)
+    }
+}
+
+const WHOLE_SECONDS: Duration = Duration::from_secs(2);
 
 fn hash_file(path: &Path) -> io::Result<u64> {
     let mut file = fs::File::open(path)?;
@@ -254,4 +282,65 @@ pub fn item_changes(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use assert_fs::TempDir;
+
+    use super::*;
+
+    fn file_at(dir: &TempDir, modified: SystemTime) -> PathBuf {
+        let path = dir.path().join("a.md");
+        fs::write(&path, "text").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        path
+    }
+
+    fn whole_second(t: SystemTime) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(t.duration_since(UNIX_EPOCH).unwrap().as_secs())
+    }
+
+    /// On a file system that keeps whole seconds, a save just after the render began can carry a time just before
+    /// it, so the render may have read the old text.
+    #[test]
+    fn a_whole_second_time_just_before_the_render_is_racy() {
+        let dir = TempDir::new().unwrap();
+        let second = whole_second(SystemTime::now()) - Duration::from_secs(10);
+        let path = file_at(&dir, second);
+        let mut prints = Prints::default();
+        prints.take(&path, second + Duration::from_millis(400));
+        assert!(prints.changed(&path, true));
+    }
+
+    /// A file saved well before the render began was read as it is, so it isn't checked again.
+    #[test]
+    fn a_fine_time_well_before_the_render_is_not_racy() {
+        let dir = TempDir::new().unwrap();
+        let since = whole_second(SystemTime::now()) - Duration::from_secs(10);
+        let path = file_at(
+            &dir,
+            since - Duration::from_millis(150) + Duration::from_nanos(123),
+        );
+        let mut prints = Prints::default();
+        prints.take(&path, since);
+        assert!(!prints.changed(&path, false));
+    }
+
+    /// A time in the future, from an archive or a server whose clock runs ahead, can't say anything about the
+    /// render, and mustn't make its pages render on every rebuild.
+    #[test]
+    fn a_time_in_the_future_is_not_racy_forever() {
+        let dir = TempDir::new().unwrap();
+        let path = file_at(&dir, SystemTime::now() + Duration::from_secs(86_400));
+        let mut prints = Prints::default();
+        prints.take(&path, SystemTime::now());
+        assert!(!prints.changed(&path, false));
+        assert!(!prints.changed(&path, false));
+    }
 }

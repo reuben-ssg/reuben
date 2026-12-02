@@ -22,7 +22,7 @@ use crate::config::Config;
 use crate::doc::Span;
 use crate::links::PageIndex;
 use crate::site::{
-    Done, LoadOptions, Page, PageKind, RenderOptions, RenderResult, Rendered, Reuse, Site,
+    Done, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult, Rendered, Reuse, Site,
 };
 use analysis::Unit;
 use changes::{ItemChanges, Prints};
@@ -124,13 +124,16 @@ impl Incremental {
         let previous = self.state.take();
         // Before the load reads any file: a file saved after this may have been read either side of the save.
         let started = std::time::SystemTime::now();
-        let site = match Site::load_with(&self.root, &self.load) {
+        // One pool of `--jobs` threads for the load, the render and the analysis, as a clean build has.
+        let pool = Pool::new(self.render.jobs);
+        let (root, load) = (&self.root, &self.load);
+        let site = match pool.install(|| Site::load_with(root, load)) {
             Ok(site) => site,
             Err(errors) => {
                 self.state = previous;
                 return Rebuilt {
                     config: None,
-                    result: Err(errors.into()),
+                    result: Err(pool.with_error(errors).into()),
                     stats: RebuildStats::default(),
                 };
             }
@@ -162,22 +165,37 @@ impl Incremental {
             results: previous.as_ref().map(|s| &s.results),
             index: &index,
         };
-        let (result, done) = site.render_reusing(&self.render, &reuser);
+        let (result, done) = site.render_reusing_on(&self.render, &reuser, &pool);
         let built: HashSet<PathBuf> = site
             .pages
             .iter()
             .filter(|p| self.render.drafts || !p.draft_excluded)
             .map(|p| p.source.clone())
             .collect();
+        // Counted as `build` counts pages written: a CSS partial renders, but only into the stylesheets that import it.
+        let partials: HashSet<&Path> = site
+            .pages
+            .iter()
+            .filter(|p| crate::css::is_partial_css(&p.route.file))
+            .map(|p| p.source.as_path())
+            .collect();
+        let pages = built
+            .iter()
+            .filter(|s| !partials.contains(s.as_path()))
+            .count();
+        let rendered = done
+            .iter()
+            .filter(|d| built.contains(&d.source) && !partials.contains(d.source.as_path()))
+            .count();
         let stats = RebuildStats {
-            rendered: done.len(),
-            reused: built.len().saturating_sub(done.len()),
+            rendered,
+            reused: pages.saturating_sub(rendered),
         };
         let (mut nodes, mut results) = match previous {
             Some(state) => (state.nodes, state.results),
             None => (HashMap::new(), HashMap::new()),
         };
-        for (source, node, rendered) in self.record(&site, done, started) {
+        for (source, node, rendered) in self.record(&site, done, started, &pool) {
             match rendered {
                 Some(r) => results.insert(source.clone(), r),
                 None => results.remove(&source),
@@ -305,6 +323,7 @@ impl Incremental {
         site: &Site,
         done: Vec<Done>,
         started: std::time::SystemTime,
+        pool: &Pool,
     ) -> Vec<(PathBuf, PageNode, Option<Rendered>)> {
         let pages: HashMap<&Path, &Page> =
             site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
@@ -343,21 +362,23 @@ impl Incremental {
             }
         }
         let parsed = &self.parsed;
-        done.into_par_iter()
-            .map(|(d, page)| {
-                let reads = analyse_page(site, page, &d.deps, parsed);
-                let failed = d.result.is_none() || d.deps.failed;
-                let node = PageNode {
-                    own: own_files(site, page),
-                    draft_excluded: page.draft_excluded,
-                    deps: d.deps,
-                    reads,
-                    failed,
-                    ids_now: d.ids_now,
-                };
-                (d.source, node, d.result)
-            })
-            .collect()
+        pool.install(|| {
+            done.into_par_iter()
+                .map(|(d, page)| {
+                    let reads = analyse_page(site, page, &d.deps, parsed);
+                    let failed = d.result.is_none() || d.deps.failed;
+                    let node = PageNode {
+                        own: own_files(site, page),
+                        draft_excluded: page.draft_excluded,
+                        deps: d.deps,
+                        reads,
+                        failed,
+                        ids_now: d.ids_now,
+                    };
+                    (d.source, node, d.result)
+                })
+                .collect()
+        })
     }
 }
 
@@ -447,9 +468,20 @@ impl Reuse for Reuser<'_> {
 }
 
 impl Parsed {
-    /// Parses `file` unless its content is what was parsed last time.
+    /// Parses `file` unless its content is what was parsed last time. Only code is read: anything else, such as data
+    /// a script loaded, adds nothing to the analysis, and may be a device or a pipe that a read never finishes.
     fn load(&mut self, site: &Site, file: &Path) {
-        let Ok(text) = std::fs::read_to_string(file) else {
+        if !is_code(file) {
+            self.files.insert(file.to_path_buf(), (0, None));
+            return;
+        }
+        let regular = std::fs::metadata(file).is_ok_and(|m| m.is_file());
+        let text = if regular {
+            std::fs::read_to_string(file).ok()
+        } else {
+            None
+        };
+        let Some(text) = text else {
             self.files.insert(file.to_path_buf(), (0, None));
             return;
         };
