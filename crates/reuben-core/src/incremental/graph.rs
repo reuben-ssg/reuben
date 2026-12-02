@@ -68,7 +68,8 @@ pub struct FieldRead {
     pub receiver: Receiver,
     /// For a `Receiver::Data` read below `data.<top>`, the `<top>`. `None` for a read of `data.<top>` itself.
     pub data_file: Option<String>,
-    /// The site assigns this field here (`x.name = …` or `x.name op= …`) rather than reading it.
+    /// The site assigns, or mutates in place, this field (`x.name = …`, `x.name op= …` or `x.name.y = …`) rather
+    /// than only reading it.
     pub write: bool,
 }
 

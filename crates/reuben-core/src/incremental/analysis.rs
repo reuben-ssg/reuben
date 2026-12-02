@@ -83,7 +83,8 @@ struct Access<'r> {
     path: DataPath<'r>,
     /// The step is right on the root variable, so reads one of its fields rather than a key inside one.
     first: bool,
-    /// The chain is the target of an assignment, so each of its steps changes the field it names.
+    /// The chain is the target of an assignment, so each of its steps assigns, or mutates in place, the field it
+    /// names.
     write: bool,
 }
 
@@ -225,6 +226,10 @@ struct Analyzer<'a> {
     /// The function (or top-level code, `None`) each closure was written in. A closure shares the variables it
     /// captures with that code, writes included, so its variables are kept in that code's scope.
     closure_scope: HashMap<String, Option<String>>,
+    /// How many of each capturing closure's parameters are captured variables rather than its own.
+    captures: HashMap<String, usize>,
+    /// The variables top-level code, or a closure sharing its scope, binds with `let`, `const`, `for` or `catch`.
+    bound: HashSet<String>,
     /// Why the field set became a wildcard, for tests.
     #[cfg(test)]
     why: Vec<String>,
@@ -295,6 +300,8 @@ impl<'a> Analyzer<'a> {
             receivers: BTreeMap::new(),
             current_fn: None,
             closure_scope: HashMap::new(),
+            captures: HashMap::new(),
+            bound: HashSet::new(),
             #[cfg(test)]
             why: Vec::new(),
             file: PathBuf::new(),
@@ -523,18 +530,56 @@ impl<'a> Analyzer<'a> {
         })
     }
 
+    /// Whether `name` in the code being walked is the page's own variable of that name, not one the code binds.
+    /// A script function can't see the page's variables, so only top-level code and the closures written in it
+    /// can, and a binding anywhere in that shared scope counts as hiding the name everywhere in it.
+    fn global(&self, name: &str) -> bool {
+        if let Some(f) = &self.current_fn {
+            let mut f = f.as_str();
+            for _ in 0..64 {
+                let own = self.captures.get(f).copied().unwrap_or(0);
+                let params = self.fns.get(f).into_iter().flatten();
+                if params.flat_map(|p| p.iter().skip(own)).any(|p| p == name) {
+                    return false;
+                }
+                match self.closure_scope.get(f) {
+                    Some(Some(outer)) => f = outer,
+                    Some(None) => break,
+                    None => return false,
+                }
+            }
+        }
+        !self.bound.contains(name)
+    }
+
+    /// Notes that the code being walked binds the variable `name`.
+    fn bind(&mut self, name: &str) {
+        if self.key(name) == name && !self.bound.contains(name) {
+            self.bound.insert(name.to_string());
+            self.changed = true;
+        }
+    }
+
+    /// Notes that the closure `f` takes its first `count` parameters from the variables it captures.
+    fn captured(&mut self, f: &str, count: usize) {
+        if self.captures.get(f) != Some(&count) {
+            self.captures.insert(f.to_string(), count);
+            self.changed = true;
+        }
+    }
+
     /// Records the read of `name`, at `pos`, from a value of `kind`.
     fn receiver(&mut self, pos: Position, at: Access, kind: Kind, name: &str) {
         let Some(site) = self.site(pos) else {
             return;
         };
+        let global = at.root.is_some_and(|root| self.global(root));
         let (receiver, data_file) = match (at.root, kind, at.path) {
-            (Some("page"), 0, _) if at.first => (Receiver::Page, None),
-            (Some("data"), DATA | 0, DataPath::Top) => (Receiver::Data, None),
-            (Some("data"), DATA | 0, DataPath::Below(top)) => {
+            (Some("page"), 0, _) if at.first && global => (Receiver::Page, None),
+            (Some("data"), DATA | 0, DataPath::Top) if global => (Receiver::Data, None),
+            (Some("data"), DATA | 0, DataPath::Below(top)) if global => {
                 (Receiver::Data, Some(top.to_string()))
             }
-            (Some("data"), DATA | 0, DataPath::Unknown) => (Receiver::Unknown, None),
             (_, ITEM, _) => (Receiver::Item, None),
             _ => (Receiver::Unknown, None),
         };
@@ -592,8 +637,10 @@ impl<'a> Analyzer<'a> {
                 let iterated = self.expr(&flow.expr);
                 let element = self.element(iterated);
                 self.join_var(&var.name, element);
+                self.bind(&var.name);
                 if let Some(counter) = counter {
                     self.vars.entry(counter.name.to_string()).or_insert(0);
+                    self.bind(&counter.name);
                 }
                 self.stmts(flow.body.statements());
                 0
@@ -602,6 +649,7 @@ impl<'a> Analyzer<'a> {
                 let (name, value, _) = &**var;
                 let kind = self.expr(value);
                 self.join_var(&name.name, kind);
+                self.bind(&name.name);
                 0
             }
             Stmt::Assignment(assignment) => {
@@ -613,6 +661,9 @@ impl<'a> Analyzer<'a> {
             Stmt::Block(block) => self.stmts(block.statements()),
             Stmt::TryCatch(flow, _) => {
                 // The caught value is an error; a `throw` of anything else counts as using it whole.
+                if let Expr::Variable(var, ..) = &flow.expr {
+                    self.bind(&var.1);
+                }
                 self.stmts(flow.body.statements()) | self.stmts(flow.branch.statements())
             }
             Stmt::Expr(expr) => self.expr(expr),
@@ -742,7 +793,12 @@ impl<'a> Analyzer<'a> {
                 self.var(&var.1)
             }
             Expr::ThisPtr(_) => self.var("this"),
-            Expr::Stmt(block) => self.stmts(block.statements()),
+            Expr::Stmt(block) => {
+                if let Some((f, captured)) = closure_of(expr) {
+                    self.captured(&f, captured);
+                }
+                self.stmts(block.statements())
+            }
             Expr::FnCall(call, _) => self.call(call, None),
             Expr::Dot(..) | Expr::Index(..) => self.access(expr, false),
             Expr::And(parts, _) | Expr::Or(parts, _) => {
@@ -761,7 +817,8 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// A `.` or `[]` chain, or any other expression. `write` says the chain's last step is assigned.
+    /// A `.` or `[]` chain, or any other expression. `write` says the chain is an assignment's target, so each of
+    /// its steps assigns, or mutates in place, the field it names.
     fn access(&mut self, expr: &Expr, write: bool) -> Kind {
         let (chain, flags, index) = match expr {
             Expr::Dot(chain, flags, _) => (chain, flags, false),
@@ -1026,6 +1083,7 @@ impl<'a> Analyzer<'a> {
                 (true, Some((fn_name, captured))) => {
                     // Captured variables are passed first, ahead of the closure's own parameters.
                     self.written_here(&fn_name);
+                    self.captured(&fn_name, captured);
                     self.curry(&fn_name, captured_args(arg));
                     closures.push((fn_name, captured));
                     args.push(0);

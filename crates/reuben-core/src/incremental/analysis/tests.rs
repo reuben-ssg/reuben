@@ -337,6 +337,58 @@ fn assignments_are_writes() {
 }
 
 #[test]
+fn a_data_read_below_an_index_keeps_its_data_file() {
+    let r = reads(&["data.posts[0].title"]);
+    assert_eq!(
+        read_at(&r, 1, 15),
+        field_read("title", Receiver::Data, Some("posts"), false)
+    );
+}
+
+#[test]
+fn a_data_read_below_a_variable_key_is_unknown() {
+    let r = reads(&["let k = \"a\"; data[k].x"]);
+    assert_eq!(
+        read_at(&r, 1, 22),
+        field_read("x", Receiver::Unknown, None, false)
+    );
+}
+
+#[test]
+fn a_function_parameter_named_like_a_global_is_unknown() {
+    let r = reads(&["fn card(data, page) { data.name + page.title }"]);
+    assert_eq!(read_at(&r, 1, 28).receiver, Receiver::Unknown);
+    assert_eq!(read_at(&r, 1, 40).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_let_named_like_a_global_is_unknown() {
+    let r = reads(&["let page = #{a: 1}; let data = #{b: 2}; page.a + data.b"]);
+    assert_eq!(read_at(&r, 1, 46).receiver, Receiver::Unknown);
+    assert_eq!(read_at(&r, 1, 55).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_for_variable_named_like_a_global_is_unknown() {
+    let r = reads(&["for page in [#{a: 1}] { page.a }"]);
+    assert_eq!(read_at(&r, 1, 30).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_closure_parameter_named_like_a_global_is_unknown() {
+    let r = reads(&["[#{a: 1}].map(|page| page.a)"]);
+    assert_eq!(read_at(&r, 1, 27).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_closure_capturing_page_reads_the_page() {
+    let r = reads(&["[1].map(|x| page.title)"]);
+    assert_eq!(read_at(&r, 1, 18).receiver, Receiver::Page);
+    let r = reads(&["[1].map(|x| data.menu)"]);
+    assert_eq!(read_at(&r, 1, 18).receiver, Receiver::Data);
+}
+
+#[test]
 fn a_nested_page_read_is_unknown() {
     let r = reads(&["page.author.name + page[\"author\"][\"name\"]"]);
     assert_eq!(read_at(&r, 1, 6).receiver, Receiver::Page);
