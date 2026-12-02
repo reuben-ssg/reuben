@@ -162,6 +162,9 @@ fn serve_rebuild_renders_only_the_edited_page() {
     tmp.child("content/other.md")
         .write_str(&page("Other"))
         .unwrap();
+    // A site saved moments before `serve` starts may change while the first render reads it, so the first edit
+    // would render every page again. Dated back, it's a site that was already there.
+    settle(tmp.path());
     let serve = start(tmp.path());
     tmp.child("content/other.md")
         .write_str(&page("Other, edited"))
@@ -447,4 +450,21 @@ fn serve_rebuild_reports_findings() {
         "stderr: {}",
         serve_stderr(&serve)
     );
+}
+
+/// Dates every file under `root` a second back.
+fn settle(root: &Path) {
+    let at = std::time::SystemTime::now() - Duration::from_secs(1);
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(at).unwrap();
+            }
+        }
+    }
 }

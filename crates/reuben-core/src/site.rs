@@ -523,18 +523,28 @@ impl Site {
     /// recording what it resolved, and comes back in the list, in no particular order. Everything that looks across
     /// pages (collisions, collections, stylesheets, hashing, the sitemap, anchors and `link-target`) is worked out
     /// afresh from the merged results, as a clean render does.
+    #[cfg(test)]
     pub(crate) fn render_reusing(
         &self,
         opts: &RenderOptions,
         reuse: &dyn Reuse,
     ) -> (RenderResult, Vec<Done>) {
-        let pool = Pool::new(opts.jobs);
+        self.render_reusing_on(opts, reuse, &Pool::new(opts.jobs))
+    }
+
+    /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`.
+    pub(crate) fn render_reusing_on(
+        &self,
+        opts: &RenderOptions,
+        reuse: &dyn Reuse,
+        pool: &Pool,
+    ) -> (RenderResult, Vec<Done>) {
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
         };
         let result =
-            pool.install(|| self.render_into(opts, None, &pool, Teardown::Drop, Some(&session)));
+            pool.install(|| self.render_into(opts, None, pool, Teardown::Drop, Some(&session)));
         let done = session
             .done
             .into_inner()
@@ -1680,7 +1690,7 @@ impl Pool {
     }
 
     /// `errors`, with the pool's own error if it couldn't start, sorted.
-    fn with_error(&self, mut errors: Vec<Error>) -> Vec<Error> {
+    pub(crate) fn with_error(&self, mut errors: Vec<Error>) -> Vec<Error> {
         errors.extend(self.error.clone());
         Error::sort(&mut errors);
         errors
@@ -2590,6 +2600,49 @@ mod tests {
                 threads.len()
             );
             assert!(out.join("p0/index.html").is_file());
+        }
+    }
+
+    #[test]
+    fn jobs_sets_the_threads_an_incremental_rebuild_loads_with() {
+        let files: Vec<(String, String)> = (0..24)
+            .map(|i| {
+                (
+                    format!("content/p{i}.md"),
+                    format!("---\ntitle: P{i}\n---\nPage {i}\n"),
+                )
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        let tmp = site_dir(&files);
+        let root = tmp.path();
+        for jobs in [1, 3] {
+            let render = RenderOptions {
+                drafts: false,
+                jobs: Some(jobs),
+            };
+            let mut session =
+                crate::incremental::Incremental::new(root, LoadOptions::default(), render);
+            session.rebuild(&BTreeSet::new()).result.unwrap();
+            let work: Vec<_> = WORK_THREADS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, ..)| path.starts_with(root))
+                .cloned()
+                .collect();
+            WORK_THREADS
+                .lock()
+                .unwrap()
+                .retain(|(path, ..)| !path.starts_with(root));
+            assert_eq!(work.len(), 24, "loads: {work:?}");
+            assert!(
+                work.iter().all(|(_, _, size)| *size == jobs),
+                "every load on the {jobs}-thread pool: {work:?}"
+            );
         }
     }
 

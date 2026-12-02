@@ -143,6 +143,16 @@ fn write_file(path: &Path, text: &str) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, text).unwrap();
+    settle(path);
+}
+
+/// Dates a file just written a second back, as `serve`'s quiet period would leave it by the time a rebuild starts.
+/// A file saved moments before a render may have been read either side of the save, so the session renders its
+/// pages again next time; without this, every rebuild in these tests would.
+fn settle(path: &Path) {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+    file.set_modified(at).unwrap();
 }
 
 /// A render's result as text two renders can be compared by, line by line: each output file and its bytes (a copied
@@ -369,7 +379,8 @@ impl Harness {
         for (rel, bytes) in &files {
             let path = dir.path().join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, bytes).unwrap();
+            fs::write(&path, bytes).unwrap();
+            settle(&path);
         }
         let root = dir.path().to_path_buf();
         let session = Incremental::new(&root, LoadOptions::default(), options(false));
@@ -902,4 +913,53 @@ fn a_pointer_to_a_native_function_reads_its_arguments() {
     ]);
     h.edit("content/blog/one.md", "title: One", "title: Uno longer");
     h.rebuild();
+}
+
+// ----- review findings on #119 -----
+
+#[test]
+fn a_css_partial_template_is_not_counted_as_a_page() {
+    let mut h = Harness::new(&[
+        ("content/index.md", &page("Home", "Hello.\n")),
+        ("content/other.md", &page("Other", "Text.\n")),
+        (
+            "static/site.css",
+            "@import \"_vars.css\";\nbody { width: var(--w) }\n",
+        ),
+        (
+            "static/_vars.css",
+            "---\n---\n:root { --w: {{ 1 + 1 }}px }\n",
+        ),
+    ]);
+    h.edit("content/other.md", "Text.", "Edited.");
+    let stats = h.rebuild();
+    assert_eq!(
+        (stats.rendered, stats.rendered + stats.reused),
+        (1, 2),
+        "counts as `build` does, without the partial: {stats:?}"
+    );
+}
+
+/// `load_data` on a path outside the site fails at once in a clean build; the session must not read it either. A
+/// FIFO with no writer blocks any read of it forever.
+#[cfg(unix)]
+#[test]
+fn load_data_outside_the_site_never_blocks_a_rebuild() {
+    let outside = TempDir::new().unwrap();
+    let fifo = outside.path().join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let body = format!("{{{{ load_data(\"{}\") }}}}\n", fifo.display());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut h = Harness::new(&[("content/index.md", &page("Home", &body))]);
+        h.edit("content/index.md", "title: Home", "title: Home again");
+        h.rebuild();
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .expect("a rebuild blocked reading a load_data path outside the site");
 }
