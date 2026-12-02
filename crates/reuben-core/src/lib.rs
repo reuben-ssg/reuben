@@ -17,6 +17,7 @@ pub mod frontmatter;
 pub mod headings;
 pub mod highlight;
 pub mod html;
+pub mod incremental;
 pub(crate) mod lastmod;
 pub mod layout;
 pub mod links;

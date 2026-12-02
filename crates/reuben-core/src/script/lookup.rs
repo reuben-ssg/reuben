@@ -166,6 +166,8 @@ fn find_relative(
     if !path.starts_with(&root) {
         return Err(leaves());
     }
+    // Noted whether or not it exists: a script that caught the miss renders differently once the file appears.
+    crate::incremental::record::note_file(&path);
     if !path.is_file() {
         if normalize(&base.join(name)).is_dir() {
             return Err(is_a_folder(kind, name));

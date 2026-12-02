@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::blocks;
 use crate::error::{Error, ErrorKind};
+use crate::incremental::record;
 use crate::script::{Html, ScriptEngine};
 use crate::splice::Output;
 use crate::template::{Escape, substitute};
@@ -67,10 +68,14 @@ impl Layouts {
         // `x` and `x.html` name the same layout.
         let key = name.map(|n| n.strip_suffix(".html").unwrap_or(n).to_owned());
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        found
+        let found = found
             .entry(key)
             .or_insert_with(|| find_layout(name, &self.root, self.theme.as_deref()))
-            .clone()
+            .clone();
+        if let Ok(Some(path)) = &found {
+            record::note_file(path);
+        }
+        found
     }
 
     /// The text of the layout at `path`, or the error reading it, which names `path`.

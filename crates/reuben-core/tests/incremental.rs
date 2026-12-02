@@ -1,0 +1,905 @@
+//! Incremental rebuilds: after every edit, the session's output and diagnostics must be byte for byte those of a
+//! clean render of the same files, and it must render only the pages the edit can affect.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use assert_fs::TempDir;
+use reuben_core::incremental::{Incremental, RebuildStats};
+use reuben_core::output::OutputFile;
+use reuben_core::site::{LoadOptions, RenderOptions, RenderResult, Site};
+
+#[path = "incremental/sites.rs"]
+mod sites;
+
+/// A site on disk with a session over it.
+struct Harness {
+    /// Removed when the harness is dropped.
+    _dir: TempDir,
+    root: PathBuf,
+    session: Incremental,
+    drafts: bool,
+    /// Paths written since the last rebuild, as the watcher would report them.
+    touched: BTreeSet<PathBuf>,
+}
+
+impl Harness {
+    fn new(files: &[(&str, &str)]) -> Self {
+        Self::with(files, false)
+    }
+
+    fn with(files: &[(&str, &str)], drafts: bool) -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        for (path, text) in files {
+            write_file(&root.join(path), text);
+        }
+        let session = Incremental::new(&root, LoadOptions::default(), options(drafts));
+        let mut h = Self {
+            _dir: dir,
+            root,
+            session,
+            drafts,
+            touched: BTreeSet::new(),
+        };
+        h.rebuild();
+        h
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn write(&mut self, rel: &str, text: &str) {
+        let path = self.path(rel);
+        write_file(&path, text);
+        self.touched.insert(path);
+    }
+
+    /// Edits a file in place: replaces the first `from` with `to`.
+    fn edit(&mut self, rel: &str, from: &str, to: &str) {
+        let text = fs::read_to_string(self.path(rel)).unwrap();
+        assert!(text.contains(from), "{rel} has no `{from}`");
+        self.write(rel, &text.replacen(from, to, 1));
+    }
+
+    fn remove(&mut self, rel: &str) {
+        let path = self.path(rel);
+        fs::remove_file(&path).unwrap();
+        self.touched.insert(path);
+    }
+
+    fn rename(&mut self, from: &str, to: &str) {
+        let (a, b) = (self.path(from), self.path(to));
+        if let Some(parent) = b.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::rename(&a, &b).unwrap();
+        self.touched.insert(a);
+        self.touched.insert(b);
+    }
+
+    /// Rebuilds, checks the result against a clean render, and says what rendered.
+    #[track_caller]
+    fn rebuild(&mut self) -> RebuildStats {
+        let touched = std::mem::take(&mut self.touched);
+        self.rebuild_reporting(&touched)
+    }
+
+    /// [`Harness::rebuild`] as after missed events: no path is reported.
+    #[track_caller]
+    fn rescan(&mut self) -> RebuildStats {
+        self.touched.clear();
+        self.rebuild_reporting(&BTreeSet::new())
+    }
+
+    #[track_caller]
+    fn rebuild_reporting(&mut self, reported: &BTreeSet<PathBuf>) -> RebuildStats {
+        let rebuilt = self.session.rebuild(reported);
+        let clean =
+            Site::load_and_render(&self.root, &LoadOptions::default(), &options(self.drafts))
+                .map(|(_, r)| r);
+        let clean = match clean {
+            Ok(r) => comparable(&r, &self.root),
+            Err(errors) => format!("load failed: {errors:?}"),
+        };
+        let incremental = match (&rebuilt.config, &rebuilt.result) {
+            (None, Err(failure)) => format!("load failed: {:?}", failure.errors),
+            (_, result) => comparable(result, &self.root),
+        };
+        if incremental != clean {
+            let (a, b) = (incremental.lines(), clean.lines());
+            let diff: Vec<String> = a
+                .zip(b)
+                .filter(|(x, y)| x != y)
+                .take(4)
+                .map(|(x, y)| format!("incremental: {x}\nclean:       {y}"))
+                .collect();
+            panic!(
+                "incremental rebuild differs from a clean render ({:?}):\n{}",
+                rebuilt.stats,
+                diff.join("\n")
+            );
+        }
+        rebuilt.stats
+    }
+
+    fn pages(&self) -> usize {
+        let site = Site::load(&self.root).unwrap();
+        site.pages
+            .iter()
+            .filter(|p| self.drafts || !p.draft_excluded)
+            .count()
+    }
+}
+
+fn options(drafts: bool) -> RenderOptions {
+    RenderOptions { drafts, jobs: None }
+}
+
+fn write_file(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, text).unwrap();
+}
+
+/// A render's result as text two renders can be compared by, line by line: each output file and its bytes (a copied
+/// file by its source and content), then every error, finding and warning in order, then the counts.
+fn comparable(result: &RenderResult, root: &Path) -> String {
+    let mut out = String::new();
+    match result {
+        Ok((output, report)) => {
+            for (path, file) in &output.files {
+                let bytes = match file {
+                    OutputFile::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                    OutputFile::Copy(src) => format!(
+                        "copy of {} = {}",
+                        src.strip_prefix(root).unwrap_or(src).display(),
+                        String::from_utf8_lossy(&fs::read(src).unwrap_or_default())
+                    ),
+                    OutputFile::Staged => "staged".into(),
+                };
+                out.push_str(&format!("file {}: {:?}\n", path.display(), bytes));
+            }
+            for f in &report.findings {
+                out.push_str(&format!("finding {f:?}\n"));
+            }
+            for w in &report.warnings {
+                out.push_str(&format!("warning {w}\n"));
+            }
+            out.push_str(&format!(
+                "pages {} static {} drafts {}\n",
+                report.pages_written, report.static_copied, report.drafts_skipped
+            ));
+        }
+        Err(failure) => {
+            for e in &failure.errors {
+                out.push_str(&format!("error {e:?}\n"));
+            }
+            for f in &failure.findings {
+                out.push_str(&format!("finding {f:?}\n"));
+            }
+        }
+    }
+    out
+}
+
+fn page(title: &str, body: &str) -> String {
+    format!("---\ntitle: {title}\n---\n{body}")
+}
+
+// ----- the session -----
+
+#[test]
+fn first_rebuild_renders_everything() {
+    let mut h = Harness::new(&sites::blog());
+    let all = h.pages();
+    // Nothing changed since the harness's first rebuild.
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 0, "{stats:?}");
+    assert_eq!(stats.reused, all);
+    h.session.reset();
+    assert_eq!(
+        h.rebuild().rendered,
+        all,
+        "after a reset every page renders"
+    );
+}
+
+#[test]
+fn a_body_edit_renders_one_page() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit("content/blog/one.md", "Later text.", "Edited later text.");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 1, "{stats:?}");
+}
+
+#[test]
+fn an_include_edit_renders_the_pages_that_use_it() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit("includes/note.md", "Note:", "Notice:");
+    // `about.md` and `blog/two.md` use the include.
+    assert_eq!(h.rebuild().rendered, 2);
+}
+
+#[test]
+fn a_title_edit_renders_the_readers_of_title() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit("content/blog/two.md", "title: Two", "title: Second");
+    // The page itself, the blog index and the feed list titles; `about.md` reads none.
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 3, "{stats:?}");
+}
+
+#[test]
+fn a_description_edit_skips_pages_that_never_read_it() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit(
+        "content/blog/one.md",
+        "description: First",
+        "description: The first",
+    );
+    // The index lists summaries, which come from the description; the feed reads only titles and dates.
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+}
+
+#[test]
+fn a_data_edit_renders_the_pages_that_read_that_key() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit("data/menu.toml", "Home", "Start");
+    // Only the layout's menu reads `data.menu`, and every page with that layout renders.
+    let with_layout = h.pages() - 1;
+    assert_eq!(h.rebuild().rendered, with_layout);
+    h.edit("data/other.toml", "1", "2");
+    assert_eq!(h.rebuild().rendered, 0, "nothing reads `data.other`");
+}
+
+#[test]
+fn a_config_edit_renders_everything() {
+    let mut h = Harness::new(&sites::blog());
+    let all = h.pages();
+    h.edit("reuben.toml", "title = \"Blog\"", "title = \"The blog\"");
+    assert_eq!(h.rebuild().rendered, all);
+}
+
+#[test]
+fn a_failed_page_renders_again_until_it_succeeds() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit("content/about.md", "About us.", "About {{ nope() }}.");
+    assert_eq!(h.rebuild().rendered, 1);
+    assert_eq!(h.rebuild().rendered, 1, "a failed page renders again");
+    h.edit("content/about.md", "About {{ nope() }}.", "About us.");
+    assert_eq!(h.rebuild().rendered, 1);
+    assert_eq!(h.rebuild().rendered, 0);
+}
+
+#[test]
+fn a_new_site_layout_over_the_theme_renders_its_users() {
+    let mut h = Harness::new(&sites::themed());
+    h.write(
+        "layouts/default.html",
+        "<main class=\"site\">{{ content }}</main>",
+    );
+    h.rebuild();
+    h.remove("layouts/default.html");
+    h.rebuild();
+    h.write("includes/badge.md", "Site badge\n");
+    h.rebuild();
+    h.write(
+        "modules/fmt.rhai",
+        "fn shout(s) { s.to_upper() + \"!!\" }\n",
+    );
+    h.rebuild();
+}
+
+#[test]
+fn a_caught_include_failure_keeps_every_caller() {
+    let mut h = Harness::new(&[
+        ("includes/bad.md", "{{ nope() }}\n"),
+        (
+            "content/a.md",
+            &page("A", "{{ try { include(\"bad.md\") } catch { \"a\" } }}\n"),
+        ),
+        (
+            "content/b.md",
+            &page("B", "{{ try { include(\"bad.md\") } catch { \"b\" } }}\n"),
+        ),
+        ("content/c.md", &page("C", "C\n")),
+    ]);
+    // An edit to an unrelated page: the include's error must still name both callers.
+    h.edit("content/c.md", "C\n", "C, edited\n");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 3, "both callers render again: {stats:?}");
+}
+
+#[test]
+fn drafting_a_folder_index_hides_its_pages() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit(
+        "content/blog/index.md",
+        "title: Blog",
+        "title: Blog\ndraft: true",
+    );
+    h.rebuild();
+    h.edit(
+        "content/blog/index.md",
+        "title: Blog\ndraft: true",
+        "title: Blog",
+    );
+    h.rebuild();
+}
+
+#[test]
+fn a_rescan_finds_what_events_missed() {
+    let mut h = Harness::new(&sites::blog());
+    h.edit("content/blog/one.md", "Later text.", "Missed edit.");
+    assert_eq!(h.rescan().rendered, 1);
+}
+
+#[test]
+fn renaming_a_linked_page_renders_the_pages_that_link_to_it() {
+    let mut h = Harness::new(&sites::blog());
+    h.rename("content/about.md", "content/team.md");
+    // The home page's link to it breaks; the blog's pages don't read the root-level page.
+    h.rebuild();
+    h.rename("content/team.md", "content/about.md");
+    h.rebuild();
+}
+
+// ----- the docs site -----
+
+impl Harness {
+    /// A copy of the fixture site at `tests/fixtures/<name>`.
+    fn fixture(name: &str) -> Self {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        let mut files = Vec::new();
+        for entry in walkdir::WalkDir::new(&from) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let rel = entry.path().strip_prefix(&from).unwrap().to_path_buf();
+                files.push((rel, fs::read(entry.path()).unwrap()));
+            }
+        }
+        let dir = TempDir::new().unwrap();
+        for (rel, bytes) in &files {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let root = dir.path().to_path_buf();
+        let session = Incremental::new(&root, LoadOptions::default(), options(false));
+        let mut h = Self {
+            _dir: dir,
+            root,
+            session,
+            drafts: false,
+            touched: BTreeSet::new(),
+        };
+        h.rebuild();
+        h
+    }
+
+    fn append(&mut self, rel: &str, text: &str) {
+        let old = fs::read_to_string(self.path(rel)).unwrap();
+        self.write(rel, &format!("{old}{text}"));
+    }
+}
+
+#[test]
+fn docs_body_edit_renders_one_page() {
+    let mut h = Harness::fixture("docs_like");
+    assert_eq!(h.pages(), 18);
+    h.append(
+        "content/guide/collections.md",
+        "\nOne more sentence at the end.\n",
+    );
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 1, "{stats:?}");
+    h.append("content/quickstart.md", "\nAnd one here.\n");
+    assert_eq!(h.rebuild().rendered, 1);
+}
+
+#[test]
+fn docs_title_edit_renders_every_page() {
+    let mut h = Harness::fixture("docs_like");
+    h.edit(
+        "content/guide/collections.md",
+        "title: Collections",
+        "title: Gathering",
+    );
+    let stats = h.rebuild();
+    // Every page shows the guide's titles: the sidebar on most, the home page's own navigation on the other.
+    assert_eq!(stats.rendered, 18, "{stats:?}");
+}
+
+#[test]
+fn docs_description_edit_renders_only_its_page() {
+    let mut h = Harness::fixture("docs_like");
+    h.edit(
+        "content/guide/collections.md",
+        "description: Turn",
+        "description: Make",
+    );
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 1, "{stats:?}");
+}
+
+#[test]
+fn docs_module_edit_renders_its_users() {
+    let mut h = Harness::fixture("docs_like");
+    h.edit(
+        "theme/modules/logo.rhai",
+        "role=\"img\"",
+        "role=\"img\" data-x=\"1\"",
+    );
+    let stats = h.rebuild();
+    assert!(stats.rendered > 0, "{stats:?}");
+    h.edit(
+        "theme/modules/page_chrome.rhai",
+        "Edit this page on GitHub",
+        "Edit this page",
+    );
+    h.rebuild();
+}
+
+// ----- randomized edit sequences -----
+
+/// A small deterministic generator, so a failing sequence can be replayed from its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len())]
+    }
+}
+
+impl Harness {
+    fn owned(files: &[(&'static str, String)]) -> Self {
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        Self::new(&refs)
+    }
+
+    /// The Markdown pages under `content/`, relative to the site.
+    fn markdown(&self) -> Vec<String> {
+        let mut pages = Vec::new();
+        for entry in walkdir::WalkDir::new(self.path("content")) {
+            let entry = entry.unwrap();
+            if entry.path().extension().is_some_and(|e| e == "md") {
+                let rel = entry.path().strip_prefix(&self.root).unwrap();
+                pages.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        pages.sort();
+        pages
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.path(rel)).unwrap_or_default()
+    }
+
+    /// One random edit, described for the failure message.
+    fn random_edit(&mut self, rng: &mut Rng, n: usize) -> String {
+        let pages = self.markdown();
+        let page = rng.pick(&pages).clone();
+        let text = self.read(&page);
+        match rng.below(18) {
+            0 => {
+                self.write(&page, &format!("{text}\nMore text {n}.\n"));
+                format!("append to {page}")
+            }
+            1 => {
+                let title = format!("Title {n}");
+                let new = replace_line(&text, "title:", &format!("title: {title}"));
+                self.write(&page, &new);
+                format!("retitle {page}")
+            }
+            2 => {
+                let new = if text.contains("description:") {
+                    replace_line(&text, "description:", &format!("description: Desc {n}"))
+                } else {
+                    text.replacen("---\n", &format!("---\ndescription: Desc {n}\n"), 1)
+                };
+                self.write(&page, &new);
+                format!("describe {page}")
+            }
+            3 => {
+                let new = if text.contains("draft: true") {
+                    text.replace("draft: true\n", "")
+                } else {
+                    text.replacen("---\n", "---\ndraft: true\n", 1)
+                };
+                self.write(&page, &new);
+                format!("toggle draft of {page}")
+            }
+            4 => {
+                self.write(
+                    "includes/note.md",
+                    &format!("Note {n}: {{{{ include.text }}}}\n"),
+                );
+                "edit include".into()
+            }
+            5 => {
+                self.write(
+                    "data/menu.toml",
+                    &format!("[[items]]\nlabel = \"Home {n}\"\nurl = \"/\"\n"),
+                );
+                "edit data".into()
+            }
+            6 => {
+                let rel = format!("content/blog/new-{n}.md");
+                self.write(
+                    &rel,
+                    &format!(
+                        "---\ntitle: New {n}\ndate: 2026-0{}-15\n---\n# New\n\nNew page.\n",
+                        1 + n % 9
+                    ),
+                );
+                format!("add {rel}")
+            }
+            7 => {
+                if page.ends_with("index.md") {
+                    return "skip remove".into();
+                }
+                self.remove(&page);
+                format!("remove {page}")
+            }
+            8 => {
+                let layout = self.read("layouts/default.html");
+                self.write(
+                    "layouts/default.html",
+                    &layout.replacen("<main>", &format!("<main data-n=\"{n}\">"), 1),
+                );
+                "edit layout".into()
+            }
+            9 => {
+                self.write(
+                    "content/blog/three.rhai",
+                    &format!("let greeting = \"hi {n}\";\n"),
+                );
+                "edit sidecar".into()
+            }
+            10 => {
+                let dir = self.read("content/blog/_dir.toml");
+                let new = if dir.contains("news") {
+                    "tags = [\"old\", \"new\"]\n".to_string()
+                } else {
+                    "tags = [\"news\"]\n".to_string()
+                };
+                self.write("content/blog/_dir.toml", &new);
+                "edit _dir.toml".into()
+            }
+            11 => {
+                self.write("static/img/a.png", &format!("png-{n}"));
+                "edit image".into()
+            }
+            12 => {
+                self.write(
+                    "static/css/_parts.css",
+                    &format!("p {{ margin: {}px }}\n", n % 7),
+                );
+                "edit css partial".into()
+            }
+            13 => {
+                self.write(
+                    "modules/fmt.rhai",
+                    &format!("fn up(s) {{ s.to_upper() + \"{n}\" }}\n"),
+                );
+                "edit module".into()
+            }
+            14 => {
+                let new = if text.contains("{{ broken() }}") {
+                    text.replace("{{ broken() }}", "")
+                } else {
+                    format!("{text}\n{{{{ broken() }}}}\n")
+                };
+                self.write(&page, &new);
+                format!("break or fix {page}")
+            }
+            15 => {
+                self.write("data/count.rhai", &format!("40 + {n}\n"));
+                "edit data script".into()
+            }
+            16 => {
+                self.write(&page, &format!("{text}\n## Heading {n}\n\nText.\n"));
+                format!("add a heading to {page}")
+            }
+            _ => {
+                if page.ends_with("index.md") {
+                    return "skip rename".into();
+                }
+                let to = page.replace(".md", &format!("-{n}.md"));
+                self.rename(&page, &to);
+                format!("rename {page}")
+            }
+        }
+    }
+}
+
+/// `text` with the first line starting with `prefix` replaced by `line`.
+fn replace_line(text: &str, prefix: &str, line: &str) -> String {
+    let mut done = false;
+    text.lines()
+        .map(|l| {
+            if !done && l.starts_with(prefix) {
+                done = true;
+                line.to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn random_sequences(hash: bool) {
+    for seed in 1..=8u64 {
+        let mut h = Harness::owned(&sites::rich(hash));
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut log = Vec::new();
+        for n in 0..30 {
+            let edits = 1 + rng.below(2);
+            for _ in 0..edits {
+                log.push(h.random_edit(&mut rng, n));
+            }
+            let missed = rng.below(6) == 0;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if missed { h.rescan() } else { h.rebuild() }
+            }));
+            if let Err(e) = result {
+                let message = e.downcast_ref::<String>().cloned().unwrap_or_default();
+                panic!("seed {seed}, hash {hash}, after {log:#?}\n{message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn randomized_edit_sequences() {
+    random_sequences(false);
+}
+
+#[test]
+fn randomized_edit_sequences_with_hashing() {
+    random_sequences(true);
+}
+
+#[test]
+fn the_rich_fixture_builds_cleanly_and_reuses_pages() {
+    for hash in [false, true] {
+        let tmp = Harness::owned(&sites::rich(hash));
+        let rendered = Site::load_and_render(&tmp.root, &LoadOptions::default(), &options(false))
+            .unwrap()
+            .1;
+        if let Err(failure) = &rendered {
+            panic!("hash = {hash}: {failure:#?}");
+        }
+        let mut h = tmp;
+        h.append("content/blog/two.md", "\nMore.\n");
+        let stats = h.rebuild();
+        assert_eq!(stats.rendered, 1, "hash = {hash}: {stats:?}");
+        assert!(stats.reused >= 7, "{stats:?}");
+    }
+}
+
+#[test]
+fn a_panicking_rebuild_resets_the_session() {
+    let mut h = Harness::new(&sites::blog());
+    let all = h.pages();
+    h.edit("content/blog/one.md", "Later text.", "Edited.");
+    h.session.panic_next_rebuild();
+    let touched = h.touched.clone();
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.session.rebuild(&touched)));
+    assert!(panicked.is_err());
+    // The edit's event was consumed by the rebuild that panicked; the next renders everything regardless.
+    assert_eq!(h.rescan().rendered, all);
+}
+
+#[test]
+fn reported_canonical_paths_are_matched_under_the_root_as_given() {
+    let mut h = Harness::new(&sites::blog());
+    let path = h.path("content/blog/one.md");
+    let text = fs::read_to_string(&path).unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    // Same length and modification time: only a content comparison can see the edit.
+    let edited = text.replacen("Later text.", "Later TEXT.", 1);
+    fs::write(&path, &edited).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(meta.modified().unwrap()).unwrap();
+    drop(file);
+    let reported = BTreeSet::from([path.canonicalize().unwrap()]);
+    assert_eq!(h.rebuild_reporting(&reported).rendered, 1);
+}
+
+// ----- reverting one of several edits, and settings a parse depends on -----
+
+#[test]
+fn revert_two_deps_edited_then_second_reverted() {
+    let mut h = Harness::new(&[
+        ("data/x.json", "{\"n\": 1}"),
+        ("includes/x.md", "X one\n"),
+        (
+            "content/a.md",
+            &page(
+                "A",
+                "{{ load_data(\"data/x.json\").n }}\n\n{{ include(\"x.md\") }}\n",
+            ),
+        ),
+    ]);
+    h.write("data/x.json", "{\"n\": 2}");
+    h.write("includes/x.md", "X two\n");
+    h.rebuild();
+    h.write("includes/x.md", "X one\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_include_and_page_edited_together_then_include_reverted() {
+    let mut h = Harness::new(&[
+        ("includes/x.md", "X one\n"),
+        ("content/a.md", &page("A", "{{ include(\"x.md\") }}\n")),
+        ("content/b.md", &page("B", "B\n")),
+    ]);
+    h.edit("content/a.md", "title: A", "title: A2");
+    h.write("includes/x.md", "X two\n");
+    h.rebuild();
+    h.write("includes/x.md", "X one\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_sidecar_and_page_edited_together_then_sidecar_reverted() {
+    let mut h = Harness::new(&[
+        ("content/a.rhai", "let g = \"one\";\n"),
+        ("content/a.md", &page("A", "{{ g }}\n")),
+    ]);
+    h.edit("content/a.md", "title: A", "title: A2");
+    h.write("content/a.rhai", "let g = \"two\";\n");
+    h.rebuild();
+    h.write("content/a.rhai", "let g = \"one\";\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_config_edit_with_include_edit_then_revert() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"T\"\n"),
+        ("includes/x.md", "X one\n"),
+        ("content/a.md", &page("A", "{{ include(\"x.md\") }}\n")),
+    ]);
+    h.edit("reuben.toml", "title = \"T\"", "title = \"T2\"");
+    h.write("includes/x.md", "X two\n");
+    h.rebuild();
+    h.write("includes/x.md", "X one\n");
+    h.rebuild();
+}
+
+#[test]
+fn revert_new_layout_file_with_data_file_edit_then_revert() {
+    let mut h = Harness::new(&[
+        ("data/x.json", "{\"n\": 1}"),
+        (
+            "content/a.md",
+            &page("A", "{{ load_data(\"data/x.json\").n }}\n"),
+        ),
+    ]);
+    h.write("layouts/unused.html", "<p>{{ content }}</p>");
+    h.write("data/x.json", "{\"n\": 2}");
+    h.rebuild();
+    h.write("data/x.json", "{\"n\": 1}");
+    h.rebuild();
+}
+
+#[test]
+fn toggling_math_parses_includes_again() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"T\"\n[markdown]\nmath = true\n"),
+        ("includes/x.md", "$$\n{{ include.c[0].title }}\n$$\n"),
+        ("content/blog/a.md", &page("A", "A\n")),
+        (
+            "content/index.md",
+            &page(
+                "I",
+                "{{ include(\"x.md\", #{ c: collections.blog.pages }) }}\n",
+            ),
+        ),
+    ]);
+    h.edit("reuben.toml", "math = true", "math = false");
+    h.rebuild();
+    h.edit("content/blog/a.md", "title: A", "title: A2");
+    h.rebuild();
+}
+
+// ----- inputs found in the final review -----
+
+#[test]
+fn a_bound_module_that_breaks_skips_the_page() {
+    let mut h = Harness::new(&[
+        ("modules/m.rhai", "fn f() { 1 }\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\nmodules: [m]\n---\n# A\n\nText [x](@/b.md#nope)\n",
+        ),
+        ("content/b.md", &page("B", "# B\n\nB text\n")),
+    ]);
+    h.write("modules/m.rhai", "fn f( { 1 }\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_caught_relative_include_that_appears() {
+    let mut h = Harness::new(&[(
+        "content/a.md",
+        &page(
+            "A",
+            "{{ try { include(\"./_note.md\") } catch { \"none\" } }}\n",
+        ),
+    )]);
+    h.write("content/_note.md", "Hello note\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_caught_relative_import_that_appears() {
+    let mut h = Harness::new(&[(
+        "content/a.md",
+        &page(
+            "A",
+            "{{ try { import \"./m\" as m; m::f() } catch { \"none\" } }}\n",
+        ),
+    )]);
+    h.write("content/m.rhai", "fn f() { \"from m\" }\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_module_function_does_not_hide_a_native_one() {
+    let mut h = Harness::new(&[
+        ("modules/util.rhai", "fn get(k) { k }\n"),
+        ("content/blog/one.md", &page("One", "One\n")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "{{ import \"util\" as u; u::get(1); let x = collections.blog.pages[0].get(\"title\"); x }}\n",
+            ),
+        ),
+    ]);
+    h.edit("content/blog/one.md", "title: One", "title: Uno");
+    h.rebuild();
+}
+
+#[test]
+fn a_pointer_to_a_native_function_reads_its_arguments() {
+    let mut h = Harness::new(&[
+        ("content/blog/one.md", &page("One", "One\n")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "{{ let f = Fn(\"to_string\"); let s = f.call(collections.blog.pages[0]); s.len() }}\n",
+            ),
+        ),
+    ]);
+    h.edit("content/blog/one.md", "title: One", "title: Uno longer");
+    h.rebuild();
+}

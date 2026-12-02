@@ -156,6 +156,34 @@ fn serve_rebuilds_on_change() {
     );
 }
 
+#[test]
+fn serve_rebuild_renders_only_the_edited_page() {
+    let tmp = site("Home\n");
+    tmp.child("content/other.md")
+        .write_str(&page("Other"))
+        .unwrap();
+    let serve = start(tmp.path());
+    tmp.child("content/other.md")
+        .write_str(&page("Other, edited"))
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    let line = loop {
+        let left = end
+            .checked_duration_since(Instant::now())
+            .expect("a rebuild line");
+        match serve.stdout.recv_timeout(left) {
+            Ok(line) if line.starts_with("Rebuilt ") => break line,
+            Ok(_) => {}
+            Err(_) => panic!("no rebuild line; stderr: {}", serve_stderr(&serve)),
+        }
+    };
+    assert!(line.starts_with("Rebuilt 1 of 2 pages in "), "{line}");
+    assert!(wait_until(Duration::from_secs(5), || get(
+        serve.port, "/other/"
+    )
+    .is_some_and(|(_, b)| b.contains("Other, edited"))));
+}
+
 fn serve_stderr(serve: &Serve) -> String {
     serve.stderr.lock().unwrap().clone()
 }

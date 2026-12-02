@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::doc::{Document, Fill, Node, NodeKind, Span};
+use crate::incremental::record::{self, LinkSeen};
 
 /// A link destination that names a Markdown source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +178,8 @@ impl PageIndex {
         if fragment.is_empty() || !before.starts_with('/') || before.starts_with("//") {
             return None;
         }
+        // Which page a URL names depends on every page's URL.
+        record::note_by_url();
         let path = before.split('?').next().unwrap_or(before);
         let path = path.strip_prefix(base)?;
         if !path.is_empty() && !path.starts_with('/') {
@@ -224,18 +227,31 @@ impl PageIndex {
             }
         }
         let target: PathBuf = parts.iter().collect();
-        match self.pages.get(&target) {
+        let found = self.pages.get(&target);
+        let suggestion = found.is_none().then(|| self.suggest(&target)).flatten();
+        if record::recording() {
+            record::note_link(&target, LinkSeen::new(found, suggestion.clone()));
+        }
+        match found {
             Some(t) if t.excluded_draft => Err(LinkProblem::Draft { target }),
             Some(t) => Ok(Resolved {
                 route_url: t.url.clone(),
                 target,
                 suffix: link.suffix.clone(),
             }),
-            None => {
-                let suggestion = self.suggest(&target);
-                Err(LinkProblem::Missing { target, suggestion })
-            }
+            None => Err(LinkProblem::Missing { target, suggestion }),
         }
+    }
+
+    /// Every page a link can name, by its path under `content/`.
+    pub(crate) fn entries(&self) -> &BTreeMap<PathBuf, Target> {
+        &self.pages
+    }
+
+    /// What a link to `rel` sees now, to compare with what an earlier render's link saw.
+    pub(crate) fn seen(&self, rel: &Path) -> LinkSeen {
+        let found = self.pages.get(rel);
+        LinkSeen::new(found, found.is_none().then(|| self.suggest(rel)).flatten())
     }
 
     fn suggest(&self, target: &Path) -> Option<PathBuf> {

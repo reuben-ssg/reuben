@@ -182,7 +182,8 @@ impl From<Vec<Error>> for Failure {
 }
 
 /// A page's rendered text and what the checks found in it.
-struct Rendered {
+#[derive(Debug, Clone)]
+pub(crate) struct Rendered {
     html: String,
     findings: Vec<Finding>,
     /// Local links of the page, to be checked once every output file is known.
@@ -192,6 +193,29 @@ struct Rendered {
     ids: Option<HashSet<String>>,
     /// The `#anchor`s this page's source links ask for, to be checked against their target's ids.
     anchors: Vec<AnchorRequest>,
+}
+
+/// Gives a render earlier results for pages whose inputs haven't changed.
+pub(crate) trait Reuse: Sync {
+    /// The stored result of `page`, if it can stand for a fresh render. `assets` is the map the page would render
+    /// with, and `ids_now` whether its ids would be collected now because another file may replace its output.
+    fn reuse(&self, page: &Page, assets: &AssetMap, ids_now: bool) -> Option<Rendered>;
+}
+
+/// One page a render rendered rather than reused.
+#[derive(Debug)]
+pub(crate) struct Done {
+    pub source: PathBuf,
+    /// The result when the page rendered, `None` when it failed.
+    pub result: Option<Rendered>,
+    pub deps: crate::incremental::record::Deps,
+    pub ids_now: bool,
+}
+
+/// A render that reuses what it can, and collects what it rendered.
+struct Session<'r> {
+    reuse: &'r dyn Reuse,
+    done: Mutex<Vec<Done>>,
 }
 
 impl Rendered {
@@ -492,7 +516,30 @@ impl Site {
     /// Renders the whole site into memory. Nothing touches the disk, and no file is `OutputFile::Staged`.
     pub fn render(&self, opts: &RenderOptions) -> Result<(Output, BuildReport), Failure> {
         let pool = Pool::new(opts.jobs);
-        pool.install(|| self.render_into(opts, None, &pool, Teardown::Drop))
+        pool.install(|| self.render_into(opts, None, &pool, Teardown::Drop, None))
+    }
+
+    /// [`Site::render`], taking each page's result from `reuse` when it has one. Every other page renders while
+    /// recording what it resolved, and comes back in the list, in no particular order. Everything that looks across
+    /// pages (collisions, collections, stylesheets, hashing, the sitemap, anchors and `link-target`) is worked out
+    /// afresh from the merged results, as a clean render does.
+    pub(crate) fn render_reusing(
+        &self,
+        opts: &RenderOptions,
+        reuse: &dyn Reuse,
+    ) -> (RenderResult, Vec<Done>) {
+        let pool = Pool::new(opts.jobs);
+        let session = Session {
+            reuse,
+            done: Mutex::new(Vec::new()),
+        };
+        let result =
+            pool.install(|| self.render_into(opts, None, &pool, Teardown::Drop, Some(&session)));
+        let done = session
+            .done
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (result, done)
     }
 
     /// Loads the site at `root` and renders it into memory, both on one pool of `opts.jobs` threads. The site comes
@@ -505,7 +552,7 @@ impl Site {
         let pool = Pool::new(opts.jobs);
         pool.install(|| {
             let site = Site::load_with(root, load).map_err(|errors| pool.with_error(errors))?;
-            let rendered = site.render_into(opts, None, &pool, Teardown::Drop);
+            let rendered = site.render_into(opts, None, &pool, Teardown::Drop, None);
             Ok((site, rendered))
         })
     }
@@ -557,7 +604,12 @@ impl Site {
         stage: Option<&Path>,
         pool: &Pool,
         teardown: Teardown,
+        session: Option<&Session<'_>>,
     ) -> Result<(Output, BuildReport), Failure> {
+        debug_assert!(
+            stage.is_none() || session.is_none(),
+            "a staged page keeps no text to reuse"
+        );
         let (pages, drafts): (Vec<&Page>, Vec<&Page>) = self
             .pages
             .iter()
@@ -587,13 +639,15 @@ impl Site {
         };
         let stager = stage.map(|dir| Stage::new(dir.to_path_buf()));
         let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
+        let ids_now = |page: &Page| {
+            !colliding.is_empty()
+                && colliding.contains(&page.route.file.to_string_lossy().to_lowercase())
+        };
         let render_one = |page: &&Page, assets: &Arc<AssetMap>| -> Result<Rendered, Failed> {
             let (html, tree, anchors) = self.render_page(page, &scopes, assets, &layouts)?;
             splice::ensure_no_placeholders(&page.source, &html)
                 .map_err(|e| Failed::from(vec![e]))?;
-            let ids_now = !colliding.is_empty()
-                && colliding.contains(&page.route.file.to_string_lossy().to_lowercase());
-            let mut done = check_html(page, html, tree, anchors, ids_now);
+            let mut done = check_html(page, html, tree, anchors, ids_now(page));
             if let Some(stage) = stager.as_ref().filter(|_| !is_css(&page.route.file)) {
                 if let Err(e) = stage.write(&page.route.file, done.html.as_bytes()) {
                     return Err(Failed {
@@ -608,10 +662,50 @@ impl Site {
         errors.extend(pool.error.clone());
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
         // as empty.
-        let render_all =
-            |batch: &[&Page], assets: &Arc<AssetMap>| -> Vec<Result<Rendered, Failed>> {
-                pool.install(|| batch.par_iter().map(|p| render_one(p, assets)).collect())
+        let render_all = |batch: &[&Page],
+                          assets: &Arc<AssetMap>|
+         -> Vec<Result<Rendered, Failed>> {
+            let Some(session) = session else {
+                return pool.install(|| batch.par_iter().map(|p| render_one(p, assets)).collect());
             };
+            // Pages whose stored result still stands are reused; the rest render while recording.
+            let mut results: Vec<Option<Result<Rendered, Failed>>> = batch
+                .iter()
+                .map(|p| session.reuse.reuse(p, assets, ids_now(p)).map(Ok))
+                .collect();
+            let todo: Vec<(usize, &Page)> = batch
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| results[*i].is_none())
+                .map(|(i, p)| (i, *p))
+                .collect();
+            let fresh: Vec<_> = pool.install(|| {
+                todo.par_iter()
+                    .map(|&(i, page)| {
+                        let (result, deps) =
+                            crate::incremental::record::capture(|| render_one(&page, assets));
+                        (i, page, result, deps)
+                    })
+                    .collect()
+            });
+            let mut done = session
+                .done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (i, page, result, deps) in fresh {
+                done.push(Done {
+                    source: page.source.clone(),
+                    result: result.as_ref().ok().cloned(),
+                    deps,
+                    ids_now: ids_now(page),
+                });
+                results[i] = Some(result);
+            }
+            results
+                .into_iter()
+                .map(|r| r.expect("every page is reused or rendered"))
+                .collect()
+        };
         let run_css =
             |jobs: &[(CssJob, bool)], templates: &CssTemplates, assets: Option<&AssetMap>| {
                 pool.install(|| {
@@ -1029,6 +1123,7 @@ impl Site {
             staging.as_deref().ok(),
             pool,
             teardown,
+            None,
         );
         let (output, report, staging) = match (rendered, staging) {
             (Ok((output, report)), Ok(staging)) => (output, report, staging),
@@ -1122,6 +1217,10 @@ impl Site {
         assets: &Arc<AssetMap>,
         layouts: &Layouts,
     ) -> Result<(String, Option<TreeReport>, Vec<AnchorRequest>), Failed> {
+        // A module the page binds is an input even if no block calls it: it failing to compile skips the page.
+        for binding in page.modules.iter() {
+            crate::incremental::record::note_file(&binding.key);
+        }
         if self.binds_failed_module(page) {
             return Err(Failed::default());
         }
@@ -1375,6 +1474,34 @@ impl Site {
             }
         }
         (errors, colliding)
+    }
+}
+
+impl Site {
+    /// Renders every page in the build, one after another on this thread, each under its own recording frame, and
+    /// returns each page's source, whether it rendered, and what it resolved.
+    #[cfg(test)]
+    pub(crate) fn render_recorded(&self) -> Vec<(PathBuf, bool, crate::incremental::record::Deps)> {
+        let pages: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
+        let (collections, _) = collections::build_with(&pages, &self.config, true);
+        let index = Arc::new(self.page_index(false));
+        let scopes = page::SiteScopes {
+            site: &self.site_map,
+            data: &self.data.value,
+            collections: &collections,
+            pages: &index,
+        };
+        let assets = self.asset_map(false);
+        let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
+        pages
+            .iter()
+            .map(|page| {
+                let (result, deps) = crate::incremental::record::capture(|| {
+                    self.render_page(page, &scopes, &assets, &layouts)
+                });
+                (page.source.clone(), result.is_ok(), deps)
+            })
+            .collect()
     }
 }
 
@@ -2097,6 +2224,107 @@ mod tests {
             .count()
     }
 
+    /// Reuses whatever an earlier render rendered.
+    struct Stored(HashMap<PathBuf, Rendered>);
+
+    impl Reuse for Stored {
+        fn reuse(&self, page: &Page, _: &AssetMap, _: bool) -> Option<Rendered> {
+            self.0.get(&page.source).cloned()
+        }
+    }
+
+    /// A render's result in a form two renders can be compared by: every output file, then the errors or the report.
+    fn comparable(result: &RenderResult) -> String {
+        match result {
+            Ok((output, report)) => format!("{:?}\n{report:?}", output.files),
+            Err(failure) => format!("{failure:?}"),
+        }
+    }
+
+    fn reuse_site(hash: bool) -> assert_fs::TempDir {
+        site_dir(&[
+            (
+                "reuben.toml",
+                &format!("base_url = \"https://x.dev/\"\n[assets]\nhash = {hash}\n"),
+            ),
+            (
+                "layouts/default.html",
+                "<html lang=\"en\"><head><title>{{ page.title }}</title><link rel=\"stylesheet\" href=\"{{ asset(\"site.css\") }}\"></head><body><main>{{ content }}</main></body></html>",
+            ),
+            ("static/site.css", "body { color: red }"),
+            ("static/img/a.png", "png"),
+            (
+                "content/index.md",
+                "---\ntitle: Home\n---\n# Home\n\n[Guide](@/guide/a.md) ![logo](/img/a.png)\n\n[nowhere](/nope/)\n",
+            ),
+            (
+                "content/guide/a.md",
+                "---\ntitle: A\n---\n# A\n\n{{ collections.guide.len() }}\n\n<img src=\"/img/a.png\">\n",
+            ),
+            (
+                "content/guide/b.md",
+                "---\ntitle: B\n---\n# B\n\n[back](@/index.md#home)\n",
+            ),
+            (
+                "static/feed.xml",
+                "---\ntitle: feed\n---\n<feed>{{ collections.guide.pages.map(|p| p.title) }}</feed>\n",
+            ),
+        ])
+    }
+
+    #[test]
+    fn reusing_every_page_renders_none_and_matches_a_render() {
+        for hash in [false, true] {
+            let tmp = reuse_site(hash);
+            let site = Site::load(tmp.path()).unwrap();
+            let opts = RenderOptions {
+                drafts: false,
+                jobs: None,
+            };
+            let clean = site.render(&opts);
+            let (first, done) = site.render_reusing(&opts, &Stored(HashMap::new()));
+            assert_eq!(comparable(&first), comparable(&clean), "hash = {hash}");
+            assert_eq!(done.len(), 4, "every page renders the first time");
+            let stored = Stored(
+                done.into_iter()
+                    .map(|d| (d.source, d.result.expect("every page renders")))
+                    .collect(),
+            );
+            let site = Site::load(tmp.path()).unwrap();
+            let (second, done) = site.render_reusing(&opts, &stored);
+            assert!(done.is_empty(), "nothing renders the second time");
+            assert_eq!(comparable(&second), comparable(&clean), "hash = {hash}");
+        }
+    }
+
+    #[test]
+    fn reused_pages_keep_their_findings_in_order() {
+        let tmp = reuse_site(false);
+        let site = Site::load(tmp.path()).unwrap();
+        let opts = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let (Ok((_, clean)), done) = site.render_reusing(&opts, &Stored(HashMap::new())) else {
+            panic!("the site renders");
+        };
+        assert!(
+            !clean.findings.is_empty(),
+            "the site has a link-target finding"
+        );
+        let stored = Stored(
+            done.into_iter()
+                .filter(|d| !d.source.ends_with("b.md"))
+                .map(|d| (d.source, d.result.unwrap()))
+                .collect(),
+        );
+        let (Ok((_, again)), done) = site.render_reusing(&opts, &stored) else {
+            panic!("the site renders");
+        };
+        assert_eq!(done.len(), 1);
+        assert_eq!(again, clean);
+    }
+
     fn render_site(dir: &Path) -> Result<(Output, BuildReport), Failure> {
         Site::load(dir)
             .map_err(Failure::from)?
@@ -2608,7 +2836,7 @@ mod tests {
         };
         let pool = Pool::new(opts.jobs);
         let (output, _) = site
-            .render_into(&opts, Some(&stage), &pool, Teardown::Drop)
+            .render_into(&opts, Some(&stage), &pool, Teardown::Drop, None)
             .unwrap();
         let about = Path::new("about/index.html");
         assert_eq!(output.files.get(about), Some(&OutputFile::Staged));

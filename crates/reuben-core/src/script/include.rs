@@ -28,6 +28,7 @@ use crate::config::MarkdownConfig;
 use crate::doc::{Document, Node, NodeKind, Origin, Span};
 use crate::error::{Error, ErrorKind};
 use crate::headings;
+use crate::incremental::record;
 use crate::links::relative_links;
 use crate::markdown;
 use crate::splice::{self, Output};
@@ -138,6 +139,9 @@ struct Entry {
     /// The render failed after reaching a module that failed at load, whose error explains it, so the entry reports
     /// none of its own and a script that uses it counts as reaching that module. Set before `rendered`.
     on_failed_module: AtomicBool,
+    /// What the render resolved, for an incremental build to record against every page that uses the entry.
+    /// Set before `rendered`.
+    deps: OnceLock<record::Deps>,
 }
 
 impl Entry {
@@ -481,6 +485,7 @@ impl IncludeRegistry {
     ) -> Result<Arc<Entry>, String> {
         check_args(engine, name, &args)?;
         let real = lookup::find(&self.roots, Kind::Include, name, from).map_err(|e| e.0)?;
+        record::note_file(&real);
         if !matches!(
             real.extension().and_then(|e| e.to_str()),
             Some("md" | "rhai")
@@ -546,11 +551,15 @@ impl IncludeRegistry {
         if owner {
             let collector = CallCollector::start();
             // Kept on the entry rather than this thread, so every use of it counts the same whichever page rendered it.
-            let (result, reached) =
-                super::modules::watch_failed_modules(|| self.render(engine, &key.0, args, &entry));
+            // Captured whether or not this thread is recording: the entry is reused by every page of the build,
+            // and the first to render it may be one that isn't, such as a data script's.
+            let ((result, reached), deps) = record::capture(|| {
+                super::modules::watch_failed_modules(|| self.render(engine, &key.0, args, &entry))
+            });
             entry
                 .on_failed_module
                 .store(reached && result.is_err(), Ordering::Release);
+            let _ = entry.deps.set(deps);
             let _ = entry.failed_calls.set(collector.finish());
             let _ = entry.rendered.set(result);
         } else {
@@ -567,6 +576,7 @@ impl IncludeRegistry {
             failed_calls: OnceLock::new(),
             callers: Mutex::default(),
             on_failed_module: AtomicBool::new(false),
+            deps: OnceLock::new(),
         }
     }
 
@@ -1207,10 +1217,14 @@ fn call(
         .map(PathBuf::from)
         .or_else(super::current_file);
     let entry = registry.include(ctx.engine(), name, args, from.as_deref())?;
+    if let Some(deps) = entry.deps.get() {
+        record::merge(deps);
+    }
     let page = super::current_page();
     // Done on every use, cached or not and caught or not, so which pages reach a failure doesn't depend on which
     // page rendered an include first.
     if entry.reaches_failure() {
+        record::note_failed();
         note_failed_call(&entry);
         if let Some(page) = &page {
             entry.record(page);
