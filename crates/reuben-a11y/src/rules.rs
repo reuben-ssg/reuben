@@ -15,10 +15,12 @@ pub enum Rule {
     FormLabel,
     LinkTarget,
     RegionName,
+    MissingField,
+    ShadowedFunction,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 13] = [
+    pub const ALL: [Rule; 15] = [
         Rule::HeadingOrder,
         Rule::LinkText,
         Rule::ImgAlt,
@@ -32,6 +34,8 @@ impl Rule {
         Rule::FormLabel,
         Rule::LinkTarget,
         Rule::RegionName,
+        Rule::MissingField,
+        Rule::ShadowedFunction,
     ];
 
     /// Whether `check_page` checks the rule on a finished page's HTML; the others run on the document tree. A page
@@ -50,7 +54,9 @@ impl Rule {
             | Rule::LinkText
             | Rule::ImgAlt
             | Rule::HeadingIdUnique
-            | Rule::TableHeader => false,
+            | Rule::TableHeader
+            | Rule::MissingField
+            | Rule::ShadowedFunction => false,
         }
     }
 
@@ -69,6 +75,8 @@ impl Rule {
             Rule::FormLabel => "form-label",
             Rule::LinkTarget => "link-target",
             Rule::RegionName => "region-name",
+            Rule::MissingField => "missing-field",
+            Rule::ShadowedFunction => "shadowed-function",
         }
     }
 
@@ -92,6 +100,8 @@ impl Rule {
             Rule::FormLabel => "Form controls have a label.",
             Rule::LinkTarget => "Internal links point at a page or file that is built.",
             Rule::RegionName => "Focusable regions, such as code blocks and tables, have a name.",
+            Rule::MissingField => "A script reads a field that no page or data file has",
+            Rule::ShadowedFunction => "A script function replaces a Reuben helper or Rhai built-in",
         }
     }
 }
@@ -155,9 +165,19 @@ mod tests {
                 "form-label",
                 "link-target",
                 "region-name",
+                "missing-field",
+                "shadowed-function",
             ]
         );
         assert_eq!(Rule::from_id("nope"), None);
+    }
+
+    #[test]
+    fn new_rules_are_not_html_rules() {
+        assert!(!Rule::MissingField.runs_on_html() && !Rule::ShadowedFunction.runs_on_html());
+        let rules = RuleSet::all();
+        assert!(rules.is_on(Rule::MissingField));
+        assert!(rules.is_on(Rule::ShadowedFunction));
     }
 
     #[test]
