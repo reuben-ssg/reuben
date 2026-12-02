@@ -325,9 +325,37 @@ fn assignments_are_writes() {
         read_at(&r, 2, 6),
         field_read("count", Receiver::Page, None, true)
     );
-    // Only the last step of the target is assigned; the steps before it are read.
-    assert!(!read_at(&r, 3, 6).write);
-    assert!(read_at(&r, 3, 8).write);
+    // Assigning inside `page.a` changes `a`; `b` is a key of its value, not a page field.
+    assert_eq!(
+        read_at(&r, 3, 6),
+        field_read("a", Receiver::Page, None, true)
+    );
+    assert_eq!(
+        read_at(&r, 3, 8),
+        field_read("b", Receiver::Unknown, None, true)
+    );
+}
+
+#[test]
+fn a_nested_page_read_is_unknown() {
+    let r = reads(&["page.author.name + page[\"author\"][\"name\"]"]);
+    assert_eq!(read_at(&r, 1, 6).receiver, Receiver::Page);
+    assert_eq!(
+        read_at(&r, 1, 13),
+        field_read("name", Receiver::Unknown, None, false)
+    );
+    assert_eq!(read_at(&r, 1, 25).receiver, Receiver::Page);
+    assert_eq!(read_at(&r, 1, 35).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_nested_item_read_is_unknown() {
+    let r = reads(&["for p in collections.blog.pages { p.meta.x }"]);
+    assert_eq!(read_at(&r, 1, 37).receiver, Receiver::Item);
+    assert_eq!(
+        read_at(&r, 1, 42),
+        field_read("x", Receiver::Unknown, None, false)
+    );
 }
 
 #[test]

@@ -81,18 +81,33 @@ struct Access<'r> {
     /// The variable the chain starts from.
     root: Option<&'r str>,
     path: DataPath<'r>,
-    /// The step is the target of an assignment.
+    /// The step is right on the root variable, so reads one of its fields rather than a key inside one.
+    first: bool,
+    /// The chain is the target of an assignment, so each of its steps changes the field it names.
     write: bool,
 }
 
 impl<'r> Access<'r> {
     /// The chain's start, from the expression it starts at.
     fn start(lhs: &Expr, root: Option<&'r str>, write: bool) -> Self {
-        let path = match lhs {
-            Expr::Variable(var, ..) if var.2.is_empty() && var.1 == "data" => DataPath::Top,
-            _ => DataPath::Unknown,
+        let (path, first) = match lhs {
+            Expr::Variable(var, ..) if var.2.is_empty() => {
+                let path = if var.1 == "data" {
+                    DataPath::Top
+                } else {
+                    DataPath::Unknown
+                };
+                (path, true)
+            }
+            Expr::ThisPtr(_) => (DataPath::Unknown, true),
+            _ => (DataPath::Unknown, false),
         };
-        Self { root, path, write }
+        Self {
+            root,
+            path,
+            first,
+            write,
+        }
     }
 
     /// The access after the step `step`. A method may return anything, so a chain past one is unknown.
@@ -105,13 +120,9 @@ impl<'r> Access<'r> {
             }
             (below @ DataPath::Below(_), _) => below,
         };
-        Self { path, ..self }
-    }
-
-    /// The access for a step that isn't the chain's last, so isn't assigned.
-    fn read(self) -> Self {
         Self {
-            write: false,
+            path,
+            first: false,
             ..self
         }
     }
@@ -518,7 +529,7 @@ impl<'a> Analyzer<'a> {
             return;
         };
         let (receiver, data_file) = match (at.root, kind, at.path) {
-            (Some("page"), 0, _) => (Receiver::Page, None),
+            (Some("page"), 0, _) if at.first => (Receiver::Page, None),
             (Some("data"), DATA | 0, DataPath::Top) => (Receiver::Data, None),
             (Some("data"), DATA | 0, DataPath::Below(top)) => {
                 (Receiver::Data, Some(top.to_string()))
@@ -810,11 +821,11 @@ impl<'a> Analyzer<'a> {
             }
             match rest {
                 Expr::Dot(next, f, _) => {
-                    let kind = self.index(base, at.read(), &next.lhs);
+                    let kind = self.index(base, at, &next.lhs);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
-                    let kind = self.index(base, at.read(), &next.lhs);
+                    let kind = self.index(base, at, &next.lhs);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
                 other => self.index(base, at, other),
@@ -822,11 +833,11 @@ impl<'a> Analyzer<'a> {
         } else {
             match rest {
                 Expr::Dot(next, f, _) => {
-                    let kind = self.term(base, at.read(), &next.lhs, bare);
+                    let kind = self.term(base, at, &next.lhs, bare);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
-                    let kind = self.term(base, at.read(), &next.lhs, bare);
+                    let kind = self.term(base, at, &next.lhs, bare);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
                 term => self.term(base, at, term, bare),
