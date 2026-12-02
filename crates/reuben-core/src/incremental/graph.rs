@@ -42,7 +42,7 @@ impl DataReads {
 }
 
 /// What the value a property is read from holds, as far as the analysis can tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Receiver {
     /// The page's own `page` map.
     Page,
@@ -61,6 +61,17 @@ pub struct ReadSite {
     pub column: usize,
 }
 
+/// One property read: the name read and what it's read from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FieldRead {
+    pub name: String,
+    pub receiver: Receiver,
+    /// For a `Receiver::Data` read below `data.<top>`, the `<top>`. `None` for a read of `data.<top>` itself.
+    pub data_file: Option<String>,
+    /// The site assigns this field here (`x.name = …` or `x.name op= …`) rather than reading it.
+    pub write: bool,
+}
+
 /// What the static analysis found in all the code one page runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reads {
@@ -71,9 +82,9 @@ pub struct Reads {
     /// It depends on which fields an item has (`len`, `keys`), not only on their values.
     pub presence: bool,
     pub data: DataReads,
-    /// The receiver at each property read whose position is known. A read the analysis saw with two different
-    /// receivers is `Unknown`.
-    pub receivers: BTreeMap<ReadSite, Receiver>,
+    /// The property read at each site whose position is known. A read the analysis saw with two different
+    /// receivers or data files is `Unknown`.
+    pub receivers: BTreeMap<ReadSite, FieldRead>,
 }
 
 impl Reads {

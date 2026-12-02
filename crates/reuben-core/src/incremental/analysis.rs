@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use rhai::{AST, ASTFlags, ASTNode, Expr, FnCallExpr, Position, Stmt};
 
-use super::graph::{DataReads, Fields, ReadSite, Reads, Receiver};
+use super::graph::{DataReads, FieldRead, Fields, ReadSite, Reads, Receiver};
 use crate::doc::Span;
 
 /// What a value may hold, as bit flags. No flags: nothing from another page.
@@ -62,6 +62,59 @@ fn each_method(name: &str) -> Option<Each> {
         "all" | "some" | "none" | "for_each" | "index_of" => Each::Nothing,
         _ => return None,
     })
+}
+
+/// How far a `.` or `[]` chain has got below `data`, to name the data file a read is in.
+#[derive(Clone, Copy)]
+enum DataPath<'r> {
+    /// The next step reads `data.<top>`.
+    Top,
+    /// The chain is below `data.<top>`.
+    Below(&'r str),
+    /// The chain doesn't start at `data`, or the analysis can't name its top.
+    Unknown,
+}
+
+/// What a step of a `.` or `[]` chain needs to know about the chain.
+#[derive(Clone, Copy)]
+struct Access<'r> {
+    /// The variable the chain starts from.
+    root: Option<&'r str>,
+    path: DataPath<'r>,
+    /// The step is the target of an assignment.
+    write: bool,
+}
+
+impl<'r> Access<'r> {
+    /// The chain's start, from the expression it starts at.
+    fn start(lhs: &Expr, root: Option<&'r str>, write: bool) -> Self {
+        let path = match lhs {
+            Expr::Variable(var, ..) if var.2.is_empty() && var.1 == "data" => DataPath::Top,
+            _ => DataPath::Unknown,
+        };
+        Self { root, path, write }
+    }
+
+    /// The access after the step `step`. A method may return anything, so a chain past one is unknown.
+    fn after(self, step: &'r Expr) -> Self {
+        let path = match (self.path, step) {
+            (DataPath::Top, Expr::Property(prop, _)) => DataPath::Below(prop.2.as_str()),
+            (DataPath::Top, Expr::StringConstant(key, _)) => DataPath::Below(key.as_str()),
+            (DataPath::Below(_), Expr::MethodCall(..)) | (DataPath::Top | DataPath::Unknown, _) => {
+                DataPath::Unknown
+            }
+            (below @ DataPath::Below(_), _) => below,
+        };
+        Self { path, ..self }
+    }
+
+    /// The access for a step that isn't the chain's last, so isn't assigned.
+    fn read(self) -> Self {
+        Self {
+            write: false,
+            ..self
+        }
+    }
 }
 
 /// One file's code: its syntax trees, each with where it starts in the file.
@@ -155,7 +208,7 @@ struct Analyzer<'a> {
     presence: bool,
     data_keys: BTreeSet<String>,
     any_data: bool,
-    receivers: BTreeMap<ReadSite, Receiver>,
+    receivers: BTreeMap<ReadSite, FieldRead>,
     /// The function whose body is being walked, for `return`.
     current_fn: Option<String>,
     /// The function (or top-level code, `None`) each closure was written in. A closure shares the variables it
@@ -459,19 +512,30 @@ impl<'a> Analyzer<'a> {
         })
     }
 
-    fn receiver(&mut self, pos: Position, root: Option<&str>, kind: Kind) {
+    /// Records the read of `name`, at `pos`, from a value of `kind`.
+    fn receiver(&mut self, pos: Position, at: Access, kind: Kind, name: &str) {
         let Some(site) = self.site(pos) else {
             return;
         };
-        let class = match (root, kind) {
-            (Some("page"), 0) => Receiver::Page,
-            (Some("data"), DATA | 0) => Receiver::Data,
-            (_, ITEM) => Receiver::Item,
-            _ => Receiver::Unknown,
+        let (receiver, data_file) = match (at.root, kind, at.path) {
+            (Some("page"), 0, _) => (Receiver::Page, None),
+            (Some("data"), DATA | 0, DataPath::Top) => (Receiver::Data, None),
+            (Some("data"), DATA | 0, DataPath::Below(top)) => {
+                (Receiver::Data, Some(top.to_string()))
+            }
+            (Some("data"), DATA | 0, DataPath::Unknown) => (Receiver::Unknown, None),
+            (_, ITEM, _) => (Receiver::Item, None),
+            _ => (Receiver::Unknown, None),
         };
-        let slot = self.receivers.entry(site).or_insert(class);
-        if *slot != class {
-            *slot = Receiver::Unknown;
+        let slot = self.receivers.entry(site).or_insert_with(|| FieldRead {
+            name: name.to_string(),
+            receiver,
+            data_file: data_file.clone(),
+            write: at.write,
+        });
+        if slot.receiver != receiver || slot.data_file != data_file {
+            slot.receiver = Receiver::Unknown;
+            slot.data_file = None;
         }
     }
 
@@ -601,7 +665,7 @@ impl<'a> Analyzer<'a> {
             _ => {
                 // Setting a property or an element: walk the target for what it reads, and if the value may hold
                 // items, so may the variable at the root of the target.
-                let current = self.expr(lhs);
+                let current = self.access(lhs, true);
                 let value = match op {
                     None => value,
                     Some(op) => self.binary(&op, current, value),
@@ -669,17 +733,7 @@ impl<'a> Analyzer<'a> {
             Expr::ThisPtr(_) => self.var("this"),
             Expr::Stmt(block) => self.stmts(block.statements()),
             Expr::FnCall(call, _) => self.call(call, None),
-            Expr::Dot(chain, flags, _) => {
-                let base = self.expr(&chain.lhs);
-                let root = root_name(&chain.lhs);
-                let bare = matches!(chain.lhs, Expr::Variable(..) | Expr::ThisPtr(_));
-                self.chain(base, root.as_deref(), &chain.rhs, *flags, false, bare)
-            }
-            Expr::Index(chain, flags, _) => {
-                let base = self.expr(&chain.lhs);
-                let root = root_name(&chain.lhs);
-                self.chain(base, root.as_deref(), &chain.rhs, *flags, true, false)
-            }
+            Expr::Dot(..) | Expr::Index(..) => self.access(expr, false),
             Expr::And(parts, _) | Expr::Or(parts, _) => {
                 for part in parts.iter() {
                     let kind = self.expr(part);
@@ -694,6 +748,20 @@ impl<'a> Analyzer<'a> {
                 TOP
             }
         }
+    }
+
+    /// A `.` or `[]` chain, or any other expression. `write` says the chain's last step is assigned.
+    fn access(&mut self, expr: &Expr, write: bool) -> Kind {
+        let (chain, flags, index) = match expr {
+            Expr::Dot(chain, flags, _) => (chain, flags, false),
+            Expr::Index(chain, flags, _) => (chain, flags, true),
+            other => return self.expr(other),
+        };
+        let base = self.expr(&chain.lhs);
+        let root = root_name(&chain.lhs);
+        let at = Access::start(&chain.lhs, root.as_deref(), write);
+        let bare = !index && matches!(chain.lhs, Expr::Variable(..) | Expr::ThisPtr(_));
+        self.chain(base, at, &chain.rhs, *flags, index, bare)
     }
 
     /// What an array holding a value of `kind` may hold.
@@ -727,50 +795,50 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Follows the rest of a `.` or `[]` chain from a value of `base`. `index` says whether `rest` follows `[`.
-    fn chain(
+    fn chain<'r>(
         &mut self,
         base: Kind,
-        root: Option<&str>,
-        rest: &Expr,
+        at: Access<'r>,
+        rest: &'r Expr,
         flags: ASTFlags,
         index: bool,
         bare: bool,
     ) -> Kind {
         if index {
             if flags.intersects(ASTFlags::BREAK) {
-                return self.index(base, root, rest);
+                return self.index(base, at, rest);
             }
             match rest {
                 Expr::Dot(next, f, _) => {
-                    let kind = self.index(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, false, false)
+                    let kind = self.index(base, at.read(), &next.lhs);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
-                    let kind = self.index(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, true, false)
+                    let kind = self.index(base, at.read(), &next.lhs);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
-                other => self.index(base, root, other),
+                other => self.index(base, at, other),
             }
         } else {
             match rest {
                 Expr::Dot(next, f, _) => {
-                    let kind = self.term(base, root, &next.lhs, bare);
-                    self.chain(kind, root, &next.rhs, *f, false, false)
+                    let kind = self.term(base, at.read(), &next.lhs, bare);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
-                    let kind = self.term(base, root, &next.lhs, bare);
-                    self.chain(kind, root, &next.rhs, *f, true, false)
+                    let kind = self.term(base, at.read(), &next.lhs, bare);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
-                term => self.term(base, root, term, bare),
+                term => self.term(base, at, term, bare),
             }
         }
     }
 
     /// One `.name` or `.method(...)` step. `bare` says the step is called right on a variable.
-    fn term(&mut self, base: Kind, root: Option<&str>, term: &Expr, bare: bool) -> Kind {
+    fn term(&mut self, base: Kind, at: Access, term: &Expr, bare: bool) -> Kind {
         match term {
-            Expr::Property(prop, pos) => self.property(base, root, &prop.2, *pos),
-            Expr::MethodCall(call, _) => self.call(call, Some((base, root, bare))),
+            Expr::Property(prop, pos) => self.property(base, at, &prop.2, *pos),
+            Expr::MethodCall(call, _) => self.call(call, Some((base, at.root, bare))),
             _ => {
                 self.any_field(line!());
                 self.any_data = true;
@@ -780,8 +848,8 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Reading the property `name` of a value of `base`.
-    fn property(&mut self, base: Kind, root: Option<&str>, name: &str, pos: Position) -> Kind {
-        self.receiver(pos, root, base);
+    fn property(&mut self, base: Kind, at: Access, name: &str, pos: Position) -> Kind {
+        self.receiver(pos, at, base, name);
         let base = widen(base);
         let mut out = 0;
         if base & ITEM != 0 {
@@ -819,12 +887,12 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Indexing a value of `base` with `key`.
-    fn index(&mut self, base: Kind, root: Option<&str>, key: &Expr) -> Kind {
+    fn index(&mut self, base: Kind, at: Access, key: &Expr) -> Kind {
         let key_kind = self.expr(key);
         self.consume(key_kind);
         let (text, int) = match key {
             Expr::StringConstant(s, pos) => {
-                self.receiver(*pos, root, base);
+                self.receiver(*pos, at, base, s);
                 (Some(s.to_string()), false)
             }
             Expr::IntegerConstant(..) => (None, true),

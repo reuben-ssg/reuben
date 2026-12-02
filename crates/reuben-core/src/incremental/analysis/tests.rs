@@ -234,12 +234,109 @@ fn receivers_are_classified_at_each_read() {
             line,
             column,
         }]
+            .receiver
     };
     assert_eq!(at(2, 6), Receiver::Page);
     assert_eq!(at(2, 16), Receiver::Item);
     assert_eq!(at(2, 29), Receiver::Data);
     assert_eq!(at(2, 34), Receiver::Data);
     assert_eq!(at(2, 43), Receiver::Unknown);
+}
+
+/// The read at `line` and `column` of `u0.rhai`.
+fn read_at(r: &Reads, line: usize, column: usize) -> FieldRead {
+    r.receivers[&ReadSite {
+        file: "u0.rhai".into(),
+        line,
+        column,
+    }]
+        .clone()
+}
+
+fn field_read(name: &str, receiver: Receiver, data_file: Option<&str>, write: bool) -> FieldRead {
+    FieldRead {
+        name: name.to_string(),
+        receiver,
+        data_file: data_file.map(ToString::to_string),
+        write,
+    }
+}
+
+#[test]
+fn a_page_read_names_its_field() {
+    let r = reads(&["page.titel"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("titel", Receiver::Page, None, false)
+    );
+}
+
+#[test]
+fn an_item_read_names_its_field() {
+    let r = reads(&["for p in collections.blog.pages { p.dat }"]);
+    assert_eq!(
+        read_at(&r, 1, 37),
+        field_read("dat", Receiver::Item, None, false)
+    );
+}
+
+#[test]
+fn data_reads_name_their_data_file() {
+    let r = reads(&["data.authors.bob.nmae"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("authors", Receiver::Data, None, false)
+    );
+    assert_eq!(
+        read_at(&r, 1, 14),
+        field_read("bob", Receiver::Data, Some("authors"), false)
+    );
+    assert_eq!(
+        read_at(&r, 1, 18),
+        field_read("nmae", Receiver::Data, Some("authors"), false)
+    );
+
+    let r = reads(&["data[\"authors\"][\"x\"]"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("authors", Receiver::Data, None, false)
+    );
+    assert_eq!(
+        read_at(&r, 1, 17),
+        field_read("x", Receiver::Data, Some("authors"), false)
+    );
+}
+
+#[test]
+fn a_data_read_past_a_method_call_is_unknown() {
+    let r = reads(&["data.authors.get(\"bob\").nmae"]);
+    assert_eq!(read_at(&r, 1, 25).receiver, Receiver::Unknown);
+    assert_eq!(read_at(&r, 1, 25).data_file, None);
+}
+
+#[test]
+fn assignments_are_writes() {
+    let r = reads(&["page.extra = 1;\npage.count += 1;\npage.a.b = 2;"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("extra", Receiver::Page, None, true)
+    );
+    assert_eq!(
+        read_at(&r, 2, 6),
+        field_read("count", Receiver::Page, None, true)
+    );
+    // Only the last step of the target is assigned; the steps before it are read.
+    assert!(!read_at(&r, 3, 6).write);
+    assert!(read_at(&r, 3, 8).write);
+}
+
+#[test]
+fn a_local_map_read_is_unknown() {
+    let r = reads(&["let m = #{}; m.x"]);
+    assert_eq!(
+        read_at(&r, 1, 16),
+        field_read("x", Receiver::Unknown, None, false)
+    );
 }
 
 #[test]
