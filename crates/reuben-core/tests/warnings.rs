@@ -588,3 +588,63 @@ fn a_guard_in_one_file_does_not_hide_a_read_in_another() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].path.ends_with("content/a.md"), "{found:?}");
 }
+
+#[test]
+fn reads_followed_by_optional_chaining_do_not_warn() {
+    let tmp = site(&[
+        ("data/site.toml", "name = \"S\"\n"),
+        (
+            "layouts/default.html",
+            "<html><body>\n{{ page.eee?.url ?? \"\" }}\n{{ page.ggg?.url }}\n\
+             {{ data.site?.fff ?? \"\" }}\n{{ page.titel.len }}\n{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "", "A")),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn an_item_read_followed_by_optional_chaining_does_not_warn() {
+    let tmp = site(&[
+        ("reuben.toml", "[collections.posts]\n"),
+        ("content/posts/a.md", &page("A", "", "A")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ let out = \"\"; for p in collections.posts { out += p.eee?.x ?? \"\"; } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { out += p.titel; } out }}",
+            ),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn contains_on_a_data_value_does_not_hide_a_typo() {
+    let tmp = site(&[
+        ("data/release.toml", "version = \"1.0\"\n"),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ if data.release.version.contains(\"beta\") { data.release.beta } else { \"\" } }}",
+            ),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no map in `data.release` has a key named `beta`"]
+    );
+}

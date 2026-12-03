@@ -69,7 +69,9 @@ fn each_method(name: &str) -> Option<Each> {
 enum DataPath<'r> {
     /// The next step reads `data.<top>`.
     Top,
-    /// The chain is below `data.<top>`.
+    /// The chain has read `data.<top>`, so the next step reads one of its keys.
+    File(&'r str),
+    /// The chain is further below `data.<top>`.
     Below(&'r str),
     /// The chain doesn't start at `data`, or the analysis can't name its top.
     Unknown,
@@ -114,12 +116,11 @@ impl<'r> Access<'r> {
     /// The access after the step `step`. A method may return anything, so a chain past one is unknown.
     fn after(self, step: &'r Expr) -> Self {
         let path = match (self.path, step) {
-            (DataPath::Top, Expr::Property(prop, _)) => DataPath::Below(prop.2.as_str()),
-            (DataPath::Top, Expr::StringConstant(key, _)) => DataPath::Below(key.as_str()),
-            (DataPath::Below(_), Expr::MethodCall(..)) | (DataPath::Top | DataPath::Unknown, _) => {
-                DataPath::Unknown
-            }
-            (below @ DataPath::Below(_), _) => below,
+            (DataPath::Top, Expr::Property(prop, _)) => DataPath::File(prop.2.as_str()),
+            (DataPath::Top, Expr::StringConstant(key, _)) => DataPath::File(key.as_str()),
+            (DataPath::File(_) | DataPath::Below(_), Expr::MethodCall(..))
+            | (DataPath::Top | DataPath::Unknown, _) => DataPath::Unknown,
+            (DataPath::File(top) | DataPath::Below(top), _) => DataPath::Below(top),
         };
         Self {
             path,
@@ -180,7 +181,12 @@ fn last_step(expr: &Expr) -> Option<Position> {
             _ => break,
         }
     }
-    match (rest, index) {
+    step_pos(rest, index)
+}
+
+/// Where the step `step`, after `[` when `index`, names its property or key, when it names one.
+fn step_pos(step: &Expr, index: bool) -> Option<Position> {
+    match (step, index) {
         (Expr::Property(_, pos), false) => Some(*pos),
         (Expr::StringConstant(_, pos), true) => Some(*pos),
         _ => None,
@@ -279,8 +285,8 @@ struct Analyzer<'a> {
     data_keys: BTreeSet<String>,
     any_data: bool,
     receivers: BTreeMap<ReadSite, FieldRead>,
-    /// The sites of the reads on the left of a `??`, which code expects may be missing.
-    coalesced: HashSet<ReadSite>,
+    /// The sites of the reads code expects may be missing: on the left of a `??`, or followed by `?.` or `?[`.
+    optional: HashSet<ReadSite>,
     /// The names code tests for with a string literal, `"name" in x` or `x.contains("name")`: the file, what `x`
     /// is, its data file, and the name. Code expects a read of such a name in the same file may be missing.
     guards: HashSet<Guard>,
@@ -364,7 +370,7 @@ impl<'a> Analyzer<'a> {
             data_keys: BTreeSet::new(),
             any_data: false,
             receivers: BTreeMap::new(),
-            coalesced: HashSet::new(),
+            optional: HashSet::new(),
             guards: HashSet::new(),
             current_fn: None,
             closure_scope: HashMap::new(),
@@ -383,7 +389,7 @@ impl<'a> Analyzer<'a> {
         // A read the code guards may be missing on purpose, so its receiver isn't one whose names it must have. It
         // isn't a write either: that would make the name known everywhere and hide typos of it elsewhere.
         for (site, read) in &mut self.receivers {
-            let guarded = self.coalesced.contains(site)
+            let guarded = self.optional.contains(site)
                 || self.guards.contains(&(
                     site.file.clone(),
                     read.receiver,
@@ -415,7 +421,7 @@ impl<'a> Analyzer<'a> {
     fn pass(&mut self, units: &'a [&'a Unit]) {
         // Receivers and guards are recorded afresh each pass, so the last pass, where every variable is complete, decides them.
         self.receivers.clear();
-        self.coalesced.clear();
+        self.optional.clear();
         self.guards.clear();
         for (index, unit) in units.iter().enumerate() {
             self.current_unit = index;
@@ -673,7 +679,7 @@ impl<'a> Analyzer<'a> {
             (Some(_), _, _) if merged => (Receiver::Unknown, None),
             (Some("page"), 0, _) if at.first && global => (Receiver::Page, None),
             (Some("data"), DATA | 0, DataPath::Top) if global => (Receiver::Data, None),
-            (Some("data"), DATA | 0, DataPath::Below(top)) if global => {
+            (Some("data"), DATA | 0, DataPath::File(top) | DataPath::Below(top)) if global => {
                 (Receiver::Data, Some(top.to_string()))
             }
             (_, ITEM, _) => (Receiver::Item, None),
@@ -682,9 +688,12 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Notes that code in the file being walked tests a value of `kind`, read at `at`, for the key `name`.
+    /// For `data`, only a test on `data` itself or on `data.<top>` counts: a value further below may be a string
+    /// or an array, whose `contains` looks for text or an element, not a key.
     fn guard(&mut self, at: Access, kind: Kind, name: String) {
         let (receiver, data_file) = self.classify(at, kind);
-        if receiver != Receiver::Unknown {
+        let below_file = receiver == Receiver::Data && matches!(at.path, DataPath::Below(_));
+        if receiver != Receiver::Unknown && !below_file {
             self.guards
                 .insert((self.file.clone(), receiver, data_file, name));
         }
@@ -931,7 +940,7 @@ impl<'a> Analyzer<'a> {
                 // Every part but the last is on the left of a `??`, so may be `()` on purpose.
                 for part in &parts[..parts.len().saturating_sub(1)] {
                     if let Some(site) = last_step(part).and_then(|pos| self.site(pos)) {
-                        self.coalesced.insert(site);
+                        self.optional.insert(site);
                     }
                 }
                 parts.iter().fold(0, |acc, p| acc | self.expr(p))
@@ -1005,10 +1014,12 @@ impl<'a> Analyzer<'a> {
             }
             match rest {
                 Expr::Dot(next, f, _) => {
+                    self.optional_step(&next.lhs, true, *f);
                     let kind = self.index(base, at, &next.lhs);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
+                    self.optional_step(&next.lhs, true, *f);
                     let kind = self.index(base, at, &next.lhs);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
@@ -1017,15 +1028,28 @@ impl<'a> Analyzer<'a> {
         } else {
             match rest {
                 Expr::Dot(next, f, _) => {
+                    self.optional_step(&next.lhs, false, *f);
                     let kind = self.term(base, at, &next.lhs, bare);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
+                    self.optional_step(&next.lhs, false, *f);
                     let kind = self.term(base, at, &next.lhs, bare);
                     self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
                 term => self.term(base, at, term, bare),
             }
+        }
+    }
+
+    /// Notes the read at the step `step`, after `[` when `index`, as optional when the link after it, with `flags`,
+    /// is `?.` or `?[`: the code expects the value read may be `()`.
+    fn optional_step(&mut self, step: &Expr, index: bool, flags: ASTFlags) {
+        if !flags.intersects(ASTFlags::NEGATED) {
+            return;
+        }
+        if let Some(site) = step_pos(step, index).and_then(|pos| self.site(pos)) {
+            self.optional.insert(site);
         }
     }
 

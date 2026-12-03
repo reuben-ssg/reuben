@@ -62,7 +62,7 @@ They never fail a build, and they fail `reuben check` only with `--fail-on-warni
 | `missing-field`     | A script reads a field that no page or data file has.              |
 | `shadowed-function` | A script function replaces a Reuben helper or Rhai built-in.       |
 
-`missing-field` doesn't warn about a read the script guards, as in `if "x" in page { page.x }` or `page.x ?? default`.
+`missing-field` doesn't warn about a read the script guards, as in `if "x" in page { page.x }`, `page.x ?? default` or `page.x?.y`.
 
 `region-name` runs only when one of the rules from `html-lang` to `link-target` is on too, because those rules decide whether Reuben reads the finished HTML of each page a second time.
 

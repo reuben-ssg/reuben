@@ -85,7 +85,8 @@ pub struct Reads {
     pub data: DataReads,
     /// The property read at each site whose position is known. A read the analysis saw with two different
     /// receivers or data files is `Unknown`, and so is one the code expects may be missing: on the left of a `??`,
-    /// or of a name the same file tests for with `"name" in x` or `x.contains("name")` on the same receiver.
+    /// followed by `?.` or `?[`, or of a name the same file tests for with `"name" in x` or `x.contains("name")` on
+    /// the same receiver (for `data`, only on `data` itself or `data.<top>`).
     pub receivers: BTreeMap<ReadSite, FieldRead>,
 }
 

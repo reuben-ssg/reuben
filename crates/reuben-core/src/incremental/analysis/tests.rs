@@ -729,8 +729,11 @@ fn a_guard_on_another_receiver_does_not_count() {
 fn a_data_read_guarded_in_the_same_data_file_is_unknown() {
     let r = reads(&["if \"bob\" in data.authors { data.authors.bob }"]);
     assert_eq!(receivers_of(&r, "bob"), [Receiver::Unknown]);
+    let r = reads(&["if data.authors.contains(\"bob\") { data.authors.bob }"]);
+    assert_eq!(receivers_of(&r, "bob"), [Receiver::Unknown]);
+    // Below `data.<top>` a value may be text or an array, so its `contains` tests no key.
     let r = reads(&["if data.authors[0].contains(\"bio\") { data.authors[0].bio }"]);
-    assert_eq!(receivers_of(&r, "bio"), [Receiver::Unknown]);
+    assert_eq!(receivers_of(&r, "bio"), [Receiver::Data]);
     let r = reads(&["if \"authors\" in data { data.authors }"]);
     assert_eq!(receivers_of(&r, "authors"), [Receiver::Unknown]);
     let r = reads(&["if \"bob\" in data.team { data.authors.bob }"]);
@@ -755,4 +758,46 @@ fn a_guarded_assignment_is_still_a_write() {
             .cloned(),
         Some(field_read("badge", Receiver::Page, None, true))
     );
+}
+
+#[test]
+fn a_page_read_followed_by_optional_chaining_is_unknown() {
+    let r = reads(&["page.eee?.url ?? \"\""]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    let r = reads(&["page.eee?.url"]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    let r = reads(&["page.eee?[\"url\"]"]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    // Without `?.`, a missing field fails at the next step, so the read is checked.
+    let r = reads(&["page.titel.url"]);
+    assert_eq!(receivers_of(&r, "titel"), [Receiver::Page]);
+}
+
+#[test]
+fn an_item_read_followed_by_optional_chaining_is_unknown() {
+    let r = reads(&["for p in collections.blog.pages { p.eee?.x }"]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    // The guard changes only the warning.
+    assert_eq!(r.fields, names(&["eee"]));
+}
+
+#[test]
+fn a_data_read_followed_by_optional_chaining_is_unknown() {
+    let r = reads(&["data.site?.fff ?? \"\""]);
+    assert_eq!(receivers_of(&r, "site"), [Receiver::Unknown]);
+    assert_eq!(r.data, keys(&["site"]));
+}
+
+#[test]
+fn contains_on_a_value_inside_a_data_file_guards_nothing() {
+    let r = reads(&["if data.release.version.contains(\"beta\") { data.release.beta }"]);
+    assert_eq!(
+        r.receivers
+            .values()
+            .find(|read| read.name == "beta")
+            .cloned(),
+        Some(field_read("beta", Receiver::Data, Some("release"), false))
+    );
+    let r = reads(&["if \"beta\" in data.release.version { data.release.beta }"]);
+    assert_eq!(receivers_of(&r, "beta"), [Receiver::Data]);
 }
