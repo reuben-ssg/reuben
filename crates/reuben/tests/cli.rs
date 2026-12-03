@@ -180,9 +180,7 @@ fn build_warns_but_succeeds() {
         .assert()
         .success()
         .stderr(predicates::str::contains("warning[link-text]"))
-        .stderr(predicates::str::contains(
-            "1 accessibility warning in 1 file",
-        ));
+        .stderr(predicates::str::contains("1 warning in 1 file"));
     assert!(tmp.path().join("dist/a/index.html").is_file());
 }
 
@@ -224,7 +222,7 @@ fn failed_build_still_ends_with_error_summary() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let lines: Vec<&str> = stderr.lines().collect();
     assert_eq!(lines[lines.len() - 1], "Found 1 error in 1 file");
-    assert_eq!(lines[lines.len() - 2], "1 accessibility warning in 1 file");
+    assert_eq!(lines[lines.len() - 2], "1 warning in 1 file");
 }
 
 fn failing_build(files: &[(&str, &str)]) -> String {

@@ -20,6 +20,12 @@ Editing a page's body renders that page alone; editing a title renders the pages
 The rebuild line says how many pages rendered, as `Rebuilt 1 of 18 pages in 12 ms`.
 A page that isn't rendered again doesn't run its scripts, so their `print` and `debug` output appears only when the page renders.
 
+### Changed checks
+
+`reuben check` no longer fails on warnings, accessibility findings included, unless `--fail-on-warning` is passed.
+It still fails on any error.
+The summary counts every kind of warning together.
+
 ### Added
 
 `reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.
