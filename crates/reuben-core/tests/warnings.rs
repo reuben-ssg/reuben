@@ -531,3 +531,60 @@ fn a_sidecar_sort_by_gets_the_sidecar_message() {
         ]
     );
 }
+
+#[test]
+fn guarded_page_reads_do_not_warn() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>\n{{ if \"hero\" in page { page.hero } else { \"\" } }}\n\
+             {{ if page.contains(\"banner\") { page.banner } else { \"\" } }}\n\
+             {{ page.subtitle ?? \"\" }}\n{{ page.titel }}\n{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "", "A")),
+    ]);
+    // The unguarded typo in the same file still warns.
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn guarded_item_reads_do_not_warn() {
+    let tmp = site(&[
+        ("reuben.toml", "[collections.posts]\n"),
+        ("content/posts/a.md", &page("A", "", "A")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ let out = \"\"; for p in collections.posts { if \"hero\" in p { out += p.hero; } } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { if p.contains(\"banner\") { out += p.banner; } } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { out += p.subtitle ?? \"\"; } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { out += p.titel; } out }}",
+            ),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn a_guard_in_one_file_does_not_hide_a_read_in_another() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>{{ page.hero ?? \"\" }}{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "", "{{ page.hero }}")),
+    ]);
+    let found = missing(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/a.md"), "{found:?}");
+}

@@ -31,6 +31,7 @@ The `check` summary counts every kind of warning together.
 A new `missing-field` rule warns when a script reads a page field, data file or data key that nothing has, such as `page.titel`, and suggests the nearest name, as ``did you mean `title`?``.
 It reads every block, sidecar, layout, include and module of the site, and knows every front matter key of every page, drafts included, every field Reuben computes, every field a script assigns, and every key of every data file.
 It warns at the read, once, however many pages run it, and in `build`, `check` and `serve` alike.
+A read the script guards doesn't warn: one on the left of `??`, or of a name the same file tests for, as in `if "hero" in page { page.hero }` or `p.contains("hero")`.
 Files in the theme never warn.
 `[a11y] disable = ["missing-field"]` in `reuben.toml` switches it off.
 In a `_dir.toml` or a page's front matter, `a11y.disable` switches it off for those pages' own blocks and sidecars.

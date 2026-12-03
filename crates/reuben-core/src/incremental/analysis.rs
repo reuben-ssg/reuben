@@ -129,6 +129,64 @@ impl<'r> Access<'r> {
     }
 }
 
+/// A name tested for with a string literal: the file the test is in, the receiver and data file of what's tested,
+/// and the name.
+type Guard = (PathBuf, Receiver, Option<String>, String);
+
+/// The access a step right after `expr` would have: what a key of `expr`'s value is read from.
+fn access_after(expr: &Expr) -> Access<'_> {
+    let (chain, mut index, mut flags) = match expr {
+        Expr::Dot(chain, flags, _) => (chain, false, *flags),
+        Expr::Index(chain, flags, _) => (chain, true, *flags),
+        other => return Access::start(other, root_str(other), false),
+    };
+    let mut at = Access::start(&chain.lhs, root_str(&chain.lhs), false);
+    let mut rest = &chain.rhs;
+    loop {
+        if index && flags.intersects(ASTFlags::BREAK) {
+            return at.after(rest);
+        }
+        let (next, f) = match rest {
+            Expr::Dot(next, f, _) => {
+                index = false;
+                (next, f)
+            }
+            Expr::Index(next, f, _) => {
+                index = true;
+                (next, f)
+            }
+            last => return at.after(last),
+        };
+        flags = *f;
+        at = at.after(&next.lhs);
+        rest = &next.rhs;
+    }
+}
+
+/// Where the last step of a `.` or `[]` chain names its property or key, when it names one.
+fn last_step(expr: &Expr) -> Option<Position> {
+    let (mut rest, mut index, mut flags) = match expr {
+        Expr::Dot(chain, flags, _) => (&chain.rhs, false, *flags),
+        Expr::Index(chain, flags, _) => (&chain.rhs, true, *flags),
+        _ => return None,
+    };
+    loop {
+        if index && flags.intersects(ASTFlags::BREAK) {
+            break;
+        }
+        match rest {
+            Expr::Dot(next, f, _) => (rest, index, flags) = (&next.rhs, false, *f),
+            Expr::Index(next, f, _) => (rest, index, flags) = (&next.rhs, true, *f),
+            _ => break,
+        }
+    }
+    match (rest, index) {
+        (Expr::Property(_, pos), false) => Some(*pos),
+        (Expr::StringConstant(_, pos), true) => Some(*pos),
+        _ => None,
+    }
+}
+
 /// One file's code: its syntax trees, each with where it starts in the file.
 pub(crate) struct Unit {
     pub file: PathBuf,
@@ -221,6 +279,11 @@ struct Analyzer<'a> {
     data_keys: BTreeSet<String>,
     any_data: bool,
     receivers: BTreeMap<ReadSite, FieldRead>,
+    /// The sites of the reads on the left of a `??`, which code expects may be missing.
+    coalesced: HashSet<ReadSite>,
+    /// The names code tests for with a string literal, `"name" in x` or `x.contains("name")`: the file, what `x`
+    /// is, its data file, and the name. Code expects a read of such a name in the same file may be missing.
+    guards: HashSet<Guard>,
     /// The function whose body is being walked, for `return`.
     current_fn: Option<String>,
     /// The function (or top-level code, `None`) each closure was written in. A closure shares the variables it
@@ -301,6 +364,8 @@ impl<'a> Analyzer<'a> {
             data_keys: BTreeSet::new(),
             any_data: false,
             receivers: BTreeMap::new(),
+            coalesced: HashSet::new(),
+            guards: HashSet::new(),
             current_fn: None,
             closure_scope: HashMap::new(),
             captures: HashMap::new(),
@@ -314,7 +379,22 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn finish(self) -> Reads {
+    fn finish(mut self) -> Reads {
+        // A read the code guards may be missing on purpose, so its receiver isn't one whose names it must have. It
+        // isn't a write either: that would make the name known everywhere and hide typos of it elsewhere.
+        for (site, read) in &mut self.receivers {
+            let guarded = self.coalesced.contains(site)
+                || self.guards.contains(&(
+                    site.file.clone(),
+                    read.receiver,
+                    read.data_file.clone(),
+                    read.name.clone(),
+                ));
+            if guarded && !read.write {
+                read.receiver = Receiver::Unknown;
+                read.data_file = None;
+            }
+        }
         Reads {
             collections: self.collections,
             fields: if self.any_field {
@@ -333,8 +413,10 @@ impl<'a> Analyzer<'a> {
     }
 
     fn pass(&mut self, units: &'a [&'a Unit]) {
-        // Receivers are recorded afresh each pass, so the last pass, where every variable is complete, decides them.
+        // Receivers and guards are recorded afresh each pass, so the last pass, where every variable is complete, decides them.
         self.receivers.clear();
+        self.coalesced.clear();
+        self.guards.clear();
         for (index, unit) in units.iter().enumerate() {
             self.current_unit = index;
             self.file.clone_from(&unit.file);
@@ -581,16 +663,13 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// Records the read of `name`, at `pos`, from a value of `kind`.
-    fn receiver(&mut self, pos: Position, at: Access, kind: Kind, name: &str) {
-        let Some(site) = self.site(pos) else {
-            return;
-        };
+    /// What a read at `at` from a value of `kind` reads from, and the data file it's in.
+    fn classify(&self, at: Access, kind: Kind) -> (Receiver, Option<String>) {
         let global = at.root.is_some_and(|root| self.global(root));
         let merged = at
             .root
             .is_some_and(|root| self.merged.contains(&self.key(root)));
-        let (receiver, data_file) = match (at.root, kind, at.path) {
+        match (at.root, kind, at.path) {
             (Some(_), _, _) if merged => (Receiver::Unknown, None),
             (Some("page"), 0, _) if at.first && global => (Receiver::Page, None),
             (Some("data"), DATA | 0, DataPath::Top) if global => (Receiver::Data, None),
@@ -599,7 +678,24 @@ impl<'a> Analyzer<'a> {
             }
             (_, ITEM, _) => (Receiver::Item, None),
             _ => (Receiver::Unknown, None),
+        }
+    }
+
+    /// Notes that code in the file being walked tests a value of `kind`, read at `at`, for the key `name`.
+    fn guard(&mut self, at: Access, kind: Kind, name: String) {
+        let (receiver, data_file) = self.classify(at, kind);
+        if receiver != Receiver::Unknown {
+            self.guards
+                .insert((self.file.clone(), receiver, data_file, name));
+        }
+    }
+
+    /// Records the read of `name`, at `pos`, from a value of `kind`.
+    fn receiver(&mut self, pos: Position, at: Access, kind: Kind, name: &str) {
+        let Some(site) = self.site(pos) else {
+            return;
         };
+        let (receiver, data_file) = self.classify(at, kind);
         let slot = self.receivers.entry(site).or_insert_with(|| FieldRead {
             name: name.to_string(),
             receiver,
@@ -831,7 +927,15 @@ impl<'a> Analyzer<'a> {
                 }
                 0
             }
-            Expr::Coalesce(parts, _) => parts.iter().fold(0, |acc, p| acc | self.expr(p)),
+            Expr::Coalesce(parts, _) => {
+                // Every part but the last is on the left of a `??`, so may be `()` on purpose.
+                for part in &parts[..parts.len().saturating_sub(1)] {
+                    if let Some(site) = last_step(part).and_then(|pos| self.site(pos)) {
+                        self.coalesced.insert(site);
+                    }
+                }
+                parts.iter().fold(0, |acc, p| acc | self.expr(p))
+            }
             _ => {
                 self.any_field(line!());
                 self.any_data = true;
@@ -929,7 +1033,7 @@ impl<'a> Analyzer<'a> {
     fn term(&mut self, base: Kind, at: Access, term: &Expr, bare: bool) -> Kind {
         match term {
             Expr::Property(prop, pos) => self.property(base, at, &prop.2, *pos),
-            Expr::MethodCall(call, _) => self.call(call, Some((base, at.root, bare))),
+            Expr::MethodCall(call, _) => self.call(call, Some((base, at, bare))),
             _ => {
                 self.any_field(line!());
                 self.any_data = true;
@@ -1052,9 +1156,9 @@ impl<'a> Analyzer<'a> {
         out
     }
 
-    /// A function or method call. `receiver` is the kind of the value a method is called on, and the variable its
-    /// chain starts from.
-    fn call(&mut self, call: &FnCallExpr, receiver: Option<(Kind, Option<&str>, bool)>) -> Kind {
+    /// A function or method call. `receiver` is the kind of the value a method is called on, the access of the
+    /// method's step, and whether the method is called right on a variable.
+    fn call(&mut self, call: &FnCallExpr, receiver: Option<(Kind, Access, bool)>) -> Kind {
         let name = call.name.as_str();
         // Rhai calls a script function only when one has the call's arity; otherwise the native one runs.
         let arity = call.args.len();
@@ -1079,7 +1183,7 @@ impl<'a> Analyzer<'a> {
     fn call_as(
         &mut self,
         call: &FnCallExpr,
-        receiver: Option<(Kind, Option<&str>, bool)>,
+        receiver: Option<(Kind, Access, bool)>,
         script: bool,
     ) -> Kind {
         let name = call.name.as_str();
@@ -1140,7 +1244,7 @@ impl<'a> Analyzer<'a> {
         // A method that adds to the array or map it's called on: the variable that holds it may now hold what was
         // added.
         let (target, bare) = match receiver {
-            Some((_, root, bare)) => (root.map(str::to_string), bare),
+            Some((_, at, bare)) => (at.root.map(str::to_string), bare),
             None => (
                 call.args.first().and_then(root_name),
                 matches!(
@@ -1231,7 +1335,12 @@ impl<'a> Analyzer<'a> {
                 Each::Nothing => 0,
             };
         }
-        self.native(name, call, &args)
+        // What a method is called on, or a function's first argument.
+        let subject = match receiver {
+            Some((_, at, _)) => Some(at),
+            None => call.args.first().map(access_after),
+        };
+        self.native(name, call, &args, subject)
     }
 
     /// Passes the captured variables `values` to the first parameters of the closure `f`.
@@ -1263,7 +1372,14 @@ impl<'a> Analyzer<'a> {
     }
 
     /// A native function, Rhai's or Reuben's.
-    fn native(&mut self, name: &str, call: &FnCallExpr, args: &[Kind]) -> Kind {
+    /// `subject` is the access of what a method is called on, or of a function's first argument.
+    fn native(
+        &mut self,
+        name: &str,
+        call: &FnCallExpr,
+        args: &[Kind],
+        subject: Option<Access>,
+    ) -> Kind {
         let first = args.first().copied().unwrap_or(0);
         let literal = |i: usize| -> Option<String> {
             // For a method call the receiver isn't in `call.args`.
@@ -1340,6 +1456,9 @@ impl<'a> Analyzer<'a> {
                         }
                         if first & DATA != 0 {
                             self.data_key(&name);
+                        }
+                        if let Some(at) = subject {
+                            self.guard(at, args[0], name);
                         }
                     }
                     None => {
@@ -1451,10 +1570,15 @@ fn widen(kind: Kind) -> Kind {
 
 /// The variable a `.` or `[]` chain starts from.
 fn root_name(expr: &Expr) -> Option<String> {
+    root_str(expr).map(str::to_string)
+}
+
+/// [`root_name`], borrowed from the syntax tree.
+fn root_str(expr: &Expr) -> Option<&str> {
     match expr {
-        Expr::Variable(var, ..) if var.2.is_empty() => Some(var.1.to_string()),
-        Expr::ThisPtr(_) => Some("this".to_string()),
-        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => root_name(&chain.lhs),
+        Expr::Variable(var, ..) if var.2.is_empty() => Some(var.1.as_str()),
+        Expr::ThisPtr(_) => Some("this"),
+        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => root_str(&chain.lhs),
         _ => None,
     }
 }
