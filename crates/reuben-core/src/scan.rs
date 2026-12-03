@@ -215,6 +215,8 @@ pub(crate) struct KnownFields {
     pub page: BTreeSet<String>,
     /// Each data file's top-level name, with every key of every map anywhere below it.
     pub data: BTreeMap<String, BTreeSet<String>>,
+    /// The properties the script engine has getters for, which a data read may name without naming a key.
+    pub getters: BTreeSet<String>,
     /// No page or `_dir.toml` failed to load, so `page` is every page field there is.
     pub pages_complete: bool,
     /// No data file failed to load.
@@ -251,6 +253,7 @@ impl KnownFields {
         Self {
             page,
             data,
+            getters: site.engine.getters(),
             pages_complete: !failed_under(&["content", "static"]),
             data_complete: !failed_under(&["data"]),
         }
@@ -285,6 +288,10 @@ pub(crate) fn missing_fields(
             continue;
         }
         let name = &read.name;
+        // A data value may be an array or a string, whose getters such as `len` read no key.
+        if read.receiver == Receiver::Data && known.getters.contains(name) {
+            continue;
+        }
         let (message, hint) = match (read.receiver, &read.data_file) {
             (Receiver::Page | Receiver::Item, _) => {
                 if !known.pages_complete || known.page.contains(name) {
@@ -420,9 +427,36 @@ mod tests {
                     )
                 })
                 .collect(),
+            getters: BTreeSet::new(),
             pages_complete: true,
             data_complete: true,
         }
+    }
+
+    #[test]
+    fn a_getter_on_a_data_value_does_not_warn() {
+        let r = reads(&[
+            (1, field("len", Receiver::Data, Some("authors"), false)),
+            (2, field("len", Receiver::Data, None, false)),
+            (3, field("len", Receiver::Page, None, false)),
+        ]);
+        let mut k = known(&["title"], &[("authors", &["name"])]);
+        k.getters.insert("len".to_string());
+        let lines: Vec<usize> = missing_fields(&r, &k, all_on)
+            .iter()
+            .map(|f| f.location.unwrap().line)
+            .collect();
+        assert_eq!(lines, [3]);
+    }
+
+    #[test]
+    fn the_engines_getters_are_known() {
+        let tmp = site_dir(&[("content/p.md", "---\ntitle: P\n---\nP\n")]);
+        let s = Site::load(tmp.path()).unwrap();
+        let k = KnownFields::of(&s, &BTreeMap::new());
+        assert!(k.getters.contains("len"), "{:?}", k.getters);
+        assert!(k.getters.contains("is_empty"), "{:?}", k.getters);
+        assert!(!k.getters.iter().any(|g| g.contains('$')));
     }
 
     fn messages(findings: &[Finding]) -> Vec<String> {

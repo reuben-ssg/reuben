@@ -418,6 +418,22 @@ impl ScriptEngine {
         &self.modules
     }
 
+    /// The names of every property getter the engine has, built-in or registered: the functions named `get$<name>`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "rendering doesn't run the scan yet")
+    )]
+    pub(crate) fn getters(&self) -> std::collections::BTreeSet<String> {
+        self.engine
+            .collect_fn_metadata(
+                None,
+                |info| info.metadata.name.strip_prefix("get$").map(str::to_string),
+                true,
+            )
+            .into_iter()
+            .collect()
+    }
+
     /// Compiles the module at `key`, a path the registry gave, unless it already was.
     pub(crate) fn compile_module(&self, key: &Path) -> Result<(), Error> {
         self.modules.get(&self.engine, key).map(drop)
