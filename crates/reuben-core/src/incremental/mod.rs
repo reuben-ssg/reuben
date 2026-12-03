@@ -371,7 +371,9 @@ impl Incremental {
         pool.install(|| {
             done.into_par_iter()
                 .map(|(d, page)| {
-                    let reads = analyse_page(site, page, &d.deps, parsed);
+                    let mut reads = analyse_page(site, page, &d.deps, parsed);
+                    // Only the `missing-field` scan reads the sites, and it analyses the code itself.
+                    reads.receivers.clear();
                     let failed = d.result.is_none() || d.deps.failed;
                     let node = PageNode {
                         own: own_files(site, page),
@@ -653,5 +655,46 @@ mod tests {
         let third = session.rebuild(&reported);
         assert_eq!(missing_fields(&third), Vec::<String>::new());
         assert_eq!(session.scans.groups_scanned() - before, 1);
+    }
+
+    #[test]
+    fn serve_keeps_no_read_sites_but_still_warns() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "layouts/default.html",
+            "<html><body>{{ page.titel }}{{ content }}</body></html>\n",
+        );
+        write(
+            root,
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ page.hero }}\n",
+        );
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        let warned = [
+            "no page has a field named `hero`",
+            "no page has a field named `titel`; did you mean `title`?",
+        ];
+        let first = session.rebuild(&BTreeSet::new());
+        assert_eq!(missing_fields(&first), warned);
+        let state = session.state.as_ref().unwrap();
+        assert!(!state.nodes.is_empty());
+        for node in state.nodes.values() {
+            assert!(node.reads.receivers.is_empty(), "{:#?}", node.reads);
+        }
+
+        write(
+            root,
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ page.hero }}!\n",
+        );
+        let reported = BTreeSet::from([root.join("content/a.md")]);
+        let second = session.rebuild(&reported);
+        assert_eq!(missing_fields(&second), warned);
     }
 }
