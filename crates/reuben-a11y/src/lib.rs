@@ -1,5 +1,6 @@
-//! Accessibility rules for Reuben: the rule catalogue, the checks that run on
-//! a parsed tree of headings, links, images and tables, and fragment parsing.
+//! Check rules for Reuben: the rule catalogue, accessibility and script rules
+//! alike, the checks that run on a parsed tree of headings, links, images and
+//! tables, and fragment parsing.
 
 #![forbid(unsafe_code)]
 

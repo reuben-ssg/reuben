@@ -70,7 +70,7 @@ pub struct Page {
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
     pub draft_excluded: bool,
-    /// The accessibility rules checked on this page: the config's, minus the page's own `a11y.disable`.
+    /// The rules checked on this page: the config's, minus the page's own `a11y.disable`.
     pub rules: RuleSet,
     /// Parsed at load for a collection member when some script may read `collections`, so other pages can read its
     /// summary and toc before it renders; `None` otherwise. Boxed, so a page that never needs it costs one pointer.
@@ -153,12 +153,12 @@ pub struct BuildReport {
     pub static_copied: usize,
     pub drafts_skipped: usize,
     pub warnings: Vec<String>,
-    /// Accessibility findings, sorted. They never fail a build.
+    /// Findings of the accessibility and script rules, sorted. They never fail a build.
     pub findings: Vec<Finding>,
 }
 
-/// A failed render or build: every error found, plus the accessibility findings of the pages that did render.
-/// Derefs to the errors, since they are what made it fail.
+/// A failed render or build: every error found, plus the accessibility findings of the pages that did render and
+/// the script findings of the site's code. Derefs to the errors, since they are what made it fail.
 #[derive(Debug)]
 pub struct Failure {
     pub errors: Vec<Error>,
@@ -1996,7 +1996,7 @@ fn load_page(
     load_page_from(path, rel, bytes, folders, listing, kind, rules)
 }
 
-/// `rules` are the accessibility rules the config leaves on; the page's merged `a11y.disable` switches more off.
+/// `rules` are the rules the config leaves on; the page's merged `a11y.disable` switches more off.
 /// `listing` is the walk that found `path`, for finding its sidecar.
 fn load_page_from(
     path: &Path,
@@ -2069,7 +2069,7 @@ fn load_page_from(
     })
 }
 
-/// The merged front matter's `a11y` table, which may switch accessibility rules off for the page.
+/// The merged front matter's `a11y` table, which may switch rules off for the page.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageA11y {

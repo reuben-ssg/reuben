@@ -52,6 +52,8 @@ Neither script rule warns about the blocks or sidecar of a draft that the build 
 
 `serve::DevServer::start` takes a `serve::LiveReload`, and `serve::watch::debounce` yields a `serve::watch::Batch` of the changed paths.
 New module `incremental`: `Incremental` is the session `serve` keeps between rebuilds, with `rebuild`, `reset` and the `Rebuilt` and `RebuildStats` it returns.
+This change to `reuben-a11y` breaks code that matches on `Rule` exhaustively or relies on the length of `Rule::ALL`.
+`reuben_a11y::Rule` gains `MissingField` and `ShadowedFunction`, and `Rule::ALL` is now `[Rule; 15]`.
 
 ## 0.5.0 (2026-11-29)
 

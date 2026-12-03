@@ -96,16 +96,18 @@ a11y:
 
 Each level adds to the ones above it, so a page skips every rule switched off in `reuben.toml`, in any `_dir.toml` on its path, and in its own front matter.
 A rule switched off at one level can't be switched back on below it.
+The script rules, `missing-field` and `shadowed-function`, work on code rather than on pages, so a `_dir.toml` or front matter `a11y.disable` covers only that page's own blocks and sidecar.
+Layouts, includes and modules follow `reuben.toml` only.
 An id that isn't a rule is an error, reported against the file it's in.
 
 ### `reuben check` in CI
 
 `reuben check` loads and renders the site like `reuben build` but writes nothing.
-It prints every error and every finding, then a summary line.
-It exits 0 only when there are no errors and no findings, and 1 otherwise, so it can gate a CI job:
+It prints every error and every warning, then a summary line.
+It exits 1 on any error, and on warnings only with `--fail-on-warning`, so it can gate a CI job:
 
 ```bash
-reuben check
+reuben check --fail-on-warning
 ```
 
 Add `--drafts` to check draft pages too, and `--env <name>` to check with `reuben.<name>.toml` merged in.

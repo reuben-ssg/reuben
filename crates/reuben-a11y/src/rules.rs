@@ -1,5 +1,6 @@
-/// An accessibility rule. The ids are stable and appear in config files and
-/// in findings.
+/// A check rule: an accessibility rule, or one of the script rules
+/// `MissingField` and `ShadowedFunction`. The ids are stable and appear in
+/// config files and in findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rule {
     HeadingOrder,
