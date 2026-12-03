@@ -662,33 +662,47 @@ impl ScriptEngine {
     }
 }
 
-/// An error for each `.rhai` file directly in the site's or the theme's `includes/`, which holds only includes now.
-/// The functions of Rhai's standard packages are its built-ins, and the rest of those registered on `engine` Reuben's
-/// helpers. A helper that adds an overload to a built-in's name and arity, such as `len` on a collection, counts as
-/// the built-in. Only names a call can spell count: operators and the `get$`, `set$` and `index$` functions behind
-/// properties and indexing don't.
+/// The native functions a script function can replace, from Rhai's standard packages and from what Reuben registers on
+/// `engine`. A function Reuben registers is a helper when its name is one of [`helpers::NAMES`], even where Rhai has a
+/// built-in of that name and arity, such as `sort_by/2`. Otherwise one that only adds an overload to a built-in's name
+/// and arity, such as `len` on a collection, counts as the built-in.
 fn natives(engine: &rhai::Engine) -> Natives {
-    fn callable(name: &str) -> bool {
-        let mut chars = name.chars();
-        chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    }
-    let key = |info: rhai::FuncInfo| {
-        let meta = info.metadata;
-        callable(&meta.name).then(|| (meta.name.to_string(), meta.num_params))
-    };
-    let mut natives = Natives::new();
-    for found in rhai::Engine::new().collect_fn_metadata(None, key, true) {
-        natives.insert(found, Native::BuiltIn);
-    }
-    for found in engine.collect_fn_metadata(None, key, false) {
-        natives.entry(found).or_insert(Native::Helper);
+    let mut natives = built_ins().clone();
+    for found in engine.collect_fn_metadata(None, native_key, false) {
+        if helpers::NAMES.contains(&found.0.as_str()) {
+            natives.insert(found, Native::Helper);
+        } else {
+            natives.entry(found).or_insert(Native::Helper);
+        }
     }
     natives
 }
 
+/// The functions of Rhai's standard packages, which never change, so they're collected once per process.
+fn built_ins() -> &'static Natives {
+    static BUILT_INS: std::sync::OnceLock<Natives> = std::sync::OnceLock::new();
+    BUILT_INS.get_or_init(|| {
+        rhai::Engine::new()
+            .collect_fn_metadata(None, native_key, true)
+            .into_iter()
+            .map(|found| (found, Native::BuiltIn))
+            .collect()
+    })
+}
+
+/// A function's name and number of parameters, if a call can spell its name: operators and the `get$`, `set$` and
+/// `index$` functions behind properties and indexing can't be called by name.
+fn native_key(info: rhai::FuncInfo) -> Option<(String, usize)> {
+    let meta = info.metadata;
+    let mut chars = meta.name.chars();
+    let callable = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    callable.then(|| (meta.name.to_string(), meta.num_params))
+}
+
+/// An error for each `.rhai` file directly in the site's or the theme's `includes/`, which holds only includes now.
 fn leftover_includes(roots: &Roots) -> Vec<Error> {
     let mut errors = Vec::new();
     for root in std::iter::once(&roots.site).chain(roots.theme.as_ref()) {

@@ -500,3 +500,34 @@ fn a_draft_left_out_of_the_build_has_no_shadowed_functions() {
     let with_drafts = findings(&tmp, Rule::ShadowedFunction, true);
     assert_eq!(with_drafts.len(), 2, "{with_drafts:?}");
 }
+
+#[test]
+fn a_module_sort_by_is_named_as_reubens_helper() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn sort_by(items, key) { items }\n"),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("modules/m.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 1, column: 4 }));
+    assert_eq!(
+        found[0].message,
+        helper_message("fn sort_by(items, key)", "sort_by/2")
+    );
+}
+
+#[test]
+fn a_sidecar_sort_by_gets_the_sidecar_message() {
+    let tmp = site(&[
+        ("content/index.md", &page("Home", "", "Home")),
+        ("content/index.rhai", "fn sort_by(items, key) { items }\n"),
+    ]);
+    let messages: Vec<String> = shadowed(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "`fn sort_by(items, key)` in a sidecar is hidden by Reuben's helper `sort_by/2`, so blocks and layouts call the helper instead; rename it"
+        ]
+    );
+}

@@ -332,7 +332,8 @@ pub(crate) fn shadowed_functions(
         }
         let signature = format!("fn {name}({})", f.params.join(", "));
         let message = match native {
-            Native::Helper if f.in_sidecar && helpers::NAMES.contains(&name.as_str()) => format!(
+            // Blocks never get a sidecar function with a helper's name, whatever the native one is.
+            _ if f.in_sidecar && helpers::NAMES.contains(&name.as_str()) => format!(
                 "`{signature}` in a sidecar is hidden by Reuben's helper `{name}/{arity}`, so blocks and layouts call the helper instead; rename it"
             ),
             _ => {
@@ -982,6 +983,8 @@ mod tests {
             (("escape", 1), Native::Helper),
             (("include", 1), Native::Helper),
             (("len", 1), Native::BuiltIn),
+            // The engine classes `sort_by/2` as a helper; a built-in here shows the sidecar message doesn't rely on it.
+            (("sort_by", 2), Native::BuiltIn),
         ]
         .into_iter()
         .map(|((n, a), k)| ((n.to_string(), a), k))
@@ -1027,6 +1030,8 @@ mod tests {
     fn a_sidecar_function_named_after_a_helper_is_hidden_from_blocks() {
         let fns = [
             script_fn("escape", &["text"], true),
+            // Rhai has a `sort_by/2` too, but blocks never get a sidecar function named after a helper.
+            script_fn("sort_by", &["items", "key"], true),
             // Blocks do get a sidecar's `include` and `len`: Reuben hides only its own helpers.
             script_fn("include", &["name"], true),
             script_fn("len", &["s"], true),
@@ -1035,6 +1040,7 @@ mod tests {
             messages(&shadowed_functions(&fns, &natives(), all_on)),
             [
                 "`fn escape(text)` in a sidecar is hidden by Reuben's helper `escape/1`, so blocks and layouts call the helper instead; rename it",
+                "`fn sort_by(items, key)` in a sidecar is hidden by Reuben's helper `sort_by/2`, so blocks and layouts call the helper instead; rename it",
                 "`fn include(name)` replaces Reuben's helper `include/1`, so inside it `include(..)` calls itself; rename it or change its number of parameters",
                 "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters",
             ]
@@ -1062,6 +1068,8 @@ mod tests {
         assert_eq!(kind("escape", 1), Some(Native::Helper));
         assert_eq!(kind("include", 2), Some(Native::Helper));
         assert_eq!(kind("url_for", 1), Some(Native::Helper));
+        // Rhai has a `sort_by/2` as well, but a name in `helpers::NAMES` is always Reuben's.
+        assert_eq!(kind("sort_by", 2), Some(Native::Helper));
         assert_eq!(kind("len", 1), Some(Native::BuiltIn));
         assert_eq!(kind("max", 2), Some(Native::BuiltIn));
         // Reuben adds these to collections and `Html`, but Rhai has them already.
