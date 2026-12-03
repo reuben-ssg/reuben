@@ -501,7 +501,7 @@ impl Parsed {
 
 /// What a file contributes to the analysis: a module or script include whole, or the blocks of a Markdown include
 /// or a layout. `None` when it doesn't parse. Any other file, such as data a script loaded, is an empty unit.
-fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
+pub(crate) fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
     let blocks = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "rhai" => {
             let ast = site.engine.parse(text).ok()?;
@@ -529,8 +529,8 @@ fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
     })
 }
 
-/// Analyses all the code `page` ran: its blocks, its sidecar, and every layout, include and module it used.
-fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads {
+/// The blocks of `page`'s own body as a unit. `None` when they can't be extracted or don't parse.
+pub(crate) fn page_unit(site: &Site, page: &Page) -> Option<Unit> {
     let blocks = match page.kind {
         PageKind::Markdown => {
             let ranges = page.code_ranges(site.config.markdown.math);
@@ -540,20 +540,22 @@ fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads
             crate::blocks::extract_all(&page.body, page.body_line).map(|e| e.blocks)
         }
     };
-    let Ok(blocks) = blocks else {
-        return Reads::everything();
-    };
-    let asts: Option<Vec<_>> = blocks
+    let asts = blocks
+        .ok()?
         .iter()
         .map(|b| site.engine.parse(&b.source).ok().map(|ast| (ast, b.span)))
-        .collect();
-    let Some(asts) = asts else {
-        return Reads::everything();
-    };
-    let own = Unit {
+        .collect::<Option<Vec<_>>>()?;
+    Some(Unit {
         file: page.source.clone(),
         asts,
         module: false,
+    })
+}
+
+/// Analyses all the code `page` ran: its blocks, its sidecar, and every layout, include and module it used.
+fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads {
+    let Some(own) = page_unit(site, page) else {
+        return Reads::everything();
     };
     let mut units: Vec<&Unit> = vec![&own];
     for file in deps.files.iter().chain(&page.sidecar) {
@@ -571,7 +573,7 @@ fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads
     analysis::analyse(&units)
 }
 
-fn is_code(file: &Path) -> bool {
+pub(crate) fn is_code(file: &Path) -> bool {
     matches!(
         file.extension().and_then(|e| e.to_str()),
         Some("rhai" | "md" | "html")

@@ -28,6 +28,7 @@ pub mod merge;
 pub mod output;
 pub mod page;
 pub mod route;
+pub(crate) mod scan;
 pub mod script;
 pub mod serve;
 pub mod site;
