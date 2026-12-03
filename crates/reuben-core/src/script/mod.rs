@@ -419,10 +419,6 @@ impl ScriptEngine {
     }
 
     /// The names of every property getter the engine has, built-in or registered: the functions named `get$<name>`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "rendering doesn't run the scan yet")
-    )]
     pub(crate) fn getters(&self) -> std::collections::BTreeSet<String> {
         self.engine
             .collect_fn_metadata(

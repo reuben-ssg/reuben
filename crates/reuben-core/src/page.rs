@@ -40,10 +40,6 @@ pub fn site_map(config: &Config) -> Result<Map, Error> {
 
 /// The fields every page's map has whatever its front matter: those [`page_map`] sets, and a collection item's
 /// `summary`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "rendering doesn't run the scan yet")
-)]
 pub(crate) const COMPUTED_FIELDS: [&str; 12] = [
     "collection",
     "date",

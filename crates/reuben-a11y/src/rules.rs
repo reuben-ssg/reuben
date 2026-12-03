@@ -100,8 +100,10 @@ impl Rule {
             Rule::FormLabel => "Form controls have a label.",
             Rule::LinkTarget => "Internal links point at a page or file that is built.",
             Rule::RegionName => "Focusable regions, such as code blocks and tables, have a name.",
-            Rule::MissingField => "A script reads a field that no page or data file has",
-            Rule::ShadowedFunction => "A script function replaces a Reuben helper or Rhai built-in",
+            Rule::MissingField => "A script reads a field that no page or data file has.",
+            Rule::ShadowedFunction => {
+                "A script function replaces a Reuben helper or Rhai built-in."
+            }
         }
     }
 }

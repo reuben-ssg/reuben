@@ -24,7 +24,16 @@ A page that isn't rendered again doesn't run its scripts, so their `print` and `
 
 `reuben check` no longer fails on warnings, accessibility findings included, unless `--fail-on-warning` is passed.
 It still fails on any error.
-The summary counts every kind of warning together.
+The `check` summary counts every kind of warning together.
+
+### Added checks
+
+A new `missing-field` rule warns when a script reads a page field, data file or data key that nothing has, such as `page.titel`, and suggests the nearest name, as ``did you mean `title`?``.
+It reads every block, sidecar, layout, include and module of the site, and knows every front matter key of every page, drafts included, every field Reuben computes, every field a script assigns, and every key of every data file.
+It warns at the read, once, however many pages run it, and in `build`, `check` and `serve` alike.
+Files in the theme never warn.
+`[a11y] disable = ["missing-field"]` in `reuben.toml` switches it off.
+In a `_dir.toml` or a page's front matter, `a11y.disable` switches it off for those pages' own blocks and sidecars.
 
 ### Added
 

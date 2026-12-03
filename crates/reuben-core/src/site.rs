@@ -29,6 +29,7 @@ use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
 use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, prepare_staging};
 use crate::page::{Failed, PreBlock};
 use crate::route::{Route, route_for_page, route_for_template};
+use crate::scan::{self, ScanCache};
 use crate::script::bindings::{self, ModuleSet};
 use crate::script::helpers::url_for;
 use crate::script::modules::{ModuleRegistry, watch_failed_modules};
@@ -516,7 +517,7 @@ impl Site {
     /// Renders the whole site into memory. Nothing touches the disk, and no file is `OutputFile::Staged`.
     pub fn render(&self, opts: &RenderOptions) -> Result<(Output, BuildReport), Failure> {
         let pool = Pool::new(opts.jobs);
-        pool.install(|| self.render_into(opts, None, &pool, Teardown::Drop, None))
+        pool.install(|| self.render_into(opts, None, &pool, Teardown::Drop, None, None))
     }
 
     /// [`Site::render`], taking each page's result from `reuse` when it has one. Every other page renders while
@@ -529,22 +530,32 @@ impl Site {
         opts: &RenderOptions,
         reuse: &dyn Reuse,
     ) -> (RenderResult, Vec<Done>) {
-        self.render_reusing_on(opts, reuse, &Pool::new(opts.jobs))
+        self.render_reusing_on(opts, reuse, &Pool::new(opts.jobs), &ScanCache::new())
     }
 
-    /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`.
+    /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`, reusing the scans in `scans` of
+    /// the site's code that hasn't changed.
     pub(crate) fn render_reusing_on(
         &self,
         opts: &RenderOptions,
         reuse: &dyn Reuse,
         pool: &Pool,
+        scans: &ScanCache,
     ) -> (RenderResult, Vec<Done>) {
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
         };
-        let result =
-            pool.install(|| self.render_into(opts, None, pool, Teardown::Drop, Some(&session)));
+        let result = pool.install(|| {
+            self.render_into(
+                opts,
+                None,
+                pool,
+                Teardown::Drop,
+                Some(&session),
+                Some(scans),
+            )
+        });
         let done = session
             .done
             .into_inner()
@@ -562,7 +573,7 @@ impl Site {
         let pool = Pool::new(opts.jobs);
         pool.install(|| {
             let site = Site::load_with(root, load).map_err(|errors| pool.with_error(errors))?;
-            let rendered = site.render_into(opts, None, &pool, Teardown::Drop, None);
+            let rendered = site.render_into(opts, None, &pool, Teardown::Drop, None, None);
             Ok((site, rendered))
         })
     }
@@ -607,7 +618,8 @@ impl Site {
     }
 
     /// Renders the site, writing each page except CSS into `stage` as soon as it renders and keeping only its
-    /// `OutputFile::Staged` entry. Without a `stage` nothing touches the disk.
+    /// `OutputFile::Staged` entry. Without a `stage` nothing touches the disk. `scans` holds earlier scans of the
+    /// site's code; without it the code is scanned afresh.
     fn render_into(
         &self,
         opts: &RenderOptions,
@@ -615,6 +627,7 @@ impl Site {
         pool: &Pool,
         teardown: Teardown,
         session: Option<&Session<'_>>,
+        scans: Option<&ScanCache>,
     ) -> Result<(Output, BuildReport), Failure> {
         debug_assert!(
             stage.is_none() || session.is_none(),
@@ -1024,6 +1037,16 @@ impl Site {
                 ));
             }
         }
+        // The scan reads the site's code, not what rendered, so a failed build still reports its reads.
+        let fresh;
+        let scans = match scans {
+            Some(scans) => scans,
+            None => {
+                fresh = ScanCache::new();
+                &fresh
+            }
+        };
+        findings.extend(scan::site_findings(self, pool, scans));
         check::sort(&mut findings);
         teardown.finish((
             page_links,
@@ -1133,6 +1156,7 @@ impl Site {
             staging.as_deref().ok(),
             pool,
             teardown,
+            None,
             None,
         );
         let (output, report, staging) = match (rendered, staging) {
@@ -2186,7 +2210,7 @@ mod tests {
         assert!(!is_static_sidecar(&none, dir, Path::new("side.rhai")));
     }
 
-    const ALL_RULES_OFF: &str = "[a11y]\ndisable = [\"heading-order\",\"link-text\",\"img-alt\",\"heading-id-unique\",\"table-header\",\"html-lang\",\"page-title\",\"single-h1\",\"main-landmark\",\"id-unique\",\"form-label\",\"link-target\",\"region-name\"]\n";
+    const ALL_RULES_OFF: &str = "[a11y]\ndisable = [\"heading-order\",\"link-text\",\"img-alt\",\"heading-id-unique\",\"table-header\",\"html-lang\",\"page-title\",\"single-h1\",\"main-landmark\",\"id-unique\",\"form-label\",\"link-target\",\"region-name\",\"missing-field\",\"shadowed-function\"]\n";
 
     fn site_dir(files: &[(&str, &str)]) -> assert_fs::TempDir {
         use assert_fs::prelude::*;
@@ -2889,7 +2913,7 @@ mod tests {
         };
         let pool = Pool::new(opts.jobs);
         let (output, _) = site
-            .render_into(&opts, Some(&stage), &pool, Teardown::Drop, None)
+            .render_into(&opts, Some(&stage), &pool, Teardown::Drop, None, None)
             .unwrap();
         let about = Path::new("about/index.html");
         assert_eq!(output.files.get(about), Some(&OutputFile::Staged));
@@ -2944,8 +2968,9 @@ mod tests {
             ),
         ]);
         render_site(tmp.path()).unwrap();
-        assert_eq!(parses("parsed-once-home"), (1, 1));
-        assert_eq!(parses("parsed-once-blocks"), (1, 1));
+        // A page with blocks has its code ranges found twice: once to render and once by the `missing-field` scan.
+        assert_eq!(parses("parsed-once-home"), (1, 2));
+        assert_eq!(parses("parsed-once-blocks"), (1, 2));
         assert_eq!(parses("parsed-once-plain"), (1, 0));
     }
 
@@ -2966,8 +2991,9 @@ mod tests {
             ),
         ]);
         let (output, _) = render_site(tmp.path()).unwrap();
-        // The home page is in no collection, so nothing reads its summary before it renders.
-        assert_eq!(parses("parsed-early-home"), (1, 1));
+        // The home page is in no collection, so nothing reads its summary before it renders. Its code ranges are
+        // found once to render and once by the `missing-field` scan.
+        assert_eq!(parses("parsed-early-home"), (1, 2));
         // Members are parsed once for their summary and table of contents, and again when they render, but their
         // code ranges are found once.
         assert_eq!(parses("parsed-early-blocks"), (2, 1));

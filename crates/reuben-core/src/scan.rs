@@ -1,10 +1,5 @@
 //! The site-wide scan of the site's own code, and the reads of fields no page or data file has.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "rendering doesn't run the scan yet")
-)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -61,6 +56,9 @@ type Entries = HashMap<Vec<PathBuf>, (u64, Option<Arc<FileScan>>)>;
 #[derive(Default)]
 pub(crate) struct ScanCache {
     entries: Mutex<Entries>,
+    /// How many groups were parsed and analysed rather than reused, for tests.
+    #[cfg(test)]
+    scanned: std::sync::atomic::AtomicUsize,
 }
 
 impl ScanCache {
@@ -136,6 +134,9 @@ impl ScanCache {
         {
             return scan.clone();
         }
+        #[cfg(test)]
+        self.scanned
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let units: Option<Vec<Unit>> = match (group, file_text) {
             (Group::Page(page), _) => page_unit(site, page).and_then(|own| {
@@ -167,6 +168,37 @@ impl ScanCache {
     fn entry(&self, files: &[PathBuf]) -> Option<Arc<FileScan>> {
         self.lock().get(files).and_then(|(_, scan)| scan.clone())
     }
+
+    /// How many groups were scanned rather than reused, for tests.
+    #[cfg(test)]
+    pub(crate) fn groups_scanned(&self) -> usize {
+        self.scanned.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The `missing-field` findings of `site`: every read in its own code of a page field, data file or data key that
+/// nothing has. A page's source and sidecar follow the page's rules, every other file the config's.
+pub(crate) fn site_findings(site: &Site, pool: &Pool, cache: &ScanCache) -> Vec<Finding> {
+    if !site.config.a11y.is_on(Rule::MissingField) {
+        return Vec::new();
+    }
+    let SiteScan { reads } = cache.scan(site, pool);
+    let known = KnownFields::of(site, &reads);
+    let page_rules: HashMap<&Path, &reuben_a11y::RuleSet> = site
+        .pages
+        .iter()
+        .flat_map(|p| {
+            std::iter::once(p.source.as_path())
+                .chain(p.sidecar.as_deref())
+                .map(move |file| (file, &p.rules))
+        })
+        .collect();
+    missing_fields(&reads, &known, |file| {
+        page_rules
+            .get(file)
+            .map_or(&site.config.a11y, |rules| *rules)
+            .is_on(Rule::MissingField)
+    })
 }
 
 fn hash_text(hasher: &mut xxhash_rust::xxh3::Xxh3, text: &str) {
