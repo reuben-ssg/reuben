@@ -35,6 +35,14 @@ Files in the theme never warn.
 `[a11y] disable = ["missing-field"]` in `reuben.toml` switches it off.
 In a `_dir.toml` or a page's front matter, `a11y.disable` switches it off for those pages' own blocks and sidecars.
 
+A new `shadowed-function` rule warns when a script function in the site's own code has the name and number of parameters of one of Reuben's helpers or a Rhai built-in, such as `fn escape(s)` or `fn len(s)`.
+Such a function replaces the native one, so inside it a call meant for the native one calls itself.
+Give the function another name, or another number of parameters, to keep both.
+A sidecar function named after one of Reuben's helpers gets its own message, because blocks and layouts call the helper instead.
+Files in the theme never warn.
+`[a11y] disable = ["shadowed-function"]` switches it off, for the site or for some pages, as for `missing-field`.
+Neither script rule warns about the blocks or sidecar of a draft that the build leaves out, though its front matter keys still count as known fields.
+
 ### Added
 
 `reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.

@@ -1046,7 +1046,7 @@ impl Site {
                 &fresh
             }
         };
-        findings.extend(scan::site_findings(self, pool, scans));
+        findings.extend(scan::site_findings(self, pool, scans, opts.drafts));
         check::sort(&mut findings);
         teardown.finish((
             page_links,

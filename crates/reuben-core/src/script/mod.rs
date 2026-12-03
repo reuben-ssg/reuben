@@ -115,11 +115,24 @@ pub struct IncludedHeading {
 /// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
 pub(crate) type IncludeFiles = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>;
 
+/// Where a native function a script function can replace comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Native {
+    /// One of the functions Reuben registers.
+    Helper,
+    /// One of Rhai's standard functions.
+    BuiltIn,
+}
+
+/// Every native function a script calls by name, by name and number of parameters.
+pub(crate) type Natives = std::collections::HashMap<(String, usize), Native>;
+
 pub struct ScriptEngine {
     engine: rhai::Engine,
     include_files: IncludeFiles,
     modules: modules::ModuleRegistry,
     includes: Arc<include::IncludeRegistry>,
+    natives: Natives,
 }
 
 impl std::fmt::Debug for ScriptEngine {
@@ -342,11 +355,14 @@ impl ScriptEngine {
         collection::register(&mut engine);
         FailedData::register(&mut engine);
         helpers::register(&mut engine, site_root, &include_files);
+        // Every function is registered by now: later calls only register these names again.
+        let natives = natives(&engine);
         Self {
             engine,
             include_files,
             modules,
             includes,
+            natives,
         }
     }
 
@@ -428,6 +444,84 @@ impl ScriptEngine {
             )
             .into_iter()
             .collect()
+    }
+
+    /// The native functions a script function of the same name and number of parameters replaces.
+    pub(crate) fn natives(&self) -> &Natives {
+        &self.natives
+    }
+
+    /// The name, parameter count and position of each function `source` defines, found with Rhai's lexer since the
+    /// syntax tree keeps no position for a function.
+    pub(crate) fn fn_names(&self, source: &str) -> Vec<(String, usize, rhai::Position)> {
+        use rhai::Token;
+        let (mut lexer, control) = self.engine.lex(std::iter::once(&source));
+        // The parser tells the lexer when an interpolation `${..}` ends and the string goes on; without that, the
+        // rest of the string would read as code. Each entry is how deep in braces an open interpolation is.
+        let mut open: Vec<usize> = Vec::new();
+        let mut all = Vec::new();
+        for (token, pos) in lexer.by_ref() {
+            match &token {
+                // The lexer gives `EOF` for ever once the source runs out.
+                Token::EOF => break,
+                Token::InterpolatedString(_) => open.push(0),
+                Token::LeftBrace | Token::MapStart => {
+                    if let Some(depth) = open.last_mut() {
+                        *depth += 1;
+                    }
+                }
+                Token::RightBrace => {
+                    if let Some(depth) = open.last_mut() {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            open.pop();
+                            control.borrow_mut().is_within_text = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            all.push((token, pos));
+        }
+        let mut tokens = all.into_iter();
+        let mut found = Vec::new();
+        while let Some((token, _)) = tokens.next() {
+            if token != Token::Fn {
+                continue;
+            }
+            // The name is the last identifier before `(`: a method on a type is `fn Type.name(..)`. The lexer reads
+            // the `()` of a function without parameters as one token.
+            let mut name = None;
+            let mut no_params = false;
+            for (token, pos) in tokens.by_ref() {
+                match token {
+                    Token::Identifier(id) => name = Some((id.to_string(), pos)),
+                    Token::Period | Token::StringConstant(_) => {}
+                    Token::LeftParen => break,
+                    Token::Unit => {
+                        no_params = true;
+                        break;
+                    }
+                    _ => {
+                        name = None;
+                        break;
+                    }
+                }
+            }
+            let Some((name, pos)) = name else { continue };
+            let mut params = 0;
+            if !no_params {
+                for (token, _) in tokens.by_ref() {
+                    match token {
+                        Token::Identifier(_) => params += 1,
+                        Token::Comma => {}
+                        _ => break,
+                    }
+                }
+            }
+            found.push((name, params, pos));
+        }
+        found
     }
 
     /// Compiles the module at `key`, a path the registry gave, unless it already was.
@@ -569,6 +663,32 @@ impl ScriptEngine {
 }
 
 /// An error for each `.rhai` file directly in the site's or the theme's `includes/`, which holds only includes now.
+/// The functions of Rhai's standard packages are its built-ins, and the rest of those registered on `engine` Reuben's
+/// helpers. A helper that adds an overload to a built-in's name and arity, such as `len` on a collection, counts as
+/// the built-in. Only names a call can spell count: operators and the `get$`, `set$` and `index$` functions behind
+/// properties and indexing don't.
+fn natives(engine: &rhai::Engine) -> Natives {
+    fn callable(name: &str) -> bool {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+    let key = |info: rhai::FuncInfo| {
+        let meta = info.metadata;
+        callable(&meta.name).then(|| (meta.name.to_string(), meta.num_params))
+    };
+    let mut natives = Natives::new();
+    for found in rhai::Engine::new().collect_fn_metadata(None, key, true) {
+        natives.insert(found, Native::BuiltIn);
+    }
+    for found in engine.collect_fn_metadata(None, key, false) {
+        natives.entry(found).or_insert(Native::Helper);
+    }
+    natives
+}
+
 fn leftover_includes(roots: &Roots) -> Vec<Error> {
     let mut errors = Vec::new();
     for root in std::iter::once(&roots.site).chain(roots.theme.as_ref()) {

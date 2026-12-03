@@ -1,4 +1,5 @@
-//! The site-wide scan of the site's own code, and the reads of fields no page or data file has.
+//! The site-wide scan of the site's own code: the reads of fields no page or data file has, and the script functions
+//! that replace a native one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,8 +13,9 @@ use crate::check::Finding;
 use crate::doc::Span;
 use crate::incremental::analysis::{self, Unit};
 use crate::incremental::graph::{FieldRead, ReadSite, Receiver};
-use crate::incremental::{is_code, page_unit, parse_file};
+use crate::incremental::{Piece, file_code, is_code, page_code, parse_code};
 use crate::page::COMPUTED_FIELDS;
+use crate::script::{Native, Natives, helpers};
 use crate::site::{Page, Pool, Site, is_junk};
 
 /// The folders of the site, not its theme, that hold its own code.
@@ -23,12 +25,27 @@ const CODE_DIRS: [&str; 3] = ["layouts", "includes", "modules"];
 #[derive(Debug, Default)]
 pub(crate) struct FileScan {
     pub reads: BTreeMap<ReadSite, FieldRead>,
+    pub fns: Vec<ScriptFn>,
 }
 
 /// What a scan of every group found.
 #[derive(Debug, Default)]
 pub(crate) struct SiteScan {
     pub reads: BTreeMap<ReadSite, FieldRead>,
+    /// In file and position order.
+    pub fns: Vec<ScriptFn>,
+}
+
+/// A function the site's own code defines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScriptFn {
+    pub file: PathBuf,
+    /// The position of the function's name.
+    pub location: Span,
+    pub name: String,
+    pub params: Vec<String>,
+    /// Defined in a page's sidecar.
+    pub in_sidecar: bool,
 }
 
 /// One group to scan.
@@ -79,6 +96,15 @@ impl ScanCache {
         let current: HashSet<Vec<PathBuf>> = groups.iter().map(Group::files).collect();
         self.lock().retain(|key, _| current.contains(key));
 
+        let mut fns: Vec<ScriptFn> = scans
+            .iter()
+            .flatten()
+            .flat_map(|scan| scan.fns.iter().cloned())
+            .collect();
+        fns.sort_by(|a, b| {
+            let key = |f: &ScriptFn| (f.location.line, f.location.column);
+            a.file.cmp(&b.file).then(key(a).cmp(&key(b)))
+        });
         let mut reads: BTreeMap<ReadSite, FieldRead> = BTreeMap::new();
         for scan in scans.iter().flatten() {
             for (at, read) in &scan.reads {
@@ -95,7 +121,7 @@ impl ScanCache {
                 }
             }
         }
-        SiteScan { reads }
+        SiteScan { reads, fns }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
@@ -138,18 +164,26 @@ impl ScanCache {
         self.scanned
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let units: Option<Vec<Unit>> = match (group, file_text) {
-            (Group::Page(page), _) => page_unit(site, page).and_then(|own| {
-                let mut units = vec![own];
+        // Each file's code, and whether it's a sidecar.
+        let code: Option<Vec<(&Path, Vec<Piece>, bool)>> = match (group, &file_text) {
+            (Group::Page(page), _) => page_code(site, page).and_then(|own| {
+                let mut code = vec![(page.source.as_path(), own, false)];
                 if let Some((path, text)) = &sidecar {
-                    units.push(parse_file(site, path, text)?);
+                    code.push((path.as_path(), file_code(site, path, text)?, true));
                 }
-                Some(units)
+                Some(code)
             }),
-            (Group::File(file), Some(text)) => parse_file(site, file, &text).map(|u| vec![u]),
+            (Group::File(file), Some(text)) => {
+                file_code(site, file, text).map(|c| vec![(file.as_path(), c, false)])
+            }
             (Group::File(_), None) => None,
         };
-        let scan = units.map(|units| {
+        let units: Option<Vec<Unit>> = code.as_ref().and_then(|code| {
+            code.iter()
+                .map(|(file, pieces, _)| parse_code(site, file, pieces))
+                .collect()
+        });
+        let scan = code.zip(units).map(|(code, units)| {
             let refs: Vec<&Unit> = units.iter().collect();
             let mut reads = if refs.iter().all(|u| u.asts.is_empty()) {
                 BTreeMap::new()
@@ -157,7 +191,15 @@ impl ScanCache {
                 analysis::analyse(&refs).receivers
             };
             reads.retain(|at, _| own_code(site, &at.file));
-            Arc::new(FileScan { reads })
+            let fns = code
+                .iter()
+                .zip(&units)
+                .filter(|((file, ..), _)| own_code(site, file))
+                .flat_map(|((file, pieces, in_sidecar), unit)| {
+                    script_fns(site, file, pieces, unit, *in_sidecar)
+                })
+                .collect();
+            Arc::new(FileScan { reads, fns })
         });
         self.lock().insert(key, (hash, scan.clone()));
         scan
@@ -176,29 +218,143 @@ impl ScanCache {
     }
 }
 
-/// The `missing-field` findings of `site`: every read in its own code of a page field, data file or data key that
-/// nothing has. A page's source and sidecar follow the page's rules, every other file the config's.
-pub(crate) fn site_findings(site: &Site, pool: &Pool, cache: &ScanCache) -> Vec<Finding> {
-    if !site.config.a11y.is_on(Rule::MissingField) {
+/// The findings of the scan of `site`'s own code: `missing-field`, every read of a page field, data file or data key
+/// that nothing has, and `shadowed-function`, every script function that replaces a native one. A page's source and
+/// sidecar follow the page's rules, and never warn when the build leaves the page out as a draft; every other file
+/// follows the config's rules. `drafts` is whether the build includes drafts.
+pub(crate) fn site_findings(
+    site: &Site,
+    pool: &Pool,
+    cache: &ScanCache,
+    drafts: bool,
+) -> Vec<Finding> {
+    let config = &site.config.a11y;
+    let (missing_on, shadowed_on) = (
+        config.is_on(Rule::MissingField),
+        config.is_on(Rule::ShadowedFunction),
+    );
+    if !missing_on && !shadowed_on {
         return Vec::new();
     }
-    let SiteScan { reads } = cache.scan(site, pool);
-    let known = KnownFields::of(site, &reads);
-    let page_rules: HashMap<&Path, &reuben_a11y::RuleSet> = site
+    let SiteScan { reads, fns } = cache.scan(site, pool);
+    // `None` for a draft the build leaves out.
+    let page_rules: HashMap<&Path, Option<&reuben_a11y::RuleSet>> = site
         .pages
         .iter()
         .flat_map(|p| {
+            let rules = (drafts || !p.draft_excluded).then_some(&p.rules);
             std::iter::once(p.source.as_path())
                 .chain(p.sidecar.as_deref())
-                .map(move |file| (file, &p.rules))
+                .map(move |file| (file, rules))
         })
         .collect();
-    missing_fields(&reads, &known, |file| {
-        page_rules
-            .get(file)
-            .map_or(&site.config.a11y, |rules| *rules)
-            .is_on(Rule::MissingField)
+    let rule_on = |file: &Path, rule: Rule| match page_rules.get(file) {
+        Some(rules) => rules.is_some_and(|r| r.is_on(rule)),
+        None => config.is_on(rule),
+    };
+    let mut findings = Vec::new();
+    if missing_on {
+        let known = KnownFields::of(site, &reads);
+        findings.extend(missing_fields(&reads, &known, |file| {
+            rule_on(file, Rule::MissingField)
+        }));
+    }
+    if shadowed_on {
+        findings.extend(shadowed_functions(&fns, site.engine.natives(), |file| {
+            rule_on(file, Rule::ShadowedFunction)
+        }));
+    }
+    findings
+}
+
+/// The functions `unit`, parsed from `pieces`, the code of `file`, defines, each at its name.
+fn script_fns(
+    site: &Site,
+    file: &Path,
+    pieces: &[Piece],
+    unit: &Unit,
+    in_sidecar: bool,
+) -> Vec<ScriptFn> {
+    let mut fns = Vec::new();
+    for ((source, start), (ast, _)) in pieces.iter().zip(&unit.asts) {
+        let mut names = None;
+        for def in ast.iter_fn_def() {
+            // Rhai refuses two functions with one name and number of parameters in one script, so this is the one.
+            let at = names
+                .get_or_insert_with(|| site.engine.fn_names(source))
+                .iter()
+                .find(|(name, arity, _)| name == def.name.as_str() && *arity == def.params.len())
+                .and_then(|(.., pos)| in_piece(*start, *pos));
+            fns.push(ScriptFn {
+                file: file.to_path_buf(),
+                location: at.unwrap_or(*start),
+                name: def.name.to_string(),
+                params: def.params.iter().map(ToString::to_string).collect(),
+                in_sidecar,
+            });
+        }
+    }
+    fns
+}
+
+/// Where `pos`, in a piece of code starting at `start`, is in the piece's file.
+fn in_piece(start: Span, pos: rhai::Position) -> Option<Span> {
+    let (line, column) = (pos.line()?, pos.position().unwrap_or(1));
+    Some(if line == 1 {
+        Span {
+            line: start.line,
+            column: start.column + column - 1,
+        }
+    } else {
+        Span {
+            line: start.line + line - 1,
+            column,
+        }
     })
+}
+
+/// The functions in `fns` with the name and number of parameters of a native one, which they replace: inside such a
+/// function, a call meant for the native one calls itself. A sidecar function with the name of one of Reuben's
+/// helpers isn't handed to blocks and layouts, so they get the helper instead. A switched-off file never warns.
+pub(crate) fn shadowed_functions(
+    fns: &[ScriptFn],
+    natives: &Natives,
+    rule_on: impl Fn(&Path) -> bool,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for f in fns {
+        let (name, arity) = (&f.name, f.params.len());
+        let Some(native) = natives.get(&(name.clone(), arity)) else {
+            continue;
+        };
+        if !rule_on(&f.file) {
+            continue;
+        }
+        let signature = format!("fn {name}({})", f.params.join(", "));
+        let message = match native {
+            Native::Helper if f.in_sidecar && helpers::NAMES.contains(&name.as_str()) => format!(
+                "`{signature}` in a sidecar is hidden by Reuben's helper `{name}/{arity}`, so blocks and layouts call the helper instead; rename it"
+            ),
+            _ => {
+                let whose = match native {
+                    Native::Helper => "Reuben's helper",
+                    Native::BuiltIn => "Rhai's built-in",
+                };
+                format!(
+                    "`{signature}` replaces {whose} `{name}/{arity}`, so inside it `{name}(..)` calls itself; rename it or change its number of parameters"
+                )
+            }
+        };
+        findings.push(Finding {
+            path: f.file.clone(),
+            location: Some(f.location),
+            rule: Rule::ShadowedFunction,
+            message,
+            include: None,
+            built: None,
+        });
+    }
+    findings
 }
 
 fn hash_text(hasher: &mut xxhash_rust::xxh3::Xxh3, text: &str) {
@@ -805,6 +961,191 @@ mod tests {
         let s = Site::load(tmp.path()).unwrap();
         let scan = ScanCache::new().scan(&s, &Pool::new(None));
         assert!(scan.reads.is_empty(), "{:#?}", scan.reads);
+    }
+
+    fn script_fn(name: &str, params: &[&str], in_sidecar: bool) -> ScriptFn {
+        ScriptFn {
+            file: PathBuf::from(if in_sidecar {
+                "content/p.rhai"
+            } else {
+                "content/p.md"
+            }),
+            location: Span { line: 2, column: 4 },
+            name: name.to_string(),
+            params: params.iter().map(|s| s.to_string()).collect(),
+            in_sidecar,
+        }
+    }
+
+    fn natives() -> Natives {
+        [
+            (("escape", 1), Native::Helper),
+            (("include", 1), Native::Helper),
+            (("len", 1), Native::BuiltIn),
+        ]
+        .into_iter()
+        .map(|((n, a), k)| ((n.to_string(), a), k))
+        .collect()
+    }
+
+    #[test]
+    fn a_function_with_a_natives_name_and_arity_warns() {
+        let found = shadowed_functions(&[script_fn("escape", &["s"], false)], &natives(), all_on);
+        assert_eq!(found.len(), 1);
+        let f = &found[0];
+        assert_eq!(
+            f.message,
+            "`fn escape(s)` replaces Reuben's helper `escape/1`, so inside it `escape(..)` calls itself; rename it or change its number of parameters"
+        );
+        assert_eq!(f.rule, Rule::ShadowedFunction);
+        assert_eq!(f.path, PathBuf::from("content/p.md"));
+        assert_eq!(f.location, Some(Span { line: 2, column: 4 }));
+    }
+
+    #[test]
+    fn another_arity_or_name_is_silent() {
+        let fns = [
+            script_fn("escape", &["a", "b"], false),
+            script_fn("escape", &[], false),
+            script_fn("escaped", &["s"], false),
+        ];
+        assert!(shadowed_functions(&fns, &natives(), all_on).is_empty());
+    }
+
+    #[test]
+    fn a_built_in_is_named_as_rhais() {
+        let found = shadowed_functions(&[script_fn("len", &["s"], false)], &natives(), all_on);
+        assert_eq!(
+            messages(&found),
+            [
+                "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sidecar_function_named_after_a_helper_is_hidden_from_blocks() {
+        let fns = [
+            script_fn("escape", &["text"], true),
+            // Blocks do get a sidecar's `include` and `len`: Reuben hides only its own helpers.
+            script_fn("include", &["name"], true),
+            script_fn("len", &["s"], true),
+        ];
+        assert_eq!(
+            messages(&shadowed_functions(&fns, &natives(), all_on)),
+            [
+                "`fn escape(text)` in a sidecar is hidden by Reuben's helper `escape/1`, so blocks and layouts call the helper instead; rename it",
+                "`fn include(name)` replaces Reuben's helper `include/1`, so inside it `include(..)` calls itself; rename it or change its number of parameters",
+                "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_switched_off_file_has_no_shadowed_functions() {
+        let fns = [
+            script_fn("escape", &["s"], false),
+            script_fn("len", &["s"], true),
+        ];
+        let off = |p: &Path| p != Path::new("content/p.md");
+        let found = shadowed_functions(&fns, &natives(), off);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, PathBuf::from("content/p.rhai"));
+    }
+
+    #[test]
+    fn the_engine_knows_helpers_and_built_ins() {
+        let tmp = site_dir(&[("content/p.md", "---\ntitle: P\n---\nP\n")]);
+        let s = Site::load(tmp.path()).unwrap();
+        let natives = s.engine.natives();
+        let kind = |n: &str, a: usize| natives.get(&(n.to_string(), a)).copied();
+        assert_eq!(kind("escape", 1), Some(Native::Helper));
+        assert_eq!(kind("include", 2), Some(Native::Helper));
+        assert_eq!(kind("url_for", 1), Some(Native::Helper));
+        assert_eq!(kind("len", 1), Some(Native::BuiltIn));
+        assert_eq!(kind("max", 2), Some(Native::BuiltIn));
+        // Reuben adds these to collections and `Html`, but Rhai has them already.
+        assert_eq!(kind("to_string", 1), Some(Native::BuiltIn));
+        assert_eq!(kind("filter", 2), Some(Native::BuiltIn));
+        assert_eq!(kind("escape", 2), None);
+        assert!(
+            natives.keys().all(
+                |(n, _)| !n.contains('$') && n.chars().all(|c| c.is_alphanumeric() || c == '_')
+            ),
+            "{natives:?}"
+        );
+    }
+
+    #[test]
+    fn fn_names_find_each_definition_past_strings() {
+        let tmp = site_dir(&[("content/p.md", "---\ntitle: P\n---\nP\n")]);
+        let s = Site::load(tmp.path()).unwrap();
+        let got: Vec<(String, usize, Option<usize>, Option<usize>)> = s
+            .engine
+            .fn_names("\n\nfn three() { 3 }\nlet s = `a ${#{x: 1}.x} fn no(a) {}`;\nprivate fn two(a, b) { a }\n")
+            .into_iter()
+            .map(|(n, a, p)| (n, a, p.line(), p.position()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("three".to_string(), 0, Some(3), Some(4)),
+                ("two".to_string(), 2, Some(5), Some(12)),
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_finds_each_function_at_its_name() {
+        let tmp = site_dir(&[
+            (
+                "content/p.md",
+                "---\ntitle: P\n---\nA {{ fn one(a) { a } }}\n\n{{\nlet x = `${1}`;\n  private fn two(a, b) { a }\n}}\n",
+            ),
+            ("content/p.rhai", "\n\nfn three() { 3 }\n"),
+            ("modules/m.rhai", "fn four(x) { x }\n"),
+        ]);
+        let root = tmp.path();
+        let s = Site::load(root).unwrap();
+        let scan = ScanCache::new().scan(&s, &Pool::new(None));
+        let got: Vec<(PathBuf, String, Vec<String>, usize, usize, bool)> = scan
+            .fns
+            .iter()
+            .map(|f| {
+                (
+                    f.file.strip_prefix(root).unwrap().to_path_buf(),
+                    f.name.clone(),
+                    f.params.clone(),
+                    f.location.line,
+                    f.location.column,
+                    f.in_sidecar,
+                )
+            })
+            .collect();
+        let p = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            [
+                ("content/p.md".into(), "one".into(), p(&["a"]), 4, 9, false),
+                (
+                    "content/p.md".into(),
+                    "two".into(),
+                    p(&["a", "b"]),
+                    8,
+                    14,
+                    false
+                ),
+                ("content/p.rhai".into(), "three".into(), p(&[]), 3, 4, true),
+                (
+                    "modules/m.rhai".into(),
+                    "four".into(),
+                    p(&["x"]),
+                    1,
+                    4,
+                    false
+                ),
+            ]
+        );
     }
 
     #[test]

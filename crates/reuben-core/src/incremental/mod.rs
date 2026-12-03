@@ -508,15 +508,17 @@ impl Parsed {
 /// What a file contributes to the analysis: a module or script include whole, or the blocks of a Markdown include
 /// or a layout. `None` when it doesn't parse. Any other file, such as data a script loaded, is an empty unit.
 pub(crate) fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
+    parse_code(site, file, &file_code(site, file, text)?)
+}
+
+/// A piece of code Rhai parses on its own, with the position of its first character in its file.
+pub(crate) type Piece = (String, Span);
+
+/// The code of `file`, whose text is `text`, as the pieces Rhai parses one at a time, each with where it starts: a
+/// script whole, or each block of a Markdown or HTML file. `None` when the blocks can't be extracted.
+pub(crate) fn file_code(site: &Site, file: &Path, text: &str) -> Option<Vec<Piece>> {
     let blocks = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "rhai" => {
-            let ast = site.engine.parse(text).ok()?;
-            return Some(Unit {
-                file: file.to_path_buf(),
-                asts: vec![(ast, Span { line: 1, column: 1 })],
-                module: site.engine.module_registry().is_module(file),
-            });
-        }
+        "rhai" => return Some(vec![(text.to_string(), Span { line: 1, column: 1 })]),
         "md" => {
             let ranges = crate::page::code_ranges(text, site.config.markdown.math);
             crate::blocks::extract(text, 1, &ranges).ok()?.blocks
@@ -524,19 +526,11 @@ pub(crate) fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
         "html" => crate::blocks::extract_all(text, 1).ok()?.blocks,
         _ => Vec::new(),
     };
-    let asts = blocks
-        .iter()
-        .map(|b| site.engine.parse(&b.source).ok().map(|ast| (ast, b.span)))
-        .collect::<Option<Vec<_>>>()?;
-    Some(Unit {
-        file: file.to_path_buf(),
-        asts,
-        module: false,
-    })
+    Some(blocks.into_iter().map(|b| (b.source, b.span)).collect())
 }
 
-/// The blocks of `page`'s own body as a unit. `None` when they can't be extracted or don't parse.
-pub(crate) fn page_unit(site: &Site, page: &Page) -> Option<Unit> {
+/// The blocks of `page`'s own body, each with where it starts. `None` when they can't be extracted.
+pub(crate) fn page_code(site: &Site, page: &Page) -> Option<Vec<Piece>> {
     let blocks = match page.kind {
         PageKind::Markdown => {
             let ranges = page.code_ranges(site.config.markdown.math);
@@ -546,16 +540,33 @@ pub(crate) fn page_unit(site: &Site, page: &Page) -> Option<Unit> {
             crate::blocks::extract_all(&page.body, page.body_line).map(|e| e.blocks)
         }
     };
-    let asts = blocks
-        .ok()?
+    Some(
+        blocks
+            .ok()?
+            .into_iter()
+            .map(|b| (b.source, b.span))
+            .collect(),
+    )
+}
+
+/// `code`, the pieces of `file`, parsed into a unit with one syntax tree for each piece. `None` when one doesn't
+/// parse.
+pub(crate) fn parse_code(site: &Site, file: &Path, code: &[Piece]) -> Option<Unit> {
+    let asts = code
         .iter()
-        .map(|b| site.engine.parse(&b.source).ok().map(|ast| (ast, b.span)))
+        .map(|(source, span)| site.engine.parse(source).ok().map(|ast| (ast, *span)))
         .collect::<Option<Vec<_>>>()?;
+    let script = file.extension().is_some_and(|e| e == "rhai");
     Some(Unit {
-        file: page.source.clone(),
+        file: file.to_path_buf(),
         asts,
-        module: false,
+        module: script && site.engine.module_registry().is_module(file),
     })
+}
+
+/// The blocks of `page`'s own body as a unit. `None` when they can't be extracted or don't parse.
+pub(crate) fn page_unit(site: &Site, page: &Page) -> Option<Unit> {
+    parse_code(site, &page.source, &page_code(site, page)?)
 }
 
 /// Analyses all the code `page` ran: its blocks, its sidecar, and every layout, include and module it used.

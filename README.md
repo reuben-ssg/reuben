@@ -39,8 +39,10 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/reuben-ssg/reuben/
 
 ## Checks
 
-Every build checks each page for common accessibility problems, on both the Markdown tree and the final HTML.
-Findings print as warnings with the file and line that caused them, and they never fail a build.
+Every build checks each page for accessibility problems, on both the Markdown tree and the final HTML, and checks the site's scripts for problems too.
+`missing-field` and `shadowed-function` are the script checks.
+Findings print as warnings with the file and line that caused them.
+They never fail a build, and they fail `reuben check` only with `--fail-on-warning`.
 
 | Rule                | What it checks                                                     |
 | ------------------- | ------------------------------------------------------------------ |

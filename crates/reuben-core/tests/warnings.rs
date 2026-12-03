@@ -1,4 +1,5 @@
-//! The `missing-field` warning: reads of a page field, data file or data key that no page or data file has.
+//! The script warnings: `missing-field`, reads of a page field, data file or data key that no page or data file
+//! has, and `shadowed-function`, script functions that replace one of Reuben's helpers or a Rhai built-in.
 
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
@@ -15,20 +16,24 @@ fn site(files: &[(&str, &str)]) -> TempDir {
     tmp
 }
 
-/// Every `missing-field` finding of a render without drafts, whether or not it failed.
-fn missing(tmp: &TempDir) -> Vec<Finding> {
+/// Every finding of `rule` in a render, with drafts or without, whether or not it failed.
+fn findings(tmp: &TempDir, rule: Rule, drafts: bool) -> Vec<Finding> {
     let site = Site::load(tmp.path()).unwrap();
-    let findings = match site.render(&RenderOptions {
-        drafts: false,
-        jobs: None,
-    }) {
+    let findings = match site.render(&RenderOptions { drafts, jobs: None }) {
         Ok((_, report)) => report.findings,
         Err(Failure { findings, .. }) => findings,
     };
-    findings
-        .into_iter()
-        .filter(|f| f.rule == Rule::MissingField)
-        .collect()
+    findings.into_iter().filter(|f| f.rule == rule).collect()
+}
+
+/// Every `missing-field` finding of a render without drafts, whether or not it failed.
+fn missing(tmp: &TempDir) -> Vec<Finding> {
+    findings(tmp, Rule::MissingField, false)
+}
+
+/// Every `shadowed-function` finding of a render without drafts, whether or not it failed.
+fn shadowed(tmp: &TempDir) -> Vec<Finding> {
+    findings(tmp, Rule::ShadowedFunction, false)
 }
 
 fn page(title: &str, extra: &str, body: &str) -> String {
@@ -255,7 +260,7 @@ fn a_page_can_switch_the_rule_off() {
 }
 
 #[test]
-fn a_typo_in_a_page_that_fails_still_warns() {
+fn a_typo_still_warns_when_another_page_fails() {
     let tmp = site(&[
         ("content/a.md", &page("A", "", "{{ page.titel }}")),
         ("content/b.md", &page("B", "", "{{ undefined_function() }}")),
@@ -274,4 +279,224 @@ fn a_typo_in_a_page_that_fails_still_warns() {
         .collect();
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].path.ends_with("content/a.md"));
+}
+
+#[test]
+fn a_draft_left_out_of_the_build_does_not_warn() {
+    let tmp = site(&[
+        (
+            "content/a.md",
+            &page("A", "draft: true\nhero: big\n", "{{ page.titel }}"),
+        ),
+        (
+            "layouts/default.html",
+            "<html><body>{{ page.hero }}{{ content }}</body></html>\n",
+        ),
+    ]);
+    assert_eq!(missing(&tmp), vec![]);
+    let with_drafts = findings(&tmp, Rule::MissingField, true);
+    assert_eq!(with_drafts.len(), 1, "{with_drafts:?}");
+    assert!(with_drafts[0].path.ends_with("content/a.md"));
+}
+
+/// The HTML a render without drafts wrote for `index.html`.
+fn index_html(tmp: &TempDir) -> String {
+    let s = Site::load(tmp.path()).unwrap();
+    let (output, _) = s
+        .render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .unwrap();
+    match &output.files[std::path::Path::new("index.html")] {
+        reuben_core::output::OutputFile::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn helper_message(signature: &str, helper: &str) -> String {
+    let name = helper.split('/').next().unwrap();
+    format!(
+        "`{signature}` replaces Reuben's helper `{helper}`, so inside it `{name}(..)` calls itself; rename it or change its number of parameters"
+    )
+}
+
+#[test]
+fn a_sidecar_escape_leaves_blocks_with_the_helper() {
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page("Home", "", "[{{ escape(\"x\") }}]"),
+        ),
+        ("content/index.rhai", "fn escape(s) { \"mine\" }\n"),
+    ]);
+    assert!(index_html(&tmp).contains("[x]"));
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/index.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 1, column: 4 }));
+    assert_eq!(
+        found[0].message,
+        "`fn escape(s)` in a sidecar is hidden by Reuben's helper `escape/1`, so blocks and layouts call the helper instead; rename it"
+    );
+}
+
+#[test]
+fn a_sidecar_include_replaces_the_native_one_in_blocks() {
+    let tmp = site(&[
+        ("includes/n.md", "from include\n"),
+        (
+            "content/index.md",
+            &page("Home", "", "[{{ include(\"n\") }}]"),
+        ),
+        ("content/index.rhai", "fn include(name) { \"mine\" }\n"),
+    ]);
+    assert!(index_html(&tmp).contains("[mine]"));
+    let messages: Vec<String> = shadowed(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(messages, [helper_message("fn include(name)", "include/1")]);
+}
+
+#[test]
+fn a_block_function_named_escape_warns_at_its_name() {
+    let tmp = site(&[(
+        "content/index.md",
+        &page(
+            "Home",
+            "",
+            "Intro\n\nText {{ fn escape(s) { s } escape(\"x\") }}\n\n{{\n  fn raw(text) { text }\n  raw(\"y\")\n}}",
+        ),
+    )]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|f| f.path.ends_with("content/index.md")));
+    assert_eq!(
+        found[0].location,
+        Some(Span {
+            line: 6,
+            column: 12
+        })
+    );
+    assert_eq!(found[0].message, helper_message("fn escape(s)", "escape/1"));
+    assert_eq!(found[1].location, Some(Span { line: 9, column: 6 }));
+    assert_eq!(found[1].message, helper_message("fn raw(text)", "raw/1"));
+}
+
+#[test]
+fn a_module_function_named_len_warns() {
+    let tmp = site(&[
+        (
+            "modules/m.rhai",
+            "// Helpers.\nfn len(s) { 0 }\nfn wide(a, b) { a }\n",
+        ),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("modules/m.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 2, column: 4 }));
+    assert_eq!(
+        found[0].message,
+        "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters"
+    );
+}
+
+#[test]
+fn a_layout_function_warns() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>\n{{\n  fn format_date(d, f) { d }\n  content\n}}\n</body></html>\n",
+        ),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("layouts/default.html"));
+    assert_eq!(found[0].location, Some(Span { line: 3, column: 6 }));
+    assert_eq!(
+        found[0].message,
+        helper_message("fn format_date(d, f)", "format_date/2")
+    );
+}
+
+#[test]
+fn an_overload_with_another_arity_is_silent() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn len(a, b, c) { 0 }\n"),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ fn escape(a, b) { a + b } escape(\"x\", \"y\") }}",
+            ),
+        ),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+}
+
+#[test]
+fn a_theme_function_never_warns() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"theme\"\n"),
+        ("theme/modules/t.rhai", "fn len(s) { 0 }\n"),
+        (
+            "theme/layouts/default.html",
+            "<html><body>{{ fn escape(s) { s } content }}</body></html>\n",
+        ),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+}
+
+#[test]
+fn config_can_switch_shadowed_function_off() {
+    let tmp = site(&[
+        ("reuben.toml", "[a11y]\ndisable = [\"shadowed-function\"]\n"),
+        ("modules/m.rhai", "fn len(s) { 0 }\n"),
+        ("content/index.md", &page("Home", "", "{{ page.titel }}")),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+    // The other script rule still runs.
+    assert_eq!(missing(&tmp).len(), 1);
+}
+
+#[test]
+fn a_page_can_switch_shadowed_function_off() {
+    let tmp = site(&[
+        (
+            "content/a.md",
+            &page(
+                "A",
+                "a11y:\n  disable: [shadowed-function]\n",
+                "{{ fn escape(s) { s } escape(\"a\") }}",
+            ),
+        ),
+        ("content/a.rhai", "fn len(s) { 0 }\n"),
+        (
+            "content/b.md",
+            &page("B", "", "{{ fn escape(s) { s } escape(\"b\") }}"),
+        ),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/b.md"));
+}
+
+#[test]
+fn a_draft_left_out_of_the_build_has_no_shadowed_functions() {
+    let tmp = site(&[
+        (
+            "content/a.md",
+            &page(
+                "A",
+                "draft: true\n",
+                "{{ fn escape(s) { s } escape(\"a\") }}",
+            ),
+        ),
+        ("content/a.rhai", "fn len(s) { 0 }\n"),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+    let with_drafts = findings(&tmp, Rule::ShadowedFunction, true);
+    assert_eq!(with_drafts.len(), 2, "{with_drafts:?}");
 }
