@@ -230,6 +230,9 @@ struct Analyzer<'a> {
     captures: HashMap<String, usize>,
     /// The variables top-level code, or a closure sharing its scope, binds with `let`, `const`, `for` or `catch`.
     bound: HashSet<String>,
+    /// The variables, by key, that code merges a map into with `+=`, `mixin` or `fill_with`. Such a variable may
+    /// hold fields no page has, so no read on it names a page field.
+    merged: HashSet<String>,
     /// Why the field set became a wildcard, for tests.
     #[cfg(test)]
     why: Vec<String>,
@@ -302,6 +305,7 @@ impl<'a> Analyzer<'a> {
             closure_scope: HashMap::new(),
             captures: HashMap::new(),
             bound: HashSet::new(),
+            merged: HashSet::new(),
             #[cfg(test)]
             why: Vec::new(),
             file: PathBuf::new(),
@@ -560,6 +564,15 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// Notes that the code being walked merges something into the variable `name`.
+    fn merge_into(&mut self, name: &str) {
+        let key = self.key(name);
+        if !self.merged.contains(&key) {
+            self.merged.insert(key);
+            self.changed = true;
+        }
+    }
+
     /// Notes that the closure `f` takes its first `count` parameters from the variables it captures.
     fn captured(&mut self, f: &str, count: usize) {
         if self.captures.get(f) != Some(&count) {
@@ -574,7 +587,11 @@ impl<'a> Analyzer<'a> {
             return;
         };
         let global = at.root.is_some_and(|root| self.global(root));
+        let merged = at
+            .root
+            .is_some_and(|root| self.merged.contains(&self.key(root)));
         let (receiver, data_file) = match (at.root, kind, at.path) {
+            (Some(_), _, _) if merged => (Receiver::Unknown, None),
             (Some("page"), 0, _) if at.first && global => (Receiver::Page, None),
             (Some("data"), DATA | 0, DataPath::Top) if global => (Receiver::Data, None),
             (Some("data"), DATA | 0, DataPath::Below(top)) if global => {
@@ -707,6 +724,9 @@ impl<'a> Analyzer<'a> {
         match lhs {
             Expr::Variable(var, ..) => {
                 let name = var.1.to_string();
+                if op.as_deref() == Some("+") {
+                    self.merge_into(&name);
+                }
                 let kind = match op {
                     None => value,
                     Some(op) => {
@@ -717,6 +737,9 @@ impl<'a> Analyzer<'a> {
                 self.join_var(&name, kind);
             }
             Expr::ThisPtr(_) => {
+                if op.as_deref() == Some("+") {
+                    self.merge_into("this");
+                }
                 let current = self.var("this");
                 let kind = match op {
                     None => value,
@@ -1127,6 +1150,9 @@ impl<'a> Analyzer<'a> {
             ),
         };
         if let Some(target) = target {
+            if bare && matches!(name, "+=" | "mixin" | "fill_with") {
+                self.merge_into(&target);
+            }
             let added = args.iter().skip(1).fold(0, |acc, k| acc | k);
             let kind = match name {
                 // Added to something inside the variable, not the variable itself: it may now hold anything.

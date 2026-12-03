@@ -611,3 +611,48 @@ fn reads_found_in_the_final_review() {
     let r = analyse(&[&module, &page]);
     assert_eq!(r.fields, names(&["title"]));
 }
+
+/// The dependency results and the receiver of `p.rank` on line 3, column 3 of `script`.
+fn merged(script: &str) -> (Fields, bool, Receiver) {
+    let r = reads(&[script]);
+    let receiver = read_at(&r, 3, 3).receiver;
+    (r.fields, r.presence, receiver)
+}
+
+#[test]
+fn a_read_on_an_item_merged_into_with_plus_assign_is_unknown() {
+    let (fields, presence, receiver) =
+        merged("let p = collections.blog[0];\np += #{rank: 1};\np.rank");
+    assert_eq!((fields, presence), (Fields::Any, false));
+    assert_eq!(receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_read_on_an_item_merged_into_with_mixin_is_unknown() {
+    let (fields, presence, receiver) =
+        merged("let p = collections.blog[0];\np.mixin(#{rank: 1});\np.rank");
+    assert_eq!((fields, presence), (names(&["rank"]), false));
+    assert_eq!(receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_read_on_an_item_merged_into_with_fill_with_is_unknown() {
+    let (fields, presence, receiver) =
+        merged("let p = collections.blog[0];\np.fill_with(#{rank: 1});\np.rank");
+    assert_eq!((fields, presence), (names(&["rank"]), false));
+    assert_eq!(receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_read_on_the_page_merged_into_is_unknown() {
+    let r = reads(&["page += #{extra: 1};\npage.extra"]);
+    assert_eq!(read_at(&r, 2, 6).receiver, Receiver::Unknown);
+    let r = reads(&["page.mixin(#{extra: 1});\npage.extra"]);
+    assert_eq!(read_at(&r, 2, 6).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_merge_into_one_variable_leaves_others_known() {
+    let r = reads(&["let p = collections.blog[0];\nlet q = p;\nq += #{rank: 1};\np.title"]);
+    assert_eq!(read_at(&r, 4, 3).receiver, Receiver::Item);
+}

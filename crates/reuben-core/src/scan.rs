@@ -19,7 +19,7 @@ use crate::incremental::analysis::{self, Unit};
 use crate::incremental::graph::{FieldRead, ReadSite, Receiver};
 use crate::incremental::{is_code, page_unit, parse_file};
 use crate::page::COMPUTED_FIELDS;
-use crate::site::{Page, Pool, Site};
+use crate::site::{Page, Pool, Site, is_junk};
 
 /// The folders of the site, not its theme, that hold its own code.
 const CODE_DIRS: [&str; 3] = ["layouts", "includes", "modules"];
@@ -116,6 +116,8 @@ impl ScanCache {
                 hasher.update(&page.body_line.to_le_bytes());
                 hash_text(&mut hasher, &page.body);
                 if let Some(path) = &page.sidecar {
+                    // An unreadable sidecar skips the group and leaves its old entry alone: the load reports the
+                    // sidecar's error, and once it reads again the hash decides whether the entry still holds.
                     let text = read_code(path)?;
                     hash_text(&mut hasher, &text);
                     sidecar = Some((path, text));
@@ -189,12 +191,16 @@ fn groups(site: &Site) -> Vec<Group<'_>> {
         .filter(|p| !p.from_static && p.source.starts_with(&content))
         .map(Group::Page)
         .collect();
+    // Hidden folders are pruned whole, as the content and data walks prune them.
+    let visible =
+        |e: &walkdir::DirEntry| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.');
     for dir in CODE_DIRS {
         let files = walkdir::WalkDir::new(site.root.join(dir))
             .sort_by_file_name()
             .into_iter()
+            .filter_entry(visible)
             .flatten()
-            .filter(|e| e.file_type().is_file() && is_code(e.path()))
+            .filter(|e| e.file_type().is_file() && is_code(e.path()) && !is_junk(e.path()))
             .map(|e| Group::File(e.into_path()));
         groups.extend(files);
     }
@@ -766,6 +772,25 @@ mod tests {
         ]);
         let s = Site::load(tmp.path()).unwrap();
         let scan = ScanCache::new().scan(&s, &Pool::new(None));
+        assert!(scan.reads.is_empty(), "{:#?}", scan.reads);
+    }
+
+    #[test]
+    fn a_hidden_layouts_reads_do_not_warn() {
+        let tmp = site_dir(&[
+            (
+                "layouts/.old/default.html",
+                "<main>{{ page.desc }}</main>\n",
+            ),
+            ("layouts/.draft.html", "<main>{{ page.desc }}</main>\n"),
+            ("includes/.wip/note.md", "{{ data.menu }}\n"),
+            ("content/p.md", "---\ntitle: P\n---\nP\n"),
+        ]);
+        let s = Site::load(tmp.path()).unwrap();
+        let scan = ScanCache::new().scan(&s, &Pool::new(None));
+        let known = KnownFields::of(&s, &scan.reads);
+        let found = missing_fields(&scan.reads, &known, all_on);
+        assert!(found.is_empty(), "{found:#?}");
         assert!(scan.reads.is_empty(), "{:#?}", scan.reads);
     }
 }
