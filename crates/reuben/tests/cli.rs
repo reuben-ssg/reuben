@@ -88,6 +88,44 @@ fn warnings_print_to_stderr() {
 }
 
 #[test]
+fn build_summary_counts_plain_warnings_like_check() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("sitemap = true\n")
+        .unwrap();
+    tmp.child("content/a.md")
+        .write_str("---\ntitle: A\n---\n# A\n")
+        .unwrap();
+    let out = reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(stderr.lines().last(), Some("1 warning"), "{stderr}");
+
+    // A plain warning and a finding count together, and only the finding has a file.
+    tmp.child("content/b.md")
+        .write_str("---\ntitle: B\n---\n# B\n\n[click here](/b/)\n")
+        .unwrap();
+    let out = reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(
+        stderr.lines().last(),
+        Some("2 warnings in 1 file"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn css_highlight_prints_css() {
     reuben()
         .args(["css", "highlight"])

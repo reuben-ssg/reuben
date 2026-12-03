@@ -24,7 +24,7 @@ A page that isn't rendered again doesn't run its scripts, so their `print` and `
 
 `reuben check` no longer fails on warnings, accessibility findings included, unless `--fail-on-warning` is passed.
 It still fails on any error.
-The `check` summary counts every kind of warning together.
+The summary of `build`, `check` and `serve` counts every kind of warning together, so a plain `warning:` line, such as a skipped `sitemap.xml`, counts as one too.
 
 ### Added checks
 

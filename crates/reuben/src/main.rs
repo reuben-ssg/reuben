@@ -368,7 +368,7 @@ fn print_errors(errors: &[Error], root: &Path) {
 fn print_failure(failure: &Failure, root: &Path) {
     print_findings(&failure.findings, root);
     print_errors(&failure.errors, root);
-    if let Some(line) = warning_summary(&failure.findings) {
+    if let Some(line) = warning_summary(&failure.findings, 0) {
         eprintln!("{line}");
     }
     eprintln!("{}", error_summary(&failure.errors));
@@ -525,7 +525,7 @@ fn print_warnings(report: &BuildReport, root: &Path) {
         eprintln!("warning: {w}");
     }
     print_findings(&report.findings, root);
-    if let Some(line) = warning_summary(&report.findings) {
+    if let Some(line) = warning_summary(&report.findings, report.warnings.len()) {
         eprintln!("{line}");
     }
 }
@@ -555,15 +555,18 @@ fn finding_files(findings: &[Finding]) -> HashSet<&Path> {
     findings.iter().map(|f| f.path.as_path()).collect()
 }
 
-fn warning_summary(findings: &[Finding]) -> Option<String> {
-    if findings.is_empty() {
+/// The warning line of `build` and `serve`. Warnings are the findings plus `plain_warnings`, as in `check`; files
+/// are the distinct paths of findings, since a plain warning has none.
+fn warning_summary(findings: &[Finding], plain_warnings: usize) -> Option<String> {
+    let warnings = findings.len() + plain_warnings;
+    if warnings == 0 {
         return None;
     }
-    Some(format!(
-        "{} in {}",
-        plural(findings.len(), "warning", "warnings"),
-        plural(finding_files(findings).len(), "file", "files"),
-    ))
+    let counts = plural(warnings, "warning", "warnings");
+    Some(match finding_files(findings).len() {
+        0 => counts,
+        files => format!("{counts} in {}", plural(files, "file", "files")),
+    })
 }
 
 /// The last line of `check`. Warnings are the findings plus `plain_warnings`; files are the distinct paths of
