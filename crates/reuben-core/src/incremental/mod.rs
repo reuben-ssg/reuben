@@ -10,6 +10,7 @@ pub(crate) mod analysis;
 pub(crate) mod changes;
 pub(crate) mod graph;
 pub(crate) mod record;
+pub(crate) mod snapshot;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use analysis::Unit;
 use changes::{ItemChanges, Prints};
 use graph::Reads;
 use record::Deps;
+use snapshot::{Snapshot, config_print};
 
 /// What one page's last render depended on.
 #[derive(Debug, Clone)]
@@ -61,10 +63,9 @@ pub struct Rebuilt {
 
 /// Everything kept from the last rebuild.
 struct State {
-    /// The last load. A change to its config, or to whether scripts can read collections, renders everything.
-    site: Site,
-    /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
-    code_files: BTreeSet<PathBuf>,
+    /// What the last load held. A change to its config, to whether scripts can read collections, or to the code
+    /// files renders everything.
+    snapshot: Snapshot,
     nodes: HashMap<PathBuf, PageNode>,
     results: HashMap<PathBuf, Rendered>,
 }
@@ -144,10 +145,11 @@ impl Incremental {
             }
         };
         let code_files = code_files(&site);
+        let config_hash = config_print(&site.config);
         let previous = previous.filter(|p| {
-            p.site.config == site.config
-                && p.site.collections_named == site.collections_named
-                && p.code_files == code_files
+            p.snapshot.config == config_hash
+                && p.snapshot.collections_named == site.collections_named
+                && p.snapshot.code_files == code_files
         });
         if previous.is_none() {
             // Every page renders and is printed and parsed afresh; nothing from before may linger, a parse made
@@ -197,9 +199,9 @@ impl Incremental {
             rendered,
             reused: pages.saturating_sub(rendered),
         };
-        let (mut nodes, mut results) = match previous {
-            Some(state) => (state.nodes, state.results),
-            None => (HashMap::new(), HashMap::new()),
+        let (old_snapshot, mut nodes, mut results) = match previous {
+            Some(state) => (Some(state.snapshot), state.nodes, state.results),
+            None => (None, HashMap::new(), HashMap::new()),
         };
         for (source, node, rendered) in self.record(&site, done, started, &pool) {
             match rendered {
@@ -218,10 +220,11 @@ impl Incremental {
             .collect();
         self.prints.retain(&keep);
         self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
+        let recompute = (!plan.all).then_some(&plan.candidates);
+        let snapshot = Snapshot::of(&site, self.render.drafts, old_snapshot.as_ref(), recompute);
         let config = site.config.clone();
         self.state = Some(State {
-            site,
-            code_files,
+            snapshot,
             nodes,
             results,
         });
@@ -257,12 +260,6 @@ impl Incremental {
                 .entry(path.to_path_buf())
                 .or_insert_with(|| prints.changed(path, reported.contains(path)))
         };
-        let old_pages: HashMap<&Path, &Page> = state
-            .site
-            .pages
-            .iter()
-            .map(|p| (p.source.as_path(), p))
-            .collect();
         // Pages whose own files changed, that are new, or whose draft state changed. Only their items can differ.
         let mut dirty = HashSet::new();
         let mut candidates = BTreeSet::new();
@@ -276,8 +273,10 @@ impl Incremental {
                 }
                 None => true,
             };
-            let old_differs = old_pages
-                .get(page.source.as_path())
+            let old_differs = state
+                .snapshot
+                .pages
+                .get(&page.source)
                 .is_none_or(|old| old.draft_excluded != page.draft_excluded);
             if own_changed || old_differs {
                 candidates.insert(page.source.clone());
@@ -285,19 +284,23 @@ impl Incremental {
             }
         }
         let new_sources: HashSet<&Path> = site.pages.iter().map(|p| p.source.as_path()).collect();
-        for page in &state.site.pages {
-            if !new_sources.contains(page.source.as_path()) {
-                candidates.insert(page.source.clone());
+        for source in state.snapshot.pages.keys() {
+            if !new_sources.contains(source.as_path()) {
+                candidates.insert(source.clone());
             }
         }
         let items = if site.collections_named {
-            changes::item_changes(&state.site, site, &candidates, drafts)
+            changes::item_changes(&state.snapshot, site, &candidates, drafts)
         } else {
             ItemChanges::default()
         };
-        let data = changes::changed_data_keys(&state.site.data.value, &site.data.value);
-        let urls_changed =
-            state.site.page_index(drafts).entries() != site.page_index(drafts).entries();
+        let data = changes::changed_data_keys(&state.snapshot.data, &site.data.value);
+        let urls_changed = !state
+            .snapshot
+            .index
+            .iter()
+            .map(|(rel, target)| (rel, target))
+            .eq(site.page_index(drafts).entries());
         for page in &site.pages {
             if dirty.contains(&page.source) {
                 continue;
@@ -320,7 +323,11 @@ impl Incremental {
                 dirty.insert(page.source.clone());
             }
         }
-        Plan { all: false, dirty }
+        Plan {
+            all: false,
+            dirty,
+            candidates,
+        }
     }
 
     /// Analyses each page that rendered and builds its node.
@@ -429,6 +436,9 @@ fn code_files(site: &Site) -> BTreeSet<PathBuf> {
 struct Plan {
     all: bool,
     dirty: HashSet<PathBuf>,
+    /// Pages whose own files changed, that are new or gone, or whose draft state changed: the only pages whose
+    /// snapshot entry can differ.
+    candidates: BTreeSet<PathBuf>,
 }
 
 impl Plan {
@@ -436,6 +446,7 @@ impl Plan {
         Self {
             all: true,
             dirty: HashSet::new(),
+            candidates: BTreeSet::new(),
         }
     }
 }
