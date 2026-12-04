@@ -210,23 +210,41 @@ pub(crate) fn check_out_dir(out: &Path) -> Result<(), Error> {
 }
 
 /// Deletes the output folder and its marker, for `build --clean`. Refuses what `check_out_dir` refuses. A symlinked
-/// `out` loses what it points to and keeps the link, as the swap does.
+/// `out` keeps the link and the folder it points to, which is emptied, so the build that follows can still resolve it.
 pub fn remove_output(out: &Path) -> Result<(), Error> {
-    if fs::symlink_metadata(out).is_err() {
+    // `exists` follows links, so a dangling one has nothing to remove.
+    if !out.exists() {
         return Ok(());
     }
     check_out_dir(out)?;
     let (real, _, _, marker) = paths(out)?;
-    match fs::remove_dir_all(&real) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::new(out, e)),
-    }
+    let symlinked = fs::symlink_metadata(out).is_ok_and(|m| m.is_symlink());
+    let removed = if symlinked {
+        empty_dir(&real)
+    } else {
+        match fs::remove_dir_all(&real) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    };
+    removed.map_err(|e| Error::new(out, e))?;
     match fs::remove_file(&marker) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::new(&marker, e)),
     }
+}
+
+fn empty_dir(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Names a folder so a marker can tell the folder it was written for from a different one created later at the same
@@ -1011,5 +1029,49 @@ mod tests {
         );
         assert!(!tmp.path().join(".dist.reuben-old").exists());
         assert!(!tmp.path().join("dist/link").exists());
+    }
+
+    #[test]
+    fn remove_output_of_a_missing_folder_is_ok() {
+        let tmp = TempDir::new().unwrap();
+        remove_output(&tmp.path().join("dist")).unwrap();
+    }
+
+    #[test]
+    fn remove_output_deletes_a_marked_output_and_its_marker() {
+        let tmp = TempDir::new().unwrap();
+        let dist = tmp.path().join("dist");
+        write_atomic(&one_page(), &dist).unwrap();
+        remove_output(&dist).unwrap();
+        assert!(!dist.exists());
+        assert!(!tmp.path().join(".dist.reuben-output").exists());
+    }
+
+    #[test]
+    fn remove_output_refuses_a_foreign_folder() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("public/keep.txt").write_str("mine").unwrap();
+        let err = remove_output(&tmp.path().join("public")).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::UnsafeOutputDir));
+        assert!(tmp.path().join("public/keep.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_output_keeps_a_symlinked_target_and_the_next_build_works() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("dist");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&one_page(), &link).unwrap();
+        tmp.child("real/sub/b.html").write_str("x").unwrap();
+        remove_output(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(real.is_dir());
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        assert!(!tmp.path().join(".real.reuben-output").exists());
+        write_atomic(&one_page(), &link).unwrap();
+        assert!(real.join("a.html").is_file());
     }
 }
