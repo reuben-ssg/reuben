@@ -1,6 +1,6 @@
 //! The built site held in memory, and the atomic swap that puts it on disk.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use rayon::prelude::*;
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{Error, ErrorKind};
 use crate::site::OUTPUT_MARKER;
@@ -19,8 +20,8 @@ pub enum OutputFile {
     Bytes(Vec<u8>),
     /// Copied from this source path when the output is written.
     Copy(PathBuf),
-    /// Already written into the staging directory while rendering. Only `Site::build`'s internal streaming path
-    /// produces this; `Site::render` never returns it.
+    /// Already written into the staging directory while rendering. Only the streaming paths of `Site::build` and
+    /// `Incremental::build` produce this; `Site::render` never returns it.
     Staged,
 }
 
@@ -79,12 +80,27 @@ pub(crate) fn finish_atomic(
     out: &Path,
     staging: &Path,
 ) -> Result<Vec<Error>, Vec<Error>> {
+    finish_atomic_linking(output, out, staging, None)
+}
+
+/// [`finish_atomic`], staging each `Bytes` file that `index` shows is already in `out` with the same bytes as a hard
+/// link to it. A file is linked only when `index` describes this `out`, the bytes hash to what it recorded, and the
+/// file in `out` still has the length and modification time it recorded; when a link fails, the file is written.
+pub(crate) fn finish_atomic_linking(
+    output: &Output,
+    out: &Path,
+    staging: &Path,
+    index: Option<&OutputIndex>,
+) -> Result<Vec<Error>, Vec<Error>> {
     let result = paths(out)
         .map_err(|e| vec![e])
         .and_then(|(real, _, old, marker)| {
             // Rechecked here because `out` may have changed while the site rendered, and the swap deletes it.
             check_out_dir(&real).map_err(|e| vec![e])?;
-            stage(output, staging)?;
+            let link = index
+                .filter(|i| i.out == real)
+                .map(|index| Linker { index, real: &real });
+            stage(output, staging, link.as_ref())?;
             // Written before the swap so `out` never exists without its marker. A swap that then fails leaves a marker
             // beside an `out` that was already Reuben's (or didn't exist), which the next build treats the same.
             let identity = fs::metadata(staging)
@@ -237,23 +253,73 @@ fn siblings(out: &Path) -> Result<(PathBuf, PathBuf, PathBuf), Error> {
     ))
 }
 
+/// The output folder's files as the last cached build left them, and the folder's real path.
+struct Linker<'a> {
+    index: &'a OutputIndex,
+    real: &'a Path,
+}
+
+impl Linker<'_> {
+    /// Links `dest` to the file at `rel` in the output folder if that file still holds `bytes`. False when it can't
+    /// tell that it does, or the link fails.
+    fn link(&self, rel: &Path, bytes: &[u8], dest: &Path) -> bool {
+        let Some(print) = self.index.files.get(rel) else {
+            return false;
+        };
+        if print.len != bytes.len() as u64 || print.modified.is_none() {
+            return false;
+        }
+        let from = self.real.join(rel);
+        let unchanged = fs::symlink_metadata(&from).is_ok_and(|m| {
+            m.is_file() && m.len() == print.len && m.modified().ok() == print.modified
+        });
+        unchanged && xxh3_64(bytes) == print.hash && fs::hard_link(&from, dest).is_ok()
+    }
+}
+
+/// What the output folder `out` holds after a swap of `output`, for the next cached build: each `Bytes` file with the
+/// hash of its bytes, and each `Staged` one with its hash in `staged` (by output path). Copied files aren't recorded,
+/// since they are always copied. A file whose metadata can't be read is left out, so it is written next time.
+pub(crate) fn index_of(output: &Output, out: &Path, staged: &HashMap<PathBuf, u64>) -> OutputIndex {
+    let real = paths(out).map_or_else(|_| out.to_path_buf(), |(real, ..)| real);
+    let files = output
+        .files
+        .par_iter()
+        .filter_map(|(rel, file)| {
+            let hash = match file {
+                OutputFile::Bytes(bytes) => xxh3_64(bytes),
+                OutputFile::Staged => *staged.get(rel)?,
+                OutputFile::Copy(_) => return None,
+            };
+            let meta = fs::symlink_metadata(real.join(rel)).ok()?;
+            let print = OutPrint {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                hash,
+            };
+            Some((rel.clone(), print))
+        })
+        .collect();
+    OutputIndex { out: real, files }
+}
+
 /// Writes every file not already staged, collecting every failure rather than stopping at the first.
-fn stage(output: &Output, staging: &Path) -> Result<(), Vec<Error>> {
+fn stage(output: &Output, staging: &Path, link: Option<&Linker>) -> Result<(), Vec<Error>> {
     let mut errors = Vec::new();
     // Each file's destination and parent, joined once.
-    let targets: Vec<(PathBuf, PathBuf, &OutputFile)> = output
+    let targets: Vec<(&Path, PathBuf, PathBuf, &OutputFile)> = output
         .files
         .iter()
         .filter(|(_, file)| !matches!(file, OutputFile::Staged))
         .map(|(rel, file)| {
             let dest = staging.join(rel);
             let parent = dest.parent().unwrap_or(staging).to_path_buf();
-            (dest, parent, file)
+            (rel.as_path(), dest, parent, file)
         })
         .collect();
     let dirs: BTreeSet<&Path> = targets
         .iter()
-        .map(|(_, parent, _)| parent.as_path())
+        .map(|(_, _, parent, _)| parent.as_path())
         .collect();
     for dir in dirs {
         if let Err(e) = fs::create_dir_all(dir) {
@@ -261,21 +327,24 @@ fn stage(output: &Output, staging: &Path) -> Result<(), Vec<Error>> {
         }
     }
     // Files whose directory couldn't be made are skipped: the directory's error already explains them.
-    let files: Vec<&(PathBuf, PathBuf, &OutputFile)> = if errors.is_empty() {
+    let files: Vec<&(&Path, PathBuf, PathBuf, &OutputFile)> = if errors.is_empty() {
         targets.iter().collect()
     } else {
         targets
             .iter()
-            .filter(|(_, parent, _)| !errors.iter().any(|e| parent.starts_with(&e.path)))
+            .filter(|(_, _, parent, _)| !errors.iter().any(|e| parent.starts_with(&e.path)))
             .collect()
     };
     // Collected in path order, so the errors come out the same on every run.
     let write_errors: Vec<Error> = files
         .par_iter()
-        .filter_map(|(dest, _, file)| {
+        .filter_map(|(rel, dest, _, file)| {
             #[cfg(test)]
             crate::site::record_work_thread(dest);
             let written = match file {
+                OutputFile::Bytes(bytes) if link.is_some_and(|l| l.link(rel, bytes, dest)) => {
+                    Ok(())
+                }
                 OutputFile::Bytes(bytes) => fs::write(dest, bytes).map_err(|e| (dest.clone(), e)),
                 OutputFile::Copy(src) => fs::copy(src, dest)
                     .map(|_| ())

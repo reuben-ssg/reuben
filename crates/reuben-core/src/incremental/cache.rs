@@ -6,6 +6,7 @@
 //! `state` and renames it over, so a reader sees a whole old file or a whole new one. Reading is all or nothing:
 //! anything wrong with the file gives `None`, and the session starts empty.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -66,7 +67,7 @@ struct ContentsRef<'a> {
 #[derive(Serialize)]
 struct PageRef<'a> {
     source: &'a Path,
-    node: &'a PageNode,
+    node: Cow<'a, PageNode>,
     /// Where the page's HTML is in the HTML section: its offset and length.
     html: Option<(u64, u64)>,
     rendered: Option<&'a Rendered>,
@@ -97,17 +98,19 @@ pub(super) struct Loaded {
     pub prints: Prints,
 }
 
-/// Writes `state` and `prints` to `cache`, replacing what was there.
+/// Writes `state` and `prints` to `cache`, replacing what was there. `staged` has the HTML of the pages whose results
+/// keep none, by source; one whose HTML is `None` is saved with no result, to render again.
 pub(super) fn write(
     cache: &Path,
     header: &Header,
     state: &State,
+    staged: &HashMap<&Path, Option<String>>,
     prints: &Prints,
 ) -> io::Result<()> {
     fs::create_dir_all(cache)?;
     let (tmp, file) = temp_file(cache)?;
-    let written =
-        write_to(file, header, state, prints).and_then(|()| fs::rename(&tmp, cache.join(STATE)));
+    let written = write_to(file, header, state, staged, prints)
+        .and_then(|()| fs::rename(&tmp, cache.join(STATE)));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -135,7 +138,13 @@ fn temp_file(cache: &Path) -> io::Result<(PathBuf, File)> {
 
 /// Writes the whole file. It isn't synced to disk: a file a crash leaves half written fails its checksum, and the
 /// session then starts empty, which is always correct.
-fn write_to(file: File, header: &Header, state: &State, prints: &Prints) -> io::Result<()> {
+fn write_to(
+    file: File,
+    header: &Header,
+    state: &State,
+    staged: &HashMap<&Path, Option<String>>,
+    prints: &Prints,
+) -> io::Result<()> {
     let mut out = Hashing {
         inner: BufWriter::new(file),
         hasher: Xxh3Default::new(),
@@ -147,11 +156,21 @@ fn write_to(file: File, header: &Header, state: &State, prints: &Prints) -> io::
     let mut pages = Vec::with_capacity(sources.len());
     let mut offset = 0;
     for source in sources {
-        let rendered = state.results.get(source);
-        let html = match rendered {
-            Some(r) => {
-                out.write_all(r.html.as_bytes())?;
-                let len = r.html.len() as u64;
+        let mut node = Cow::Borrowed(&state.nodes[source]);
+        let mut rendered = state.results.get(source);
+        let text = match staged.get(source.as_path()) {
+            Some(Some(html)) => rendered.map(|_| html.as_str()),
+            Some(None) => {
+                node.to_mut().failed = true;
+                rendered = None;
+                None
+            }
+            None => rendered.map(|r| r.html.as_str()),
+        };
+        let html = match text {
+            Some(text) => {
+                out.write_all(text.as_bytes())?;
+                let len = text.len() as u64;
                 offset += len;
                 Some((offset - len, len))
             }
@@ -159,7 +178,7 @@ fn write_to(file: File, header: &Header, state: &State, prints: &Prints) -> io::
         };
         pages.push(PageRef {
             source,
-            node: &state.nodes[source],
+            node,
             html,
             rendered,
         });
@@ -245,6 +264,7 @@ fn parse(bytes: &[u8]) -> Option<Loaded> {
             nodes,
             results,
             outputs: contents.outputs,
+            staged: HashMap::new(),
         },
         prints: contents.prints,
     })

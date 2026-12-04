@@ -1,13 +1,15 @@
 //! The on-disk cache: a session saved to `.reuben-cache/` and warmed from it renders only what changed since, and
 //! anything wrong with the cache means a render from scratch, never an error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
+use reuben_core::error::ErrorKind;
 use reuben_core::incremental::{Incremental, RebuildStats, cache_dir, remove_cache};
-use reuben_core::site::{LoadOptions, Site};
+use reuben_core::output::OutputFile;
+use reuben_core::site::{BuildOptions, BuildReport, Failure, LoadOptions, Site};
 
 #[path = "incremental/common.rs"]
 mod common;
@@ -15,7 +17,7 @@ mod common;
 #[path = "incremental/sites.rs"]
 mod sites;
 
-use common::{comparable, options, write_file};
+use common::{assert_same_files, comparable, dist_bytes, options, write_file};
 
 /// The blog with a page that reads one `data` key and a theme layout one page uses.
 fn site() -> (TempDir, PathBuf) {
@@ -292,4 +294,232 @@ fn save_without_a_rebuild_saves_nothing() {
     let session = Incremental::new(&root, LoadOptions::default(), options(false));
     assert!(!session.save(&cache).unwrap());
     assert!(!cache.join("state").exists());
+}
+
+// ----- builds from the cache -----
+
+fn build_options(out: &Path) -> BuildOptions {
+    BuildOptions {
+        drafts: false,
+        out: out.to_path_buf(),
+        jobs: None,
+    }
+}
+
+/// A clean `Site::load_and_build` of `root` into a fresh folder in `scratch`, read back.
+fn clean_build(root: &Path, scratch: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let out = scratch.join("reference");
+    let _ = fs::remove_dir_all(&out);
+    Site::load_and_build(root, &LoadOptions::default(), &build_options(&out)).unwrap();
+    dist_bytes(&out)
+}
+
+/// A session warmed from the root's cache, built into `out` and saved again.
+fn cached_build(root: &Path, out: &Path) -> Result<BuildReport, Failure> {
+    let cache = cache_dir(root);
+    let mut session = Incremental::warm(root, LoadOptions::default(), options(false), &cache);
+    let built = session.build(out);
+    session.save(&cache).unwrap();
+    built
+}
+
+/// Each file under `out` by the device and inode it lives on.
+#[cfg(unix)]
+fn inodes(out: &Path) -> BTreeMap<PathBuf, (u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    dist_bytes(out)
+        .into_keys()
+        .map(|rel| {
+            let meta = fs::metadata(out.join(&rel)).unwrap();
+            (rel, (meta.dev(), meta.ino()))
+        })
+        .collect()
+}
+
+/// The output paths a render of `root` copies from `static/` or `content/` rather than generating.
+fn copied(root: &Path) -> BTreeSet<PathBuf> {
+    let (_, rendered) =
+        Site::load_and_render(root, &LoadOptions::default(), &options(false)).unwrap();
+    let (output, _) = rendered.unwrap();
+    output
+        .files
+        .into_iter()
+        .filter(|(_, f)| matches!(f, OutputFile::Copy(_)))
+        .map(|(rel, _)| rel)
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cached_build_links_unchanged_pages_and_writes_changed_ones() {
+    let (dir, root) = site();
+    let out = dir.path().join("dist");
+    cached_build(&root, &out).unwrap();
+    let (bytes_before, inodes_before) = (dist_bytes(&out), inodes(&out));
+
+    let two = root.join("content/blog/two.md");
+    let text = fs::read_to_string(&two).unwrap();
+    write_file(&two, &text.replace("Second paragraph.", "Second, edited."));
+    cached_build(&root, &out).unwrap();
+
+    let (bytes_after, inodes_after) = (dist_bytes(&out), inodes(&out));
+    assert_same_files(
+        "a cached build",
+        &bytes_after,
+        &clean_build(&root, dir.path()),
+    );
+    let copied = copied(&root);
+    let edited = Path::new("blog/two/index.html");
+    assert_ne!(bytes_after[edited], bytes_before[edited]);
+    let mut linked = 0;
+    for (rel, inode) in &inodes_after {
+        let same_bytes = bytes_before.get(rel) == bytes_after.get(rel);
+        if copied.contains(rel) {
+            assert_ne!(
+                Some(inode),
+                inodes_before.get(rel),
+                "{} is copied",
+                rel.display()
+            );
+        } else if same_bytes {
+            assert_eq!(
+                Some(inode),
+                inodes_before.get(rel),
+                "{} is linked",
+                rel.display()
+            );
+            linked += 1;
+        } else {
+            assert_ne!(
+                Some(inode),
+                inodes_before.get(rel),
+                "{} is written",
+                rel.display()
+            );
+        }
+    }
+    assert!(linked >= 4, "{linked} files linked");
+}
+
+#[test]
+fn a_cached_build_never_links_an_output_file_changed_since() {
+    let (dir, root) = site();
+    let out = dir.path().join("dist");
+    cached_build(&root, &out).unwrap();
+    // Same length, other bytes, and a time it never had.
+    let about = out.join("about/index.html");
+    let len = fs::metadata(&about).unwrap().len() as usize;
+    fs::write(&about, "x".repeat(len)).unwrap();
+    let file = fs::File::options().write(true).open(&about).unwrap();
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+        .unwrap();
+    drop(file);
+    fs::remove_file(out.join("blog/one/index.html")).unwrap();
+
+    cached_build(&root, &out).unwrap();
+    assert_same_files(
+        "a cached build",
+        &dist_bytes(&out),
+        &clean_build(&root, dir.path()),
+    );
+}
+
+#[test]
+fn a_cached_build_into_another_folder_links_nothing() {
+    let (dir, root) = site();
+    let (out1, out2) = (dir.path().join("out1"), dir.path().join("out2"));
+    cached_build(&root, &out1).unwrap();
+    cached_build(&root, &out2).unwrap();
+    assert_same_files(
+        "a cached build",
+        &dist_bytes(&out2),
+        &clean_build(&root, dir.path()),
+    );
+    #[cfg(unix)]
+    {
+        let first: BTreeSet<(u64, u64)> = inodes(&out1).into_values().collect();
+        for (rel, inode) in inodes(&out2) {
+            assert!(
+                !first.contains(&inode),
+                "{} is linked from out1",
+                rel.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_colliding_page_is_never_cached_with_another_files_bytes() {
+    // `x.md` and `x/index.md` both write `x/index.html`, as in site.rs's collision test, so each page's ids are
+    // collected as it renders, and whichever page streams last owns the file.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("site");
+    let files = [
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n# A\n\n[y](@/x/index.md#only-y)\n",
+        ),
+        ("content/x.md", "---\ntitle: X\n---\n# X\n"),
+        (
+            "content/x/index.md",
+            "---\ntitle: Y\n---\n# Y\n\n## Only Y\n",
+        ),
+    ];
+    for (rel, text) in files {
+        write_file(&root.join(rel), text);
+    }
+    let out = dir.path().join("dist");
+    let cache = cache_dir(&root);
+    let mut session = Incremental::new(&root, LoadOptions::default(), options(false));
+    let failure = session.build(&out).unwrap_err();
+    assert!(
+        failure
+            .errors
+            .iter()
+            .any(|e| matches!(e.kind, ErrorKind::OutputCollision { .. })),
+        "{failure:?}"
+    );
+    assert!(!session.save(&cache).unwrap());
+
+    let mut warm = Incremental::warm(&root, LoadOptions::default(), options(false), &cache);
+    let rebuilt = warm.rebuild(&BTreeSet::new());
+    let (_, clean) =
+        Site::load_and_render(&root, &LoadOptions::default(), &options(false)).unwrap();
+    assert_eq!(
+        comparable(&rebuilt.result, &root),
+        comparable(&clean, &root)
+    );
+    assert_eq!(rebuilt.stats.rendered, 3, "{:?}", rebuilt.stats);
+}
+
+#[test]
+fn a_failed_cold_build_saves_nothing_and_a_failed_warm_build_saves() {
+    let (dir, root) = site();
+    let out = dir.path().join("dist");
+    let cache = cache_dir(&root);
+    let about = root.join("content/about.md");
+    let good = fs::read_to_string(&about).unwrap();
+    write_file(&about, &good.replace("About us.", "About {{ nope() }}."));
+
+    let mut cold = Incremental::new(&root, LoadOptions::default(), options(false));
+    cold.build(&out).unwrap_err();
+    assert!(
+        !cold.save(&cache).unwrap(),
+        "a failed cold build saves nothing"
+    );
+    assert!(!cache.join("state").exists());
+    assert!(!out.exists());
+
+    write_file(&about, &good);
+    cached_build(&root, &out).unwrap();
+    let built = dist_bytes(&out);
+    write_file(&about, &good.replace("About us.", "About {{ nope() }}."));
+    let mut warm = Incremental::warm(&root, LoadOptions::default(), options(false), &cache);
+    warm.build(&out).unwrap_err();
+    assert!(warm.save(&cache).unwrap(), "a failed warm build saves");
+    assert_same_files("a failed build's output folder", &dist_bytes(&out), &built);
+
+    // The failed page renders again; every other page comes from the cache the failed build saved.
+    let stats = warm_rebuild(&root, LoadOptions::default(), false, &cache);
+    assert_eq!(stats.rendered, 1, "{stats:?}");
 }
