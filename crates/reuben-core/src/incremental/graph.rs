@@ -87,6 +87,10 @@ pub struct Reads {
     /// receivers or data files is `Unknown`, and so is one the code expects may be missing: on the left of a `??`,
     /// followed by `?.` or `?[`, or of a name the same file tests for with `"name" in x` or `x.contains("name")` on
     /// the same receiver (for `data`, only on `data` itself or `data.<top>`).
+    ///
+    /// Never saved: only the `missing-field` scan reads it, and that analyses the code itself. JSON can't key a map
+    /// by a struct, so saving it would fail.
+    #[serde(skip)]
     pub receivers: BTreeMap<ReadSite, FieldRead>,
 }
 

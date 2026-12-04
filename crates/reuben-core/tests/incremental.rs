@@ -6,12 +6,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
-use reuben_core::incremental::{Incremental, RebuildStats};
-use reuben_core::output::OutputFile;
-use reuben_core::site::{LoadOptions, RenderOptions, RenderResult, Site};
+use reuben_core::incremental::{Incremental, RebuildStats, Rebuilt, remove_cache};
+use reuben_core::site::{BuildOptions, LoadOptions, Site};
 
+#[path = "incremental/common.rs"]
+mod common;
 #[path = "incremental/sites.rs"]
 mod sites;
+
+use common::{
+    assert_same, assert_same_files, build_text, comparable, dist_bytes, options, output_bytes,
+    settle, write_file,
+};
 
 /// A site on disk with a session over it.
 struct Harness {
@@ -31,7 +37,8 @@ impl Harness {
 
     fn with(files: &[(&str, &str)], drafts: bool) -> Self {
         let dir = TempDir::new().unwrap();
-        let root = dir.path().to_path_buf();
+        // The output folders and caches sit beside the site, where no walk of it can find them.
+        let root = dir.path().join("site");
         for (path, text) in files {
             write_file(&root.join(path), text);
         }
@@ -96,6 +103,19 @@ impl Harness {
 
     #[track_caller]
     fn rebuild_reporting(&mut self, reported: &BTreeSet<PathBuf>) -> RebuildStats {
+        self.rebuild_checking(reported, true)
+    }
+
+    /// [`Harness::rebuild_reporting`] after an edit that only the watcher's report can reveal, since it kept the
+    /// file's size and modification time. A cached build has no watcher and, as Git and Cargo do, trusts those, so
+    /// it isn't checked.
+    #[track_caller]
+    fn rebuild_reporting_unseen(&mut self, reported: &BTreeSet<PathBuf>) -> RebuildStats {
+        self.rebuild_checking(reported, false)
+    }
+
+    #[track_caller]
+    fn rebuild_checking(&mut self, reported: &BTreeSet<PathBuf>, cached: bool) -> RebuildStats {
         let rebuilt = self.session.rebuild(reported);
         let clean =
             Site::load_and_render(&self.root, &LoadOptions::default(), &options(self.drafts))
@@ -122,7 +142,88 @@ impl Harness {
                 diff.join("\n")
             );
         }
+        self.check_builds(&rebuilt, &clean, cached);
         rebuilt.stats
+    }
+
+    /// Builds the site three more ways and checks each against `reuben build --no-cache --clean`: from the cache the
+    /// last step saved (`cached`), from nothing (`clean`), and the reference itself; then warms a session from the
+    /// clean build's cache, which must render nothing. `rebuilt` is the in-memory session's rebuild of the same
+    /// files, and `clean` a clean render of them in [`comparable`] form. Without `cached`, the cached build is left
+    /// out.
+    #[track_caller]
+    fn check_builds(&self, rebuilt: &Rebuilt, clean: &str, cached: bool) {
+        let load = LoadOptions::default();
+        let base = self.root.parent().unwrap();
+        let (out_cached, out_clean, out_ref) = (
+            base.join("out-cached"),
+            base.join("out-clean"),
+            base.join("out-ref"),
+        );
+        let (cache_a, cache_b) = (base.join("cache-a"), base.join("cache-b"));
+
+        let cached_result = cached.then(|| {
+            let mut session =
+                Incremental::warm(&self.root, load.clone(), options(self.drafts), &cache_a);
+            let built = session.build(&out_cached);
+            session.save(&cache_a).unwrap();
+            built
+        });
+
+        // Emptied first, so a clean build that fails leaves no cache behind for the restart below.
+        remove_cache(&cache_b).unwrap();
+        let mut fresh = Incremental::new(&self.root, load.clone(), options(self.drafts));
+        let fresh_result = fresh.build(&out_clean);
+        let fresh_saved = fresh.save(&cache_b).unwrap();
+        assert_eq!(
+            fresh_saved,
+            fresh_result.is_ok(),
+            "only a clean build that succeeds saves"
+        );
+
+        let _ = fs::remove_dir_all(&out_ref);
+        let reference = Site::load_and_build(
+            &self.root,
+            &load,
+            &BuildOptions {
+                drafts: self.drafts,
+                out: out_ref.clone(),
+                jobs: None,
+            },
+        );
+        let want = build_text(&reference);
+        if let Some(result) = &cached_result {
+            assert_same("the cached build's report", &build_text(result), &want);
+        }
+        assert_same(
+            "the clean build's report",
+            &build_text(&fresh_result),
+            &want,
+        );
+        if reference.is_ok() {
+            let files = dist_bytes(&out_ref);
+            if cached {
+                assert_same_files("the cached build", &dist_bytes(&out_cached), &files);
+            }
+            assert_same_files("the clean build", &dist_bytes(&out_clean), &files);
+            if let Ok((output, _)) = &rebuilt.result {
+                assert_same_files("the in-memory session", &output_bytes(output), &files);
+            }
+        }
+
+        let mut restart = Incremental::warm(&self.root, load, options(self.drafts), &cache_b);
+        let restarted = restart.rebuild(&BTreeSet::new());
+        let got = match (&restarted.config, &restarted.result) {
+            (None, Err(failure)) => format!("load failed: {:?}", failure.errors),
+            (_, result) => comparable(result, &self.root),
+        };
+        assert_same("a session warmed from the clean build's cache", &got, clean);
+        if fresh_saved {
+            assert_eq!(
+                restarted.stats.rendered, 0,
+                "a session warmed from the clean build's cache renders again"
+            );
+        }
     }
 
     fn pages(&self) -> usize {
@@ -132,68 +233,6 @@ impl Harness {
             .filter(|p| self.drafts || !p.draft_excluded)
             .count()
     }
-}
-
-fn options(drafts: bool) -> RenderOptions {
-    RenderOptions { drafts, jobs: None }
-}
-
-fn write_file(path: &Path, text: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, text).unwrap();
-    settle(path);
-}
-
-/// Dates a file just written a second back, as `serve`'s quiet period would leave it by the time a rebuild starts.
-/// A file saved moments before a render may have been read either side of the save, so the session renders its
-/// pages again next time; without this, every rebuild in these tests would.
-fn settle(path: &Path) {
-    let file = fs::File::options().write(true).open(path).unwrap();
-    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
-    file.set_modified(at).unwrap();
-}
-
-/// A render's result as text two renders can be compared by, line by line: each output file and its bytes (a copied
-/// file by its source and content), then every error, finding and warning in order, then the counts.
-fn comparable(result: &RenderResult, root: &Path) -> String {
-    let mut out = String::new();
-    match result {
-        Ok((output, report)) => {
-            for (path, file) in &output.files {
-                let bytes = match file {
-                    OutputFile::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                    OutputFile::Copy(src) => format!(
-                        "copy of {} = {}",
-                        src.strip_prefix(root).unwrap_or(src).display(),
-                        String::from_utf8_lossy(&fs::read(src).unwrap_or_default())
-                    ),
-                    OutputFile::Staged => "staged".into(),
-                };
-                out.push_str(&format!("file {}: {:?}\n", path.display(), bytes));
-            }
-            for f in &report.findings {
-                out.push_str(&format!("finding {f:?}\n"));
-            }
-            for w in &report.warnings {
-                out.push_str(&format!("warning {w}\n"));
-            }
-            out.push_str(&format!(
-                "pages {} static {} drafts {}\n",
-                report.pages_written, report.static_copied, report.drafts_skipped
-            ));
-        }
-        Err(failure) => {
-            for e in &failure.errors {
-                out.push_str(&format!("error {e:?}\n"));
-            }
-            for f in &failure.findings {
-                out.push_str(&format!("finding {f:?}\n"));
-            }
-        }
-    }
-    out
 }
 
 fn page(title: &str, body: &str) -> String {
@@ -376,13 +415,13 @@ impl Harness {
             }
         }
         let dir = TempDir::new().unwrap();
+        let root = dir.path().join("site");
         for (rel, bytes) in &files {
-            let path = dir.path().join(rel);
+            let path = root.join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
             settle(&path);
         }
-        let root = dir.path().to_path_buf();
         let session = Incremental::new(&root, LoadOptions::default(), options(false));
         let mut h = Self {
             _dir: dir,
@@ -662,7 +701,9 @@ fn replace_line(text: &str, prefix: &str, line: &str) -> String {
 }
 
 fn random_sequences(hash: bool) {
-    for seed in 1..=8u64 {
+    // Six sequences, not eight: each step now builds three more ways, and the four ways together cost about four
+    // times what the in-memory check alone did.
+    for seed in 1..=6u64 {
         let mut h = Harness::owned(&sites::rich(hash));
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut log = Vec::new();
@@ -738,7 +779,7 @@ fn reported_canonical_paths_are_matched_under_the_root_as_given() {
     file.set_modified(meta.modified().unwrap()).unwrap();
     drop(file);
     let reported = BTreeSet::from([path.canonicalize().unwrap()]);
-    assert_eq!(h.rebuild_reporting(&reported).rendered, 1);
+    assert_eq!(h.rebuild_reporting_unseen(&reported).rendered, 1);
 }
 
 // ----- reverting one of several edits, and settings a parse depends on -----

@@ -415,11 +415,13 @@ fn serve_writes_nothing_to_the_site() {
         &serve, "error:"
     )));
     assert!(!tmp.path().join("dist").exists());
-    let names: Vec<_> = std::fs::read_dir(tmp.path())
+    // Only the cache, which `--no-cache` turns off.
+    let mut names: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(names, ["content"]);
+    names.sort();
+    assert_eq!(names, [".reuben-cache", "content"]);
 }
 
 #[test]
@@ -467,4 +469,33 @@ fn settle(root: &Path) {
             }
         }
     }
+}
+
+#[test]
+fn serve_writes_the_cache_and_restarts_warm() {
+    let tmp = site("Hello\n");
+    let first = {
+        let serve = start(tmp.path());
+        assert!(tmp.path().join(".reuben-cache/state").is_file());
+        get(serve.port, "/").unwrap()
+    };
+    let serve = start(tmp.path());
+    assert_eq!(get(serve.port, "/").unwrap(), first);
+}
+
+#[test]
+fn serve_no_cache_writes_nothing() {
+    let tmp = site("Hello\n");
+    let serve = start_with(tmp.path(), &["--no-cache"]);
+    assert!(body_contains(serve.port, "Hello"));
+    assert!(!tmp.path().join(".reuben-cache").exists());
+}
+
+#[test]
+fn serve_clean_deletes_the_cache_first() {
+    let tmp = site("Hello\n");
+    tmp.child(".reuben-cache/marker").write_str("x").unwrap();
+    let _serve = start_with(tmp.path(), &["--clean"]);
+    assert!(!tmp.path().join(".reuben-cache/marker").exists());
+    assert!(tmp.path().join(".reuben-cache/state").is_file());
 }

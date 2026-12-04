@@ -3,14 +3,16 @@
 //! Every later stage (Rhai blocks, accessibility checks, HTML output) walks this tree, never the parser's own AST.
 
 /// A 1-based position in the original file, counting front matter lines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub struct Span {
     pub line: usize,
     pub column: usize,
 }
 
 /// A line in a module file.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Origin {
     pub file: std::path::PathBuf,
     pub line: usize,

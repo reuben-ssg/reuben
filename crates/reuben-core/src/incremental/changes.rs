@@ -14,6 +14,8 @@ use crate::collections;
 use crate::page;
 use crate::site::{Page, Site};
 
+use super::snapshot::Snapshot;
+
 /// A file as it was last seen: missing, or its size, modification time and content hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Print {
@@ -107,7 +109,7 @@ fn print_of(path: &Path, since: SystemTime) -> Print {
 /// up to [`slack`], so a time that far before `since` still counts. A time in the future says nothing about `since`
 /// (the file came from an archive, or a server whose clock runs ahead), and treating it as racy would make every
 /// page that uses it render on every rebuild.
-fn racy(modified: Option<SystemTime>, since: SystemTime, now: SystemTime) -> bool {
+pub(crate) fn racy(modified: Option<SystemTime>, since: SystemTime, now: SystemTime) -> bool {
     let Some(m) = modified else {
         return true;
     };
@@ -145,7 +147,8 @@ fn hash_file(path: &Path) -> io::Result<u64> {
 }
 
 /// Whether two script values are the same. A type this doesn't know counts as different, so a change is never
-/// missed.
+/// missed. Snapshots keep [`value_hash`] instead, so this is what the hash is tested against.
+#[cfg(test)]
 pub fn same(a: &Dynamic, b: &Dynamic) -> bool {
     if a.is_unit() || b.is_unit() {
         return a.is_unit() && b.is_unit();
@@ -185,6 +188,7 @@ pub fn same(a: &Dynamic, b: &Dynamic) -> bool {
     false
 }
 
+#[cfg(test)]
 fn same_map(a: &Map, b: &Map) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -192,12 +196,75 @@ fn same_map(a: &Map, b: &Map) -> bool {
             .all(|((ka, va), (kb, vb))| ka == kb && same(va, vb))
 }
 
-/// The top-level `data` keys whose values differ between two loads.
-pub fn changed_data_keys(old: &Map, new: &Map) -> BTreeSet<String> {
-    let keys: BTreeSet<&str> = old.keys().chain(new.keys()).map(|k| k.as_str()).collect();
+/// A hash of a script value that agrees with [`same`]: `None` where `same` doesn't know the type, and otherwise equal
+/// for values `same` calls the same. Each value carries a type tag, so `1` and `1.0` and `"1"` differ.
+pub fn value_hash(v: &Dynamic) -> Option<u64> {
+    let mut hasher = Xxh3Default::new();
+    feed(v, &mut hasher).then(|| hasher.digest())
+}
+
+/// Adds `v` to `hasher`; false when `v` holds a type [`same`] doesn't know.
+fn feed(v: &Dynamic, hasher: &mut Xxh3Default) -> bool {
+    if v.is_unit() {
+        hasher.update(&[0]);
+    } else if let Ok(x) = v.as_bool() {
+        hasher.update(&[1, u8::from(x)]);
+    } else if let Ok(x) = v.as_int() {
+        hasher.update(&[2]);
+        hasher.update(&x.to_le_bytes());
+    } else if let Ok(x) = v.as_float() {
+        hasher.update(&[3]);
+        hasher.update(&x.to_bits().to_le_bytes());
+    } else if let Ok(x) = v.as_char() {
+        hasher.update(&[4]);
+        hasher.update(&u32::from(x).to_le_bytes());
+    } else if let Some(s) = v
+        .is_string()
+        .then(|| v.read_lock::<rhai::ImmutableString>())
+        .flatten()
+    {
+        feed_str(&s, hasher);
+    } else if let Some(items) = v.is_array().then(|| v.read_lock::<rhai::Array>()).flatten() {
+        hasher.update(&[6]);
+        hasher.update(&(items.len() as u64).to_le_bytes());
+        return items.iter().all(|item| feed(item, hasher));
+    } else if let Some(map) = v.is_map().then(|| v.read_lock::<Map>()).flatten() {
+        hasher.update(&[7]);
+        hasher.update(&(map.len() as u64).to_le_bytes());
+        for (key, value) in map.iter() {
+            feed_str(key, hasher);
+            if !feed(value, hasher) {
+                return false;
+            }
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+/// A string, length first so that neighbours in an array or map can't blur into each other.
+fn feed_str(s: &str, hasher: &mut Xxh3Default) {
+    hasher.update(&[5]);
+    hasher.update(&(s.len() as u64).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+/// Whether two value hashes, as kept in a snapshot, say the value changed. A value of an unknown type always has.
+fn hash_changed(a: Option<u64>, b: Option<u64>) -> bool {
+    !matches!((a, b), (Some(x), Some(y)) if x == y)
+}
+
+/// The top-level `data` keys whose values differ between the last load's hashes and a new load.
+pub fn changed_data_keys(old: &BTreeMap<String, Option<u64>>, new: &Map) -> BTreeSet<String> {
+    let keys: BTreeSet<&str> = old
+        .keys()
+        .map(String::as_str)
+        .chain(new.keys().map(|k| k.as_str()))
+        .collect();
     keys.into_iter()
         .filter(|k| match (old.get(*k), new.get(*k)) {
-            (Some(a), Some(b)) => !same(a, b),
+            (Some(a), Some(b)) => hash_changed(*a, value_hash(b)),
             _ => true,
         })
         .map(str::to_string)
@@ -215,51 +282,55 @@ pub struct ItemChanges {
     pub presence: bool,
 }
 
-/// The collection item `page` has in `site`, or `None` when it isn't a member of the build.
-fn item(site: &Site, page: &Page, drafts: bool) -> Option<Map> {
+/// The hash of each field of the collection item `page` has in `site`, or `None` when it isn't a member of the
+/// build.
+pub(crate) fn item_hashes(
+    site: &Site,
+    page: &Page,
+    drafts: bool,
+) -> Option<BTreeMap<String, Option<u64>>> {
     if !(collections::is_member(page) && (drafts || !page.draft_excluded)) {
         return None;
     }
     let pre = site.pre_block(page);
     let mut map = page::page_map(page, &site.config, &pre.toc).ok()?;
     map.insert("summary".into(), pre.summary.clone().into());
-    Some(map)
+    Some(
+        map.iter()
+            .map(|(k, v)| (k.to_string(), value_hash(v)))
+            .collect(),
+    )
 }
 
-/// Compares the items of the pages in `candidates` (sources that changed, appeared or disappeared) between the
-/// `old` and `new` loads. Every other page's item is the same in both, since an item comes only from the page's own
-/// files and the config, and a config change re-renders everything anyway.
+/// Compares the items of the pages in `candidates` (sources that changed, appeared or disappeared) between the `old`
+/// snapshot and the `new` load. Every other page's item is the same in both, since an item comes only from the
+/// page's own files and the config, and a config change re-renders everything anyway.
 pub fn item_changes(
-    old: &Site,
+    old: &Snapshot,
     new: &Site,
     candidates: &BTreeSet<PathBuf>,
     drafts: bool,
 ) -> ItemChanges {
-    let by_source = |site: &Site| -> BTreeMap<PathBuf, usize> {
-        site.pages
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| candidates.contains(&p.source))
-            .map(|(i, p)| (p.source.clone(), i))
-            .collect()
-    };
-    let (old_at, new_at) = (by_source(old), by_source(new));
+    let new_at: BTreeMap<&Path, &Page> = new
+        .pages
+        .iter()
+        .filter(|p| candidates.contains(&p.source))
+        .map(|p| (p.source.as_path(), p))
+        .collect();
     let mut out = ItemChanges::default();
     for source in candidates {
-        let before = old_at
-            .get(source)
-            .and_then(|&i| item(old, &old.pages[i], drafts));
+        let before = old.pages.get(source).and_then(|p| p.item.as_ref());
         let after = new_at
-            .get(source)
-            .and_then(|&i| item(new, &new.pages[i], drafts));
+            .get(source.as_path())
+            .and_then(|page| item_hashes(new, page, drafts));
         match (before, after) {
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => out.membership = true,
             (Some(a), Some(b)) => {
-                let keys: BTreeSet<&str> = a.keys().chain(b.keys()).map(|k| k.as_str()).collect();
+                let keys: BTreeSet<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
                 for key in keys {
                     match (a.get(key), b.get(key)) {
-                        (Some(x), Some(y)) if same(x, y) => {}
+                        (Some(x), Some(y)) if !hash_changed(*x, *y) => {}
                         (Some(_), Some(_)) => {
                             out.fields.insert(key.to_string());
                         }
@@ -270,7 +341,7 @@ pub fn item_changes(
                     }
                 }
                 // The value a collection sorts by, or the page's path, decides where the item sits.
-                let page = &new.pages[new_at[source]];
+                let page = new_at[source.as_path()];
                 let sort = collections::collection_of(&page.rel)
                     .and_then(|folder| new.config.collections.get(&folder)?.sort.clone())
                     .unwrap_or_default();
@@ -304,6 +375,28 @@ mod tests {
 
     fn whole_second(t: SystemTime) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(t.duration_since(UNIX_EPOCH).unwrap().as_secs())
+    }
+
+    #[test]
+    fn value_hash_agrees_with_same() {
+        let cases: Vec<Dynamic> = vec![
+            Dynamic::UNIT,
+            true.into(),
+            1_i64.into(),
+            1.0_f64.into(),
+            'a'.into(),
+            "a".into(),
+            rhai::Array::from([1_i64.into(), "x".into()]).into(),
+            Map::from_iter([("k".into(), 1_i64.into())]).into(),
+        ];
+        for a in &cases {
+            for b in &cases {
+                assert_eq!(same(a, b), value_hash(a) == value_hash(b), "{a:?} vs {b:?}");
+            }
+        }
+        assert_ne!(value_hash(&1_i64.into()), value_hash(&1.0_f64.into()));
+        assert_ne!(value_hash(&"1".into()), value_hash(&1_i64.into()));
+        assert_eq!(value_hash(&Dynamic::from(std::time::Instant::now())), None);
     }
 
     /// On a file system that keeps whole seconds, a save just after the render began can carry a time just before

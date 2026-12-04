@@ -63,7 +63,7 @@ fn did_you_mean(suggestion: &Option<PathBuf>) -> String {
 }
 
 /// A page a source link can point at, keyed elsewhere by its path under `content/`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     /// The site-relative route URL.
     pub url: String,
@@ -281,7 +281,7 @@ impl PageIndex {
 }
 
 /// A link's `#fragment`, to be checked against the target page's heading ids once every page has rendered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnchorRequest {
     pub target: PathBuf,
     pub fragment: String,

@@ -307,3 +307,141 @@ fn asset_miss_in_a_module_prints_line_and_column() {
     ]);
     assert!(stderr.contains("modules/logo.rhai:3:"), "{stderr}");
 }
+
+fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                files.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+#[test]
+fn build_writes_the_cache_by_default() {
+    let tmp = fixture("basic");
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    assert!(tmp.path().join(".reuben-cache/state").is_file());
+}
+
+#[test]
+fn build_no_cache_writes_no_cache() {
+    let tmp = fixture("basic");
+    reuben()
+        .args(["build", "--no-cache", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    assert!(!tmp.path().join(".reuben-cache").exists());
+}
+
+#[test]
+fn build_cached_matches_a_clean_build() {
+    let tmp = fixture("basic");
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let page = tmp.path().join("content/about.md");
+    let text = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, format!("{text}\nAn added paragraph.\n")).unwrap();
+    reuben()
+        .args(["build", "--cached", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let clean = tmp.path().join("clean");
+    reuben()
+        .args(["build", "--no-cache", "--root"])
+        .arg(tmp.path())
+        .arg("--out")
+        .arg(&clean)
+        .assert()
+        .success();
+    let cached = tree(&tmp.path().join("dist"));
+    assert!(cached.contains_key("about/index.html"));
+    assert_eq!(cached, tree(&clean));
+}
+
+#[test]
+fn build_clean_deletes_the_cache_and_output() {
+    let tmp = fixture("basic");
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    tmp.child("dist/stale.html").write_str("old").unwrap();
+    tmp.child(".reuben-cache/marker").write_str("old").unwrap();
+    reuben()
+        .args(["build", "--clean", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    assert!(!tmp.path().join("dist/stale.html").exists());
+    assert!(!tmp.path().join(".reuben-cache/marker").exists());
+    assert!(tmp.path().join("dist/about/index.html").is_file());
+}
+
+#[test]
+fn build_clean_refuses_a_foreign_output_folder() {
+    let tmp = fixture("basic");
+    tmp.child("mine/keep.txt").write_str("mine").unwrap();
+    reuben()
+        .args(["build", "--clean", "--root"])
+        .arg(tmp.path())
+        .arg("--out")
+        .arg(tmp.path().join("mine"))
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("error:"));
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("mine/keep.txt")).unwrap(),
+        "mine"
+    );
+}
+
+#[test]
+fn build_cached_conflicts_with_clean_and_no_cache() {
+    let tmp = fixture("basic");
+    for other in ["--clean", "--no-cache"] {
+        reuben()
+            .args(["build", "--cached", other, "--root"])
+            .arg(tmp.path())
+            .assert()
+            .code(2);
+    }
+}
+
+#[test]
+fn build_succeeds_when_the_cache_cannot_be_written() {
+    let tmp = fixture("basic");
+    tmp.child(".reuben-cache")
+        .write_str("not a folder")
+        .unwrap();
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .stderr(predicates::str::contains(
+            "warning: can't write the cache in",
+        ));
+}

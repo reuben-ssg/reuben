@@ -7,9 +7,11 @@
 //! are the ones a clean render of the same files gives.
 
 pub(crate) mod analysis;
+pub(crate) mod cache;
 pub(crate) mod changes;
 pub(crate) mod graph;
 pub(crate) mod record;
+pub(crate) mod snapshot;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,18 +22,22 @@ use rayon::prelude::*;
 use crate::assets::AssetMap;
 use crate::config::Config;
 use crate::doc::Span;
+use crate::error::Error;
 use crate::links::PageIndex;
+use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of, prepare_staging};
 use crate::scan::ScanCache;
 use crate::site::{
-    Done, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult, Rendered, Reuse, Site,
+    BuildReport, Done, Failure, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult,
+    Rendered, Reuse, Site, Teardown,
 };
 use analysis::Unit;
 use changes::{ItemChanges, Prints};
 use graph::Reads;
 use record::Deps;
+use snapshot::{Snapshot, config_print};
 
 /// What one page's last render depended on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PageNode {
     /// The page's own files: its source, sidecar and every `_dir.toml` that could sit above it, present or not.
     own: Vec<PathBuf>,
@@ -61,12 +67,35 @@ pub struct Rebuilt {
 
 /// Everything kept from the last rebuild.
 struct State {
-    /// The last load. A change to its config, or to whether scripts can read collections, renders everything.
-    site: Site,
-    /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
-    code_files: BTreeSet<PathBuf>,
+    /// What the last load held. A change to its config, to whether scripts can read collections, or to the code
+    /// files renders everything.
+    snapshot: Snapshot,
     nodes: HashMap<PathBuf, PageNode>,
     results: HashMap<PathBuf, Rendered>,
+    /// The output folder as the last cached build wrote it. It describes the folder, not the site, so it outlives a
+    /// change that renders everything.
+    outputs: Option<OutputIndex>,
+    /// Pages a cold build streamed into the output folder, so their results keep no text: by source, the file their
+    /// HTML went to and its hash. They are never reused; `save` reads their HTML back from those files.
+    staged: HashMap<PathBuf, (PathBuf, u64)>,
+}
+
+/// The session's cache folder for the site at `root`.
+pub fn cache_dir(root: &Path) -> PathBuf {
+    root.join(".reuben-cache")
+}
+
+/// Deletes the cache folder `cache`, or a file in its place. A missing cache is fine.
+pub fn remove_cache(cache: &Path) -> std::io::Result<()> {
+    let removed = match std::fs::symlink_metadata(cache) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(cache),
+        Ok(_) => std::fs::remove_file(cache),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 /// Parsed code files, kept between rebuilds while their content stays the same.
@@ -87,6 +116,8 @@ pub struct Incremental {
     scans: ScanCache,
     /// Panic part way through the next rebuild, for tests of what a panic leaves behind.
     panic_next: bool,
+    /// What happens to each rebuild's loaded site and render state once it is done with.
+    teardown: Teardown,
 }
 
 impl Incremental {
@@ -100,7 +131,127 @@ impl Incremental {
             parsed: Parsed::default(),
             scans: ScanCache::new(),
             panic_next: false,
+            teardown: Teardown::Drop,
         }
+    }
+
+    /// Makes this session leave each loaded site and the render's working state for the operating system to reclaim
+    /// at exit instead of freeing them, as [`Site::load_and_build_for_exit`] does. Only for a process that exits as
+    /// soon as it is done with the session, such as `reuben build`; a process that goes on running never gets that
+    /// memory back.
+    pub fn for_exit(mut self) -> Self {
+        self.teardown = Teardown::Leave;
+        self
+    }
+
+    /// A session that starts from the cache in `cache` when it matches this run, and empty otherwise.
+    pub fn warm(root: &Path, load: LoadOptions, render: RenderOptions, cache: &Path) -> Self {
+        let mut session = Self::new(root, load, render);
+        if let Some(loaded) = cache::read(cache) {
+            let expected = session.header(loaded.header.config);
+            if loaded.header == expected {
+                session.state = Some(loaded.state);
+                session.prints = loaded.prints;
+            }
+        }
+        session
+    }
+
+    /// Writes the session to `cache`. Ok(false) when there is nothing to save (no rebuild yet, or the last
+    /// cold build failed).
+    pub fn save(&self, cache: &Path) -> std::io::Result<bool> {
+        let Some(state) = &self.state else {
+            return Ok(false);
+        };
+        let staged = Pool::new(self.render.jobs).install(|| staged_html(&state.staged));
+        cache::write(
+            cache,
+            &self.header(state.snapshot.config),
+            state,
+            &staged,
+            &self.prints,
+        )?;
+        Ok(true)
+    }
+
+    /// Builds into `out` with the atomic swap. With no state (a new session, or a cache that didn't match), every
+    /// page renders and streams into staging as `Site::build` does, while recording. With state, it renders what
+    /// changed in memory, then stages each generated file as a hard link to the same file in `out` when it is
+    /// unchanged, and writes it otherwise.
+    ///
+    /// A cold build that fails keeps nothing, since the pages it staged are gone with the staging folder. A warm one
+    /// that fails keeps its results, which are in memory.
+    pub fn build(&mut self, out: &Path) -> Result<BuildReport, Failure> {
+        let cold = self.state.is_none();
+        let pool = Pool::new(self.render.jobs);
+        // In `Site::build`'s order, so a cached build fails with the same errors as a clean one.
+        let staging = check_out_dir(out).and_then(|()| prepare_staging(out));
+        let stage = staging.as_deref().ok().filter(|_| cold);
+        let (rebuilt, staged) = self.run(&BTreeSet::new(), stage, &pool);
+        let result = match (rebuilt.result, staging) {
+            // As `Site::load_and_build`, which never gets as far as the output folder.
+            (Err(failure), staging) if rebuilt.config.is_none() => {
+                if let Ok(dir) = staging {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                Err(failure)
+            }
+            (Ok((output, mut report)), Ok(staging)) => {
+                let state = self
+                    .state
+                    .as_mut()
+                    .expect("a rebuild that loaded keeps its state");
+                let index = state.outputs.as_ref();
+                let left = pool
+                    .install(|| finish_atomic_linking(&output, out, &staging, index))
+                    .map_err(|errors| Failure {
+                        errors,
+                        findings: report.findings.clone(),
+                    });
+                let built = left.map(|(left, swapped)| {
+                    let hashes: HashMap<PathBuf, u64> =
+                        staged.iter().map(|(_, rel, h)| (rel.clone(), *h)).collect();
+                    state.outputs = Some(pool.install(|| index_of(&output, out, &hashes, swapped)));
+                    state.staged.extend(
+                        staged
+                            .into_iter()
+                            .map(|(source, rel, hash)| (source, (out.join(rel), hash))),
+                    );
+                    report.warnings.extend(left.iter().map(ToString::to_string));
+                    report
+                });
+                self.teardown.finish(output);
+                built
+            }
+            (Ok((_, report)), Err(e)) => Err(Failure {
+                errors: vec![e],
+                findings: report.findings,
+            }),
+            (Err(mut failure), staging) => {
+                match staging {
+                    Ok(dir) => {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    Err(e) => failure.errors.push(e),
+                }
+                Error::sort(&mut failure.errors);
+                Err(failure)
+            }
+        };
+        if cold && result.is_err() {
+            self.state = None;
+        }
+        result
+    }
+
+    /// This session's cache header, for a site whose config prints as `config`.
+    fn header(&self, config: u64) -> cache::Header {
+        cache::Header::new(
+            &self.root,
+            self.load.env.clone(),
+            self.render.drafts,
+            config,
+        )
     }
 
     /// Makes the next rebuild panic after it has compared the site, before it renders.
@@ -122,6 +273,18 @@ impl Incremental {
     /// change; their content is compared even when their size and time look the same. Other files are compared by
     /// size and time first, so a rescan after missed events needs nothing more.
     pub fn rebuild(&mut self, reported: &BTreeSet<PathBuf>) -> Rebuilt {
+        self.run(reported, None, &Pool::new(self.render.jobs)).0
+    }
+
+    /// [`Incremental::rebuild`] on `pool`, a pool of `--jobs` threads for the load, the render and the analysis, as
+    /// a clean build has. With a `stage`, pages stream into it as `Site::build` writes them; each one staged comes
+    /// back with its output path and the hash of its HTML.
+    fn run(
+        &mut self,
+        reported: &BTreeSet<PathBuf>,
+        stage: Option<&Path>,
+        pool: &Pool,
+    ) -> (Rebuilt, Vec<(PathBuf, PathBuf, u64)>) {
         // The watcher reports canonical paths; pages name their files under the root as given.
         let reported = self.as_given(reported);
         let reported = &reported;
@@ -129,25 +292,28 @@ impl Incremental {
         let previous = self.state.take();
         // Before the load reads any file: a file saved after this may have been read either side of the save.
         let started = std::time::SystemTime::now();
-        // One pool of `--jobs` threads for the load, the render and the analysis, as a clean build has.
-        let pool = Pool::new(self.render.jobs);
         let (root, load) = (&self.root, &self.load);
         let site = match pool.install(|| Site::load_with(root, load)) {
             Ok(site) => site,
             Err(errors) => {
                 self.state = previous;
-                return Rebuilt {
+                let rebuilt = Rebuilt {
                     config: None,
                     result: Err(pool.with_error(errors).into()),
                     stats: RebuildStats::default(),
                 };
+                return (rebuilt, Vec::new());
             }
         };
         let code_files = code_files(&site);
-        let previous = previous.filter(|p| {
-            p.site.config == site.config
-                && p.site.collections_named == site.collections_named
-                && p.code_files == code_files
+        let config_hash = config_print(&site.config);
+        let mut outputs = None;
+        let previous = previous.and_then(|mut p| {
+            outputs = p.outputs.take();
+            let same = p.snapshot.config == config_hash
+                && p.snapshot.collections_named == site.collections_named
+                && p.snapshot.code_files == code_files;
+            same.then_some(p)
         });
         if previous.is_none() {
             // Every page renders and is printed and parsed afresh; nothing from before may linger, a parse made
@@ -164,14 +330,22 @@ impl Incremental {
             panic!("rebuild panicked on request");
         }
         let index = site.page_index(self.render.drafts);
-        let empty = HashMap::new();
+        let (empty_nodes, empty_staged) = (HashMap::new(), HashMap::new());
         let reuser = Reuser {
             plan: &plan,
-            nodes: previous.as_ref().map_or(&empty, |s| &s.nodes),
+            nodes: previous.as_ref().map_or(&empty_nodes, |s| &s.nodes),
             results: previous.as_ref().map(|s| &s.results),
+            staged: previous.as_ref().map_or(&empty_staged, |s| &s.staged),
             index: &index,
         };
-        let (result, done) = site.render_reusing_on(&self.render, &reuser, &pool, &self.scans);
+        let (result, done) = site.render_reusing_on(
+            &self.render,
+            &reuser,
+            pool,
+            &self.scans,
+            stage,
+            self.teardown,
+        );
         let built: HashSet<PathBuf> = site
             .pages
             .iter()
@@ -197,20 +371,32 @@ impl Incremental {
             rendered,
             reused: pages.saturating_sub(rendered),
         };
-        let (mut nodes, mut results) = match previous {
-            Some(state) => (state.nodes, state.results),
-            None => (HashMap::new(), HashMap::new()),
+        let (old_snapshot, mut nodes, mut results, mut old_staged) = match previous {
+            Some(state) => (
+                Some(state.snapshot),
+                state.nodes,
+                state.results,
+                state.staged,
+            ),
+            None => (None, HashMap::new(), HashMap::new(), HashMap::new()),
         };
-        for (source, node, rendered) in self.record(&site, done, started, &pool) {
+        let mut staged = Vec::new();
+        for (source, node, rendered, written) in self.record(&site, done, started, pool) {
             match rendered {
                 Some(r) => results.insert(source.clone(), r),
                 None => results.remove(&source),
             };
+            // Rendered again, so its result now holds its text, or it failed.
+            old_staged.remove(&source);
+            if let Some((rel, hash)) = written {
+                staged.push((source.clone(), rel, hash));
+            }
             nodes.insert(source, node);
         }
         // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back.
         nodes.retain(|s, _| built.contains(s));
         results.retain(|s, _| built.contains(s));
+        old_staged.retain(|s, _| built.contains(s));
         let keep: BTreeSet<&Path> = nodes
             .values()
             .flat_map(|n| n.own.iter().chain(&n.deps.files))
@@ -218,18 +404,29 @@ impl Incremental {
             .collect();
         self.prints.retain(&keep);
         self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
-        let config = site.config.clone();
-        self.state = Some(State {
-            site,
+        let recompute = (!plan.all).then_some(&plan.candidates);
+        let snapshot = Snapshot::of(
+            &site,
             code_files,
+            self.render.drafts,
+            old_snapshot.as_ref(),
+            recompute,
+        );
+        let config = site.config.clone();
+        self.teardown.finish(site);
+        self.state = Some(State {
+            snapshot,
             nodes,
             results,
+            outputs,
+            staged: old_staged,
         });
-        Rebuilt {
+        let rebuilt = Rebuilt {
             config: Some(config),
             result,
             stats,
-        }
+        };
+        (rebuilt, staged)
     }
 
     /// `paths` both as reported and under the root as given, where they're under the canonical root.
@@ -257,12 +454,6 @@ impl Incremental {
                 .entry(path.to_path_buf())
                 .or_insert_with(|| prints.changed(path, reported.contains(path)))
         };
-        let old_pages: HashMap<&Path, &Page> = state
-            .site
-            .pages
-            .iter()
-            .map(|p| (p.source.as_path(), p))
-            .collect();
         // Pages whose own files changed, that are new, or whose draft state changed. Only their items can differ.
         let mut dirty = HashSet::new();
         let mut candidates = BTreeSet::new();
@@ -276,8 +467,10 @@ impl Incremental {
                 }
                 None => true,
             };
-            let old_differs = old_pages
-                .get(page.source.as_path())
+            let old_differs = state
+                .snapshot
+                .pages
+                .get(&page.source)
                 .is_none_or(|old| old.draft_excluded != page.draft_excluded);
             if own_changed || old_differs {
                 candidates.insert(page.source.clone());
@@ -285,19 +478,23 @@ impl Incremental {
             }
         }
         let new_sources: HashSet<&Path> = site.pages.iter().map(|p| p.source.as_path()).collect();
-        for page in &state.site.pages {
-            if !new_sources.contains(page.source.as_path()) {
-                candidates.insert(page.source.clone());
+        for source in state.snapshot.pages.keys() {
+            if !new_sources.contains(source.as_path()) {
+                candidates.insert(source.clone());
             }
         }
         let items = if site.collections_named {
-            changes::item_changes(&state.site, site, &candidates, drafts)
+            changes::item_changes(&state.snapshot, site, &candidates, drafts)
         } else {
             ItemChanges::default()
         };
-        let data = changes::changed_data_keys(&state.site.data.value, &site.data.value);
-        let urls_changed =
-            state.site.page_index(drafts).entries() != site.page_index(drafts).entries();
+        let data = changes::changed_data_keys(&state.snapshot.data, &site.data.value);
+        let urls_changed = !state
+            .snapshot
+            .index
+            .iter()
+            .map(|(rel, target)| (rel, target))
+            .eq(site.page_index(drafts).entries());
         for page in &site.pages {
             if dirty.contains(&page.source) {
                 continue;
@@ -320,17 +517,23 @@ impl Incremental {
                 dirty.insert(page.source.clone());
             }
         }
-        Plan { all: false, dirty }
+        Plan {
+            all: false,
+            dirty,
+            candidates,
+        }
     }
 
-    /// Analyses each page that rendered and builds its node.
+    /// Analyses each page that rendered and builds its node. A page written to the stage comes with its output path
+    /// and the hash of its HTML.
+    #[allow(clippy::type_complexity)]
     fn record(
         &mut self,
         site: &Site,
         done: Vec<Done>,
         started: std::time::SystemTime,
         pool: &Pool,
-    ) -> Vec<(PathBuf, PageNode, Option<Rendered>)> {
+    ) -> Vec<(PathBuf, PageNode, Option<Rendered>, Option<(PathBuf, u64)>)> {
         let pages: HashMap<&Path, &Page> =
             site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
         let registry = site.engine.module_registry();
@@ -374,7 +577,16 @@ impl Incremental {
                     let mut reads = analyse_page(site, page, &d.deps, parsed);
                     // Only the `missing-field` scan reads the sites, and it analyses the code itself.
                     reads.receivers.clear();
-                    let failed = d.result.is_none() || d.deps.failed;
+                    // A colliding page's output file may hold another file's bytes, which must never be cached as
+                    // its HTML; it renders again next time instead.
+                    // Defensive: a collision fails a cold build today, so nothing it staged is kept anyway.
+                    let collided = d.staged.is_some() && d.ids_now;
+                    let failed = d.result.is_none() || d.deps.failed || collided;
+                    let result = d.result.filter(|_| !collided);
+                    let written = d
+                        .staged
+                        .filter(|_| !collided)
+                        .map(|hash| (page.route.file.clone(), hash));
                     let node = PageNode {
                         own: own_files(site, page),
                         draft_excluded: page.draft_excluded,
@@ -383,11 +595,26 @@ impl Incremental {
                         failed,
                         ids_now: d.ids_now,
                     };
-                    (d.source, node, d.result)
+                    (d.source, node, result, written)
                 })
                 .collect()
         })
     }
+}
+
+/// Each staged page's HTML, read back from the file it was written to, by source. `None` when the file can't be read
+/// or no longer holds what was written.
+fn staged_html(staged: &HashMap<PathBuf, (PathBuf, u64)>) -> HashMap<&Path, Option<String>> {
+    staged
+        .par_iter()
+        .map(|(source, (file, hash))| {
+            let html = std::fs::read(file)
+                .ok()
+                .filter(|bytes| xxhash_rust::xxh3::xxh3_64(bytes) == *hash)
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            (source.as_path(), html)
+        })
+        .collect()
 }
 
 /// A page's own files: its source, its sidecar if any, and the `_dir.toml` of every folder above it, which may or may
@@ -429,6 +656,9 @@ fn code_files(site: &Site) -> BTreeSet<PathBuf> {
 struct Plan {
     all: bool,
     dirty: HashSet<PathBuf>,
+    /// Pages whose own files changed, that are new or gone, or whose draft state changed: the only pages whose
+    /// snapshot entry can differ.
+    candidates: BTreeSet<PathBuf>,
 }
 
 impl Plan {
@@ -436,6 +666,7 @@ impl Plan {
         Self {
             all: true,
             dirty: HashSet::new(),
+            candidates: BTreeSet::new(),
         }
     }
 }
@@ -445,12 +676,17 @@ struct Reuser<'a> {
     plan: &'a Plan,
     nodes: &'a HashMap<PathBuf, PageNode>,
     results: Option<&'a HashMap<PathBuf, Rendered>>,
+    /// Pages whose results keep no text: it is in the output folder.
+    staged: &'a HashMap<PathBuf, (PathBuf, u64)>,
     index: &'a PageIndex,
 }
 
 impl Reuse for Reuser<'_> {
     fn reuse(&self, page: &Page, assets: &AssetMap, ids_now: bool) -> Option<Rendered> {
-        if self.plan.all || self.plan.dirty.contains(&page.source) {
+        if self.plan.all
+            || self.plan.dirty.contains(&page.source)
+            || self.staged.contains_key(&page.source)
+        {
             return None;
         }
         let node = self.nodes.get(&page.source)?;

@@ -47,11 +47,19 @@ Neither script rule warns about the blocks or sidecar of a draft that the build 
 ### Added
 
 `reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.
+`reuben serve` saves what it rendered to `.reuben-cache/` and starts from it when the cache matches the run (the same Reuben version, `--env`, `--drafts` and site root), so only the pages that changed since render again.
+`reuben serve --clean` deletes `.reuben-cache/` before starting, and `--no-cache` neither reads nor writes it.
+`reuben build` saves what it rendered to `.reuben-cache/` too, and `reuben build --cached` builds from it, rendering only what changed and keeping the unchanged files in the output folder.
+`reuben build --clean` deletes `.reuben-cache/` and the output folder before building, and `--no-cache` neither reads nor writes the cache.
+`reuben new` adds `.reuben-cache/` to the site's `.gitignore`.
 
 ### Library API
 
 `serve::DevServer::start` takes a `serve::LiveReload`, and `serve::watch::debounce` yields a `serve::watch::Batch` of the changed paths.
 New module `incremental`: `Incremental` is the session `serve` keeps between rebuilds, with `rebuild`, `reset` and the `Rebuilt` and `RebuildStats` it returns.
+`Incremental::warm` starts a session from a saved cache, `save` writes one, and `build` builds into an output folder, linking unchanged files from the last build.
+`incremental::cache_dir` names the cache folder for a site root, and `remove_cache` deletes it.
+`output::remove_output` deletes an output folder that an earlier build made.
 This change to `reuben-a11y` breaks code that matches on `Rule` exhaustively or relies on the length of `Rule::ALL`.
 `reuben_a11y::Rule` gains `MissingField` and `ShadowedFunction`, and `Rule::ALL` is now `[Rule; 15]`.
 

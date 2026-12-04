@@ -183,11 +183,14 @@ impl From<Vec<Error>> for Failure {
 }
 
 /// A page's rendered text and what the checks found in it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Rendered {
-    html: String,
+    /// Kept out of the cache's JSON: the cache file holds every page's HTML in a section of its own.
+    #[serde(skip)]
+    pub(crate) html: String,
     findings: Vec<Finding>,
     /// Local links of the page, to be checked once every output file is known.
+    #[serde(with = "crate::incremental::cache::local_links")]
     links: Vec<LocalLink>,
     /// Every id in the page, for the anchors other pages link to. `None` when the HTML pass was skipped: the ids are
     /// then collected only if a link asks for one of them.
@@ -211,6 +214,8 @@ pub(crate) struct Done {
     pub result: Option<Rendered>,
     pub deps: crate::incremental::record::Deps,
     pub ids_now: bool,
+    /// The hash of the HTML when the page was written to the stage, and `result`'s text left empty.
+    pub staged: Option<u64>,
 }
 
 /// A render that reuses what it can, and collects what it rendered.
@@ -530,32 +535,35 @@ impl Site {
         opts: &RenderOptions,
         reuse: &dyn Reuse,
     ) -> (RenderResult, Vec<Done>) {
-        self.render_reusing_on(opts, reuse, &Pool::new(opts.jobs), &ScanCache::new())
+        self.render_reusing_on(
+            opts,
+            reuse,
+            &Pool::new(opts.jobs),
+            &ScanCache::new(),
+            None,
+            Teardown::Drop,
+        )
     }
 
     /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`, reusing the scans in `scans` of
-    /// the site's code that hasn't changed.
+    /// the site's code that hasn't changed. With a `stage`, every page but CSS is written there as `Site::build`
+    /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text. The render's
+    /// working state goes as `teardown` says.
     pub(crate) fn render_reusing_on(
         &self,
         opts: &RenderOptions,
         reuse: &dyn Reuse,
         pool: &Pool,
         scans: &ScanCache,
+        stage: Option<&Path>,
+        teardown: Teardown,
     ) -> (RenderResult, Vec<Done>) {
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
         };
-        let result = pool.install(|| {
-            self.render_into(
-                opts,
-                None,
-                pool,
-                Teardown::Drop,
-                Some(&session),
-                Some(scans),
-            )
-        });
+        let result = pool
+            .install(|| self.render_into(opts, stage, pool, teardown, Some(&session), Some(scans)));
         let done = session
             .done
             .into_inner()
@@ -629,10 +637,6 @@ impl Site {
         session: Option<&Session<'_>>,
         scans: Option<&ScanCache>,
     ) -> Result<(Output, BuildReport), Failure> {
-        debug_assert!(
-            stage.is_none() || session.is_none(),
-            "a staged page keeps no text to reuse"
-        );
         let (pages, drafts): (Vec<&Page>, Vec<&Page>) = self
             .pages
             .iter()
@@ -666,69 +670,86 @@ impl Site {
             !colliding.is_empty()
                 && colliding.contains(&page.route.file.to_string_lossy().to_lowercase())
         };
-        let render_one = |page: &&Page, assets: &Arc<AssetMap>| -> Result<Rendered, Failed> {
-            let (html, tree, anchors) = self.render_page(page, &scopes, assets, &layouts)?;
-            splice::ensure_no_placeholders(&page.source, &html)
-                .map_err(|e| Failed::from(vec![e]))?;
-            let mut done = check_html(page, html, tree, anchors, ids_now(page));
-            if let Some(stage) = stager.as_ref().filter(|_| !is_css(&page.route.file)) {
+        // Writes a rendered page except CSS to the stage, if there is one, keeping none of its text. In a session it
+        // also returns the hash of what it wrote, for the next cached build to compare with.
+        let stage_one =
+            |page: &Page, mut done: Rendered| -> Result<(Rendered, Option<u64>), Failed> {
+                let Some(stage) = stager.as_ref().filter(|_| !is_css(&page.route.file)) else {
+                    return Ok((done, None));
+                };
                 if let Err(e) = stage.write(&page.route.file, done.html.as_bytes()) {
                     return Err(Failed {
                         errors: vec![e],
                         anchors: done.anchors,
                     });
                 }
+                let hash = session.map(|_| xxhash_rust::xxh3::xxh3_64(done.html.as_bytes()));
                 done.html = String::new();
-            }
-            Ok(done)
-        };
+                Ok((done, hash))
+            };
+        let render_one =
+            |page: &&Page, assets: &Arc<AssetMap>| -> Result<(Rendered, Option<u64>), Failed> {
+                let (html, tree, anchors) = self.render_page(page, &scopes, assets, &layouts)?;
+                splice::ensure_no_placeholders(&page.source, &html)
+                    .map_err(|e| Failed::from(vec![e]))?;
+                stage_one(page, check_html(page, html, tree, anchors, ids_now(page)))
+            };
         errors.extend(pool.error.clone());
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
         // as empty.
-        let render_all = |batch: &[&Page],
-                          assets: &Arc<AssetMap>|
-         -> Vec<Result<Rendered, Failed>> {
-            let Some(session) = session else {
-                return pool.install(|| batch.par_iter().map(|p| render_one(p, assets)).collect());
-            };
-            // Pages whose stored result still stands are reused; the rest render while recording.
-            let mut results: Vec<Option<Result<Rendered, Failed>>> = batch
-                .iter()
-                .map(|p| session.reuse.reuse(p, assets, ids_now(p)).map(Ok))
-                .collect();
-            let todo: Vec<(usize, &Page)> = batch
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| results[*i].is_none())
-                .map(|(i, p)| (i, *p))
-                .collect();
-            let fresh: Vec<_> = pool.install(|| {
-                todo.par_iter()
-                    .map(|&(i, page)| {
-                        let (result, deps) =
-                            crate::incremental::record::capture(|| render_one(&page, assets));
-                        (i, page, result, deps)
+        let render_all =
+            |batch: &[&Page], assets: &Arc<AssetMap>| -> Vec<Result<Rendered, Failed>> {
+                let Some(session) = session else {
+                    return pool.install(|| {
+                        batch
+                            .par_iter()
+                            .map(|p| render_one(p, assets).map(|(done, _)| done))
+                            .collect()
+                    });
+                };
+                // Pages whose stored result still stands are reused, and staged like a fresh one; the rest render while
+                // recording.
+                let mut results: Vec<Option<Result<Rendered, Failed>>> = batch
+                    .iter()
+                    .map(|p| {
+                        let reused = session.reuse.reuse(p, assets, ids_now(p))?;
+                        Some(stage_one(p, reused).map(|(done, _)| done))
                     })
-                    .collect()
-            });
-            let mut done = session
-                .done
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (i, page, result, deps) in fresh {
-                done.push(Done {
-                    source: page.source.clone(),
-                    result: result.as_ref().ok().cloned(),
-                    deps,
-                    ids_now: ids_now(page),
+                    .collect();
+                let todo: Vec<(usize, &Page)> = batch
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| results[*i].is_none())
+                    .map(|(i, p)| (i, *p))
+                    .collect();
+                let fresh: Vec<_> = pool.install(|| {
+                    todo.par_iter()
+                        .map(|&(i, page)| {
+                            let (result, deps) =
+                                crate::incremental::record::capture(|| render_one(&page, assets));
+                            (i, page, result, deps)
+                        })
+                        .collect()
                 });
-                results[i] = Some(result);
-            }
-            results
-                .into_iter()
-                .map(|r| r.expect("every page is reused or rendered"))
-                .collect()
-        };
+                let mut done = session
+                    .done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (i, page, result, deps) in fresh {
+                    done.push(Done {
+                        source: page.source.clone(),
+                        result: result.as_ref().ok().map(|(r, _)| r.clone()),
+                        deps,
+                        ids_now: ids_now(page),
+                        staged: result.as_ref().ok().and_then(|(_, hash)| *hash),
+                    });
+                    results[i] = Some(result.map(|(done, _)| done));
+                }
+                results
+                    .into_iter()
+                    .map(|r| r.expect("every page is reused or rendered"))
+                    .collect()
+            };
         let run_css =
             |jobs: &[(CssJob, bool)], templates: &CssTemplates, assets: Option<&AssetMap>| {
                 pool.install(|| {
@@ -1659,13 +1680,13 @@ fn unreadable(errors: &mut Vec<Error>, map: &mut AssetMap, rel: &Path, src: &Pat
 /// What happens to a build's large state once it is done with: freed, or left for the operating system to reclaim
 /// when a process that is about to exit does.
 #[derive(Clone, Copy)]
-enum Teardown {
+pub(crate) enum Teardown {
     Drop,
     Leave,
 }
 
 impl Teardown {
-    fn finish<T>(self, state: T) {
+    pub(crate) fn finish<T>(self, state: T) {
         match self {
             Teardown::Drop => drop(state),
             Teardown::Leave => std::mem::forget(state),

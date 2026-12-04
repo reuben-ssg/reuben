@@ -248,7 +248,8 @@ mod tests {
                 "dist/",
                 ".dist.reuben-staging/",
                 ".dist.reuben-old/",
-                ".dist.reuben-output"
+                ".dist.reuben-output",
+                ".reuben-cache/"
             ]
         );
         let npm = tmp.path().join("b");

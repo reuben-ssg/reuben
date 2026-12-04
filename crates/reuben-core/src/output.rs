@@ -1,16 +1,19 @@
 //! The built site held in memory, and the atomic swap that puts it on disk.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::SystemTime;
 
 use rayon::prelude::*;
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{Error, ErrorKind};
+use crate::incremental::changes::racy;
 use crate::site::OUTPUT_MARKER;
 
 /// One file of the built site.
@@ -19,8 +22,8 @@ pub enum OutputFile {
     Bytes(Vec<u8>),
     /// Copied from this source path when the output is written.
     Copy(PathBuf),
-    /// Already written into the staging directory while rendering. Only `Site::build`'s internal streaming path
-    /// produces this; `Site::render` never returns it.
+    /// Already written into the staging directory while rendering. Only the streaming paths of `Site::build` and
+    /// `Incremental::build` produce this; `Site::render` never returns it.
     Staged,
 }
 
@@ -28,6 +31,25 @@ pub enum OutputFile {
 #[derive(Debug, Default)]
 pub struct Output {
     pub files: BTreeMap<PathBuf, OutputFile>,
+}
+
+/// The files of an output folder as the last cached build left them, so the next one can tell which it must write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OutputIndex {
+    pub out: PathBuf,
+    /// Keyed by path relative to `out`.
+    pub files: BTreeMap<PathBuf, OutPrint>,
+}
+
+/// One output file as it was written.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OutPrint {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub hash: u64,
+    /// Modified so close to the swap that an edit in place since could have kept its length and time, so its bytes
+    /// are compared before it is linked.
+    pub racy: bool,
 }
 
 /// Replaces `out` with `output`, or leaves `out` untouched if anything fails.
@@ -63,12 +85,28 @@ pub(crate) fn finish_atomic(
     out: &Path,
     staging: &Path,
 ) -> Result<Vec<Error>, Vec<Error>> {
+    finish_atomic_linking(output, out, staging, None).map(|(left, _)| left)
+}
+
+/// [`finish_atomic`], staging each `Bytes` file that `index` shows is already in `out` with the same bytes as a hard
+/// link to it. A file is linked only when `index` describes this `out`, the bytes hash to what it recorded, and the
+/// file in `out` still has the length and modification time it recorded; when a link fails, the file is written.
+/// On success, also returns the time just before the swap, for [`index_of`].
+pub(crate) fn finish_atomic_linking(
+    output: &Output,
+    out: &Path,
+    staging: &Path,
+    index: Option<&OutputIndex>,
+) -> Result<(Vec<Error>, SystemTime), Vec<Error>> {
     let result = paths(out)
         .map_err(|e| vec![e])
         .and_then(|(real, _, old, marker)| {
             // Rechecked here because `out` may have changed while the site rendered, and the swap deletes it.
             check_out_dir(&real).map_err(|e| vec![e])?;
-            stage(output, staging)?;
+            let link = index
+                .filter(|i| i.out == real)
+                .map(|index| Linker { index, real: &real });
+            stage(output, staging, link.as_ref())?;
             // Written before the swap so `out` never exists without its marker. A swap that then fails leaves a marker
             // beside an `out` that was already Reuben's (or didn't exist), which the next build treats the same.
             let identity = fs::metadata(staging)
@@ -80,7 +118,10 @@ pub(crate) fn finish_atomic(
                     vec![Error::new(staging, io::Error::other(msg))]
                 })?;
             fs::write(&marker, identity).map_err(|e| vec![Error::new(&marker, e)])?;
-            swap(staging, &real, &old).map_err(|e| vec![e])
+            let swapped = SystemTime::now();
+            swap(staging, &real, &old)
+                .map(|left| (left, swapped))
+                .map_err(|e| vec![e])
         });
     if result.is_err() {
         let _ = fs::remove_dir_all(staging);
@@ -177,6 +218,44 @@ pub(crate) fn check_out_dir(out: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Deletes the output folder and its marker, for `build --clean`. Refuses what `check_out_dir` refuses. A symlinked
+/// `out` keeps the link and the folder it points to, which is emptied, so the build that follows can still resolve it.
+pub fn remove_output(out: &Path) -> Result<(), Error> {
+    // `exists` follows links, so a dangling one has nothing to remove.
+    if !out.exists() {
+        return Ok(());
+    }
+    check_out_dir(out)?;
+    let (real, _, _, marker) = paths(out)?;
+    let symlinked = fs::symlink_metadata(out).is_ok_and(|m| m.is_symlink());
+    let removed = if symlinked {
+        empty_dir(&real)
+    } else {
+        match fs::remove_dir_all(&real) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    };
+    removed.map_err(|e| Error::new(out, e))?;
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::new(&marker, e)),
+    }
+}
+
+fn empty_dir(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Names a folder so a marker can tell the folder it was written for from a different one created later at the same
 /// path. A rename keeps it, so the staging folder's identity is the output's after the swap. `None` when it can't be
 /// read, which makes the folder count as foreign.
@@ -221,23 +300,89 @@ fn siblings(out: &Path) -> Result<(PathBuf, PathBuf, PathBuf), Error> {
     ))
 }
 
+/// The output folder's files as the last cached build left them, and the folder's real path.
+struct Linker<'a> {
+    index: &'a OutputIndex,
+    real: &'a Path,
+}
+
+impl Linker<'_> {
+    /// Links `dest` to the file at `rel` in the output folder if that file still holds `bytes`. False when it can't
+    /// tell that it does, or the link fails. A racy file's bytes are read and compared, since its length and time
+    /// can't vouch for them.
+    fn link(&self, rel: &Path, bytes: &[u8], dest: &Path) -> bool {
+        let Some(print) = self.index.files.get(rel) else {
+            return false;
+        };
+        if print.len != bytes.len() as u64 || print.modified.is_none() {
+            return false;
+        }
+        let from = self.real.join(rel);
+        let unchanged = fs::symlink_metadata(&from).is_ok_and(|m| {
+            m.is_file() && m.len() == print.len && m.modified().ok() == print.modified
+        });
+        let same = unchanged
+            && xxh3_64(bytes) == print.hash
+            && (!print.racy || fs::read(&from).is_ok_and(|held| held == bytes));
+        same && fs::hard_link(&from, dest).is_ok()
+    }
+}
+
+/// What the output folder `out` holds after a swap of `output`, for the next cached build: each `Bytes` file with the
+/// hash of its bytes, and each `Staged` one with its hash in `staged` (by output path). Copied files aren't recorded,
+/// since they are always copied. A file whose metadata can't be read is left out, so it is written next time.
+///
+/// `swapped` is the time just before the swap. A file modified within the file system's time granularity of it is
+/// racy, as in `Prints`: an edit in place after this could keep its length and time, so, as Git does with a racily
+/// clean entry, the next build compares its bytes before it links it.
+pub(crate) fn index_of(
+    output: &Output,
+    out: &Path,
+    staged: &HashMap<PathBuf, u64>,
+    swapped: SystemTime,
+) -> OutputIndex {
+    let real = paths(out).map_or_else(|_| out.to_path_buf(), |(real, ..)| real);
+    let now = SystemTime::now();
+    let files = output
+        .files
+        .par_iter()
+        .filter_map(|(rel, file)| {
+            let hash = match file {
+                OutputFile::Bytes(bytes) => xxh3_64(bytes),
+                OutputFile::Staged => *staged.get(rel)?,
+                OutputFile::Copy(_) => return None,
+            };
+            let meta = fs::symlink_metadata(real.join(rel)).ok()?;
+            let modified = meta.modified().ok();
+            let print = OutPrint {
+                len: meta.len(),
+                modified,
+                hash,
+                racy: racy(modified, swapped, now),
+            };
+            Some((rel.clone(), print))
+        })
+        .collect();
+    OutputIndex { out: real, files }
+}
+
 /// Writes every file not already staged, collecting every failure rather than stopping at the first.
-fn stage(output: &Output, staging: &Path) -> Result<(), Vec<Error>> {
+fn stage(output: &Output, staging: &Path, link: Option<&Linker>) -> Result<(), Vec<Error>> {
     let mut errors = Vec::new();
     // Each file's destination and parent, joined once.
-    let targets: Vec<(PathBuf, PathBuf, &OutputFile)> = output
+    let targets: Vec<(&Path, PathBuf, PathBuf, &OutputFile)> = output
         .files
         .iter()
         .filter(|(_, file)| !matches!(file, OutputFile::Staged))
         .map(|(rel, file)| {
             let dest = staging.join(rel);
             let parent = dest.parent().unwrap_or(staging).to_path_buf();
-            (dest, parent, file)
+            (rel.as_path(), dest, parent, file)
         })
         .collect();
     let dirs: BTreeSet<&Path> = targets
         .iter()
-        .map(|(_, parent, _)| parent.as_path())
+        .map(|(_, _, parent, _)| parent.as_path())
         .collect();
     for dir in dirs {
         if let Err(e) = fs::create_dir_all(dir) {
@@ -245,21 +390,24 @@ fn stage(output: &Output, staging: &Path) -> Result<(), Vec<Error>> {
         }
     }
     // Files whose directory couldn't be made are skipped: the directory's error already explains them.
-    let files: Vec<&(PathBuf, PathBuf, &OutputFile)> = if errors.is_empty() {
+    let files: Vec<&(&Path, PathBuf, PathBuf, &OutputFile)> = if errors.is_empty() {
         targets.iter().collect()
     } else {
         targets
             .iter()
-            .filter(|(_, parent, _)| !errors.iter().any(|e| parent.starts_with(&e.path)))
+            .filter(|(_, _, parent, _)| !errors.iter().any(|e| parent.starts_with(&e.path)))
             .collect()
     };
     // Collected in path order, so the errors come out the same on every run.
     let write_errors: Vec<Error> = files
         .par_iter()
-        .filter_map(|(dest, _, file)| {
+        .filter_map(|(rel, dest, _, file)| {
             #[cfg(test)]
             crate::site::record_work_thread(dest);
             let written = match file {
+                OutputFile::Bytes(bytes) if link.is_some_and(|l| l.link(rel, bytes, dest)) => {
+                    Ok(())
+                }
                 OutputFile::Bytes(bytes) => fs::write(dest, bytes).map_err(|e| (dest.clone(), e)),
                 OutputFile::Copy(src) => fs::copy(src, dest)
                     .map(|_| ())
@@ -906,5 +1054,105 @@ mod tests {
         );
         assert!(!tmp.path().join(".dist.reuben-old").exists());
         assert!(!tmp.path().join("dist/link").exists());
+    }
+
+    #[test]
+    fn remove_output_of_a_missing_folder_is_ok() {
+        let tmp = TempDir::new().unwrap();
+        remove_output(&tmp.path().join("dist")).unwrap();
+    }
+
+    #[test]
+    fn remove_output_deletes_a_marked_output_and_its_marker() {
+        let tmp = TempDir::new().unwrap();
+        let dist = tmp.path().join("dist");
+        write_atomic(&one_page(), &dist).unwrap();
+        remove_output(&dist).unwrap();
+        assert!(!dist.exists());
+        assert!(!tmp.path().join(".dist.reuben-output").exists());
+    }
+
+    #[test]
+    fn remove_output_refuses_a_foreign_folder() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("public/keep.txt").write_str("mine").unwrap();
+        let err = remove_output(&tmp.path().join("public")).unwrap_err();
+        assert!(matches!(err.kind, ErrorKind::UnsafeOutputDir));
+        assert!(tmp.path().join("public/keep.txt").is_file());
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    /// An output folder holding `one_page`, with `a.html` dated `at`.
+    fn dated_output(tmp: &TempDir, at: SystemTime) -> PathBuf {
+        let dist = tmp.path().join("dist");
+        write_atomic(&one_page(), &dist).unwrap();
+        set_modified(&dist.join("a.html"), at);
+        dist
+    }
+
+    #[test]
+    fn a_file_modified_close_to_the_swap_is_racy() {
+        let tmp = TempDir::new().unwrap();
+        let at = SystemTime::now() - std::time::Duration::from_secs(10);
+        let dist = dated_output(&tmp, at);
+        let rel = Path::new("a.html");
+        let racy = index_of(&one_page(), &dist, &HashMap::new(), at);
+        assert!(racy.files[rel].racy);
+        let later = at + std::time::Duration::from_secs(5);
+        let settled = index_of(&one_page(), &dist, &HashMap::new(), later);
+        assert!(!settled.files[rel].racy);
+        assert_eq!(settled.files[rel].modified, Some(at));
+    }
+
+    #[test]
+    fn a_racy_file_edited_in_place_is_written_not_linked() {
+        let tmp = TempDir::new().unwrap();
+        let at = SystemTime::now() - std::time::Duration::from_secs(10);
+        let dist = dated_output(&tmp, at);
+        let index = index_of(&one_page(), &dist, &HashMap::new(), at);
+        // Same length, and the same time, as a coarse clock gives an edit right after the swap.
+        let a = dist.join("a.html");
+        fs::write(&a, "xyz").unwrap();
+        set_modified(&a, at);
+        let staging = prepare_staging(&dist).unwrap();
+        finish_atomic_linking(&one_page(), &dist, &staging, Some(&index)).unwrap();
+        assert_eq!(fs::read_to_string(dist.join("a.html")).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_racy_file_that_still_holds_its_bytes_is_linked() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let at = SystemTime::now() - std::time::Duration::from_secs(10);
+        let dist = dated_output(&tmp, at);
+        let index = index_of(&one_page(), &dist, &HashMap::new(), at);
+        let before = fs::metadata(dist.join("a.html")).unwrap().ino();
+        let staging = prepare_staging(&dist).unwrap();
+        finish_atomic_linking(&one_page(), &dist, &staging, Some(&index)).unwrap();
+        assert_eq!(fs::metadata(dist.join("a.html")).unwrap().ino(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_output_keeps_a_symlinked_target_and_the_next_build_works() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        let link = tmp.path().join("dist");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&one_page(), &link).unwrap();
+        tmp.child("real/sub/b.html").write_str("x").unwrap();
+        remove_output(&link).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(real.is_dir());
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        assert!(!tmp.path().join(".real.reuben-output").exists());
+        write_atomic(&one_page(), &link).unwrap();
+        assert!(real.join("a.html").is_file());
     }
 }
