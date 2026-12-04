@@ -104,10 +104,10 @@ An id that isn't a rule is an error, reported against the file it's in.
 
 `reuben build` writes the site to `dist/`, or to the folder `--out` names.
 Add `--drafts` to include draft pages and `--env <name>` to merge `reuben.<name>.toml`.
-It also saves what it rendered to `.reuben-cache/`.
-Add `--cached` to build from that folder, which renders only what changed and keeps the unchanged files in `dist/`.
-Add `--clean` to delete `.reuben-cache/` and the output folder first, and `--no-cache` to neither read nor write the cache.
-`--cached` can't be combined with `--clean` or `--no-cache`.
+A plain `build` renders everything and neither reads nor writes `.reuben-cache/`.
+Add `--cached` to build from that folder and update it, which renders only what changed and keeps the unchanged files in `dist/`.
+Add `--clean` to delete `.reuben-cache/` and the output folder first.
+`--cached` can't be combined with `--clean`.
 
 ### `reuben serve`
 
@@ -115,12 +115,12 @@ Add `--clean` to delete `.reuben-cache/` and the output folder first, and `--no-
 Add `--drafts` to include draft pages, `--env <name>` to merge `reuben.<name>.toml`, and `--no-reload` to skip the reload script.
 Add `--clean` to delete `.reuben-cache/` before starting, and `--no-cache` to neither read nor write it.
 
-`.reuben-cache/` is a folder at the site root where `serve` and `build` save what they rendered, so the next start renders only what changed in between.
-`serve` starts from it by default, and `build` does only with `--cached`, since a plain `build` renders everything.
+`.reuben-cache/` is a folder at the site root where `serve` and `build --cached` save what they rendered, so the next start renders only what changed in between.
+`serve` starts from it by default, and `build` only with `--cached`, since a plain `build` renders everything and never touches it.
 The cache is kept for the site root as you give it, so running from another spelling of the same root, such as an absolute path instead of `.`, starts cold, which is only slower.
 To tell which files changed, `--cached` trusts each file's size and modification time, as Git and Cargo do.
 Deleting the folder is always safe: the next start renders everything and writes it again.
-If the folder can't be written, both commands print a warning and carry on.
+If the folder can't be written, `serve` and `build --cached` print a warning and carry on.
 `reuben new` adds it to the site's `.gitignore`, and a site made some other way should ignore it too.
 
 ### `reuben check` in CI

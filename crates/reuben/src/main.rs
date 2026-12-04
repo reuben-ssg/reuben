@@ -58,15 +58,12 @@ enum Command {
         /// and one per core elsewhere. Deleting the previous output after a build isn't limited by it.
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
-        /// Build from .reuben-cache/: render only what changed and keep unchanged files.
-        #[arg(long, conflicts_with_all = ["clean", "no_cache"])]
+        /// Build from .reuben-cache/ and update it: render only what changed and keep unchanged files.
+        #[arg(long, conflicts_with = "clean")]
         cached: bool,
         /// Delete .reuben-cache/ and the output folder before building.
         #[arg(long)]
         clean: bool,
-        /// Don't read or write .reuben-cache/.
-        #[arg(long)]
-        no_cache: bool,
     },
     /// Serve the site from memory, rebuild on change and reload the browser.
     Serve {
@@ -152,18 +149,13 @@ fn main() -> ExitCode {
             jobs,
             cached,
             clean,
-            no_cache,
         } => build(
             root,
             out,
             drafts,
             env,
             resolve(jobs),
-            BuildCache {
-                cached,
-                clean,
-                no_cache,
-            },
+            BuildCache { cached, clean },
         ),
         Command::Serve {
             root,
@@ -209,7 +201,6 @@ fn main() -> ExitCode {
 struct BuildCache {
     cached: bool,
     clean: bool,
-    no_cache: bool,
 }
 
 fn build(
@@ -236,17 +227,12 @@ fn build(
             return ExitCode::FAILURE;
         }
     }
-    let result = if cache.no_cache {
+    let result = if !cache.cached {
         Site::load_and_build_for_exit(&root, &LoadOptions { env }, &opts)
     } else {
         let load = LoadOptions { env };
         let render = RenderOptions { drafts, jobs };
-        let mut session = if cache.cached {
-            Incremental::warm(&root, load, render, &cache_path)
-        } else {
-            Incremental::new(&root, load, render)
-        }
-        .for_exit();
+        let mut session = Incremental::warm(&root, load, render, &cache_path).for_exit();
         // The cache's output index records the path, so it must mean the same folder from any working directory.
         let abs_out = std::path::absolute(&opts.out).unwrap_or_else(|_| opts.out.clone());
         let result = session.build(&abs_out);
