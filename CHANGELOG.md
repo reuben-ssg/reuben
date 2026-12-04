@@ -47,6 +47,9 @@ Neither script rule warns about the blocks or sidecar of a draft that the build 
 ### Added
 
 `reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.
+`reuben serve` saves what it rendered to `.reuben-cache/` and starts from it when the site is unchanged, so only the pages that changed since render again.
+`reuben serve --clean` deletes `.reuben-cache/` before starting, and `--no-cache` neither reads nor writes it.
+`reuben new` adds `.reuben-cache/` to the site's `.gitignore`.
 
 ### Library API
 

@@ -16,7 +16,7 @@ use reuben_core::Error;
 use reuben_core::check::Finding;
 use reuben_core::config::Config;
 use reuben_core::highlight;
-use reuben_core::incremental::{Incremental, Rebuilt};
+use reuben_core::incremental::{Incremental, Rebuilt, cache_dir, remove_cache};
 use reuben_core::output::Output;
 use reuben_core::serve::watch::{Watcher, debounce};
 use reuben_core::serve::{DevServer, LiveReload};
@@ -80,6 +80,12 @@ enum Command {
         /// Rebuild on change, but don't inject the reload script or open the event stream.
         #[arg(long)]
         no_reload: bool,
+        /// Delete .reuben-cache/ before starting.
+        #[arg(long)]
+        clean: bool,
+        /// Don't read or write .reuben-cache/.
+        #[arg(long)]
+        no_cache: bool,
     },
     /// Check the site for errors and warnings without writing anything.
     Check {
@@ -143,7 +149,17 @@ fn main() -> ExitCode {
             env,
             jobs,
             no_reload,
-        } => serve(&root, port, drafts, env, resolve(jobs), no_reload),
+            clean,
+            no_cache,
+        } => serve(
+            &root,
+            port,
+            drafts,
+            env,
+            resolve(jobs),
+            no_reload,
+            CacheMode { clean, no_cache },
+        ),
         Command::Check {
             root,
             drafts,
@@ -390,6 +406,38 @@ fn rebuild(
     }
 }
 
+#[derive(Clone, Copy)]
+struct CacheMode {
+    clean: bool,
+    no_cache: bool,
+}
+
+/// Writes the session to `.reuben-cache/`, or does nothing with `--no-cache`.
+struct CacheSaver {
+    dir: Option<PathBuf>,
+    /// The last error printed, so a read-only folder warns once rather than after every save.
+    last_error: Option<String>,
+}
+
+impl CacheSaver {
+    fn save(&mut self, session: &Incremental) {
+        let Some(dir) = &self.dir else { return };
+        match session.save(dir) {
+            Ok(_) => self.last_error = None,
+            Err(e) => {
+                let message = e.to_string();
+                if self.last_error.as_deref() != Some(message.as_str()) {
+                    eprintln!(
+                        "warning: can't write the cache in {}: {message}",
+                        dir.display()
+                    );
+                }
+                self.last_error = Some(message);
+            }
+        }
+    }
+}
+
 fn serve(
     root: &Path,
     port: u16,
@@ -397,13 +445,26 @@ fn serve(
     env: Option<String>,
     jobs: Option<usize>,
     no_reload: bool,
+    cache: CacheMode,
 ) -> ExitCode {
+    let cache_path = cache_dir(root);
+    if cache.clean
+        && let Err(e) = remove_cache(&cache_path)
+    {
+        eprintln!("warning: can't delete {}: {e}", cache_path.display());
+    }
+    let load = LoadOptions { env: env.clone() };
+    let render = RenderOptions { drafts, jobs };
     // The session keeps every page's render between rebuilds and renders again only what a change can affect.
-    let mut session = Incremental::new(
-        root,
-        LoadOptions { env: env.clone() },
-        RenderOptions { drafts, jobs },
-    );
+    let mut session = if cache.no_cache {
+        Incremental::new(root, load, render)
+    } else {
+        Incremental::warm(root, load, render, &cache_path)
+    };
+    let mut saver = CacheSaver {
+        dir: (!cache.no_cache).then_some(cache_path),
+        last_error: None,
+    };
     let Rebuilt {
         config,
         result: first,
@@ -442,6 +503,8 @@ fn serve(
     for problem in watcher.sync(config.as_ref(), env.as_deref()).problems {
         eprintln!("warning: {problem}");
     }
+    // The output is already live, so writing the cache delays nothing.
+    saver.save(&session);
     println!("Serving at http://{}", server.local_addr());
 
     for batch in debounce(events, Duration::from_millis(150), Duration::from_secs(1)) {
@@ -457,6 +520,7 @@ fn serve(
                 root,
                 &server,
                 &mut watcher,
+                &mut saver,
             );
             if !(watches_changed && again) {
                 break;
@@ -476,6 +540,7 @@ fn rebuild_and_serve(
     root: &Path,
     server: &DevServer,
     watcher: &mut Watcher,
+    saver: &mut CacheSaver,
 ) -> bool {
     let started = Instant::now();
     // A panic in a rebuild is a failed rebuild, not the end of the server. The session may be half updated, so it
@@ -508,6 +573,9 @@ fn rebuild_and_serve(
                 plural(stats.rendered + stats.reused, "page", "pages"),
                 started.elapsed().as_millis()
             );
+            if stats.rendered > 0 {
+                saver.save(session);
+            }
         }
         Err(failure) => {
             // Empty only after a panic, which has already been reported.

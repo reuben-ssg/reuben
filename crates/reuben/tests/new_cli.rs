@@ -196,7 +196,8 @@ fn new_never_runs_a_git_from_a_relative_or_empty_path_entry() {
     }
 }
 
-const IGNORE: &str = "dist/\n.dist.reuben-staging/\n.dist.reuben-old/\n.dist.reuben-output\n";
+const IGNORE: &str =
+    "dist/\n.dist.reuben-staging/\n.dist.reuben-old/\n.dist.reuben-output\n.reuben-cache/\n";
 
 fn file(tmp: &TempDir, rel: &str) -> String {
     std::fs::read_to_string(tmp.path().join(rel)).unwrap()

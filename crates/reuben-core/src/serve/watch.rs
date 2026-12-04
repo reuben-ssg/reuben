@@ -166,6 +166,10 @@ impl State {
         if is_noise(path) && !self.files.contains(path) {
             return false;
         }
+        // `serve` writes the cache itself, and its files must never start another rebuild.
+        if path.starts_with(self.root.join(".reuben-cache")) {
+            return false;
+        }
         if path.parent() != Some(self.root.as_path()) {
             return true;
         }
@@ -522,6 +526,21 @@ mod tests {
             ["a/*.toml", "b/*.toml"]
         );
         assert!(include_patterns(tmp.path(), None).len() == 1);
+    }
+
+    #[test]
+    fn the_cache_folder_never_triggers_a_rebuild() {
+        let mut state = State {
+            root: PathBuf::from("/site"),
+            ..State::default()
+        };
+        for p in [
+            "/site/.reuben-cache/state",
+            "/site/.reuben-cache/state.tmp-1-2",
+        ] {
+            let e = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(PathBuf::from(p));
+            assert!(!state.handle(&e), "{p}");
+        }
     }
 
     #[test]
