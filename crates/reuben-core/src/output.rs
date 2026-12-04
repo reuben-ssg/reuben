@@ -209,6 +209,26 @@ pub(crate) fn check_out_dir(out: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Deletes the output folder and its marker, for `build --clean`. Refuses what `check_out_dir` refuses. A symlinked
+/// `out` loses what it points to and keeps the link, as the swap does.
+pub fn remove_output(out: &Path) -> Result<(), Error> {
+    if fs::symlink_metadata(out).is_err() {
+        return Ok(());
+    }
+    check_out_dir(out)?;
+    let (real, _, _, marker) = paths(out)?;
+    match fs::remove_dir_all(&real) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::new(out, e)),
+    }
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::new(&marker, e)),
+    }
+}
+
 /// Names a folder so a marker can tell the folder it was written for from a different one created later at the same
 /// path. A rename keeps it, so the staging folder's identity is the output's after the swap. `None` when it can't be
 /// read, which makes the folder count as foreign.
