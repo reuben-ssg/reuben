@@ -81,7 +81,7 @@ enum Command {
         #[arg(long)]
         no_reload: bool,
     },
-    /// Check the site for errors and accessibility findings without writing anything.
+    /// Check the site for errors and warnings without writing anything.
     Check {
         /// Site root, containing `content/` and optionally `static/`.
         #[arg(long, default_value = ".")]
@@ -96,6 +96,9 @@ enum Command {
         /// per core elsewhere.
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
+        /// Fail when there are warnings, not only errors.
+        #[arg(long)]
+        fail_on_warning: bool,
     },
     /// List every name in scope for a page, with the file and line that set it.
     Explain {
@@ -146,7 +149,8 @@ fn main() -> ExitCode {
             drafts,
             env,
             jobs,
-        } => check(&root, drafts, env, resolve(jobs)),
+            fail_on_warning,
+        } => check(&root, drafts, env, resolve(jobs), fail_on_warning),
         Command::Explain { page, root, env } => explain(&page, &root, env),
         Command::New { path, npm } => new_site(&path, npm),
         Command::Css(CssCommand::Highlight { theme }) => match highlight::theme_css(&theme) {
@@ -192,8 +196,14 @@ fn build(
     }
 }
 
-/// Loads and renders like `build` but writes nothing. Exits 0 only when there are no errors and no findings.
-fn check(root: &Path, drafts: bool, env: Option<String>, jobs: Option<usize>) -> ExitCode {
+/// Loads and renders like `build` but writes nothing. Exits 1 on any error, and on any warning only with `fail_on_warning`.
+fn check(
+    root: &Path,
+    drafts: bool,
+    env: Option<String>,
+    jobs: Option<usize>,
+    fail_on_warning: bool,
+) -> ExitCode {
     let (_, rendered) = rebuild(root, &env, drafts, jobs);
     match rendered {
         Ok((_, report)) => {
@@ -201,22 +211,30 @@ fn check(root: &Path, drafts: bool, env: Option<String>, jobs: Option<usize>) ->
                 eprintln!("warning: {w}");
             }
             print_findings(&report.findings, root);
-            if report.findings.is_empty() {
+            if report.findings.is_empty() && report.warnings.is_empty() {
                 eprintln!(
                     "No problems found in {}",
                     plural(report.pages_written, "page", "pages")
                 );
                 return ExitCode::SUCCESS;
             }
-            eprintln!("{}", check_summary(&[], &report.findings));
+            eprintln!(
+                "{}",
+                check_summary(&[], &report.findings, report.warnings.len())
+            );
+            if fail_on_warning {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(failure) => {
             print_findings(&failure.findings, root);
             print_errors(&failure.errors, root);
-            eprintln!("{}", check_summary(&failure.errors, &failure.findings));
+            eprintln!("{}", check_summary(&failure.errors, &failure.findings, 0));
+            ExitCode::FAILURE
         }
     }
-    ExitCode::FAILURE
 }
 
 /// Prints the names in scope for one page, then any errors found along the way. Exits 1 if there were any.
@@ -350,7 +368,7 @@ fn print_errors(errors: &[Error], root: &Path) {
 fn print_failure(failure: &Failure, root: &Path) {
     print_findings(&failure.findings, root);
     print_errors(&failure.errors, root);
-    if let Some(line) = warning_summary(&failure.findings) {
+    if let Some(line) = warning_summary(&failure.findings, 0) {
         eprintln!("{line}");
     }
     eprintln!("{}", error_summary(&failure.errors));
@@ -507,7 +525,7 @@ fn print_warnings(report: &BuildReport, root: &Path) {
         eprintln!("warning: {w}");
     }
     print_findings(&report.findings, root);
-    if let Some(line) = warning_summary(&report.findings) {
+    if let Some(line) = warning_summary(&report.findings, report.warnings.len()) {
         eprintln!("{line}");
     }
 }
@@ -537,39 +555,40 @@ fn finding_files(findings: &[Finding]) -> HashSet<&Path> {
     findings.iter().map(|f| f.path.as_path()).collect()
 }
 
-fn warning_summary(findings: &[Finding]) -> Option<String> {
-    if findings.is_empty() {
+/// The warning line of `build` and `serve`. Warnings are the findings plus `plain_warnings`, as in `check`; files
+/// are the distinct paths of findings, since a plain warning has none.
+fn warning_summary(findings: &[Finding], plain_warnings: usize) -> Option<String> {
+    let warnings = findings.len() + plain_warnings;
+    if warnings == 0 {
         return None;
     }
-    Some(format!(
-        "{} in {}",
-        plural(
-            findings.len(),
-            "accessibility warning",
-            "accessibility warnings"
-        ),
-        plural(finding_files(findings).len(), "file", "files"),
-    ))
+    let counts = plural(warnings, "warning", "warnings");
+    Some(match finding_files(findings).len() {
+        0 => counts,
+        files => format!("{counts} in {}", plural(files, "file", "files")),
+    })
 }
 
-/// The last line of `check`, counting distinct files across errors and findings.
-fn check_summary(errors: &[Error], findings: &[Finding]) -> String {
+/// The last line of `check`. Warnings are the findings plus `plain_warnings`; files are the distinct paths of
+/// findings and errors.
+fn check_summary(errors: &[Error], findings: &[Finding], plain_warnings: usize) -> String {
     let mut files = finding_files(findings);
     files.extend(errors.iter().map(|e| e.path.as_path()));
-    let finding_count = plural(
-        findings.len(),
-        "accessibility finding",
-        "accessibility findings",
-    );
-    let counts = match (errors.is_empty(), findings.is_empty()) {
-        (false, true) => plural(errors.len(), "error", "errors"),
-        (true, _) => finding_count,
-        (false, false) => format!(
-            "{} and {finding_count}",
-            plural(errors.len(), "error", "errors")
+    let warnings = findings.len() + plain_warnings;
+    let counts = match (errors.is_empty(), warnings) {
+        (_, 0) => plural(errors.len(), "error", "errors"),
+        (true, _) => plural(warnings, "warning", "warnings"),
+        (false, _) => format!(
+            "{} and {}",
+            plural(errors.len(), "error", "errors"),
+            plural(warnings, "warning", "warnings")
         ),
     };
-    format!("Found {counts} in {}", plural(files.len(), "file", "files"))
+    if files.is_empty() {
+        format!("Found {counts}")
+    } else {
+        format!("Found {counts} in {}", plural(files.len(), "file", "files"))
+    }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

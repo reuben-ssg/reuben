@@ -21,6 +21,7 @@ use crate::assets::AssetMap;
 use crate::config::Config;
 use crate::doc::Span;
 use crate::links::PageIndex;
+use crate::scan::ScanCache;
 use crate::site::{
     Done, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult, Rendered, Reuse, Site,
 };
@@ -82,6 +83,8 @@ pub struct Incremental {
     state: Option<State>,
     prints: Prints,
     parsed: Parsed,
+    /// Scans of the site's code for the `missing-field` check, kept while each file's text stays the same.
+    scans: ScanCache,
     /// Panic part way through the next rebuild, for tests of what a panic leaves behind.
     panic_next: bool,
 }
@@ -95,6 +98,7 @@ impl Incremental {
             state: None,
             prints: Prints::default(),
             parsed: Parsed::default(),
+            scans: ScanCache::new(),
             panic_next: false,
         }
     }
@@ -111,6 +115,7 @@ impl Incremental {
         self.state = None;
         self.prints = Prints::default();
         self.parsed = Parsed::default();
+        self.scans = ScanCache::new();
     }
 
     /// Loads the site and renders what changed since the last rebuild. `reported` are the paths the watcher saw
@@ -149,6 +154,7 @@ impl Incremental {
             // with other `[markdown]` settings included.
             self.prints = Prints::default();
             self.parsed = Parsed::default();
+            self.scans = ScanCache::new();
         }
         let plan = match &previous {
             Some(state) => self.plan(state, &site, reported),
@@ -165,7 +171,7 @@ impl Incremental {
             results: previous.as_ref().map(|s| &s.results),
             index: &index,
         };
-        let (result, done) = site.render_reusing_on(&self.render, &reuser, &pool);
+        let (result, done) = site.render_reusing_on(&self.render, &reuser, &pool, &self.scans);
         let built: HashSet<PathBuf> = site
             .pages
             .iter()
@@ -365,7 +371,9 @@ impl Incremental {
         pool.install(|| {
             done.into_par_iter()
                 .map(|(d, page)| {
-                    let reads = analyse_page(site, page, &d.deps, parsed);
+                    let mut reads = analyse_page(site, page, &d.deps, parsed);
+                    // Only the `missing-field` scan reads the sites, and it analyses the code itself.
+                    reads.receivers.clear();
                     let failed = d.result.is_none() || d.deps.failed;
                     let node = PageNode {
                         own: own_files(site, page),
@@ -501,16 +509,18 @@ impl Parsed {
 
 /// What a file contributes to the analysis: a module or script include whole, or the blocks of a Markdown include
 /// or a layout. `None` when it doesn't parse. Any other file, such as data a script loaded, is an empty unit.
-fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
+pub(crate) fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
+    parse_code(site, file, &file_code(site, file, text)?)
+}
+
+/// A piece of code Rhai parses on its own, with the position of its first character in its file.
+pub(crate) type Piece = (String, Span);
+
+/// The code of `file`, whose text is `text`, as the pieces Rhai parses one at a time, each with where it starts: a
+/// script whole, or each block of a Markdown or HTML file. `None` when the blocks can't be extracted.
+pub(crate) fn file_code(site: &Site, file: &Path, text: &str) -> Option<Vec<Piece>> {
     let blocks = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "rhai" => {
-            let ast = site.engine.parse(text).ok()?;
-            return Some(Unit {
-                file: file.to_path_buf(),
-                asts: vec![(ast, Span { line: 1, column: 1 })],
-                module: site.engine.module_registry().is_module(file),
-            });
-        }
+        "rhai" => return Some(vec![(text.to_string(), Span { line: 1, column: 1 })]),
         "md" => {
             let ranges = crate::page::code_ranges(text, site.config.markdown.math);
             crate::blocks::extract(text, 1, &ranges).ok()?.blocks
@@ -518,19 +528,11 @@ fn parse_file(site: &Site, file: &Path, text: &str) -> Option<Unit> {
         "html" => crate::blocks::extract_all(text, 1).ok()?.blocks,
         _ => Vec::new(),
     };
-    let asts = blocks
-        .iter()
-        .map(|b| site.engine.parse(&b.source).ok().map(|ast| (ast, b.span)))
-        .collect::<Option<Vec<_>>>()?;
-    Some(Unit {
-        file: file.to_path_buf(),
-        asts,
-        module: false,
-    })
+    Some(blocks.into_iter().map(|b| (b.source, b.span)).collect())
 }
 
-/// Analyses all the code `page` ran: its blocks, its sidecar, and every layout, include and module it used.
-fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads {
+/// The blocks of `page`'s own body, each with where it starts. `None` when they can't be extracted.
+pub(crate) fn page_code(site: &Site, page: &Page) -> Option<Vec<Piece>> {
     let blocks = match page.kind {
         PageKind::Markdown => {
             let ranges = page.code_ranges(site.config.markdown.math);
@@ -540,20 +542,39 @@ fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads
             crate::blocks::extract_all(&page.body, page.body_line).map(|e| e.blocks)
         }
     };
-    let Ok(blocks) = blocks else {
-        return Reads::everything();
-    };
-    let asts: Option<Vec<_>> = blocks
+    Some(
+        blocks
+            .ok()?
+            .into_iter()
+            .map(|b| (b.source, b.span))
+            .collect(),
+    )
+}
+
+/// `code`, the pieces of `file`, parsed into a unit with one syntax tree for each piece. `None` when one doesn't
+/// parse.
+pub(crate) fn parse_code(site: &Site, file: &Path, code: &[Piece]) -> Option<Unit> {
+    let asts = code
         .iter()
-        .map(|b| site.engine.parse(&b.source).ok().map(|ast| (ast, b.span)))
-        .collect();
-    let Some(asts) = asts else {
-        return Reads::everything();
-    };
-    let own = Unit {
-        file: page.source.clone(),
+        .map(|(source, span)| site.engine.parse(source).ok().map(|ast| (ast, *span)))
+        .collect::<Option<Vec<_>>>()?;
+    let script = file.extension().is_some_and(|e| e == "rhai");
+    Some(Unit {
+        file: file.to_path_buf(),
         asts,
-        module: false,
+        module: script && site.engine.module_registry().is_module(file),
+    })
+}
+
+/// The blocks of `page`'s own body as a unit. `None` when they can't be extracted or don't parse.
+pub(crate) fn page_unit(site: &Site, page: &Page) -> Option<Unit> {
+    parse_code(site, &page.source, &page_code(site, page)?)
+}
+
+/// Analyses all the code `page` ran: its blocks, its sidecar, and every layout, include and module it used.
+fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads {
+    let Some(own) = page_unit(site, page) else {
+        return Reads::everything();
     };
     let mut units: Vec<&Unit> = vec![&own];
     for file in deps.files.iter().chain(&page.sidecar) {
@@ -571,9 +592,109 @@ fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads
     analysis::analyse(&units)
 }
 
-fn is_code(file: &Path) -> bool {
+pub(crate) fn is_code(file: &Path) -> bool {
     matches!(
         file.extension().and_then(|e| e.to_str()),
         Some("rhai" | "md" | "html")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        // Dated a second back, as `serve`'s quiet period leaves a saved file by the time a rebuild starts.
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+
+    fn missing_fields(rebuilt: &Rebuilt) -> Vec<String> {
+        let findings = match &rebuilt.result {
+            Ok((_, report)) => &report.findings,
+            Err(failure) => &failure.findings,
+        };
+        findings
+            .iter()
+            .filter(|f| f.rule == reuben_a11y::Rule::MissingField)
+            .map(|f| f.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn serve_clears_a_warning_once_a_page_sets_the_field() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "layouts/default.html",
+            "<html><body>{{ page.hero }}{{ content }}</body></html>\n",
+        );
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        let first = session.rebuild(&BTreeSet::new());
+        assert_eq!(missing_fields(&first), ["no page has a field named `hero`"]);
+
+        write(root, "content/a.md", "---\ntitle: A\nhero: big\n---\nA\n");
+        let reported = BTreeSet::from([root.join("content/a.md")]);
+        let second = session.rebuild(&reported);
+        assert_eq!(missing_fields(&second), Vec::<String>::new());
+
+        let before = session.scans.groups_scanned();
+        write(root, "content/b.md", "---\ntitle: B\n---\nB, edited\n");
+        let reported = BTreeSet::from([root.join("content/b.md")]);
+        let third = session.rebuild(&reported);
+        assert_eq!(missing_fields(&third), Vec::<String>::new());
+        assert_eq!(session.scans.groups_scanned() - before, 1);
+    }
+
+    #[test]
+    fn serve_keeps_no_read_sites_but_still_warns() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "layouts/default.html",
+            "<html><body>{{ page.titel }}{{ content }}</body></html>\n",
+        );
+        write(
+            root,
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ page.hero }}\n",
+        );
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        let warned = [
+            "no page has a field named `hero`",
+            "no page has a field named `titel`; did you mean `title`?",
+        ];
+        let first = session.rebuild(&BTreeSet::new());
+        assert_eq!(missing_fields(&first), warned);
+        let state = session.state.as_ref().unwrap();
+        assert!(!state.nodes.is_empty());
+        for node in state.nodes.values() {
+            assert!(node.reads.receivers.is_empty(), "{:#?}", node.reads);
+        }
+
+        write(
+            root,
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ page.hero }}!\n",
+        );
+        let reported = BTreeSet::from([root.join("content/a.md")]);
+        let second = session.rebuild(&reported);
+        assert_eq!(missing_fields(&second), warned);
+    }
 }

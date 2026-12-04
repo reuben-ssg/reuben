@@ -88,6 +88,44 @@ fn warnings_print_to_stderr() {
 }
 
 #[test]
+fn build_summary_counts_plain_warnings_like_check() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("sitemap = true\n")
+        .unwrap();
+    tmp.child("content/a.md")
+        .write_str("---\ntitle: A\n---\n# A\n")
+        .unwrap();
+    let out = reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(stderr.lines().last(), Some("1 warning"), "{stderr}");
+
+    // A plain warning and a finding count together, and only the finding has a file.
+    tmp.child("content/b.md")
+        .write_str("---\ntitle: B\n---\n# B\n\n[click here](/b/)\n")
+        .unwrap();
+    let out = reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(
+        stderr.lines().last(),
+        Some("2 warnings in 1 file"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn css_highlight_prints_css() {
     reuben()
         .args(["css", "highlight"])
@@ -180,9 +218,7 @@ fn build_warns_but_succeeds() {
         .assert()
         .success()
         .stderr(predicates::str::contains("warning[link-text]"))
-        .stderr(predicates::str::contains(
-            "1 accessibility warning in 1 file",
-        ));
+        .stderr(predicates::str::contains("1 warning in 1 file"));
     assert!(tmp.path().join("dist/a/index.html").is_file());
 }
 
@@ -224,7 +260,7 @@ fn failed_build_still_ends_with_error_summary() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let lines: Vec<&str> = stderr.lines().collect();
     assert_eq!(lines[lines.len() - 1], "Found 1 error in 1 file");
-    assert_eq!(lines[lines.len() - 2], "1 accessibility warning in 1 file");
+    assert_eq!(lines[lines.len() - 2], "1 warning in 1 file");
 }
 
 fn failing_build(files: &[(&str, &str)]) -> String {

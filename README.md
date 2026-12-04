@@ -39,8 +39,10 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/reuben-ssg/reuben/
 
 ## Checks
 
-Every build checks each page for common accessibility problems, on both the Markdown tree and the final HTML.
-Findings print as warnings with the file and line that caused them, and they never fail a build.
+Every build checks each page for accessibility problems, on both the Markdown tree and the final HTML, and checks the site's scripts for problems too.
+`missing-field` and `shadowed-function` are the script checks.
+Findings print as warnings with the file and line that caused them.
+They never fail a build, and they fail `reuben check` only with `--fail-on-warning`.
 
 | Rule                | What it checks                                                     |
 | ------------------- | ------------------------------------------------------------------ |
@@ -57,6 +59,10 @@ Findings print as warnings with the file and line that caused them, and they nev
 | `form-label`        | Form controls have a label.                                        |
 | `link-target`       | Internal links point at a page or file that is built.              |
 | `region-name`       | Focusable regions, such as code blocks and tables, have a name.    |
+| `missing-field`     | A script reads a field that no page or data file has.              |
+| `shadowed-function` | A script function replaces a Reuben helper or Rhai built-in.       |
+
+`missing-field` doesn't warn about a read the script guards, as in `if "x" in page { page.x }`, `page.x ?? default` or `page.x?.y`.
 
 `region-name` runs only when one of the rules from `html-lang` to `link-target` is on too, because those rules decide whether Reuben reads the finished HTML of each page a second time.
 
@@ -90,16 +96,18 @@ a11y:
 
 Each level adds to the ones above it, so a page skips every rule switched off in `reuben.toml`, in any `_dir.toml` on its path, and in its own front matter.
 A rule switched off at one level can't be switched back on below it.
+The script rules, `missing-field` and `shadowed-function`, work on code rather than on pages, so a `_dir.toml` or front matter `a11y.disable` covers only that page's own blocks and sidecar.
+Layouts, includes and modules follow `reuben.toml` only.
 An id that isn't a rule is an error, reported against the file it's in.
 
 ### `reuben check` in CI
 
 `reuben check` loads and renders the site like `reuben build` but writes nothing.
-It prints every error and every finding, then a summary line.
-It exits 0 only when there are no errors and no findings, and 1 otherwise, so it can gate a CI job:
+It prints every error and every warning, then a summary line.
+It exits 1 on any error, and on warnings only with `--fail-on-warning`, so it can gate a CI job:
 
 ```bash
-reuben check
+reuben check --fail-on-warning
 ```
 
 Add `--drafts` to check draft pages too, and `--env <name>` to check with `reuben.<name>.toml` merged in.

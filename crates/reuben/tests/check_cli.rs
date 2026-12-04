@@ -41,23 +41,61 @@ fn check_passes_a_clean_site() {
 }
 
 #[test]
-fn check_fails_on_a_finding() {
+fn check_passes_with_a_finding_by_default() {
     let tmp = site(&[(
         "content/a.md",
         "---\ntitle: A\n---\n# A\n\n[click here](/a/)\n",
     )]);
     let out = check(&tmp)
-        .code(1)
+        .success()
         .stderr(predicates::str::contains("warning[link-text]"))
         .stderr(predicates::str::contains("--> "))
         .stderr(predicates::str::contains("content/a.md:6:"))
         .get_output()
         .clone();
-    assert_eq!(
-        last_line(&out.stderr),
-        "Found 1 accessibility finding in 1 file"
-    );
+    assert_eq!(last_line(&out.stderr), "Found 1 warning in 1 file");
     assert!(!tmp.path().join("dist").exists());
+}
+
+#[test]
+fn check_fails_on_a_finding_with_fail_on_warning() {
+    let tmp = site(&[(
+        "content/a.md",
+        "---\ntitle: A\n---\n# A\n\n[click here](/a/)\n",
+    )]);
+    let out = reuben()
+        .args(["check", "--fail-on-warning", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(last_line(&out.stderr), "Found 1 warning in 1 file");
+}
+
+#[test]
+fn check_fails_on_a_plain_warning_with_fail_on_warning() {
+    let tmp = site(&[
+        ("reuben.toml", "sitemap = true\n"),
+        ("content/a.md", "---\ntitle: A\n---\n# A\n"),
+    ]);
+    let out = check(&tmp).success().get_output().clone();
+    assert_eq!(last_line(&out.stderr), "Found 1 warning");
+    let out = reuben()
+        .args(["check", "--fail-on-warning", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    assert_eq!(last_line(&out.stderr), "Found 1 warning");
+}
+
+#[test]
+fn check_fails_on_an_error_without_the_flag() {
+    let tmp = site(&[("content/a.md", "---\ntitle: A\n---\n{{ nope( }}\n")]);
+    let out = check(&tmp).code(1).get_output().clone();
+    assert_eq!(last_line(&out.stderr), "Found 1 error in 1 file");
 }
 
 #[test]
@@ -75,7 +113,7 @@ fn check_counts_errors_and_findings() {
     let out = check(&tmp).code(1).get_output().clone();
     assert_eq!(
         last_line(&out.stderr),
-        "Found 2 errors and 1 accessibility finding in 2 files"
+        "Found 2 errors and 1 warning in 2 files"
     );
     assert!(!tmp.path().join("dist").exists());
 }
@@ -93,7 +131,7 @@ fn module_note_is_printed() {
             "---\ntitle: A\n---\n# A\n\n{{ card::card() }}\n",
         ),
     ]);
-    check(&tmp).code(1).stderr(predicates::str::contains(
+    check(&tmp).success().stderr(predicates::str::contains(
         "= note: from modules/card.rhai:2",
     ));
 }
@@ -145,7 +183,7 @@ fn built_location_for_html_findings() {
         "---\ntitle: A\n---\n# One\n\n<h1>Two</h1>\n",
     )]);
     check(&tmp)
-        .code(1)
+        .success()
         .stderr(predicates::str::contains("(built as a/index.html, line "));
 }
 
@@ -161,7 +199,7 @@ fn check_attributes_an_a11y_finding_in_include_output_to_the_include_line() {
             "---\ntitle: A\n---\n# A\n\n{{ include(\"card.md\") }}\n",
         ),
     ]);
-    let out = check(&tmp).code(1).get_output().clone();
+    let out = check(&tmp).success().get_output().clone();
     let stderr = String::from_utf8_lossy(&out.stderr);
     for expected in [
         "warning[link-text]",

@@ -83,11 +83,16 @@ fn every_rule_fires_once() {
         ("static/a.png", "png"),
     ]);
     let all = findings(&tmp);
-    for rule in Rule::ALL {
+    // The script rules need a script, so they fire in their own tests.
+    let page_rules: Vec<Rule> = Rule::ALL
+        .into_iter()
+        .filter(|r| !matches!(r, Rule::MissingField | Rule::ShadowedFunction))
+        .collect();
+    for &rule in &page_rules {
         let hits = with_rule(&all, rule);
         assert_eq!(hits.len(), 1, "{}: {all:#?}", rule.id());
     }
-    assert_eq!(all.len(), Rule::ALL.len(), "{all:#?}");
+    assert_eq!(all.len(), page_rules.len(), "{all:#?}");
 
     // (rule, page, source line for a tree-pass finding or built line for an HTML-pass one)
     let source = |rule, line| (rule, "tree.md", Some(line), None);

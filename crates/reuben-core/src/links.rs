@@ -271,7 +271,7 @@ impl PageIndex {
             let Some(other) = path.file_name() else {
                 continue;
             };
-            let distance = edit_distance(&name, &other.to_string_lossy());
+            let distance = crate::scan::edit_distance(&name, &other.to_string_lossy());
             if distance <= 2 && best.is_none_or(|(d, _)| distance < d) {
                 best = Some((distance, path));
             }
@@ -567,21 +567,6 @@ fn escape_attr(url: &str) -> String {
         .replace('\'', "&#39;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut row = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            row.push((prev[j] + cost).min(prev[j + 1] + 1).min(row[j] + 1));
-        }
-        prev = row;
-    }
-    prev[b.len()]
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use rhai::{AST, ASTFlags, ASTNode, Expr, FnCallExpr, Position, Stmt};
 
-use super::graph::{DataReads, Fields, ReadSite, Reads, Receiver};
+use super::graph::{DataReads, FieldRead, Fields, ReadSite, Reads, Receiver};
 use crate::doc::Span;
 
 /// What a value may hold, as bit flags. No flags: nothing from another page.
@@ -62,6 +62,135 @@ fn each_method(name: &str) -> Option<Each> {
         "all" | "some" | "none" | "for_each" | "index_of" => Each::Nothing,
         _ => return None,
     })
+}
+
+/// How far a `.` or `[]` chain has got below `data`, to name the data file a read is in.
+#[derive(Clone, Copy)]
+enum DataPath<'r> {
+    /// The next step reads `data.<top>`.
+    Top,
+    /// The chain has read `data.<top>`, so the next step reads one of its keys.
+    File(&'r str),
+    /// The chain is further below `data.<top>`.
+    Below(&'r str),
+    /// The chain doesn't start at `data`, or the analysis can't name its top.
+    Unknown,
+}
+
+/// What a step of a `.` or `[]` chain needs to know about the chain.
+#[derive(Clone, Copy)]
+struct Access<'r> {
+    /// The variable the chain starts from.
+    root: Option<&'r str>,
+    path: DataPath<'r>,
+    /// The step is right on the root variable, so reads one of its fields rather than a key inside one.
+    first: bool,
+    /// The chain is the target of an assignment, so each of its steps assigns, or mutates in place, the field it
+    /// names.
+    write: bool,
+}
+
+impl<'r> Access<'r> {
+    /// The chain's start, from the expression it starts at.
+    fn start(lhs: &Expr, root: Option<&'r str>, write: bool) -> Self {
+        let (path, first) = match lhs {
+            Expr::Variable(var, ..) if var.2.is_empty() => {
+                let path = if var.1 == "data" {
+                    DataPath::Top
+                } else {
+                    DataPath::Unknown
+                };
+                (path, true)
+            }
+            Expr::ThisPtr(_) => (DataPath::Unknown, true),
+            _ => (DataPath::Unknown, false),
+        };
+        Self {
+            root,
+            path,
+            first,
+            write,
+        }
+    }
+
+    /// The access after the step `step`. A method may return anything, so a chain past one is unknown.
+    fn after(self, step: &'r Expr) -> Self {
+        let path = match (self.path, step) {
+            (DataPath::Top, Expr::Property(prop, _)) => DataPath::File(prop.2.as_str()),
+            (DataPath::Top, Expr::StringConstant(key, _)) => DataPath::File(key.as_str()),
+            (DataPath::File(_) | DataPath::Below(_), Expr::MethodCall(..))
+            | (DataPath::Top | DataPath::Unknown, _) => DataPath::Unknown,
+            (DataPath::File(top) | DataPath::Below(top), _) => DataPath::Below(top),
+        };
+        Self {
+            path,
+            first: false,
+            ..self
+        }
+    }
+}
+
+/// A name tested for with a string literal: the file the test is in, the receiver and data file of what's tested,
+/// and the name.
+type Guard = (PathBuf, Receiver, Option<String>, String);
+
+/// The access a step right after `expr` would have: what a key of `expr`'s value is read from.
+fn access_after(expr: &Expr) -> Access<'_> {
+    let (chain, mut index, mut flags) = match expr {
+        Expr::Dot(chain, flags, _) => (chain, false, *flags),
+        Expr::Index(chain, flags, _) => (chain, true, *flags),
+        other => return Access::start(other, root_str(other), false),
+    };
+    let mut at = Access::start(&chain.lhs, root_str(&chain.lhs), false);
+    let mut rest = &chain.rhs;
+    loop {
+        if index && flags.intersects(ASTFlags::BREAK) {
+            return at.after(rest);
+        }
+        let (next, f) = match rest {
+            Expr::Dot(next, f, _) => {
+                index = false;
+                (next, f)
+            }
+            Expr::Index(next, f, _) => {
+                index = true;
+                (next, f)
+            }
+            last => return at.after(last),
+        };
+        flags = *f;
+        at = at.after(&next.lhs);
+        rest = &next.rhs;
+    }
+}
+
+/// Where the last step of a `.` or `[]` chain names its property or key, when it names one.
+fn last_step(expr: &Expr) -> Option<Position> {
+    let (mut rest, mut index, mut flags) = match expr {
+        Expr::Dot(chain, flags, _) => (&chain.rhs, false, *flags),
+        Expr::Index(chain, flags, _) => (&chain.rhs, true, *flags),
+        _ => return None,
+    };
+    loop {
+        if index && flags.intersects(ASTFlags::BREAK) {
+            break;
+        }
+        match rest {
+            Expr::Dot(next, f, _) => (rest, index, flags) = (&next.rhs, false, *f),
+            Expr::Index(next, f, _) => (rest, index, flags) = (&next.rhs, true, *f),
+            _ => break,
+        }
+    }
+    step_pos(rest, index)
+}
+
+/// Where the step `step`, after `[` when `index`, names its property or key, when it names one.
+fn step_pos(step: &Expr, index: bool) -> Option<Position> {
+    match (step, index) {
+        (Expr::Property(_, pos), false) => Some(*pos),
+        (Expr::StringConstant(_, pos), true) => Some(*pos),
+        _ => None,
+    }
 }
 
 /// One file's code: its syntax trees, each with where it starts in the file.
@@ -155,12 +284,24 @@ struct Analyzer<'a> {
     presence: bool,
     data_keys: BTreeSet<String>,
     any_data: bool,
-    receivers: BTreeMap<ReadSite, Receiver>,
+    receivers: BTreeMap<ReadSite, FieldRead>,
+    /// The sites of the reads code expects may be missing: on the left of a `??`, or followed by `?.` or `?[`.
+    optional: HashSet<ReadSite>,
+    /// The names code tests for with a string literal, `"name" in x` or `x.contains("name")`: the file, what `x`
+    /// is, its data file, and the name. Code expects a read of such a name in the same file may be missing.
+    guards: HashSet<Guard>,
     /// The function whose body is being walked, for `return`.
     current_fn: Option<String>,
     /// The function (or top-level code, `None`) each closure was written in. A closure shares the variables it
     /// captures with that code, writes included, so its variables are kept in that code's scope.
     closure_scope: HashMap<String, Option<String>>,
+    /// How many of each capturing closure's parameters are captured variables rather than its own.
+    captures: HashMap<String, usize>,
+    /// The variables top-level code, or a closure sharing its scope, binds with `let`, `const`, `for` or `catch`.
+    bound: HashSet<String>,
+    /// The variables, by key, that code merges a map into with `+=`, `mixin` or `fill_with`. Such a variable may
+    /// hold fields no page has, so no read on it names a page field.
+    merged: HashSet<String>,
     /// Why the field set became a wildcard, for tests.
     #[cfg(test)]
     why: Vec<String>,
@@ -229,8 +370,13 @@ impl<'a> Analyzer<'a> {
             data_keys: BTreeSet::new(),
             any_data: false,
             receivers: BTreeMap::new(),
+            optional: HashSet::new(),
+            guards: HashSet::new(),
             current_fn: None,
             closure_scope: HashMap::new(),
+            captures: HashMap::new(),
+            bound: HashSet::new(),
+            merged: HashSet::new(),
             #[cfg(test)]
             why: Vec::new(),
             file: PathBuf::new(),
@@ -239,7 +385,22 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn finish(self) -> Reads {
+    fn finish(mut self) -> Reads {
+        // A read the code guards may be missing on purpose, so its receiver isn't one whose names it must have. It
+        // isn't a write either: that would make the name known everywhere and hide typos of it elsewhere.
+        for (site, read) in &mut self.receivers {
+            let guarded = self.optional.contains(site)
+                || self.guards.contains(&(
+                    site.file.clone(),
+                    read.receiver,
+                    read.data_file.clone(),
+                    read.name.clone(),
+                ));
+            if guarded && !read.write {
+                read.receiver = Receiver::Unknown;
+                read.data_file = None;
+            }
+        }
         Reads {
             collections: self.collections,
             fields: if self.any_field {
@@ -258,8 +419,10 @@ impl<'a> Analyzer<'a> {
     }
 
     fn pass(&mut self, units: &'a [&'a Unit]) {
-        // Receivers are recorded afresh each pass, so the last pass, where every variable is complete, decides them.
+        // Receivers and guards are recorded afresh each pass, so the last pass, where every variable is complete, decides them.
         self.receivers.clear();
+        self.optional.clear();
+        self.guards.clear();
         for (index, unit) in units.iter().enumerate() {
             self.current_unit = index;
             self.file.clone_from(&unit.file);
@@ -459,19 +622,98 @@ impl<'a> Analyzer<'a> {
         })
     }
 
-    fn receiver(&mut self, pos: Position, root: Option<&str>, kind: Kind) {
+    /// Whether `name` in the code being walked is the page's own variable of that name, not one the code binds.
+    /// A script function can't see the page's variables, so only top-level code and the closures written in it
+    /// can, and a binding anywhere in that shared scope counts as hiding the name everywhere in it.
+    fn global(&self, name: &str) -> bool {
+        if let Some(f) = &self.current_fn {
+            let mut f = f.as_str();
+            for _ in 0..64 {
+                let own = self.captures.get(f).copied().unwrap_or(0);
+                let params = self.fns.get(f).into_iter().flatten();
+                if params.flat_map(|p| p.iter().skip(own)).any(|p| p == name) {
+                    return false;
+                }
+                match self.closure_scope.get(f) {
+                    Some(Some(outer)) => f = outer,
+                    Some(None) => break,
+                    None => return false,
+                }
+            }
+        }
+        !self.bound.contains(name)
+    }
+
+    /// Notes that the code being walked binds the variable `name`.
+    fn bind(&mut self, name: &str) {
+        if self.key(name) == name && !self.bound.contains(name) {
+            self.bound.insert(name.to_string());
+            self.changed = true;
+        }
+    }
+
+    /// Notes that the code being walked merges something into the variable `name`.
+    fn merge_into(&mut self, name: &str) {
+        let key = self.key(name);
+        if !self.merged.contains(&key) {
+            self.merged.insert(key);
+            self.changed = true;
+        }
+    }
+
+    /// Notes that the closure `f` takes its first `count` parameters from the variables it captures.
+    fn captured(&mut self, f: &str, count: usize) {
+        if self.captures.get(f) != Some(&count) {
+            self.captures.insert(f.to_string(), count);
+            self.changed = true;
+        }
+    }
+
+    /// What a read at `at` from a value of `kind` reads from, and the data file it's in.
+    fn classify(&self, at: Access, kind: Kind) -> (Receiver, Option<String>) {
+        let global = at.root.is_some_and(|root| self.global(root));
+        let merged = at
+            .root
+            .is_some_and(|root| self.merged.contains(&self.key(root)));
+        match (at.root, kind, at.path) {
+            (Some(_), _, _) if merged => (Receiver::Unknown, None),
+            (Some("page"), 0, _) if at.first && global => (Receiver::Page, None),
+            (Some("data"), DATA | 0, DataPath::Top) if global => (Receiver::Data, None),
+            (Some("data"), DATA | 0, DataPath::File(top) | DataPath::Below(top)) if global => {
+                (Receiver::Data, Some(top.to_string()))
+            }
+            (_, ITEM, _) => (Receiver::Item, None),
+            _ => (Receiver::Unknown, None),
+        }
+    }
+
+    /// Notes that code in the file being walked tests a value of `kind`, read at `at`, for the key `name`.
+    /// For `data`, only a test on `data` itself or on `data.<top>` counts: a value further below may be a string
+    /// or an array, whose `contains` looks for text or an element, not a key.
+    fn guard(&mut self, at: Access, kind: Kind, name: String) {
+        let (receiver, data_file) = self.classify(at, kind);
+        let below_file = receiver == Receiver::Data && matches!(at.path, DataPath::Below(_));
+        if receiver != Receiver::Unknown && !below_file {
+            self.guards
+                .insert((self.file.clone(), receiver, data_file, name));
+        }
+    }
+
+    /// Records the read of `name`, at `pos`, from a value of `kind`.
+    fn receiver(&mut self, pos: Position, at: Access, kind: Kind, name: &str) {
         let Some(site) = self.site(pos) else {
             return;
         };
-        let class = match (root, kind) {
-            (Some("page"), 0) => Receiver::Page,
-            (Some("data"), DATA | 0) => Receiver::Data,
-            (_, ITEM) => Receiver::Item,
-            _ => Receiver::Unknown,
-        };
-        let slot = self.receivers.entry(site).or_insert(class);
-        if *slot != class {
-            *slot = Receiver::Unknown;
+        let (receiver, data_file) = self.classify(at, kind);
+        let slot = self.receivers.entry(site).or_insert_with(|| FieldRead {
+            name: name.to_string(),
+            receiver,
+            data_file: data_file.clone(),
+            write: at.write,
+        });
+        if slot.receiver != receiver || slot.data_file != data_file {
+            slot.receiver = Receiver::Unknown;
+            slot.data_file = None;
         }
     }
 
@@ -517,8 +759,10 @@ impl<'a> Analyzer<'a> {
                 let iterated = self.expr(&flow.expr);
                 let element = self.element(iterated);
                 self.join_var(&var.name, element);
+                self.bind(&var.name);
                 if let Some(counter) = counter {
                     self.vars.entry(counter.name.to_string()).or_insert(0);
+                    self.bind(&counter.name);
                 }
                 self.stmts(flow.body.statements());
                 0
@@ -527,6 +771,7 @@ impl<'a> Analyzer<'a> {
                 let (name, value, _) = &**var;
                 let kind = self.expr(value);
                 self.join_var(&name.name, kind);
+                self.bind(&name.name);
                 0
             }
             Stmt::Assignment(assignment) => {
@@ -538,6 +783,9 @@ impl<'a> Analyzer<'a> {
             Stmt::Block(block) => self.stmts(block.statements()),
             Stmt::TryCatch(flow, _) => {
                 // The caught value is an error; a `throw` of anything else counts as using it whole.
+                if let Expr::Variable(var, ..) = &flow.expr {
+                    self.bind(&var.1);
+                }
                 self.stmts(flow.body.statements()) | self.stmts(flow.branch.statements())
             }
             Stmt::Expr(expr) => self.expr(expr),
@@ -581,6 +829,9 @@ impl<'a> Analyzer<'a> {
         match lhs {
             Expr::Variable(var, ..) => {
                 let name = var.1.to_string();
+                if op.as_deref() == Some("+") {
+                    self.merge_into(&name);
+                }
                 let kind = match op {
                     None => value,
                     Some(op) => {
@@ -591,6 +842,9 @@ impl<'a> Analyzer<'a> {
                 self.join_var(&name, kind);
             }
             Expr::ThisPtr(_) => {
+                if op.as_deref() == Some("+") {
+                    self.merge_into("this");
+                }
                 let current = self.var("this");
                 let kind = match op {
                     None => value,
@@ -601,7 +855,7 @@ impl<'a> Analyzer<'a> {
             _ => {
                 // Setting a property or an element: walk the target for what it reads, and if the value may hold
                 // items, so may the variable at the root of the target.
-                let current = self.expr(lhs);
+                let current = self.access(lhs, true);
                 let value = match op {
                     None => value,
                     Some(op) => self.binary(&op, current, value),
@@ -667,19 +921,14 @@ impl<'a> Analyzer<'a> {
                 self.var(&var.1)
             }
             Expr::ThisPtr(_) => self.var("this"),
-            Expr::Stmt(block) => self.stmts(block.statements()),
+            Expr::Stmt(block) => {
+                if let Some((f, captured)) = closure_of(expr) {
+                    self.captured(&f, captured);
+                }
+                self.stmts(block.statements())
+            }
             Expr::FnCall(call, _) => self.call(call, None),
-            Expr::Dot(chain, flags, _) => {
-                let base = self.expr(&chain.lhs);
-                let root = root_name(&chain.lhs);
-                let bare = matches!(chain.lhs, Expr::Variable(..) | Expr::ThisPtr(_));
-                self.chain(base, root.as_deref(), &chain.rhs, *flags, false, bare)
-            }
-            Expr::Index(chain, flags, _) => {
-                let base = self.expr(&chain.lhs);
-                let root = root_name(&chain.lhs);
-                self.chain(base, root.as_deref(), &chain.rhs, *flags, true, false)
-            }
+            Expr::Dot(..) | Expr::Index(..) => self.access(expr, false),
             Expr::And(parts, _) | Expr::Or(parts, _) => {
                 for part in parts.iter() {
                     let kind = self.expr(part);
@@ -687,13 +936,36 @@ impl<'a> Analyzer<'a> {
                 }
                 0
             }
-            Expr::Coalesce(parts, _) => parts.iter().fold(0, |acc, p| acc | self.expr(p)),
+            Expr::Coalesce(parts, _) => {
+                // Every part but the last is on the left of a `??`, so may be `()` on purpose.
+                for part in &parts[..parts.len().saturating_sub(1)] {
+                    if let Some(site) = last_step(part).and_then(|pos| self.site(pos)) {
+                        self.optional.insert(site);
+                    }
+                }
+                parts.iter().fold(0, |acc, p| acc | self.expr(p))
+            }
             _ => {
                 self.any_field(line!());
                 self.any_data = true;
                 TOP
             }
         }
+    }
+
+    /// A `.` or `[]` chain, or any other expression. `write` says the chain is an assignment's target, so each of
+    /// its steps assigns, or mutates in place, the field it names.
+    fn access(&mut self, expr: &Expr, write: bool) -> Kind {
+        let (chain, flags, index) = match expr {
+            Expr::Dot(chain, flags, _) => (chain, flags, false),
+            Expr::Index(chain, flags, _) => (chain, flags, true),
+            other => return self.expr(other),
+        };
+        let base = self.expr(&chain.lhs);
+        let root = root_name(&chain.lhs);
+        let at = Access::start(&chain.lhs, root.as_deref(), write);
+        let bare = !index && matches!(chain.lhs, Expr::Variable(..) | Expr::ThisPtr(_));
+        self.chain(base, at, &chain.rhs, *flags, index, bare)
     }
 
     /// What an array holding a value of `kind` may hold.
@@ -727,50 +999,65 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Follows the rest of a `.` or `[]` chain from a value of `base`. `index` says whether `rest` follows `[`.
-    fn chain(
+    fn chain<'r>(
         &mut self,
         base: Kind,
-        root: Option<&str>,
-        rest: &Expr,
+        at: Access<'r>,
+        rest: &'r Expr,
         flags: ASTFlags,
         index: bool,
         bare: bool,
     ) -> Kind {
         if index {
             if flags.intersects(ASTFlags::BREAK) {
-                return self.index(base, root, rest);
+                return self.index(base, at, rest);
             }
             match rest {
                 Expr::Dot(next, f, _) => {
-                    let kind = self.index(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, false, false)
+                    self.optional_step(&next.lhs, true, *f);
+                    let kind = self.index(base, at, &next.lhs);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
-                    let kind = self.index(base, root, &next.lhs);
-                    self.chain(kind, root, &next.rhs, *f, true, false)
+                    self.optional_step(&next.lhs, true, *f);
+                    let kind = self.index(base, at, &next.lhs);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
-                other => self.index(base, root, other),
+                other => self.index(base, at, other),
             }
         } else {
             match rest {
                 Expr::Dot(next, f, _) => {
-                    let kind = self.term(base, root, &next.lhs, bare);
-                    self.chain(kind, root, &next.rhs, *f, false, false)
+                    self.optional_step(&next.lhs, false, *f);
+                    let kind = self.term(base, at, &next.lhs, bare);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, false, false)
                 }
                 Expr::Index(next, f, _) => {
-                    let kind = self.term(base, root, &next.lhs, bare);
-                    self.chain(kind, root, &next.rhs, *f, true, false)
+                    self.optional_step(&next.lhs, false, *f);
+                    let kind = self.term(base, at, &next.lhs, bare);
+                    self.chain(kind, at.after(&next.lhs), &next.rhs, *f, true, false)
                 }
-                term => self.term(base, root, term, bare),
+                term => self.term(base, at, term, bare),
             }
         }
     }
 
+    /// Notes the read at the step `step`, after `[` when `index`, as optional when the link after it, with `flags`,
+    /// is `?.` or `?[`: the code expects the value read may be `()`.
+    fn optional_step(&mut self, step: &Expr, index: bool, flags: ASTFlags) {
+        if !flags.intersects(ASTFlags::NEGATED) {
+            return;
+        }
+        if let Some(site) = step_pos(step, index).and_then(|pos| self.site(pos)) {
+            self.optional.insert(site);
+        }
+    }
+
     /// One `.name` or `.method(...)` step. `bare` says the step is called right on a variable.
-    fn term(&mut self, base: Kind, root: Option<&str>, term: &Expr, bare: bool) -> Kind {
+    fn term(&mut self, base: Kind, at: Access, term: &Expr, bare: bool) -> Kind {
         match term {
-            Expr::Property(prop, pos) => self.property(base, root, &prop.2, *pos),
-            Expr::MethodCall(call, _) => self.call(call, Some((base, root, bare))),
+            Expr::Property(prop, pos) => self.property(base, at, &prop.2, *pos),
+            Expr::MethodCall(call, _) => self.call(call, Some((base, at, bare))),
             _ => {
                 self.any_field(line!());
                 self.any_data = true;
@@ -780,8 +1067,8 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Reading the property `name` of a value of `base`.
-    fn property(&mut self, base: Kind, root: Option<&str>, name: &str, pos: Position) -> Kind {
-        self.receiver(pos, root, base);
+    fn property(&mut self, base: Kind, at: Access, name: &str, pos: Position) -> Kind {
+        self.receiver(pos, at, base, name);
         let base = widen(base);
         let mut out = 0;
         if base & ITEM != 0 {
@@ -819,12 +1106,12 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Indexing a value of `base` with `key`.
-    fn index(&mut self, base: Kind, root: Option<&str>, key: &Expr) -> Kind {
+    fn index(&mut self, base: Kind, at: Access, key: &Expr) -> Kind {
         let key_kind = self.expr(key);
         self.consume(key_kind);
         let (text, int) = match key {
             Expr::StringConstant(s, pos) => {
-                self.receiver(*pos, root, base);
+                self.receiver(*pos, at, base, s);
                 (Some(s.to_string()), false)
             }
             Expr::IntegerConstant(..) => (None, true),
@@ -893,9 +1180,9 @@ impl<'a> Analyzer<'a> {
         out
     }
 
-    /// A function or method call. `receiver` is the kind of the value a method is called on, and the variable its
-    /// chain starts from.
-    fn call(&mut self, call: &FnCallExpr, receiver: Option<(Kind, Option<&str>, bool)>) -> Kind {
+    /// A function or method call. `receiver` is the kind of the value a method is called on, the access of the
+    /// method's step, and whether the method is called right on a variable.
+    fn call(&mut self, call: &FnCallExpr, receiver: Option<(Kind, Access, bool)>) -> Kind {
         let name = call.name.as_str();
         // Rhai calls a script function only when one has the call's arity; otherwise the native one runs.
         let arity = call.args.len();
@@ -920,7 +1207,7 @@ impl<'a> Analyzer<'a> {
     fn call_as(
         &mut self,
         call: &FnCallExpr,
-        receiver: Option<(Kind, Option<&str>, bool)>,
+        receiver: Option<(Kind, Access, bool)>,
         script: bool,
     ) -> Kind {
         let name = call.name.as_str();
@@ -947,6 +1234,7 @@ impl<'a> Analyzer<'a> {
                 (true, Some((fn_name, captured))) => {
                     // Captured variables are passed first, ahead of the closure's own parameters.
                     self.written_here(&fn_name);
+                    self.captured(&fn_name, captured);
                     self.curry(&fn_name, captured_args(arg));
                     closures.push((fn_name, captured));
                     args.push(0);
@@ -980,7 +1268,7 @@ impl<'a> Analyzer<'a> {
         // A method that adds to the array or map it's called on: the variable that holds it may now hold what was
         // added.
         let (target, bare) = match receiver {
-            Some((_, root, bare)) => (root.map(str::to_string), bare),
+            Some((_, at, bare)) => (at.root.map(str::to_string), bare),
             None => (
                 call.args.first().and_then(root_name),
                 matches!(
@@ -990,6 +1278,9 @@ impl<'a> Analyzer<'a> {
             ),
         };
         if let Some(target) = target {
+            if bare && matches!(name, "+=" | "mixin" | "fill_with") {
+                self.merge_into(&target);
+            }
             let added = args.iter().skip(1).fold(0, |acc, k| acc | k);
             let kind = match name {
                 // Added to something inside the variable, not the variable itself: it may now hold anything.
@@ -1068,7 +1359,12 @@ impl<'a> Analyzer<'a> {
                 Each::Nothing => 0,
             };
         }
-        self.native(name, call, &args)
+        // What a method is called on, or a function's first argument.
+        let subject = match receiver {
+            Some((_, at, _)) => Some(at),
+            None => call.args.first().map(access_after),
+        };
+        self.native(name, call, &args, subject)
     }
 
     /// Passes the captured variables `values` to the first parameters of the closure `f`.
@@ -1100,7 +1396,14 @@ impl<'a> Analyzer<'a> {
     }
 
     /// A native function, Rhai's or Reuben's.
-    fn native(&mut self, name: &str, call: &FnCallExpr, args: &[Kind]) -> Kind {
+    /// `subject` is the access of what a method is called on, or of a function's first argument.
+    fn native(
+        &mut self,
+        name: &str,
+        call: &FnCallExpr,
+        args: &[Kind],
+        subject: Option<Access>,
+    ) -> Kind {
         let first = args.first().copied().unwrap_or(0);
         let literal = |i: usize| -> Option<String> {
             // For a method call the receiver isn't in `call.args`.
@@ -1177,6 +1480,9 @@ impl<'a> Analyzer<'a> {
                         }
                         if first & DATA != 0 {
                             self.data_key(&name);
+                        }
+                        if let Some(at) = subject {
+                            self.guard(at, args[0], name);
                         }
                     }
                     None => {
@@ -1288,10 +1594,15 @@ fn widen(kind: Kind) -> Kind {
 
 /// The variable a `.` or `[]` chain starts from.
 fn root_name(expr: &Expr) -> Option<String> {
+    root_str(expr).map(str::to_string)
+}
+
+/// [`root_name`], borrowed from the syntax tree.
+fn root_str(expr: &Expr) -> Option<&str> {
     match expr {
-        Expr::Variable(var, ..) if var.2.is_empty() => Some(var.1.to_string()),
-        Expr::ThisPtr(_) => Some("this".to_string()),
-        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => root_name(&chain.lhs),
+        Expr::Variable(var, ..) if var.2.is_empty() => Some(var.1.as_str()),
+        Expr::ThisPtr(_) => Some("this"),
+        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => root_str(&chain.lhs),
         _ => None,
     }
 }

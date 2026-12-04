@@ -20,6 +20,30 @@ Editing a page's body renders that page alone; editing a title renders the pages
 The rebuild line says how many pages rendered, as `Rebuilt 1 of 18 pages in 12 ms`.
 A page that isn't rendered again doesn't run its scripts, so their `print` and `debug` output appears only when the page renders.
 
+### Changed checks
+
+`reuben check` no longer fails on warnings, accessibility findings included, unless `--fail-on-warning` is passed.
+It still fails on any error.
+The summary of `build`, `check` and `serve` counts every kind of warning together, so a plain `warning:` line, such as a skipped `sitemap.xml`, counts as one too.
+
+### Added checks
+
+A new `missing-field` rule warns when a script reads a page field, data file or data key that nothing has, such as `page.titel`, and suggests the nearest name, as ``did you mean `title`?``.
+It reads every block, sidecar, layout, include and module of the site, and knows every front matter key of every page, drafts included, every field Reuben computes, every field a script assigns, and every key of every data file.
+It warns at the read, once, however many pages run it, and in `build`, `check` and `serve` alike.
+A read the script guards doesn't warn: one on the left of `??`, one followed by `?.` or `?[`, or one of a name the same file tests for, as in `if "hero" in page { page.hero }` or `p.contains("hero")`.
+Files in the theme never warn.
+`[a11y] disable = ["missing-field"]` in `reuben.toml` switches it off.
+In a `_dir.toml` or a page's front matter, `a11y.disable` switches it off for those pages' own blocks and sidecars.
+
+A new `shadowed-function` rule warns when a script function in the site's own code has the name and number of parameters of one of Reuben's helpers or a Rhai built-in, such as `fn escape(s)` or `fn len(s)`.
+Such a function replaces the native one, so inside it a call meant for the native one calls itself.
+Give the function another name, or another number of parameters, to keep both.
+A sidecar function named after one of Reuben's helpers gets its own message, because blocks and layouts call the helper instead.
+Files in the theme never warn.
+`[a11y] disable = ["shadowed-function"]` switches it off, for the site or for some pages, as for `missing-field`.
+Neither script rule warns about the blocks or sidecar of a draft that the build leaves out, though its front matter keys still count as known fields.
+
 ### Added
 
 `reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.
@@ -28,6 +52,8 @@ A page that isn't rendered again doesn't run its scripts, so their `print` and `
 
 `serve::DevServer::start` takes a `serve::LiveReload`, and `serve::watch::debounce` yields a `serve::watch::Batch` of the changed paths.
 New module `incremental`: `Incremental` is the session `serve` keeps between rebuilds, with `rebuild`, `reset` and the `Rebuilt` and `RebuildStats` it returns.
+This change to `reuben-a11y` breaks code that matches on `Rule` exhaustively or relies on the length of `Rule::ALL`.
+`reuben_a11y::Rule` gains `MissingField` and `ShadowedFunction`, and `Rule::ALL` is now `[Rule; 15]`.
 
 ## 0.5.0 (2026-11-29)
 

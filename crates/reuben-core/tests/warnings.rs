@@ -1,0 +1,650 @@
+//! The script warnings: `missing-field`, reads of a page field, data file or data key that no page or data file
+//! has, and `shadowed-function`, script functions that replace one of Reuben's helpers or a Rhai built-in.
+
+use assert_fs::TempDir;
+use assert_fs::prelude::*;
+use reuben_a11y::Rule;
+use reuben_core::check::Finding;
+use reuben_core::doc::Span;
+use reuben_core::site::{Failure, RenderOptions, Site};
+
+fn site(files: &[(&str, &str)]) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+/// Every finding of `rule` in a render, with drafts or without, whether or not it failed.
+fn findings(tmp: &TempDir, rule: Rule, drafts: bool) -> Vec<Finding> {
+    let site = Site::load(tmp.path()).unwrap();
+    let findings = match site.render(&RenderOptions { drafts, jobs: None }) {
+        Ok((_, report)) => report.findings,
+        Err(Failure { findings, .. }) => findings,
+    };
+    findings.into_iter().filter(|f| f.rule == rule).collect()
+}
+
+/// Every `missing-field` finding of a render without drafts, whether or not it failed.
+fn missing(tmp: &TempDir) -> Vec<Finding> {
+    findings(tmp, Rule::MissingField, false)
+}
+
+/// Every `shadowed-function` finding of a render without drafts, whether or not it failed.
+fn shadowed(tmp: &TempDir) -> Vec<Finding> {
+    findings(tmp, Rule::ShadowedFunction, false)
+}
+
+fn page(title: &str, extra: &str, body: &str) -> String {
+    format!("---\ntitle: {title}\n{extra}---\n{body}\n")
+}
+
+const LAYOUT: &str =
+    "<!doctype html>\n<html><body>\n<p>{{ page.titel }}</p>\n{{ content }}\n</body></html>\n";
+
+#[test]
+fn a_layout_typo_is_reported_once() {
+    let tmp = site(&[
+        ("layouts/default.html", LAYOUT),
+        ("content/a.md", &page("A", "", "A")),
+        ("content/b.md", &page("B", "", "B")),
+        ("content/c.md", &page("C", "", "C")),
+    ]);
+    let found = missing(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let f = &found[0];
+    assert!(f.path.ends_with("layouts/default.html"), "{f:?}");
+    assert_eq!(
+        f.location,
+        Some(Span {
+            line: 3,
+            column: 12
+        })
+    );
+    assert!(
+        f.message.ends_with("did you mean `title`?"),
+        "{}",
+        f.message
+    );
+}
+
+#[test]
+fn a_field_one_page_sets_is_known() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>{{ page.hero }}{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "hero: big\n", "A")),
+        ("content/b.md", &page("B", "", "B")),
+    ]);
+    assert_eq!(missing(&tmp), vec![]);
+}
+
+#[test]
+fn a_field_only_a_draft_sets_is_known() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>{{ page.hero }}{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "hero: big\ndraft: true\n", "A")),
+        ("content/b.md", &page("B", "", "B")),
+    ]);
+    assert_eq!(missing(&tmp), vec![]);
+}
+
+#[test]
+fn a_theme_read_never_warns() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"theme\"\n"),
+        (
+            "theme/layouts/default.html",
+            "<html><body>{{ page.subtitle }}{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "", "A")),
+    ]);
+    assert_eq!(missing(&tmp), vec![]);
+}
+
+#[test]
+fn a_collection_item_typo_warns() {
+    let tmp = site(&[
+        ("reuben.toml", "[collections.posts]\n"),
+        ("content/posts/a.md", &page("A", "", "A")),
+        ("content/posts/b.md", &page("B", "", "B")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ let out = \"\"; for p in collections.posts { out += p.titel; } out }}",
+            ),
+        ),
+    ]);
+    let found = missing(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/index.md"));
+    assert_eq!(
+        found[0].message,
+        "no page has a field named `titel`; did you mean `title`?"
+    );
+}
+
+#[test]
+fn a_data_typo_warns() {
+    let tmp = site(&[
+        ("data/team.toml", "name = \"Rye\"\n"),
+        (
+            "content/index.md",
+            &page("Home", "", "{{ data.team.nmae }} {{ data.teem }}"),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "no map in `data.team` has a key named `nmae`; did you mean `name`?",
+            "no data file is named `teem`; did you mean `team`?",
+        ]
+    );
+}
+
+#[test]
+fn a_key_added_with_plain_plus_does_not_warn() {
+    let tmp = site(&[
+        ("reuben.toml", "[collections.posts]\n"),
+        ("content/posts/a.md", &page("A", "", "A")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ let out = \"\"; for p in collections.posts { p = p + #{ badge: \"b\" }; out += p.badge; } out }}\n\n\
+                 {{ let q = collections.posts[0]; q = q + #{ ribbon: \"r\" }; q.ribbon }}\n\n\
+                 {{ let pg = page; pg = pg + #{ stamp: \"s\" }; pg.stamp }}\n\n\
+                 {{ let r = collections.posts[0]; r.titel }}",
+            ),
+        ),
+    ]);
+    // Only the item that nothing was added to is checked.
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn getters_on_data_values_do_not_warn() {
+    let tmp = site(&[
+        (
+            "data/team.toml",
+            "name = \"Rye\"\nmembers = [\"a\", \"b\"]\n[[people]]\nwho = \"c\"\n",
+        ),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ data.team.len }} {{ data.team.name.len }} {{ data.team.members.len }} \
+                 {{ data.team.members.is_empty }} {{ data.team.name.len() }} {{ data.team.people[0].who }} \
+                 {{ data.team.keys().len() }} {{ data.team.nmae }}",
+            ),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no map in `data.team` has a key named `nmae`; did you mean `name`?"]
+    );
+}
+
+#[test]
+fn assigning_a_new_key_still_works() {
+    let tmp = site(&[(
+        "content/index.md",
+        &page(
+            "Home",
+            "",
+            "{{ let m = #{}; m.x = 1; m.x }} and {{ page.extra = 2; page.extra }}",
+        ),
+    )]);
+    let s = Site::load(tmp.path()).unwrap();
+    let (output, report) = s
+        .render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .unwrap();
+    let html = match &output.files[std::path::Path::new("index.html")] {
+        reuben_core::output::OutputFile::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    assert!(html.contains("1 and 2"), "{html}");
+    let found: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::MissingField)
+        .collect();
+    assert_eq!(found, Vec::<&Finding>::new());
+}
+
+#[test]
+fn config_can_switch_the_rule_off() {
+    let tmp = site(&[
+        ("reuben.toml", "[a11y]\ndisable = [\"missing-field\"]\n"),
+        ("layouts/default.html", LAYOUT),
+        ("content/a.md", &page("A", "", "{{ page.colour }}")),
+    ]);
+    assert_eq!(missing(&tmp), vec![]);
+}
+
+#[test]
+fn a_page_can_switch_the_rule_off() {
+    let tmp = site(&[
+        (
+            "content/a.md",
+            &page(
+                "A",
+                "a11y:\n  disable: [missing-field]\n",
+                "{{ page.colour }}",
+            ),
+        ),
+        ("content/b.md", &page("B", "", "{{ page.colur }}")),
+    ]);
+    let found = missing(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/b.md"));
+}
+
+#[test]
+fn a_typo_still_warns_when_another_page_fails() {
+    let tmp = site(&[
+        ("content/a.md", &page("A", "", "{{ page.titel }}")),
+        ("content/b.md", &page("B", "", "{{ undefined_function() }}")),
+    ]);
+    let s = Site::load(tmp.path()).unwrap();
+    let failure = s
+        .render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .unwrap_err();
+    let found: Vec<_> = failure
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::MissingField)
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/a.md"));
+}
+
+#[test]
+fn a_draft_left_out_of_the_build_does_not_warn() {
+    let tmp = site(&[
+        (
+            "content/a.md",
+            &page("A", "draft: true\nhero: big\n", "{{ page.titel }}"),
+        ),
+        (
+            "layouts/default.html",
+            "<html><body>{{ page.hero }}{{ content }}</body></html>\n",
+        ),
+    ]);
+    assert_eq!(missing(&tmp), vec![]);
+    let with_drafts = findings(&tmp, Rule::MissingField, true);
+    assert_eq!(with_drafts.len(), 1, "{with_drafts:?}");
+    assert!(with_drafts[0].path.ends_with("content/a.md"));
+}
+
+/// The HTML a render without drafts wrote for `index.html`.
+fn index_html(tmp: &TempDir) -> String {
+    let s = Site::load(tmp.path()).unwrap();
+    let (output, _) = s
+        .render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .unwrap();
+    match &output.files[std::path::Path::new("index.html")] {
+        reuben_core::output::OutputFile::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn helper_message(signature: &str, helper: &str) -> String {
+    let name = helper.split('/').next().unwrap();
+    format!(
+        "`{signature}` replaces Reuben's helper `{helper}`, so inside it `{name}(..)` calls itself; rename it or change its number of parameters"
+    )
+}
+
+#[test]
+fn a_sidecar_escape_leaves_blocks_with_the_helper() {
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page("Home", "", "[{{ escape(\"x\") }}]"),
+        ),
+        ("content/index.rhai", "fn escape(s) { \"mine\" }\n"),
+    ]);
+    assert!(index_html(&tmp).contains("[x]"));
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/index.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 1, column: 4 }));
+    assert_eq!(
+        found[0].message,
+        "`fn escape(s)` in a sidecar is hidden by Reuben's helper `escape/1`, so blocks and layouts call the helper instead; rename it"
+    );
+}
+
+#[test]
+fn a_sidecar_include_replaces_the_native_one_in_blocks() {
+    let tmp = site(&[
+        ("includes/n.md", "from include\n"),
+        (
+            "content/index.md",
+            &page("Home", "", "[{{ include(\"n\") }}]"),
+        ),
+        ("content/index.rhai", "fn include(name) { \"mine\" }\n"),
+    ]);
+    assert!(index_html(&tmp).contains("[mine]"));
+    let messages: Vec<String> = shadowed(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(messages, [helper_message("fn include(name)", "include/1")]);
+}
+
+#[test]
+fn a_block_function_named_escape_warns_at_its_name() {
+    let tmp = site(&[(
+        "content/index.md",
+        &page(
+            "Home",
+            "",
+            "Intro\n\nText {{ fn escape(s) { s } escape(\"x\") }}\n\n{{\n  fn raw(text) { text }\n  raw(\"y\")\n}}",
+        ),
+    )]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|f| f.path.ends_with("content/index.md")));
+    assert_eq!(
+        found[0].location,
+        Some(Span {
+            line: 6,
+            column: 12
+        })
+    );
+    assert_eq!(found[0].message, helper_message("fn escape(s)", "escape/1"));
+    assert_eq!(found[1].location, Some(Span { line: 9, column: 6 }));
+    assert_eq!(found[1].message, helper_message("fn raw(text)", "raw/1"));
+}
+
+#[test]
+fn a_module_function_named_len_warns() {
+    let tmp = site(&[
+        (
+            "modules/m.rhai",
+            "// Helpers.\nfn len(s) { 0 }\nfn wide(a, b) { a }\n",
+        ),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("modules/m.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 2, column: 4 }));
+    assert_eq!(
+        found[0].message,
+        "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters"
+    );
+}
+
+#[test]
+fn a_layout_function_warns() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>\n{{\n  fn format_date(d, f) { d }\n  content\n}}\n</body></html>\n",
+        ),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("layouts/default.html"));
+    assert_eq!(found[0].location, Some(Span { line: 3, column: 6 }));
+    assert_eq!(
+        found[0].message,
+        helper_message("fn format_date(d, f)", "format_date/2")
+    );
+}
+
+#[test]
+fn an_overload_with_another_arity_is_silent() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn len(a, b, c) { 0 }\n"),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ fn escape(a, b) { a + b } escape(\"x\", \"y\") }}",
+            ),
+        ),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+}
+
+#[test]
+fn a_theme_function_never_warns() {
+    let tmp = site(&[
+        ("reuben.toml", "theme = \"theme\"\n"),
+        ("theme/modules/t.rhai", "fn len(s) { 0 }\n"),
+        (
+            "theme/layouts/default.html",
+            "<html><body>{{ fn escape(s) { s } content }}</body></html>\n",
+        ),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+}
+
+#[test]
+fn config_can_switch_shadowed_function_off() {
+    let tmp = site(&[
+        ("reuben.toml", "[a11y]\ndisable = [\"shadowed-function\"]\n"),
+        ("modules/m.rhai", "fn len(s) { 0 }\n"),
+        ("content/index.md", &page("Home", "", "{{ page.titel }}")),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+    // The other script rule still runs.
+    assert_eq!(missing(&tmp).len(), 1);
+}
+
+#[test]
+fn a_page_can_switch_shadowed_function_off() {
+    let tmp = site(&[
+        (
+            "content/a.md",
+            &page(
+                "A",
+                "a11y:\n  disable: [shadowed-function]\n",
+                "{{ fn escape(s) { s } escape(\"a\") }}",
+            ),
+        ),
+        ("content/a.rhai", "fn len(s) { 0 }\n"),
+        (
+            "content/b.md",
+            &page("B", "", "{{ fn escape(s) { s } escape(\"b\") }}"),
+        ),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/b.md"));
+}
+
+#[test]
+fn a_draft_left_out_of_the_build_has_no_shadowed_functions() {
+    let tmp = site(&[
+        (
+            "content/a.md",
+            &page(
+                "A",
+                "draft: true\n",
+                "{{ fn escape(s) { s } escape(\"a\") }}",
+            ),
+        ),
+        ("content/a.rhai", "fn len(s) { 0 }\n"),
+    ]);
+    assert_eq!(shadowed(&tmp), vec![]);
+    let with_drafts = findings(&tmp, Rule::ShadowedFunction, true);
+    assert_eq!(with_drafts.len(), 2, "{with_drafts:?}");
+}
+
+#[test]
+fn a_module_sort_by_is_named_as_reubens_helper() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn sort_by(items, key) { items }\n"),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    let found = shadowed(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("modules/m.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 1, column: 4 }));
+    assert_eq!(
+        found[0].message,
+        helper_message("fn sort_by(items, key)", "sort_by/2")
+    );
+}
+
+#[test]
+fn a_sidecar_sort_by_gets_the_sidecar_message() {
+    let tmp = site(&[
+        ("content/index.md", &page("Home", "", "Home")),
+        ("content/index.rhai", "fn sort_by(items, key) { items }\n"),
+    ]);
+    let messages: Vec<String> = shadowed(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "`fn sort_by(items, key)` in a sidecar is hidden by Reuben's helper `sort_by/2`, so blocks and layouts call the helper instead; rename it"
+        ]
+    );
+}
+
+#[test]
+fn guarded_page_reads_do_not_warn() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>\n{{ if \"hero\" in page { page.hero } else { \"\" } }}\n\
+             {{ if page.contains(\"banner\") { page.banner } else { \"\" } }}\n\
+             {{ page.subtitle ?? \"\" }}\n{{ page.titel }}\n{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "", "A")),
+    ]);
+    // The unguarded typo in the same file still warns.
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn guarded_item_reads_do_not_warn() {
+    let tmp = site(&[
+        ("reuben.toml", "[collections.posts]\n"),
+        ("content/posts/a.md", &page("A", "", "A")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ let out = \"\"; for p in collections.posts { if \"hero\" in p { out += p.hero; } } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { if p.contains(\"banner\") { out += p.banner; } } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { out += p.subtitle ?? \"\"; } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { out += p.titel; } out }}",
+            ),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn a_guard_in_one_file_does_not_hide_a_read_in_another() {
+    let tmp = site(&[
+        (
+            "layouts/default.html",
+            "<html><body>{{ page.hero ?? \"\" }}{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "", "{{ page.hero }}")),
+    ]);
+    let found = missing(&tmp);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("content/a.md"), "{found:?}");
+}
+
+#[test]
+fn reads_followed_by_optional_chaining_do_not_warn() {
+    let tmp = site(&[
+        ("data/site.toml", "name = \"S\"\n"),
+        (
+            "layouts/default.html",
+            "<html><body>\n{{ page.eee?.url ?? \"\" }}\n{{ page.ggg?.url }}\n\
+             {{ data.site?.fff ?? \"\" }}\n{{ page.titel.len }}\n{{ content }}</body></html>\n",
+        ),
+        ("content/a.md", &page("A", "", "A")),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn an_item_read_followed_by_optional_chaining_does_not_warn() {
+    let tmp = site(&[
+        ("reuben.toml", "[collections.posts]\n"),
+        ("content/posts/a.md", &page("A", "", "A")),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ let out = \"\"; for p in collections.posts { out += p.eee?.x ?? \"\"; } out }}\n\n\
+                 {{ let out = \"\"; for p in collections.posts { out += p.titel; } out }}",
+            ),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no page has a field named `titel`; did you mean `title`?"]
+    );
+}
+
+#[test]
+fn contains_on_a_data_value_does_not_hide_a_typo() {
+    let tmp = site(&[
+        ("data/release.toml", "version = \"1.0\"\n"),
+        (
+            "content/index.md",
+            &page(
+                "Home",
+                "",
+                "{{ if data.release.version.contains(\"beta\") { data.release.beta } else { \"\" } }}",
+            ),
+        ),
+    ]);
+    let messages: Vec<String> = missing(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        ["no map in `data.release` has a key named `beta`"]
+    );
+}

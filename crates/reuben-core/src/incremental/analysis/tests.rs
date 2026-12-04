@@ -234,12 +234,189 @@ fn receivers_are_classified_at_each_read() {
             line,
             column,
         }]
+            .receiver
     };
     assert_eq!(at(2, 6), Receiver::Page);
     assert_eq!(at(2, 16), Receiver::Item);
     assert_eq!(at(2, 29), Receiver::Data);
     assert_eq!(at(2, 34), Receiver::Data);
     assert_eq!(at(2, 43), Receiver::Unknown);
+}
+
+/// The read at `line` and `column` of `u0.rhai`.
+fn read_at(r: &Reads, line: usize, column: usize) -> FieldRead {
+    r.receivers[&ReadSite {
+        file: "u0.rhai".into(),
+        line,
+        column,
+    }]
+        .clone()
+}
+
+fn field_read(name: &str, receiver: Receiver, data_file: Option<&str>, write: bool) -> FieldRead {
+    FieldRead {
+        name: name.to_string(),
+        receiver,
+        data_file: data_file.map(ToString::to_string),
+        write,
+    }
+}
+
+#[test]
+fn a_page_read_names_its_field() {
+    let r = reads(&["page.titel"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("titel", Receiver::Page, None, false)
+    );
+}
+
+#[test]
+fn an_item_read_names_its_field() {
+    let r = reads(&["for p in collections.blog.pages { p.dat }"]);
+    assert_eq!(
+        read_at(&r, 1, 37),
+        field_read("dat", Receiver::Item, None, false)
+    );
+}
+
+#[test]
+fn data_reads_name_their_data_file() {
+    let r = reads(&["data.authors.bob.nmae"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("authors", Receiver::Data, None, false)
+    );
+    assert_eq!(
+        read_at(&r, 1, 14),
+        field_read("bob", Receiver::Data, Some("authors"), false)
+    );
+    assert_eq!(
+        read_at(&r, 1, 18),
+        field_read("nmae", Receiver::Data, Some("authors"), false)
+    );
+
+    let r = reads(&["data[\"authors\"][\"x\"]"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("authors", Receiver::Data, None, false)
+    );
+    assert_eq!(
+        read_at(&r, 1, 17),
+        field_read("x", Receiver::Data, Some("authors"), false)
+    );
+}
+
+#[test]
+fn a_data_read_past_a_method_call_is_unknown() {
+    let r = reads(&["data.authors.get(\"bob\").nmae"]);
+    assert_eq!(read_at(&r, 1, 25).receiver, Receiver::Unknown);
+    assert_eq!(read_at(&r, 1, 25).data_file, None);
+}
+
+#[test]
+fn assignments_are_writes() {
+    let r = reads(&["page.extra = 1;\npage.count += 1;\npage.a.b = 2;"]);
+    assert_eq!(
+        read_at(&r, 1, 6),
+        field_read("extra", Receiver::Page, None, true)
+    );
+    assert_eq!(
+        read_at(&r, 2, 6),
+        field_read("count", Receiver::Page, None, true)
+    );
+    // Assigning inside `page.a` changes `a`; `b` is a key of its value, not a page field.
+    assert_eq!(
+        read_at(&r, 3, 6),
+        field_read("a", Receiver::Page, None, true)
+    );
+    assert_eq!(
+        read_at(&r, 3, 8),
+        field_read("b", Receiver::Unknown, None, true)
+    );
+}
+
+#[test]
+fn a_data_read_below_an_index_keeps_its_data_file() {
+    let r = reads(&["data.posts[0].title"]);
+    assert_eq!(
+        read_at(&r, 1, 15),
+        field_read("title", Receiver::Data, Some("posts"), false)
+    );
+}
+
+#[test]
+fn a_data_read_below_a_variable_key_is_unknown() {
+    let r = reads(&["let k = \"a\"; data[k].x"]);
+    assert_eq!(
+        read_at(&r, 1, 22),
+        field_read("x", Receiver::Unknown, None, false)
+    );
+}
+
+#[test]
+fn a_function_parameter_named_like_a_global_is_unknown() {
+    let r = reads(&["fn card(data, page) { data.name + page.title }"]);
+    assert_eq!(read_at(&r, 1, 28).receiver, Receiver::Unknown);
+    assert_eq!(read_at(&r, 1, 40).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_let_named_like_a_global_is_unknown() {
+    let r = reads(&["let page = #{a: 1}; let data = #{b: 2}; page.a + data.b"]);
+    assert_eq!(read_at(&r, 1, 46).receiver, Receiver::Unknown);
+    assert_eq!(read_at(&r, 1, 55).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_for_variable_named_like_a_global_is_unknown() {
+    let r = reads(&["for page in [#{a: 1}] { page.a }"]);
+    assert_eq!(read_at(&r, 1, 30).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_closure_parameter_named_like_a_global_is_unknown() {
+    let r = reads(&["[#{a: 1}].map(|page| page.a)"]);
+    assert_eq!(read_at(&r, 1, 27).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_closure_capturing_page_reads_the_page() {
+    let r = reads(&["[1].map(|x| page.title)"]);
+    assert_eq!(read_at(&r, 1, 18).receiver, Receiver::Page);
+    let r = reads(&["[1].map(|x| data.menu)"]);
+    assert_eq!(read_at(&r, 1, 18).receiver, Receiver::Data);
+}
+
+#[test]
+fn a_nested_page_read_is_unknown() {
+    let r = reads(&["page.author.name + page[\"author\"][\"name\"]"]);
+    assert_eq!(read_at(&r, 1, 6).receiver, Receiver::Page);
+    assert_eq!(
+        read_at(&r, 1, 13),
+        field_read("name", Receiver::Unknown, None, false)
+    );
+    assert_eq!(read_at(&r, 1, 25).receiver, Receiver::Page);
+    assert_eq!(read_at(&r, 1, 35).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_nested_item_read_is_unknown() {
+    let r = reads(&["for p in collections.blog.pages { p.meta.x }"]);
+    assert_eq!(read_at(&r, 1, 37).receiver, Receiver::Item);
+    assert_eq!(
+        read_at(&r, 1, 42),
+        field_read("x", Receiver::Unknown, None, false)
+    );
+}
+
+#[test]
+fn a_local_map_read_is_unknown() {
+    let r = reads(&["let m = #{}; m.x"]);
+    assert_eq!(
+        read_at(&r, 1, 16),
+        field_read("x", Receiver::Unknown, None, false)
+    );
 }
 
 #[test]
@@ -433,4 +610,194 @@ fn reads_found_in_the_final_review() {
     };
     let r = analyse(&[&module, &page]);
     assert_eq!(r.fields, names(&["title"]));
+}
+
+/// The dependency results and the receiver of `p.rank` on line 3, column 3 of `script`.
+fn merged(script: &str) -> (Fields, bool, Receiver) {
+    let r = reads(&[script]);
+    let receiver = read_at(&r, 3, 3).receiver;
+    (r.fields, r.presence, receiver)
+}
+
+#[test]
+fn a_read_on_an_item_merged_into_with_plus_assign_is_unknown() {
+    let (fields, presence, receiver) =
+        merged("let p = collections.blog[0];\np += #{rank: 1};\np.rank");
+    assert_eq!((fields, presence), (Fields::Any, false));
+    assert_eq!(receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_read_on_an_item_merged_into_with_mixin_is_unknown() {
+    let (fields, presence, receiver) =
+        merged("let p = collections.blog[0];\np.mixin(#{rank: 1});\np.rank");
+    assert_eq!((fields, presence), (names(&["rank"]), false));
+    assert_eq!(receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_read_on_an_item_merged_into_with_fill_with_is_unknown() {
+    let (fields, presence, receiver) =
+        merged("let p = collections.blog[0];\np.fill_with(#{rank: 1});\np.rank");
+    assert_eq!((fields, presence), (names(&["rank"]), false));
+    assert_eq!(receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_read_on_the_page_merged_into_is_unknown() {
+    let r = reads(&["page += #{extra: 1};\npage.extra"]);
+    assert_eq!(read_at(&r, 2, 6).receiver, Receiver::Unknown);
+    let r = reads(&["page.mixin(#{extra: 1});\npage.extra"]);
+    assert_eq!(read_at(&r, 2, 6).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn a_merge_into_one_variable_leaves_others_known() {
+    let r = reads(&["let p = collections.blog[0];\nlet q = p;\nq += #{rank: 1};\np.title"]);
+    assert_eq!(read_at(&r, 4, 3).receiver, Receiver::Item);
+}
+
+/// The receiver of each read of `name`, in read-site order.
+fn receivers_of(r: &Reads, name: &str) -> Vec<Receiver> {
+    r.receivers
+        .values()
+        .filter(|read| read.name == name)
+        .map(|read| read.receiver)
+        .collect()
+}
+
+#[test]
+fn a_page_read_guarded_by_in_is_unknown() {
+    let r = reads(&["if \"hero\" in page { page.hero } else { page.titel }"]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Unknown]);
+    assert_eq!(receivers_of(&r, "titel"), [Receiver::Page]);
+}
+
+#[test]
+fn a_page_read_guarded_by_contains_is_unknown() {
+    let r = reads(&["if page.contains(\"hero\") { page.hero }"]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Unknown]);
+    let r = reads(&["if contains(page, \"hero\") { page.hero }"]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Unknown]);
+}
+
+#[test]
+fn a_page_read_left_of_coalesce_is_unknown() {
+    let r = reads(&["page.subtitle ?? page.titel"]);
+    assert_eq!(receivers_of(&r, "subtitle"), [Receiver::Unknown]);
+    // The fallback is read only when the left side is `()`, so it isn't guarded.
+    assert_eq!(receivers_of(&r, "titel"), [Receiver::Page]);
+    let r = reads(&["page[\"subtitle\"] ?? \"\""]);
+    assert_eq!(receivers_of(&r, "subtitle"), [Receiver::Unknown]);
+}
+
+#[test]
+fn item_reads_guarded_by_in_contains_or_coalesce_are_unknown() {
+    let r = reads(&[
+        "for p in collections.blog.pages { if \"hero\" in p { p.hero } }\n\
+         for p in collections.blog.pages { if p.contains(\"badge\") { p.badge } }\n\
+         for p in collections.blog.pages { p.subtitle ?? \"\" }\n\
+         for p in collections.blog.pages { p.titel }",
+    ]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Unknown]);
+    assert_eq!(receivers_of(&r, "badge"), [Receiver::Unknown]);
+    assert_eq!(receivers_of(&r, "subtitle"), [Receiver::Unknown]);
+    assert_eq!(receivers_of(&r, "titel"), [Receiver::Item]);
+    // The guard changes only the warning: each field is still a dependency.
+    assert_eq!(r.fields, names(&["badge", "hero", "subtitle", "titel"]));
+    assert!(!r.presence);
+}
+
+#[test]
+fn a_guard_covers_only_its_own_file() {
+    let r = reads(&["if \"hero\" in page { 1 }", "page.hero"]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Page]);
+}
+
+#[test]
+fn a_guard_on_another_receiver_does_not_count() {
+    let r = reads(&["let p = collections.blog[0]; if \"hero\" in p { page.hero }"]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Page]);
+    let r = reads(&["if \"hero\" in page { let p = collections.blog[0]; p.hero }"]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Item]);
+    // `page.extra` holds keys inside a field, not page fields.
+    let r = reads(&["if \"hero\" in page.extra { page.hero }"]);
+    assert_eq!(receivers_of(&r, "hero"), [Receiver::Page]);
+}
+
+#[test]
+fn a_data_read_guarded_in_the_same_data_file_is_unknown() {
+    let r = reads(&["if \"bob\" in data.authors { data.authors.bob }"]);
+    assert_eq!(receivers_of(&r, "bob"), [Receiver::Unknown]);
+    let r = reads(&["if data.authors.contains(\"bob\") { data.authors.bob }"]);
+    assert_eq!(receivers_of(&r, "bob"), [Receiver::Unknown]);
+    // Below `data.<top>` a value may be text or an array, so its `contains` tests no key.
+    let r = reads(&["if data.authors[0].contains(\"bio\") { data.authors[0].bio }"]);
+    assert_eq!(receivers_of(&r, "bio"), [Receiver::Data]);
+    let r = reads(&["if \"authors\" in data { data.authors }"]);
+    assert_eq!(receivers_of(&r, "authors"), [Receiver::Unknown]);
+    let r = reads(&["if \"bob\" in data.team { data.authors.bob }"]);
+    assert_eq!(
+        r.receivers
+            .values()
+            .find(|read| read.name == "bob")
+            .cloned(),
+        Some(field_read("bob", Receiver::Data, Some("authors"), false))
+    );
+    // A guarded read is still a dependency on its data file.
+    assert_eq!(reads(&["data.menu ?? ()"]).data, keys(&["menu"]));
+}
+
+#[test]
+fn a_guarded_assignment_is_still_a_write() {
+    let r = reads(&["if !(\"badge\" in page) { page.badge = 1; }"]);
+    assert_eq!(
+        r.receivers
+            .values()
+            .find(|read| read.name == "badge")
+            .cloned(),
+        Some(field_read("badge", Receiver::Page, None, true))
+    );
+}
+
+#[test]
+fn a_page_read_followed_by_optional_chaining_is_unknown() {
+    let r = reads(&["page.eee?.url ?? \"\""]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    let r = reads(&["page.eee?.url"]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    let r = reads(&["page.eee?[\"url\"]"]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    // Without `?.`, a missing field fails at the next step, so the read is checked.
+    let r = reads(&["page.titel.url"]);
+    assert_eq!(receivers_of(&r, "titel"), [Receiver::Page]);
+}
+
+#[test]
+fn an_item_read_followed_by_optional_chaining_is_unknown() {
+    let r = reads(&["for p in collections.blog.pages { p.eee?.x }"]);
+    assert_eq!(receivers_of(&r, "eee"), [Receiver::Unknown]);
+    // The guard changes only the warning.
+    assert_eq!(r.fields, names(&["eee"]));
+}
+
+#[test]
+fn a_data_read_followed_by_optional_chaining_is_unknown() {
+    let r = reads(&["data.site?.fff ?? \"\""]);
+    assert_eq!(receivers_of(&r, "site"), [Receiver::Unknown]);
+    assert_eq!(r.data, keys(&["site"]));
+}
+
+#[test]
+fn contains_on_a_value_inside_a_data_file_guards_nothing() {
+    let r = reads(&["if data.release.version.contains(\"beta\") { data.release.beta }"]);
+    assert_eq!(
+        r.receivers
+            .values()
+            .find(|read| read.name == "beta")
+            .cloned(),
+        Some(field_read("beta", Receiver::Data, Some("release"), false))
+    );
+    let r = reads(&["if \"beta\" in data.release.version { data.release.beta }"]);
+    assert_eq!(receivers_of(&r, "beta"), [Receiver::Data]);
 }
