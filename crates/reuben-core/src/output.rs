@@ -30,6 +30,22 @@ pub struct Output {
     pub files: BTreeMap<PathBuf, OutputFile>,
 }
 
+/// The files of an output folder as the last cached build left them, so the next one can tell which it must write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OutputIndex {
+    pub out: PathBuf,
+    /// Keyed by path relative to `out`.
+    pub files: BTreeMap<PathBuf, OutPrint>,
+}
+
+/// One output file as it was written.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OutPrint {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub hash: u64,
+}
+
 /// Replaces `out` with `output`, or leaves `out` untouched if anything fails.
 ///
 /// The staging and old directories are siblings of `out` so the renames stay on one filesystem. They sit beside the

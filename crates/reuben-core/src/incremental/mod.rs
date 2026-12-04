@@ -7,6 +7,7 @@
 //! are the ones a clean render of the same files gives.
 
 pub(crate) mod analysis;
+pub(crate) mod cache;
 pub(crate) mod changes;
 pub(crate) mod graph;
 pub(crate) mod record;
@@ -22,6 +23,7 @@ use crate::assets::AssetMap;
 use crate::config::Config;
 use crate::doc::Span;
 use crate::links::PageIndex;
+use crate::output::OutputIndex;
 use crate::scan::ScanCache;
 use crate::site::{
     Done, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult, Rendered, Reuse, Site,
@@ -33,7 +35,7 @@ use record::Deps;
 use snapshot::{Snapshot, config_print};
 
 /// What one page's last render depended on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct PageNode {
     /// The page's own files: its source, sidecar and every `_dir.toml` that could sit above it, present or not.
     own: Vec<PathBuf>,
@@ -68,6 +70,27 @@ struct State {
     snapshot: Snapshot,
     nodes: HashMap<PathBuf, PageNode>,
     results: HashMap<PathBuf, Rendered>,
+    /// The output folder as the last cached build wrote it. It describes the folder, not the site, so it outlives a
+    /// change that renders everything.
+    outputs: Option<OutputIndex>,
+}
+
+/// The session's cache folder for the site at `root`.
+pub fn cache_dir(root: &Path) -> PathBuf {
+    root.join(".reuben-cache")
+}
+
+/// Deletes the cache folder `cache`, or a file in its place. A missing cache is fine.
+pub fn remove_cache(cache: &Path) -> std::io::Result<()> {
+    let removed = match std::fs::symlink_metadata(cache) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(cache),
+        Ok(_) => std::fs::remove_file(cache),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 /// Parsed code files, kept between rebuilds while their content stays the same.
@@ -102,6 +125,44 @@ impl Incremental {
             scans: ScanCache::new(),
             panic_next: false,
         }
+    }
+
+    /// A session that starts from the cache in `cache` when it matches this run, and empty otherwise.
+    pub fn warm(root: &Path, load: LoadOptions, render: RenderOptions, cache: &Path) -> Self {
+        let mut session = Self::new(root, load, render);
+        if let Some(loaded) = cache::read(cache) {
+            let expected = session.header(loaded.header.config);
+            if loaded.header == expected {
+                session.state = Some(loaded.state);
+                session.prints = loaded.prints;
+            }
+        }
+        session
+    }
+
+    /// Writes the session to `cache`. Ok(false) when there is nothing to save (no rebuild yet, or the last
+    /// cold build failed).
+    pub fn save(&self, cache: &Path) -> std::io::Result<bool> {
+        let Some(state) = &self.state else {
+            return Ok(false);
+        };
+        cache::write(
+            cache,
+            &self.header(state.snapshot.config),
+            state,
+            &self.prints,
+        )?;
+        Ok(true)
+    }
+
+    /// This session's cache header, for a site whose config prints as `config`.
+    fn header(&self, config: u64) -> cache::Header {
+        cache::Header::new(
+            &self.root,
+            self.load.env.clone(),
+            self.render.drafts,
+            config,
+        )
     }
 
     /// Makes the next rebuild panic after it has compared the site, before it renders.
@@ -146,10 +207,13 @@ impl Incremental {
         };
         let code_files = code_files(&site);
         let config_hash = config_print(&site.config);
-        let previous = previous.filter(|p| {
-            p.snapshot.config == config_hash
+        let mut outputs = None;
+        let previous = previous.and_then(|mut p| {
+            outputs = p.outputs.take();
+            let same = p.snapshot.config == config_hash
                 && p.snapshot.collections_named == site.collections_named
-                && p.snapshot.code_files == code_files
+                && p.snapshot.code_files == code_files;
+            same.then_some(p)
         });
         if previous.is_none() {
             // Every page renders and is printed and parsed afresh; nothing from before may linger, a parse made
@@ -227,6 +291,7 @@ impl Incremental {
             snapshot,
             nodes,
             results,
+            outputs,
         });
         Rebuilt {
             config: Some(config),

@@ -183,11 +183,14 @@ impl From<Vec<Error>> for Failure {
 }
 
 /// A page's rendered text and what the checks found in it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Rendered {
-    html: String,
+    /// Kept out of the cache's JSON: the cache file holds every page's HTML in a section of its own.
+    #[serde(skip)]
+    pub(crate) html: String,
     findings: Vec<Finding>,
     /// Local links of the page, to be checked once every output file is known.
+    #[serde(with = "crate::incremental::cache::local_links")]
     links: Vec<LocalLink>,
     /// Every id in the page, for the anchors other pages link to. `None` when the HTML pass was skipped: the ids are
     /// then collected only if a link asks for one of them.

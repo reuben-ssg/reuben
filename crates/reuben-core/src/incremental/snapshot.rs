@@ -138,4 +138,24 @@ mod tests {
         assert!(sa.pages.values().any(|p| p.item.is_some()));
         assert_eq!(sa, sb);
     }
+
+    #[test]
+    fn only_pages_in_recompute_get_a_fresh_entry() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
+        let site = Site::load(root).unwrap();
+        let fresh = Snapshot::of(&site, false, None, None);
+        // An old snapshot that no load could give, so a kept entry can't pass for a recomputed one.
+        let mut old = fresh.clone();
+        for page in old.pages.values_mut() {
+            page.draft_excluded = true;
+        }
+        let (a, b) = (root.join("content/a.md"), root.join("content/b.md"));
+        let recompute = BTreeSet::from([b.clone()]);
+        let next = Snapshot::of(&site, false, Some(&old), Some(&recompute));
+        assert_eq!(next.pages[&a], old.pages[&a]);
+        assert_eq!(next.pages[&b], fresh.pages[&b]);
+    }
 }

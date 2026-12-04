@@ -14,13 +14,14 @@ use crate::doc::{Document, Fill, Node, NodeKind, Origin, Span};
 use crate::html;
 use crate::splice::{Markup, Output};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Finding {
     /// The page's source file.
     pub path: PathBuf,
     /// The line in `path` the problem is traced to. `None` for HTML-pass findings, which have `built` instead; a
     /// missing anchor on a plain link has a location and no `built`.
     pub location: Option<Span>,
+    #[serde(with = "crate::incremental::cache::rule_name")]
     pub rule: Rule,
     pub message: String,
     /// The include line that wrote the offending HTML, when it came from an include.

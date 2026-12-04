@@ -281,7 +281,7 @@ impl PageIndex {
 }
 
 /// A link's `#fragment`, to be checked against the target page's heading ids once every page has rendered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnchorRequest {
     pub target: PathBuf,
     pub fragment: String,
