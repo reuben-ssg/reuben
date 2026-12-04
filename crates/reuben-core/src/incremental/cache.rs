@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::{Xxh3Default, xxh3_64};
@@ -108,6 +108,7 @@ pub(super) fn write(
     prints: &Prints,
 ) -> io::Result<()> {
     fs::create_dir_all(cache)?;
+    remove_stale_temps(cache);
     let (tmp, file) = temp_file(cache)?;
     let written = write_to(file, header, state, staged, prints)
         .and_then(|()| fs::rename(&tmp, cache.join(STATE)));
@@ -115,6 +116,37 @@ pub(super) fn write(
         let _ = fs::remove_file(&tmp);
     }
     written
+}
+
+/// How old another process's temporary file must be before a save deletes it. A save takes well under this, so an
+/// older one was left by a save that never finished, such as one `serve` was stopped in with Ctrl-C.
+const STALE_TEMP: Duration = Duration::from_secs(60);
+
+/// Deletes the temporary files in `cache` that other processes left more than [`STALE_TEMP`] ago. What can't be read
+/// or deleted is left alone.
+fn remove_stale_temps(cache: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else {
+        return;
+    };
+    let temp = format!("{STATE}.tmp-");
+    let ours = format!("{temp}{}-", std::process::id());
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&temp) || name.starts_with(&ours) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| now.duration_since(m).is_ok_and(|age| age > STALE_TEMP));
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// A new temporary file in `cache`. Two saves in one process can read the same time, so a name already taken is

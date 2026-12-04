@@ -109,7 +109,7 @@ fn print_of(path: &Path, since: SystemTime) -> Print {
 /// up to [`slack`], so a time that far before `since` still counts. A time in the future says nothing about `since`
 /// (the file came from an archive, or a server whose clock runs ahead), and treating it as racy would make every
 /// page that uses it render on every rebuild.
-fn racy(modified: Option<SystemTime>, since: SystemTime, now: SystemTime) -> bool {
+pub(crate) fn racy(modified: Option<SystemTime>, since: SystemTime, now: SystemTime) -> bool {
     let Some(m) = modified else {
         return true;
     };

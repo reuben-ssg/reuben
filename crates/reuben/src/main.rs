@@ -245,7 +245,8 @@ fn build(
             Incremental::warm(&root, load, render, &cache_path)
         } else {
             Incremental::new(&root, load, render)
-        };
+        }
+        .for_exit();
         // The cache's output index records the path, so it must mean the same folder from any working directory.
         let abs_out = std::path::absolute(&opts.out).unwrap_or_else(|_| opts.out.clone());
         let result = session.build(&abs_out);

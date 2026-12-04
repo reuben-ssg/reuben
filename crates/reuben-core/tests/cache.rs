@@ -174,6 +174,10 @@ fn a_cache_from_another_run_starts_cold() {
 
     let state = cache.join("state");
     let good = fs::read(&state).unwrap();
+    // Rewritten with no edit, the cache still warms, so a cold start below comes from the version alone.
+    fs::write(&state, rewrite_header(&good, |_| {})).unwrap();
+    let same = warm_rebuild(&root, default.clone(), false, &cache);
+    assert_eq!(same.rendered, 0, "rewritten unchanged: {same:?}");
     let rewritten = rewrite_header(&good, |h| h["header"]["version"] = "0.0.0-old".into());
     fs::write(&state, rewritten).unwrap();
     assert_cold(warm_rebuild(&root, default, false, &cache), "version");
@@ -260,6 +264,29 @@ fn save_leaves_no_temp_files_and_replaces_atomically() {
     remove_cache(&cache).unwrap();
     assert!(!cache.exists());
     remove_cache(&cache).unwrap();
+}
+
+#[test]
+fn save_deletes_another_processs_stale_temp_files_only() {
+    let (_dir, root) = site();
+    let session = saved(&root);
+    let cache = cache_dir(&root);
+    // Pid 1 is never this test's.
+    let (stale, fresh) = (cache.join("state.tmp-1-1"), cache.join("state.tmp-1-2"));
+    fs::write(&stale, b"left by a save stopped part way").unwrap();
+    fs::write(&fresh, b"another save, still writing").unwrap();
+    let file = fs::File::options().write(true).open(&stale).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+        .unwrap();
+    drop(file);
+
+    assert!(session.save(&cache).unwrap());
+    let mut names: Vec<String> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["state", "state.tmp-1-2"]);
 }
 
 #[test]
@@ -399,6 +426,61 @@ fn a_cached_build_links_unchanged_pages_and_writes_changed_ones() {
         }
     }
     assert!(linked >= 4, "{linked} files linked");
+}
+
+/// `serve` saves a cache that `build --cached` then builds from, with the output folder's index carried through.
+#[test]
+fn a_cache_saved_by_serve_feeds_a_cached_build() {
+    let (dir, root) = site();
+    let out = dir.path().join("dist");
+    let cache = cache_dir(&root);
+    cached_build(&root, &out).unwrap();
+    let bytes_before = dist_bytes(&out);
+    #[cfg(unix)]
+    let inodes_before = inodes(&out);
+
+    let mut serve = Incremental::warm(&root, LoadOptions::default(), options(false), &cache);
+    let two = root.join("content/blog/two.md");
+    let text = fs::read_to_string(&two).unwrap();
+    write_file(&two, &text.replace("Second paragraph.", "Second, edited."));
+    let rebuilt = serve.rebuild(&BTreeSet::from([two]));
+    assert!(rebuilt.result.is_ok());
+    assert!(
+        rebuilt.stats.reused > 0 && rebuilt.stats.rendered > 0,
+        "{:?}",
+        rebuilt.stats
+    );
+    assert!(serve.save(&cache).unwrap());
+    drop(serve);
+
+    let mut build = Incremental::warm(&root, LoadOptions::default(), options(false), &cache);
+    build.build(&out).unwrap();
+    let bytes_after = dist_bytes(&out);
+    assert_same_files(
+        "a cached build after serve",
+        &bytes_after,
+        &clean_build(&root, dir.path()),
+    );
+    let edited = Path::new("blog/two/index.html");
+    assert_ne!(bytes_after[edited], bytes_before[edited]);
+    #[cfg(unix)]
+    {
+        let copied = copied(&root);
+        let mut linked = 0;
+        for (rel, inode) in inodes(&out) {
+            if copied.contains(&rel) || bytes_before.get(&rel) != bytes_after.get(&rel) {
+                continue;
+            }
+            assert_eq!(
+                Some(&inode),
+                inodes_before.get(&rel),
+                "{} is linked",
+                rel.display()
+            );
+            linked += 1;
+        }
+        assert!(linked >= 4, "{linked} files linked");
+    }
 }
 
 #[test]

@@ -28,7 +28,7 @@ use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of,
 use crate::scan::ScanCache;
 use crate::site::{
     BuildReport, Done, Failure, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult,
-    Rendered, Reuse, Site,
+    Rendered, Reuse, Site, Teardown,
 };
 use analysis::Unit;
 use changes::{ItemChanges, Prints};
@@ -116,6 +116,8 @@ pub struct Incremental {
     scans: ScanCache,
     /// Panic part way through the next rebuild, for tests of what a panic leaves behind.
     panic_next: bool,
+    /// What happens to each rebuild's loaded site and render state once it is done with.
+    teardown: Teardown,
 }
 
 impl Incremental {
@@ -129,7 +131,17 @@ impl Incremental {
             parsed: Parsed::default(),
             scans: ScanCache::new(),
             panic_next: false,
+            teardown: Teardown::Drop,
         }
+    }
+
+    /// Makes this session leave each loaded site and the render's working state for the operating system to reclaim
+    /// at exit instead of freeing them, as [`Site::load_and_build_for_exit`] does. Only for a process that exits as
+    /// soon as it is done with the session, such as `reuben build`; a process that goes on running never gets that
+    /// memory back.
+    pub fn for_exit(mut self) -> Self {
+        self.teardown = Teardown::Leave;
+        self
     }
 
     /// A session that starts from the cache in `cache` when it matches this run, and empty otherwise.
@@ -151,11 +163,12 @@ impl Incremental {
         let Some(state) = &self.state else {
             return Ok(false);
         };
+        let staged = Pool::new(self.render.jobs).install(|| staged_html(&state.staged));
         cache::write(
             cache,
             &self.header(state.snapshot.config),
             state,
-            &staged_html(&state.staged),
+            &staged,
             &self.prints,
         )?;
         Ok(true)
@@ -195,10 +208,10 @@ impl Incremental {
                         errors,
                         findings: report.findings.clone(),
                     });
-                left.map(|left| {
+                let built = left.map(|(left, swapped)| {
                     let hashes: HashMap<PathBuf, u64> =
                         staged.iter().map(|(_, rel, h)| (rel.clone(), *h)).collect();
-                    state.outputs = Some(pool.install(|| index_of(&output, out, &hashes)));
+                    state.outputs = Some(pool.install(|| index_of(&output, out, &hashes, swapped)));
                     state.staged.extend(
                         staged
                             .into_iter()
@@ -206,7 +219,9 @@ impl Incremental {
                     );
                     report.warnings.extend(left.iter().map(ToString::to_string));
                     report
-                })
+                });
+                self.teardown.finish(output);
+                built
             }
             (Ok((_, report)), Err(e)) => Err(Failure {
                 errors: vec![e],
@@ -323,8 +338,14 @@ impl Incremental {
             staged: previous.as_ref().map_or(&empty_staged, |s| &s.staged),
             index: &index,
         };
-        let (result, done) =
-            site.render_reusing_on(&self.render, &reuser, pool, &self.scans, stage);
+        let (result, done) = site.render_reusing_on(
+            &self.render,
+            &reuser,
+            pool,
+            &self.scans,
+            stage,
+            self.teardown,
+        );
         let built: HashSet<PathBuf> = site
             .pages
             .iter()
@@ -384,8 +405,15 @@ impl Incremental {
         self.prints.retain(&keep);
         self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
         let recompute = (!plan.all).then_some(&plan.candidates);
-        let snapshot = Snapshot::of(&site, self.render.drafts, old_snapshot.as_ref(), recompute);
+        let snapshot = Snapshot::of(
+            &site,
+            code_files,
+            self.render.drafts,
+            old_snapshot.as_ref(),
+            recompute,
+        );
         let config = site.config.clone();
+        self.teardown.finish(site);
         self.state = Some(State {
             snapshot,
             nodes,
@@ -551,6 +579,7 @@ impl Incremental {
                     reads.receivers.clear();
                     // A colliding page's output file may hold another file's bytes, which must never be cached as
                     // its HTML; it renders again next time instead.
+                    // Defensive: a collision fails a cold build today, so nothing it staged is kept anyway.
                     let collided = d.staged.is_some() && d.ids_now;
                     let failed = d.result.is_none() || d.deps.failed || collided;
                     let result = d.result.filter(|_| !collided);

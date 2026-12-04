@@ -41,10 +41,12 @@ pub(crate) fn config_print(config: &Config) -> u64 {
 }
 
 impl Snapshot {
-    /// The snapshot of `site`. Pages outside `recompute` keep their entry from `old`; `recompute == None` (or no
-    /// `old`) computes every page. An item takes a parse of the page, so this is what an unchanged page saves.
+    /// The snapshot of `site`, whose code files are `code_files`. Pages outside `recompute` keep their entry from
+    /// `old`; `recompute == None` (or no `old`) computes every page. An item takes a parse of the page, so this is
+    /// what an unchanged page saves.
     pub fn of(
         site: &Site,
+        code_files: BTreeSet<PathBuf>,
         drafts: bool,
         old: Option<&Snapshot>,
         recompute: Option<&BTreeSet<PathBuf>>,
@@ -71,7 +73,7 @@ impl Snapshot {
         Snapshot {
             config: config_print(&site.config),
             collections_named: site.collections_named,
-            code_files: super::code_files(site),
+            code_files,
             pages,
             data: site
                 .data
@@ -91,6 +93,7 @@ impl Snapshot {
 
 #[cfg(test)]
 mod tests {
+    use super::super::code_files;
     use super::*;
 
     fn write(root: &std::path::Path, rel: &str, text: &str) {
@@ -132,8 +135,8 @@ mod tests {
         let b = Site::load(root).unwrap();
         assert!(a.collections_named);
         let (sa, sb) = (
-            Snapshot::of(&a, false, None, None),
-            Snapshot::of(&b, false, None, None),
+            Snapshot::of(&a, code_files(&a), false, None, None),
+            Snapshot::of(&b, code_files(&b), false, None, None),
         );
         assert!(sa.pages.values().any(|p| p.item.is_some()));
         assert_eq!(sa, sb);
@@ -146,7 +149,7 @@ mod tests {
         write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
         write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
         let site = Site::load(root).unwrap();
-        let fresh = Snapshot::of(&site, false, None, None);
+        let fresh = Snapshot::of(&site, code_files(&site), false, None, None);
         // An old snapshot that no load could give, so a kept entry can't pass for a recomputed one.
         let mut old = fresh.clone();
         for page in old.pages.values_mut() {
@@ -154,7 +157,13 @@ mod tests {
         }
         let (a, b) = (root.join("content/a.md"), root.join("content/b.md"));
         let recompute = BTreeSet::from([b.clone()]);
-        let next = Snapshot::of(&site, false, Some(&old), Some(&recompute));
+        let next = Snapshot::of(
+            &site,
+            code_files(&site),
+            false,
+            Some(&old),
+            Some(&recompute),
+        );
         assert_eq!(next.pages[&a], old.pages[&a]);
         assert_eq!(next.pages[&b], fresh.pages[&b]);
     }

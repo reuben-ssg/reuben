@@ -535,12 +535,20 @@ impl Site {
         opts: &RenderOptions,
         reuse: &dyn Reuse,
     ) -> (RenderResult, Vec<Done>) {
-        self.render_reusing_on(opts, reuse, &Pool::new(opts.jobs), &ScanCache::new(), None)
+        self.render_reusing_on(
+            opts,
+            reuse,
+            &Pool::new(opts.jobs),
+            &ScanCache::new(),
+            None,
+            Teardown::Drop,
+        )
     }
 
     /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`, reusing the scans in `scans` of
     /// the site's code that hasn't changed. With a `stage`, every page but CSS is written there as `Site::build`
-    /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text.
+    /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text. The render's
+    /// working state goes as `teardown` says.
     pub(crate) fn render_reusing_on(
         &self,
         opts: &RenderOptions,
@@ -548,21 +556,14 @@ impl Site {
         pool: &Pool,
         scans: &ScanCache,
         stage: Option<&Path>,
+        teardown: Teardown,
     ) -> (RenderResult, Vec<Done>) {
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
         };
-        let result = pool.install(|| {
-            self.render_into(
-                opts,
-                stage,
-                pool,
-                Teardown::Drop,
-                Some(&session),
-                Some(scans),
-            )
-        });
+        let result = pool
+            .install(|| self.render_into(opts, stage, pool, teardown, Some(&session), Some(scans)));
         let done = session
             .done
             .into_inner()
@@ -1679,13 +1680,13 @@ fn unreadable(errors: &mut Vec<Error>, map: &mut AssetMap, rel: &Path, src: &Pat
 /// What happens to a build's large state once it is done with: freed, or left for the operating system to reclaim
 /// when a process that is about to exit does.
 #[derive(Clone, Copy)]
-enum Teardown {
+pub(crate) enum Teardown {
     Drop,
     Leave,
 }
 
 impl Teardown {
-    fn finish<T>(self, state: T) {
+    pub(crate) fn finish<T>(self, state: T) {
         match self {
             Teardown::Drop => drop(state),
             Teardown::Leave => std::mem::forget(state),

@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::SystemTime;
 
 use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::error::{Error, ErrorKind};
+use crate::incremental::changes::racy;
 use crate::site::OUTPUT_MARKER;
 
 /// One file of the built site.
@@ -45,6 +47,9 @@ pub(crate) struct OutPrint {
     pub len: u64,
     pub modified: Option<std::time::SystemTime>,
     pub hash: u64,
+    /// Modified so close to the swap that an edit in place since could have kept its length and time, so its bytes
+    /// are compared before it is linked.
+    pub racy: bool,
 }
 
 /// Replaces `out` with `output`, or leaves `out` untouched if anything fails.
@@ -80,18 +85,19 @@ pub(crate) fn finish_atomic(
     out: &Path,
     staging: &Path,
 ) -> Result<Vec<Error>, Vec<Error>> {
-    finish_atomic_linking(output, out, staging, None)
+    finish_atomic_linking(output, out, staging, None).map(|(left, _)| left)
 }
 
 /// [`finish_atomic`], staging each `Bytes` file that `index` shows is already in `out` with the same bytes as a hard
 /// link to it. A file is linked only when `index` describes this `out`, the bytes hash to what it recorded, and the
 /// file in `out` still has the length and modification time it recorded; when a link fails, the file is written.
+/// On success, also returns the time just before the swap, for [`index_of`].
 pub(crate) fn finish_atomic_linking(
     output: &Output,
     out: &Path,
     staging: &Path,
     index: Option<&OutputIndex>,
-) -> Result<Vec<Error>, Vec<Error>> {
+) -> Result<(Vec<Error>, SystemTime), Vec<Error>> {
     let result = paths(out)
         .map_err(|e| vec![e])
         .and_then(|(real, _, old, marker)| {
@@ -112,7 +118,10 @@ pub(crate) fn finish_atomic_linking(
                     vec![Error::new(staging, io::Error::other(msg))]
                 })?;
             fs::write(&marker, identity).map_err(|e| vec![Error::new(&marker, e)])?;
-            swap(staging, &real, &old).map_err(|e| vec![e])
+            let swapped = SystemTime::now();
+            swap(staging, &real, &old)
+                .map(|left| (left, swapped))
+                .map_err(|e| vec![e])
         });
     if result.is_err() {
         let _ = fs::remove_dir_all(staging);
@@ -299,7 +308,8 @@ struct Linker<'a> {
 
 impl Linker<'_> {
     /// Links `dest` to the file at `rel` in the output folder if that file still holds `bytes`. False when it can't
-    /// tell that it does, or the link fails.
+    /// tell that it does, or the link fails. A racy file's bytes are read and compared, since its length and time
+    /// can't vouch for them.
     fn link(&self, rel: &Path, bytes: &[u8], dest: &Path) -> bool {
         let Some(print) = self.index.files.get(rel) else {
             return false;
@@ -311,15 +321,28 @@ impl Linker<'_> {
         let unchanged = fs::symlink_metadata(&from).is_ok_and(|m| {
             m.is_file() && m.len() == print.len && m.modified().ok() == print.modified
         });
-        unchanged && xxh3_64(bytes) == print.hash && fs::hard_link(&from, dest).is_ok()
+        let same = unchanged
+            && xxh3_64(bytes) == print.hash
+            && (!print.racy || fs::read(&from).is_ok_and(|held| held == bytes));
+        same && fs::hard_link(&from, dest).is_ok()
     }
 }
 
 /// What the output folder `out` holds after a swap of `output`, for the next cached build: each `Bytes` file with the
 /// hash of its bytes, and each `Staged` one with its hash in `staged` (by output path). Copied files aren't recorded,
 /// since they are always copied. A file whose metadata can't be read is left out, so it is written next time.
-pub(crate) fn index_of(output: &Output, out: &Path, staged: &HashMap<PathBuf, u64>) -> OutputIndex {
+///
+/// `swapped` is the time just before the swap. A file modified within the file system's time granularity of it is
+/// racy, as in `Prints`: an edit in place after this could keep its length and time, so, as Git does with a racily
+/// clean entry, the next build compares its bytes before it links it.
+pub(crate) fn index_of(
+    output: &Output,
+    out: &Path,
+    staged: &HashMap<PathBuf, u64>,
+    swapped: SystemTime,
+) -> OutputIndex {
     let real = paths(out).map_or_else(|_| out.to_path_buf(), |(real, ..)| real);
+    let now = SystemTime::now();
     let files = output
         .files
         .par_iter()
@@ -330,10 +353,12 @@ pub(crate) fn index_of(output: &Output, out: &Path, staged: &HashMap<PathBuf, u6
                 OutputFile::Copy(_) => return None,
             };
             let meta = fs::symlink_metadata(real.join(rel)).ok()?;
+            let modified = meta.modified().ok();
             let print = OutPrint {
                 len: meta.len(),
-                modified: meta.modified().ok(),
+                modified,
                 hash,
+                racy: racy(modified, swapped, now),
             };
             Some((rel.clone(), print))
         })
@@ -1054,6 +1079,62 @@ mod tests {
         let err = remove_output(&tmp.path().join("public")).unwrap_err();
         assert!(matches!(err.kind, ErrorKind::UnsafeOutputDir));
         assert!(tmp.path().join("public/keep.txt").is_file());
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    /// An output folder holding `one_page`, with `a.html` dated `at`.
+    fn dated_output(tmp: &TempDir, at: SystemTime) -> PathBuf {
+        let dist = tmp.path().join("dist");
+        write_atomic(&one_page(), &dist).unwrap();
+        set_modified(&dist.join("a.html"), at);
+        dist
+    }
+
+    #[test]
+    fn a_file_modified_close_to_the_swap_is_racy() {
+        let tmp = TempDir::new().unwrap();
+        let at = SystemTime::now() - std::time::Duration::from_secs(10);
+        let dist = dated_output(&tmp, at);
+        let rel = Path::new("a.html");
+        let racy = index_of(&one_page(), &dist, &HashMap::new(), at);
+        assert!(racy.files[rel].racy);
+        let later = at + std::time::Duration::from_secs(5);
+        let settled = index_of(&one_page(), &dist, &HashMap::new(), later);
+        assert!(!settled.files[rel].racy);
+        assert_eq!(settled.files[rel].modified, Some(at));
+    }
+
+    #[test]
+    fn a_racy_file_edited_in_place_is_written_not_linked() {
+        let tmp = TempDir::new().unwrap();
+        let at = SystemTime::now() - std::time::Duration::from_secs(10);
+        let dist = dated_output(&tmp, at);
+        let index = index_of(&one_page(), &dist, &HashMap::new(), at);
+        // Same length, and the same time, as a coarse clock gives an edit right after the swap.
+        let a = dist.join("a.html");
+        fs::write(&a, "xyz").unwrap();
+        set_modified(&a, at);
+        let staging = prepare_staging(&dist).unwrap();
+        finish_atomic_linking(&one_page(), &dist, &staging, Some(&index)).unwrap();
+        assert_eq!(fs::read_to_string(dist.join("a.html")).unwrap(), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_racy_file_that_still_holds_its_bytes_is_linked() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let at = SystemTime::now() - std::time::Duration::from_secs(10);
+        let dist = dated_output(&tmp, at);
+        let index = index_of(&one_page(), &dist, &HashMap::new(), at);
+        let before = fs::metadata(dist.join("a.html")).unwrap().ino();
+        let staging = prepare_staging(&dist).unwrap();
+        finish_atomic_linking(&one_page(), &dist, &staging, Some(&index)).unwrap();
+        assert_eq!(fs::metadata(dist.join("a.html")).unwrap().ino(), before);
     }
 
     #[cfg(unix)]
