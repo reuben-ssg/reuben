@@ -551,3 +551,92 @@ fn serve_stopped_before_its_idle_save_starts_correctly_next_time() {
         serve_stderr(&serve)
     );
 }
+
+/// Copies the folder `from` to `to`, with every file dated a second back.
+fn copy_site(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_site(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Measures the time from saving a page to the live-reload stream announcing it, 20 times.
+/// Run by hand: `cargo test -p reuben --test serve_cli save_to_reload_latency -- --ignored --nocapture`.
+/// `REUBEN_LATENCY_SITE` names the site to copy and `REUBEN_LATENCY_PAGE` the page in it to edit, relative to
+/// the site; they default to the core crate's `docs_like` fixture and its `content/cli.md`.
+#[test]
+#[ignore = "measures time; run by hand"]
+fn save_to_reload_latency() {
+    let site_dir = std::env::var_os("REUBEN_LATENCY_SITE").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../reuben-core/tests/fixtures/docs_like"),
+        Into::into,
+    );
+    let page_rel = std::env::var("REUBEN_LATENCY_PAGE").unwrap_or_else(|_| "content/cli.md".into());
+    let tmp = TempDir::new().unwrap();
+    copy_site(&site_dir, tmp.path());
+    settle(tmp.path());
+    let page = tmp.path().join(&page_rel);
+    let serve = start(tmp.path());
+
+    let mut live = TcpStream::connect(("127.0.0.1", serve.port)).unwrap();
+    write!(
+        live,
+        "GET /__reuben/live HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+    )
+    .unwrap();
+    live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut events = BufReader::new(live);
+    // The response head, so what follows is the event stream.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        events.read_line(&mut line).expect("live response head");
+        if line == "\r\n" {
+            break;
+        }
+    }
+
+    let mut text = std::fs::read_to_string(&page).unwrap();
+    let mut times = Vec::new();
+    for round in 0..20 {
+        // Each save lands more than a second after the last, so the session sees a change, not a racy file.
+        thread::sleep(Duration::from_millis(1100));
+        text.push('x');
+        let start = Instant::now();
+        std::fs::write(&page, &text).unwrap();
+        loop {
+            line.clear();
+            let n = events.read_line(&mut line).unwrap_or_else(|e| {
+                panic!(
+                    "no reload within 5 s of save {round}: {e}; stderr: {}",
+                    serve_stderr(&serve)
+                )
+            });
+            assert!(n > 0, "live stream closed");
+            if line.starts_with("event: change") {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no reload within 5 s of save {round}"
+            );
+        }
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "save {round} took {took:?}");
+        times.push(took);
+    }
+    times.sort();
+    println!(
+        "save to reload over {} saves: min {} ms, median {} ms, max {} ms",
+        times.len(),
+        times[0].as_millis(),
+        times[times.len() / 2].as_millis(),
+        times[times.len() - 1].as_millis()
+    );
+}
