@@ -61,11 +61,24 @@ pub fn sort(findings: &mut Vec<Finding>) {
 }
 
 /// Switches off the rules named by `ids`, returning the ids that aren't rules.
-pub fn switch_off(mut rules: RuleSet, ids: &[String]) -> (RuleSet, Vec<String>) {
+pub fn switch_off(rules: RuleSet, ids: &[String]) -> (RuleSet, Vec<String>) {
+    switch(rules, ids, RuleSet::disable)
+}
+
+/// Switches on the rules named by `ids`, returning the ids that aren't rules.
+pub fn switch_on(rules: RuleSet, ids: &[String]) -> (RuleSet, Vec<String>) {
+    switch(rules, ids, RuleSet::enable)
+}
+
+fn switch(
+    mut rules: RuleSet,
+    ids: &[String],
+    set: fn(&mut RuleSet, Rule),
+) -> (RuleSet, Vec<String>) {
     let mut unknown = Vec::new();
     for id in ids {
         match Rule::from_id(id) {
-            Some(rule) => rules.disable(rule),
+            Some(rule) => set(&mut rules, rule),
             None => unknown.push(id.clone()),
         }
     }

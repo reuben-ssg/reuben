@@ -129,6 +129,9 @@ pub struct Site {
 pub struct LoadOptions {
     /// Merges `reuben.<env>.toml` over the base config when it exists.
     pub env: Option<String>,
+    /// The load is `reuben check`'s, which turns `missing-field` on unless the site disables it. Otherwise it's on
+    /// only when the site lists it in `a11y.enable`.
+    pub lint: bool,
 }
 
 pub struct BuildOptions {
@@ -312,7 +315,8 @@ impl Site {
         let mut errors = Vec::new();
         let mut pages = Vec::new();
 
-        let config = config::load(root, opts.env.as_deref()).map_err(|e| vec![e])?;
+        let config =
+            config::load_with(root, opts.env.as_deref(), opts.lint).map_err(|e| vec![e])?;
         let mut engine = ScriptEngine::new(root);
         engine.set_base_url(&config.base_url);
         engine.set_markdown(&config.markdown);

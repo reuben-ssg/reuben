@@ -122,6 +122,10 @@ impl RuleSet {
         self.0 &= !Self::bit(rule);
     }
 
+    pub fn enable(&mut self, rule: Rule) {
+        self.0 |= Self::bit(rule);
+    }
+
     pub fn is_on(&self, rule: Rule) -> bool {
         self.0 & Self::bit(rule) != 0
     }
@@ -189,6 +193,14 @@ mod tests {
         rules.disable(Rule::LinkText);
         assert!(!rules.is_on(Rule::LinkText));
         assert!(rules.is_on(Rule::ImgAlt));
+    }
+
+    #[test]
+    fn ruleset_enables_a_disabled_rule() {
+        let mut rules = RuleSet::all();
+        rules.disable(Rule::MissingField);
+        rules.enable(Rule::MissingField);
+        assert_eq!(rules, RuleSet::all());
     }
 
     #[test]

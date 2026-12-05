@@ -240,10 +240,10 @@ fn build(
             return ExitCode::FAILURE;
         }
     }
+    let load = LoadOptions { env, lint: false };
     let result = if !cache.cached {
-        Site::load_and_build_for_exit(&root, &LoadOptions { env }, &opts)
+        Site::load_and_build_for_exit(&root, &load, &opts)
     } else {
-        let load = LoadOptions { env };
         let render = RenderOptions { drafts, jobs };
         let mut session = Incremental::warm(&root, load, render, &cache_path).for_exit();
         // The cache's output index records the path, so it must mean the same folder from any working directory.
@@ -319,7 +319,8 @@ fn check(
 
 /// Prints the names in scope for one page, then any errors found along the way. Exits 1 if there were any.
 fn explain(page: &str, root: &Path, env: Option<String>) -> ExitCode {
-    let explained = Site::load_with(root, &LoadOptions { env }).and_then(|site| site.explain(page));
+    let load = LoadOptions { env, lint: false };
+    let explained = Site::load_with(root, &load).and_then(|site| site.explain(page));
     match explained {
         Ok(explanation) => {
             print!("{}", diagnostic::render_explanation(&explanation, root));
@@ -456,14 +457,18 @@ fn print_failure(failure: &Failure, root: &Path) {
 
 type Rendered = Result<(Output, BuildReport), Failure>;
 
-/// One full load and render. The config comes back even when the render fails, so the watches can follow it.
+/// One full load and render, as `check` makes it, so `missing-field` is on unless the site disables it. The config
+/// comes back even when the render fails, so the watches can follow it.
 fn rebuild(
     root: &Path,
     env: &Option<String>,
     drafts: bool,
     jobs: Option<usize>,
 ) -> (Option<Config>, Rendered) {
-    let load = LoadOptions { env: env.clone() };
+    let load = LoadOptions {
+        env: env.clone(),
+        lint: true,
+    };
     match Site::load_and_render(root, &load, &RenderOptions { drafts, jobs }) {
         Ok((site, rendered)) => (Some(site.config), rendered),
         Err(errors) => (None, Err(errors.into())),
@@ -528,7 +533,10 @@ fn serve(
     {
         eprintln!("warning: can't delete {}: {e}", cache_path.display());
     }
-    let load = LoadOptions { env: env.clone() };
+    let load = LoadOptions {
+        env: env.clone(),
+        lint: false,
+    };
     let render = RenderOptions { drafts, jobs };
     // The session keeps every page's render between rebuilds and renders again only what a change can affect.
     let mut session = if cache.no_cache {

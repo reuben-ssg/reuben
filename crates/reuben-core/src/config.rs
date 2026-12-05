@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use reuben_a11y::RuleSet;
+use reuben_a11y::{Rule, RuleSet};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, ErrorKind};
@@ -51,10 +51,13 @@ impl Default for MarkdownConfig {
     }
 }
 
-/// The `[a11y]` table: rules switched off site-wide, by id.
+/// The `[a11y]` table: rules switched on and off site-wide, by id.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct A11yConfig {
+    /// Switches on a rule that's off by default, which only `missing-field` is outside `reuben check`.
+    pub enable: Vec<String>,
+    /// Beats `enable` and `reuben check`.
     pub disable: Vec<String>,
 }
 
@@ -143,9 +146,15 @@ fn read_layer(path: &Path) -> Result<Option<Map<String, Value>>, Error> {
     }
 }
 
-/// Merges `reuben.toml`, its `include` globs, then `reuben.<env>.toml`.
+/// Merges `reuben.toml`, its `include` globs, then `reuben.<env>.toml`, as `build` and `serve` read it.
 /// A missing `reuben.toml` or env file is fine; unknown keys in the merged result are errors so typos surface.
 pub fn load(root: &Path, env: Option<&str>) -> Result<Config, Error> {
+    load_with(root, env, false)
+}
+
+/// [`load`], with `lint` saying whether this is `reuben check`, which turns `missing-field` on unless the site
+/// disables it. `build` and `serve` leave it off unless the site lists it in `a11y.enable`.
+pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, Error> {
     let path = root.join("reuben.toml");
     let mut layered = Layered::default();
     let mut includes = Vec::new();
@@ -191,11 +200,21 @@ pub fn load(root: &Path, env: Option<&str>) -> Result<Config, Error> {
             ErrorKind::Config(format!("css.targets: {message}")),
         ));
     }
-    let (a11y, unknown) = crate::check::switch_off(RuleSet::all(), &raw.a11y.disable);
-    if !unknown.is_empty() {
-        let blamed = layered.sources.get("a11y.disable").unwrap_or(&path);
+    let mut defaults = RuleSet::all();
+    if !lint {
+        defaults.disable(Rule::MissingField);
+    }
+    let (enabled, unknown_enabled) = crate::check::switch_on(defaults, &raw.a11y.enable);
+    let (a11y, unknown_disabled) = crate::check::switch_off(enabled, &raw.a11y.disable);
+    let unknown = [
+        ("a11y.disable", &unknown_disabled),
+        ("a11y.enable", &unknown_enabled),
+    ];
+    if let Some((key, _)) = unknown.iter().find(|(_, ids)| !ids.is_empty()) {
+        let blamed = layered.sources.get(*key).unwrap_or(&path);
         let message = unknown
             .iter()
+            .flat_map(|(_, ids)| ids.iter())
             .map(|id| format!("unknown accessibility rule `{id}`"))
             .collect::<Vec<_>>()
             .join("; ");
@@ -641,5 +660,65 @@ mod tests {
         write(&tmp, "reuben.production.toml", "[a11y]\ndisabel = []\n");
         let err = load(tmp.path(), Some("production")).unwrap_err();
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
+    }
+
+    #[test]
+    fn enable_lists_rule_ids() {
+        let tmp = TempDir::new().unwrap();
+        write(&tmp, "reuben.toml", "title = \"A\"\n");
+        write(
+            &tmp,
+            "reuben.production.toml",
+            "[a11y]\nenable = [\"missing-field\", \"nope\"]\n",
+        );
+        let err = load(tmp.path(), Some("production")).unwrap_err();
+        assert!(err.path.ends_with("reuben.production.toml"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("unknown accessibility rule `nope`"),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("missing-field"), "{err}");
+    }
+
+    #[test]
+    fn missing_field_default_depends_on_lint() {
+        let tmp = TempDir::new().unwrap();
+        write(&tmp, "reuben.toml", "title = \"A\"\n");
+        let build = load(tmp.path(), None).unwrap().a11y;
+        let check = load_with(tmp.path(), None, true).unwrap().a11y;
+        assert!(!build.is_on(Rule::MissingField));
+        assert!(check.is_on(Rule::MissingField));
+        // Every other rule is on either way.
+        for rule in Rule::ALL.into_iter().filter(|&r| r != Rule::MissingField) {
+            assert!(build.is_on(rule) && check.is_on(rule), "{rule:?}");
+        }
+
+        write(
+            &tmp,
+            "reuben.toml",
+            "[a11y]\nenable = [\"missing-field\"]\n",
+        );
+        assert!(
+            load(tmp.path(), None)
+                .unwrap()
+                .a11y
+                .is_on(Rule::MissingField)
+        );
+
+        // `disable` beats both `enable` and `lint`.
+        write(
+            &tmp,
+            "reuben.toml",
+            "[a11y]\nenable = [\"missing-field\"]\ndisable = [\"missing-field\"]\n",
+        );
+        assert!(
+            !load(tmp.path(), None)
+                .unwrap()
+                .a11y
+                .is_on(Rule::MissingField)
+        );
+        let checked = load_with(tmp.path(), None, true).unwrap().a11y;
+        assert!(!checked.is_on(Rule::MissingField));
     }
 }

@@ -39,7 +39,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/reuben-ssg/reuben/
 
 ## Checks
 
-Every build checks each page for accessibility problems, on both the Markdown tree and the final HTML, and checks the site's scripts for problems too.
+Every build checks each page for accessibility problems, on both the Markdown tree and the final HTML, and checks the site's scripts for problems too, though `missing-field` runs only in `reuben check` unless the site turns it on.
 `missing-field` and `shadowed-function` are the script checks.
 Findings print as warnings with the file and line that caused them.
 They never fail a build, and they fail `reuben check` only with `--fail-on-warning`.
@@ -63,6 +63,12 @@ They never fail a build, and they fail `reuben check` only with `--fail-on-warni
 | `shadowed-function` | A script function replaces a Reuben helper or Rhai built-in.       |
 
 `missing-field` doesn't warn about a read the script guards, as in `if "x" in page { page.x }`, `page.x ?? default` or `page.x?.y`.
+It reads every script on the site a second time, so `reuben check` runs it, while `build` and `serve` run it only when `reuben.toml` turns it on:
+
+```toml
+[a11y]
+enable = ["missing-field"]
+```
 
 `region-name` runs only when one of the rules from `html-lang` to `link-target` is on too, because those rules decide whether Reuben reads the finished HTML of each page a second time.
 
@@ -98,6 +104,7 @@ Each level adds to the ones above it, so a page skips every rule switched off in
 A rule switched off at one level can't be switched back on below it.
 The script rules, `missing-field` and `shadowed-function`, work on code rather than on pages, so a `_dir.toml` or front matter `a11y.disable` covers only that page's own blocks and sidecar.
 Layouts, includes and modules follow `reuben.toml` only.
+A rule in `a11y.disable` in `reuben.toml` stays off even when `a11y.enable` lists it, and in `reuben check` too.
 An id that isn't a rule is an error, reported against the file it's in.
 
 ### `reuben build`

@@ -861,10 +861,14 @@ mod tests {
             .collect()
     }
 
+    /// The config that turns `missing-field` on for `serve`.
+    const ENABLE_MISSING_FIELD: &str = "[a11y]\nenable = [\"missing-field\"]\n";
+
     #[test]
     fn serve_clears_a_warning_once_a_page_sets_the_field() {
         let tmp = assert_fs::TempDir::new().unwrap();
         let root = tmp.path();
+        write(root, "reuben.toml", ENABLE_MISSING_FIELD);
         write(
             root,
             "layouts/default.html",
@@ -894,9 +898,56 @@ mod tests {
     }
 
     #[test]
+    fn disable_beats_check_and_runs_no_scan() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "reuben.toml",
+            "[a11y]\ndisable = [\"missing-field\"]\n",
+        );
+        write(
+            root,
+            "layouts/default.html",
+            "<html><body>{{ page.titel }}{{ content }}</body></html>\n",
+        );
+        write(
+            root,
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ page.hero }}\n",
+        );
+        let check = || {
+            let load = LoadOptions {
+                lint: true,
+                ..Default::default()
+            };
+            let render = RenderOptions {
+                drafts: false,
+                jobs: None,
+            };
+            Incremental::new(root, load, render)
+        };
+        let mut session = check();
+        let rebuilt = session.rebuild(&BTreeSet::new());
+        assert_eq!(missing_fields(&rebuilt), Vec::<String>::new());
+
+        // `shadowed-function` reads the same scan, so the scan is skipped only when it's off too.
+        write(
+            root,
+            "reuben.toml",
+            "[a11y]\ndisable = [\"missing-field\", \"shadowed-function\"]\n",
+        );
+        let mut session = check();
+        let rebuilt = session.rebuild(&BTreeSet::new());
+        assert_eq!(missing_fields(&rebuilt), Vec::<String>::new());
+        assert_eq!(session.scans.groups_scanned(), 0);
+    }
+
+    #[test]
     fn serve_keeps_no_read_sites_but_still_warns() {
         let tmp = assert_fs::TempDir::new().unwrap();
         let root = tmp.path();
+        write(root, "reuben.toml", ENABLE_MISSING_FIELD);
         write(
             root,
             "layouts/default.html",
