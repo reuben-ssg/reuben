@@ -13,7 +13,7 @@ use reuben_core::testsite::{self, Features};
 
 /// Dates `path` a second back, so the session's 20 ms window for a file saved mid-render doesn't count it as
 /// possibly changed again. A time on a whole second reads as one from a file system that keeps whole seconds, whose
-/// window is 2 s, and macOS clocks tick in microseconds, so about one file in a million would land on one; a
+/// window is 2 s, and a fine-grained clock or file system ticks in microseconds, so about one file in a million would land on one; a
 /// microsecond more keeps it off.
 fn settle(path: &Path) {
     let mut time = SystemTime::now() - Duration::from_secs(1);
