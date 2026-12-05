@@ -26,6 +26,15 @@ use reuben_core::site::{BuildOptions, BuildReport, Failure, LoadOptions, RenderO
 /// delays the next rebuild of a burst of edits.
 const IDLE_SAVE: Duration = Duration::from_secs(1);
 
+/// How long `serve` waits with no new file event before it rebuilds.
+/// The rule: twice the longest gap measured between the events of one editor save (`measure_save_event_gaps` in
+/// `serve/watch.rs`), at least 40 ms, rounded up to 10 ms, at most 150 ms.
+// TODO: provisional until the timing run on the maintainer's machine; replace with the measured value and gap.
+const QUIET: Duration = Duration::from_millis(50);
+
+/// The longest `serve` lets a steady stream of events delay a rebuild.
+const MAX_WAIT: Duration = Duration::from_secs(1);
+
 /// The tastiest SSG.
 #[derive(Parser)]
 #[command(name = "reuben", version, about)]
@@ -572,12 +581,7 @@ fn serve(
     saver.save(&session);
     println!("Serving at http://{}", server.local_addr());
 
-    let wakes = debounce(
-        events,
-        Duration::from_millis(150),
-        Duration::from_secs(1),
-        Some(IDLE_SAVE),
-    );
+    let wakes = debounce(events, QUIET, MAX_WAIT, Some(IDLE_SAVE));
     for wake in wakes {
         let batch = match wake {
             Wake::Batch(batch) => batch,

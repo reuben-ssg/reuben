@@ -393,6 +393,7 @@ mod tests {
     use crate::config;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+    use std::fs;
     use std::thread;
 
     #[test]
@@ -697,5 +698,88 @@ mod tests {
         assert!(!state.accepts(&root.join("content/index.md~")));
         assert!(!state.accepts(&root.join("content/.hidden")));
         assert!(state.accepts(&root.join("content/index.md")));
+    }
+
+    /// Prints the gaps between the events of one editor save, for choosing the quiet period.
+    /// Run it on an otherwise idle machine: `cargo test -p reuben-core --lib measure_save_event_gaps -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing measurement, run by hand"]
+    fn measure_save_event_gaps() {
+        const SAVES: usize = 30;
+        let tmp = TempDir::new().unwrap();
+        tmp.child("content/a.md").write_str("# A\n").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = config::load(&root, None).unwrap();
+        let (mut watcher, events) = Watcher::new(&root).unwrap();
+        watcher.sync(Some(&cfg), None);
+        let page = root.join("content/a.md");
+
+        type Save = fn(&Path);
+        let styles: [(&str, Save); 4] = [
+            ("write in place", |page| {
+                fs::write(page, "# A\nedit\n").unwrap();
+            }),
+            ("temp file then rename", |page| {
+                let temp = page.with_file_name(".a.md.tmp");
+                fs::write(&temp, "# A\nedit\n").unwrap();
+                fs::rename(&temp, page).unwrap();
+            }),
+            ("remove then create", |page| {
+                fs::remove_file(page).unwrap();
+                fs::write(page, "# A\nedit\n").unwrap();
+            }),
+            ("backup then write in place", |page| {
+                let backup = page.with_file_name("a.md~");
+                fs::write(&backup, "# A\n").unwrap();
+                fs::write(page, "# A\nedit\n").unwrap();
+            }),
+        ];
+
+        let mut longest = Duration::ZERO;
+        for (name, save) in styles {
+            let mut gaps_ms: Vec<f64> = Vec::new();
+            for _ in 0..SAVES {
+                while events.try_recv().is_ok() {}
+                save(&page);
+                let window_end = Instant::now() + Duration::from_millis(250);
+                let mut arrivals = Vec::new();
+                while let Some(left) = window_end.checked_duration_since(Instant::now()) {
+                    match events.recv_timeout(left) {
+                        Ok(_) => arrivals.push(Instant::now()),
+                        Err(_) => break,
+                    }
+                }
+                assert!(!arrivals.is_empty(), "{name}: a save produced no event");
+                for pair in arrivals.windows(2) {
+                    let gap = pair[1] - pair[0];
+                    longest = longest.max(gap);
+                    gaps_ms.push(gap.as_secs_f64() * 1000.0);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            gaps_ms.sort_by(f64::total_cmp);
+            let (median, p99, max) = match gaps_ms.len() {
+                0 => (0.0, 0.0, 0.0),
+                n => (
+                    gaps_ms[n / 2],
+                    gaps_ms[((n * 99).div_ceil(100)).saturating_sub(1).min(n - 1)],
+                    gaps_ms[n - 1],
+                ),
+            };
+            println!(
+                "{name}: {} gaps, median {median:.1} ms, p99 {p99:.1} ms, max {max:.1} ms",
+                gaps_ms.len()
+            );
+        }
+
+        // The quiet period is twice the longest gap, at least 40 ms (the incremental change detection
+        // distrusts files modified within 20 ms of a rebuild), rounded up to 10 ms and capped at 150 ms.
+        let doubled_ms = (longest.as_secs_f64() * 2000.0).ceil() as u64;
+        let quiet_ms = doubled_ms.max(40).div_ceil(10) * 10;
+        println!(
+            "longest gap {:.1} ms, so the quiet period is {} ms",
+            longest.as_secs_f64() * 1000.0,
+            quiet_ms.min(150)
+        );
     }
 }
