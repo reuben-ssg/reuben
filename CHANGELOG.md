@@ -57,7 +57,9 @@ A plain `reuben build` neither reads nor writes the cache.
 
 ### Library API
 
-`serve::DevServer::start` takes a `serve::LiveReload`, and `serve::watch::debounce` yields a `serve::watch::Batch` of the changed paths.
+`serve::DevServer::start` takes a `serve::LiveReload`.
+`serve::watch::debounce` now takes `idle: Option<Duration>` as a fourth argument and yields `serve::watch::Wake`, which is `Batch(Batch)` or `Idle`.
+`Idle` is sent at most once after a batch, when `idle` passes with no event.
 New module `incremental`: `Incremental` is the session `serve` keeps between rebuilds, with `rebuild`, `reset` and the `Rebuilt` and `RebuildStats` it returns.
 `Incremental::warm` starts a session from a saved cache, `save` writes one, and `build` builds into an output folder, linking unchanged files from the last build.
 `incremental::cache_dir` names the cache folder for a site root, and `remove_cache` deletes it.

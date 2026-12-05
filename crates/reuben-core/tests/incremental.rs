@@ -146,7 +146,7 @@ impl Harness {
         rebuilt.stats
     }
 
-    /// Builds the site three more ways and checks each against `reuben build --no-cache --clean`: from the cache the
+    /// Builds the site three more ways and checks each against `reuben build --clean` (a plain build after deleting the output and cache): from the cache the
     /// last step saved (`cached`), from nothing (`clean`), and the reference itself; then warms a session from the
     /// clean build's cache, which must render nothing. `rebuilt` is the in-memory session's rebuild of the same
     /// files, and `clean` a clean render of them in [`comparable`] form. Without `cached`, the cached build is left

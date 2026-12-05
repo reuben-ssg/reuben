@@ -23,7 +23,7 @@ and Firefox and Delta quit.
 MSG
 
 work=$(mktemp -d)
-trap 'git worktree remove --force "$work/tag" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+trap 'git worktree remove --force "$work/tag" >/dev/null 2>&1 || true; git worktree prune >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
 git worktree add --detach "$work/tag" "$tag"
 (cd "$work/tag" && CARGO_TARGET_DIR="$here/target" cargo bench -p reuben-core --bench build -- --save-baseline "$tag")

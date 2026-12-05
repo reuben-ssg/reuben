@@ -381,6 +381,38 @@ fn build_cached_writes_the_cache_and_reuses_it() {
 }
 
 #[test]
+fn build_cached_after_a_plain_build_matches_a_clean_build() {
+    let tmp = fixture("basic");
+    let cached_build = || {
+        reuben()
+            .args(["build", "--cached", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success();
+    };
+    cached_build();
+    let page = tmp.path().join("content/about.md");
+    let text = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, format!("{text}\nAn added paragraph.\n")).unwrap();
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    std::fs::write(&page, &text).unwrap();
+    cached_build();
+    let clean = tmp.path().join("clean");
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .arg("--out")
+        .arg(&clean)
+        .assert()
+        .success();
+    assert_eq!(tree(&tmp.path().join("dist")), tree(&clean));
+}
+
+#[test]
 fn build_clean_deletes_the_cache_and_output() {
     let tmp = fixture("basic");
     reuben()

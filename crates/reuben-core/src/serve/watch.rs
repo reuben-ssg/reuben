@@ -113,7 +113,7 @@ impl Batch {
 /// What [`debounce`] yields.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wake {
-    /// A burst of changes, as before.
+    /// A burst of changes, collapsed by the quiet period.
     Batch(Batch),
     /// `idle` passed after the last batch with no event. Sent at most once between two batches.
     Idle,
@@ -502,7 +502,7 @@ mod tests {
             rx,
             Duration::from_millis(50),
             Duration::from_secs(1),
-            Some(Duration::from_millis(200)),
+            Some(Duration::from_millis(400)),
         );
         // The sender keeps `tx` alive after its last event, so the stream's end is a quiet channel, not a closed one.
         let sender = thread::spawn(move || {
@@ -722,6 +722,7 @@ mod tests {
             ("temp file then rename", |page| {
                 let temp = page.with_file_name(".a.md.tmp");
                 fs::write(&temp, "# A\nedit\n").unwrap();
+                fs::File::open(&temp).unwrap().sync_all().unwrap();
                 fs::rename(&temp, page).unwrap();
             }),
             ("remove then create", |page| {
@@ -731,6 +732,7 @@ mod tests {
             ("backup then write in place", |page| {
                 let backup = page.with_file_name("a.md~");
                 fs::write(&backup, "# A\n").unwrap();
+                fs::File::open(&backup).unwrap().sync_all().unwrap();
                 fs::write(page, "# A\nedit\n").unwrap();
             }),
         ];
@@ -738,8 +740,12 @@ mod tests {
         let mut longest = Duration::ZERO;
         for (name, save) in styles {
             let mut gaps_ms: Vec<f64> = Vec::new();
+            let mut late = 0usize;
             for _ in 0..SAVES {
-                while events.try_recv().is_ok() {}
+                // Events still arriving from the previous save.
+                while events.try_recv().is_ok() {
+                    late += 1;
+                }
                 save(&page);
                 let window_end = Instant::now() + Duration::from_millis(250);
                 let mut arrivals = Vec::new();
@@ -767,19 +773,38 @@ mod tests {
                 ),
             };
             println!(
-                "{name}: {} gaps, median {median:.1} ms, p99 {p99:.1} ms, max {max:.1} ms",
+                "{name}: {} gaps, median {median:.3} ms, p99 {p99:.3} ms, max {max:.3} ms, {late} late events",
                 gaps_ms.len()
             );
+            if late > 0 {
+                println!(
+                    "{name}: events arrived after the 250 ms window, so its gaps may exceed the window and the cap applies"
+                );
+            }
         }
 
-        // The quiet period is twice the longest gap, at least 40 ms (the incremental change detection
-        // distrusts files modified within 20 ms of a rebuild), rounded up to 10 ms and capped at 150 ms.
-        let doubled_ms = (longest.as_secs_f64() * 2000.0).ceil() as u64;
-        let quiet_ms = doubled_ms.max(40).div_ceil(10) * 10;
         println!(
-            "longest gap {:.1} ms, so the quiet period is {} ms",
+            "longest gap {:.3} ms, so the quiet period is {} ms",
             longest.as_secs_f64() * 1000.0,
-            quiet_ms.min(150)
+            quiet_for(longest).as_millis()
         );
+    }
+
+    /// The quiet period is twice the longest gap, at least 40 ms (the incremental change detection
+    /// distrusts files modified within 20 ms of a rebuild), rounded up to 10 ms and capped at 150 ms.
+    fn quiet_for(longest: Duration) -> Duration {
+        let doubled_ms = (longest.as_nanos() * 2).div_ceil(1_000_000);
+        let quiet_ms = doubled_ms.max(40).div_ceil(10) * 10;
+        Duration::from_millis(quiet_ms.min(150) as u64)
+    }
+
+    #[test]
+    fn quiet_period_rule() {
+        let ms = Duration::from_millis;
+        assert_eq!(quiet_for(Duration::ZERO), ms(40));
+        assert_eq!(quiet_for(ms(20)), ms(40));
+        assert_eq!(quiet_for(ms(21)), ms(50));
+        assert_eq!(quiet_for(ms(74)), ms(150));
+        assert_eq!(quiet_for(Duration::from_secs(1)), ms(150));
     }
 }

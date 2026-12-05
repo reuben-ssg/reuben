@@ -552,15 +552,20 @@ fn serve_stopped_before_its_idle_save_starts_correctly_next_time() {
     );
 }
 
-/// Copies the folder `from` to `to`, with every file dated a second back.
+/// Copies the folder `from` to `to`, skipping entries whose name starts with a dot (a checkout's `.git` and
+/// `.worktrees` are large) and symlinks.
 fn copy_site(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
             copy_site(&entry.path(), &target);
-        } else {
+        } else if kind.is_file() {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
@@ -604,9 +609,36 @@ fn save_to_reload_latency() {
 
     let mut text = std::fs::read_to_string(&page).unwrap();
     let mut times = Vec::new();
+    let mut saved = state_modified(tmp.path());
     for round in 0..20 {
-        // Each save lands more than a second after the last, so the session sees a change, not a racy file.
-        thread::sleep(Duration::from_millis(1100));
+        if round > 0 {
+            // The serve loop saves its cache after an idle second, on the loop thread, which would delay a
+            // rebuild that started meanwhile. So wait for that save (the state file's modified time changes),
+            // then a further 50 ms. The save comes over a second after the last rebuild, so this write's
+            // modified time also differs from the last write's, and the session sees a change, not a racy file.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state_modified(tmp.path()) == saved {
+                assert!(
+                    Instant::now() < deadline,
+                    "no cache save within 5 s of reload {}; stderr: {}",
+                    round - 1,
+                    serve_stderr(&serve)
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        saved = state_modified(tmp.path());
+        // Drop anything still pending on the stream, so a stale `event: change` can't match this round.
+        events
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        while events.read_line(&mut line).is_ok_and(|n| n > 0) {}
+        events
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         text.push('x');
         let start = Instant::now();
         std::fs::write(&page, &text).unwrap();

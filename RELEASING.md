@@ -99,6 +99,8 @@ Time the three measures on the Mac, on AC power, from a checkout in a folder who
    The spec wants the rebuild in tens of milliseconds.
 3. Save to reload on the docs site: `REUBEN_LATENCY_SITE=<docs folder> REUBEN_LATENCY_PAGE=<page, relative to it> cargo test --release -p reuben --test serve_cli save_to_reload_latency -- --ignored --nocapture`.
    It prints the minimum, median and maximum over 20 saves, which the quiet period should dominate.
+4. Peak memory of `reuben build` on a 5,000-page `testsite` site, measured with `/usr/bin/time -l`, for the previous release and for the branch.
+   This guards the memory anti-goal, so the branch should not use more than the release.
 
 ## History
 

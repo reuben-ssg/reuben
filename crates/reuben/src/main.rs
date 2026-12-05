@@ -487,6 +487,8 @@ struct CacheSaver {
 
 impl CacheSaver {
     /// Writes the session if a rebuild changed it since the last save.
+    /// This may write the state left by a failed rebuild that followed a successful one, which is a valid cache:
+    /// a failed warm rebuild keeps its results, and after a panic `save` writes nothing.
     fn save_pending(&mut self, session: &Incremental) {
         if std::mem::take(&mut self.pending) {
             self.save(session);
