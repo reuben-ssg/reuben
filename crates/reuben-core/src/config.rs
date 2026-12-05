@@ -55,7 +55,7 @@ impl Default for MarkdownConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct A11yConfig {
-    /// Switches on a rule that's off by default, which only `missing-field` is outside `reuben check`.
+    /// Switches on a rule that's off by default, which only the script rules are outside `reuben check`.
     pub enable: Vec<String>,
     /// Beats `enable` and `reuben check`.
     pub disable: Vec<String>,
@@ -152,8 +152,12 @@ pub fn load(root: &Path, env: Option<&str>) -> Result<Config, Error> {
     load_with(root, env, false)
 }
 
-/// [`load`], with `lint` saying whether this is `reuben check`, which turns `missing-field` on unless the site
-/// disables it. `build` and `serve` leave it off unless the site lists it in `a11y.enable`.
+/// The script rules, which read every script on the site a second time, so only `reuben check` runs them unless the
+/// site lists them in `a11y.enable`.
+pub const LINT_RULES: [Rule; 2] = [Rule::MissingField, Rule::ShadowedFunction];
+
+/// [`load`], with `lint` saying whether this is `reuben check`, which turns the [`LINT_RULES`] on unless the site
+/// disables them. `build` and `serve` leave them off unless the site lists them in `a11y.enable`.
 pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, Error> {
     let path = root.join("reuben.toml");
     let mut layered = Layered::default();
@@ -202,7 +206,9 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
     }
     let mut defaults = RuleSet::all();
     if !lint {
-        defaults.disable(Rule::MissingField);
+        for rule in LINT_RULES {
+            defaults.disable(rule);
+        }
     }
     let (enabled, unknown_enabled) = crate::check::switch_on(defaults, &raw.a11y.enable);
     let (a11y, unknown_disabled) = crate::check::switch_off(enabled, &raw.a11y.disable);
@@ -682,43 +688,45 @@ mod tests {
     }
 
     #[test]
-    fn missing_field_default_depends_on_lint() {
+    fn script_rule_defaults_depend_on_lint() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
         let build = load(tmp.path(), None).unwrap().a11y;
         let check = load_with(tmp.path(), None, true).unwrap().a11y;
-        assert!(!build.is_on(Rule::MissingField));
-        assert!(check.is_on(Rule::MissingField));
+        for rule in LINT_RULES {
+            assert!(!build.is_on(rule), "{rule:?}");
+            assert!(check.is_on(rule), "{rule:?}");
+        }
         // Every other rule is on either way.
-        for rule in Rule::ALL.into_iter().filter(|&r| r != Rule::MissingField) {
+        for rule in Rule::ALL.into_iter().filter(|r| !LINT_RULES.contains(r)) {
             assert!(build.is_on(rule) && check.is_on(rule), "{rule:?}");
         }
 
-        write(
-            &tmp,
-            "reuben.toml",
-            "[a11y]\nenable = [\"missing-field\"]\n",
-        );
-        assert!(
-            load(tmp.path(), None)
-                .unwrap()
-                .a11y
-                .is_on(Rule::MissingField)
-        );
+        for rule in LINT_RULES {
+            let id = rule.id();
+            write(
+                &tmp,
+                "reuben.toml",
+                &format!("[a11y]\nenable = [\"{id}\"]\n"),
+            );
+            let enabled = load(tmp.path(), None).unwrap().a11y;
+            for other in LINT_RULES {
+                assert_eq!(
+                    enabled.is_on(other),
+                    other == rule,
+                    "{id} enables {other:?}"
+                );
+            }
 
-        // `disable` beats both `enable` and `lint`.
-        write(
-            &tmp,
-            "reuben.toml",
-            "[a11y]\nenable = [\"missing-field\"]\ndisable = [\"missing-field\"]\n",
-        );
-        assert!(
-            !load(tmp.path(), None)
-                .unwrap()
-                .a11y
-                .is_on(Rule::MissingField)
-        );
-        let checked = load_with(tmp.path(), None, true).unwrap().a11y;
-        assert!(!checked.is_on(Rule::MissingField));
+            // `disable` beats both `enable` and `lint`.
+            write(
+                &tmp,
+                "reuben.toml",
+                &format!("[a11y]\nenable = [\"{id}\"]\ndisable = [\"{id}\"]\n"),
+            );
+            assert!(!load(tmp.path(), None).unwrap().a11y.is_on(rule), "{id}");
+            let checked = load_with(tmp.path(), None, true).unwrap().a11y;
+            assert!(!checked.is_on(rule), "{id}");
+        }
     }
 }

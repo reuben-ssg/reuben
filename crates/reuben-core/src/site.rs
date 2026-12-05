@@ -129,8 +129,8 @@ pub struct Site {
 pub struct LoadOptions {
     /// Merges `reuben.<env>.toml` over the base config when it exists.
     pub env: Option<String>,
-    /// The load is `reuben check`'s, which turns `missing-field` on unless the site disables it. Otherwise it's on
-    /// only when the site lists it in `a11y.enable`.
+    /// The load is `reuben check`'s, which turns the script rules, [`crate::config::LINT_RULES`], on unless the site
+    /// disables them. Otherwise each is on only when the site lists it in `a11y.enable`.
     pub lint: bool,
 }
 
@@ -2993,10 +2993,26 @@ mod tests {
             ),
         ]);
         render_site(tmp.path()).unwrap();
-        // A page with blocks has its code ranges found twice: once to render and once by the `missing-field` scan.
-        assert_eq!(parses("parsed-once-home"), (1, 2));
-        assert_eq!(parses("parsed-once-blocks"), (1, 2));
+        // A build runs no script scan, so a page with blocks has its code ranges found once, to render.
+        assert_eq!(parses("parsed-once-home"), (1, 1));
+        assert_eq!(parses("parsed-once-blocks"), (1, 1));
         assert_eq!(parses("parsed-once-plain"), (1, 0));
+
+        // `check` renders again, and its script scan finds a page's code ranges once more.
+        let lint = LoadOptions {
+            lint: true,
+            ..Default::default()
+        };
+        Site::load_with(tmp.path(), &lint)
+            .unwrap()
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .unwrap();
+        assert_eq!(parses("parsed-once-home"), (2, 3));
+        assert_eq!(parses("parsed-once-blocks"), (2, 3));
+        assert_eq!(parses("parsed-once-plain"), (2, 0));
     }
 
     #[test]
@@ -3017,8 +3033,8 @@ mod tests {
         ]);
         let (output, _) = render_site(tmp.path()).unwrap();
         // The home page is in no collection, so nothing reads its summary before it renders. Its code ranges are
-        // found once to render and once by the `missing-field` scan.
-        assert_eq!(parses("parsed-early-home"), (1, 2));
+        // found once, to render, as a build runs no script scan.
+        assert_eq!(parses("parsed-early-home"), (1, 1));
         // Members are parsed once for their summary and table of contents, and again when they render, but their
         // code ranges are found once.
         assert_eq!(parses("parsed-early-blocks"), (2, 1));

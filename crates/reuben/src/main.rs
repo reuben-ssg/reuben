@@ -457,7 +457,7 @@ fn print_failure(failure: &Failure, root: &Path) {
 
 type Rendered = Result<(Output, BuildReport), Failure>;
 
-/// One full load and render, as `check` makes it, so `missing-field` is on unless the site disables it. The config
+/// One full load and render, as `check` makes it, so the script rules are on unless the site disables them. The config
 /// comes back even when the render fails, so the watches can follow it.
 fn rebuild(
     root: &Path,

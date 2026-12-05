@@ -33,8 +33,6 @@ The summary of `build`, `check` and `serve` counts every kind of warning togethe
 A new `missing-field` rule warns when a script reads a page field, data file or data key that nothing has, such as `page.titel`, and suggests the nearest name, as ``did you mean `title`?``.
 It reads every block, sidecar, layout, include and module of the site, and knows every front matter key of every page, drafts included, every field Reuben computes, every field a script assigns, and every key of every data file.
 It warns at the read, once, however many pages run it.
-It reads every script a second time, so `reuben check` runs it, and `build` and `serve` run it only when `reuben.toml` has `[a11y] enable = ["missing-field"]`.
-`a11y.enable` takes rule ids as `a11y.disable` does, and `a11y.disable` beats both `a11y.enable` and `reuben check`.
 A read the script guards doesn't warn: one on the left of `??`, one followed by `?.` or `?[`, or one of a name the same file tests for, as in `if "hero" in page { page.hero }` or `p.contains("hero")`.
 Files in the theme never warn.
 `[a11y] disable = ["missing-field"]` in `reuben.toml` switches it off.
@@ -47,6 +45,9 @@ A sidecar function named after one of Reuben's helpers gets its own message, bec
 Files in the theme never warn.
 `[a11y] disable = ["shadowed-function"]` switches it off, for the site or for some pages, as for `missing-field`.
 Neither script rule warns about the blocks or sidecar of a draft that the build leaves out, though its front matter keys still count as known fields.
+
+Both script rules read every script on the site a second time, so `reuben check` runs them, and `build` and `serve` run them only when `reuben.toml` lists them, as in `[a11y] enable = ["missing-field", "shadowed-function"]`.
+`a11y.enable` takes rule ids as `a11y.disable` does, and `a11y.disable` beats both `a11y.enable` and `reuben check`.
 
 ### Added
 
@@ -70,8 +71,8 @@ New module `incremental`: `Incremental` is the session `serve` keeps between reb
 This change to `reuben-a11y` breaks code that matches on `Rule` exhaustively or relies on the length of `Rule::ALL`.
 `reuben_a11y::Rule` gains `MissingField` and `ShadowedFunction`, and `Rule::ALL` is now `[Rule; 15]`.
 `RuleSet::enable` switches a rule on.
-This change to `reuben-core` breaks code that builds `site::LoadOptions` with a literal: it gains `lint`, which turns `missing-field` on as `reuben check` does, so add `..Default::default()`.
-`config::load_with` takes `lint` too, and `config::load` leaves it off; `A11yConfig` gains `enable`, and `check::switch_on` joins `switch_off`.
+This change to `reuben-core` breaks code that builds `site::LoadOptions` with a literal: it gains `lint`, which turns the script rules on as `reuben check` does, so add `..Default::default()`.
+`config::load_with` takes `lint` too, and `config::load` leaves it off; `config::LINT_RULES` names the script rules; `A11yConfig` gains `enable`, and `check::switch_on` joins `switch_off`.
 
 ## 0.5.0 (2026-11-29)
 

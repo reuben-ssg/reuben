@@ -39,8 +39,8 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/reuben-ssg/reuben/
 
 ## Checks
 
-Every build checks each page for accessibility problems, on both the Markdown tree and the final HTML, and checks the site's scripts for problems too, though `missing-field` runs only in `reuben check` unless the site turns it on.
-`missing-field` and `shadowed-function` are the script checks.
+Every build checks each page for accessibility problems, on both the Markdown tree and the final HTML.
+`reuben check` also checks the site's scripts, with `missing-field` and `shadowed-function`, the script checks.
 Findings print as warnings with the file and line that caused them.
 They never fail a build, and they fail `reuben check` only with `--fail-on-warning`.
 
@@ -63,11 +63,12 @@ They never fail a build, and they fail `reuben check` only with `--fail-on-warni
 | `shadowed-function` | A script function replaces a Reuben helper or Rhai built-in.       |
 
 `missing-field` doesn't warn about a read the script guards, as in `if "x" in page { page.x }`, `page.x ?? default` or `page.x?.y`.
-It reads every script on the site a second time, so `reuben check` runs it, while `build` and `serve` run it only when `reuben.toml` turns it on:
+
+The script checks read every script on the site a second time, so `reuben check` runs them, while `build` and `serve` run them only when `reuben.toml` turns them on:
 
 ```toml
 [a11y]
-enable = ["missing-field"]
+enable = ["missing-field", "shadowed-function"]
 ```
 
 `region-name` runs only when one of the rules from `html-lang` to `link-target` is on too, because those rules decide whether Reuben reads the finished HTML of each page a second time.

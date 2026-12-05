@@ -62,6 +62,11 @@ fn shadowed(tmp: &TempDir) -> Vec<Finding> {
     findings(tmp, Rule::ShadowedFunction, false)
 }
 
+/// Every `shadowed-function` finding of a render without drafts, loaded as `build` and `serve` load.
+fn shadowed_in_build(tmp: &TempDir) -> Vec<Finding> {
+    findings_with(tmp, &LoadOptions::default(), Rule::ShadowedFunction, false)
+}
+
 fn page(title: &str, extra: &str, body: &str) -> String {
     format!("---\ntitle: {title}\n{extra}---\n{body}\n")
 }
@@ -305,7 +310,7 @@ fn enable_turns_missing_field_on_for_build() {
     assert_eq!(found, missing(&tmp));
 }
 
-/// The scan itself running no group is asserted where its counter is reachable, in `site.rs`'s unit tests.
+/// The scan itself running no group is asserted where its counter is reachable, in `incremental`'s unit tests.
 #[test]
 fn disable_beats_check_and_runs_no_scan() {
     let tmp = layout_typo_site("[a11y]\ndisable = [\"missing-field\"]\n");
@@ -506,6 +511,53 @@ fn a_block_function_named_escape_warns_at_its_name() {
     assert_eq!(found[0].message, helper_message("fn escape(s)", "escape/1"));
     assert_eq!(found[1].location, Some(Span { line: 9, column: 6 }));
     assert_eq!(found[1].message, helper_message("fn raw(text)", "raw/1"));
+}
+
+/// A site whose module defines `fn len(s)`, with `config` as its `reuben.toml`.
+fn shadowing_module_site(config: &str) -> TempDir {
+    site(&[
+        ("reuben.toml", config),
+        ("modules/m.rhai", "fn len(s) { 0 }\n"),
+        ("content/index.md", &page("Home", "", "Home")),
+    ])
+}
+
+#[track_caller]
+fn assert_len_shadowed(found: &[Finding]) {
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("modules/m.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 1, column: 4 }));
+}
+
+#[test]
+fn build_skips_shadowed_function_by_default() {
+    let tmp = shadowing_module_site("");
+    assert_eq!(shadowed_in_build(&tmp), vec![]);
+}
+
+#[test]
+fn check_reports_shadowed_function_by_default() {
+    let tmp = shadowing_module_site("");
+    assert_len_shadowed(&shadowed(&tmp));
+}
+
+#[test]
+fn enable_turns_shadowed_function_on_for_build() {
+    let tmp = shadowing_module_site("[a11y]\nenable = [\"shadowed-function\"]\n");
+    let found = shadowed_in_build(&tmp);
+    assert_len_shadowed(&found);
+    assert_eq!(found, shadowed(&tmp));
+    // Enabling one script rule leaves the other off.
+    assert_eq!(missing_in_build(&tmp), vec![]);
+}
+
+#[test]
+fn disable_beats_check_for_shadowed_function() {
+    let tmp = shadowing_module_site(
+        "[a11y]\nenable = [\"shadowed-function\"]\ndisable = [\"shadowed-function\"]\n",
+    );
+    assert_eq!(shadowed(&tmp), vec![]);
+    assert_eq!(shadowed_in_build(&tmp), vec![]);
 }
 
 #[test]

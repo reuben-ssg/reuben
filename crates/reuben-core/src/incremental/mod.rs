@@ -897,15 +897,12 @@ mod tests {
         assert_eq!(session.scans.groups_scanned() - before, 1);
     }
 
-    #[test]
-    fn disable_beats_check_and_runs_no_scan() {
+    /// A site with a `missing-field` read in its layout and page, and a `shadowed-function` in its page, with
+    /// `config` as its `reuben.toml`.
+    fn script_problems_site(config: &str) -> assert_fs::TempDir {
         let tmp = assert_fs::TempDir::new().unwrap();
         let root = tmp.path();
-        write(
-            root,
-            "reuben.toml",
-            "[a11y]\ndisable = [\"missing-field\"]\n",
-        );
+        write(root, "reuben.toml", config);
         write(
             root,
             "layouts/default.html",
@@ -914,33 +911,69 @@ mod tests {
         write(
             root,
             "content/a.md",
-            "---\ntitle: A\n---\n{{ page.hero }}\n",
+            "---\ntitle: A\n---\n{{ page.hero }} {{ fn escape(s) { s } escape(\"a\") }}\n",
         );
-        let check = || {
-            let load = LoadOptions {
-                lint: true,
-                ..Default::default()
-            };
-            let render = RenderOptions {
-                drafts: false,
-                jobs: None,
-            };
-            Incremental::new(root, load, render)
-        };
-        let mut session = check();
-        let rebuilt = session.rebuild(&BTreeSet::new());
-        assert_eq!(missing_fields(&rebuilt), Vec::<String>::new());
+        tmp
+    }
 
-        // `shadowed-function` reads the same scan, so the scan is skipped only when it's off too.
-        write(
-            root,
-            "reuben.toml",
-            "[a11y]\ndisable = [\"missing-field\", \"shadowed-function\"]\n",
+    /// A session over `root`, loaded as `check` loads when `lint`, and as `build` and `serve` load otherwise.
+    fn session(root: &Path, lint: bool) -> Incremental {
+        let load = LoadOptions {
+            lint,
+            ..Default::default()
+        };
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        Incremental::new(root, load, render)
+    }
+
+    /// The rules of the script findings of `rebuilt`.
+    fn script_rules(rebuilt: &Rebuilt) -> Vec<reuben_a11y::Rule> {
+        let findings = match &rebuilt.result {
+            Ok((_, report)) => &report.findings,
+            Err(failure) => &failure.findings,
+        };
+        findings
+            .iter()
+            .map(|f| f.rule)
+            .filter(|r| crate::config::LINT_RULES.contains(r))
+            .collect()
+    }
+
+    #[test]
+    fn disable_beats_check_and_runs_no_scan() {
+        let tmp =
+            script_problems_site("[a11y]\ndisable = [\"missing-field\", \"shadowed-function\"]\n");
+        let mut check = session(tmp.path(), true);
+        let rebuilt = check.rebuild(&BTreeSet::new());
+        assert_eq!(script_rules(&rebuilt), []);
+        assert_eq!(check.scans.groups_scanned(), 0);
+    }
+
+    #[test]
+    fn a_default_build_runs_no_scan() {
+        let tmp = script_problems_site("");
+        let mut build = session(tmp.path(), false);
+        let rebuilt = build.rebuild(&BTreeSet::new());
+        assert_eq!(script_rules(&rebuilt), []);
+        assert_eq!(build.scans.groups_scanned(), 0);
+
+        // The same site under `check` scans its page and layout and reports both rules.
+        let mut check = session(tmp.path(), true);
+        let rebuilt = check.rebuild(&BTreeSet::new());
+        let mut rules = script_rules(&rebuilt);
+        rules.sort();
+        rules.dedup();
+        assert_eq!(
+            rules,
+            [
+                reuben_a11y::Rule::MissingField,
+                reuben_a11y::Rule::ShadowedFunction
+            ]
         );
-        let mut session = check();
-        let rebuilt = session.rebuild(&BTreeSet::new());
-        assert_eq!(missing_fields(&rebuilt), Vec::<String>::new());
-        assert_eq!(session.scans.groups_scanned(), 0);
+        assert_eq!(check.scans.groups_scanned(), 2);
     }
 
     #[test]
