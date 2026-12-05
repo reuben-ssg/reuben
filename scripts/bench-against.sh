@@ -25,8 +25,12 @@ MSG
 work=$(mktemp -d)
 trap 'git worktree remove --force "$work/tag" >/dev/null 2>&1 || true; git worktree prune >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
+# The tag builds in its own target folder: an unreleased branch shares the tag's version number, so in one shared
+# folder cargo would take the tag's build as up to date and bench the tag twice. Both runs share criterion's folder,
+# which holds the baseline.
+export CRITERION_HOME="$here/target/criterion"
 git worktree add --detach "$work/tag" "$tag"
-(cd "$work/tag" && CARGO_TARGET_DIR="$here/target" cargo bench -p reuben-core --bench build -- --save-baseline "$tag")
+(cd "$work/tag" && CARGO_TARGET_DIR="$here/target/bench-$tag" cargo bench -p reuben-core --bench build -- --save-baseline "$tag")
 git worktree remove --force "$work/tag"
 
 cargo bench -p reuben-core --bench build -- --baseline "$tag"
