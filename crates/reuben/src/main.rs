@@ -18,9 +18,13 @@ use reuben_core::config::Config;
 use reuben_core::highlight;
 use reuben_core::incremental::{Incremental, Rebuilt, cache_dir, remove_cache};
 use reuben_core::output::{Output, remove_output};
-use reuben_core::serve::watch::{Watcher, debounce};
+use reuben_core::serve::watch::{Wake, Watcher, debounce};
 use reuben_core::serve::{DevServer, LiveReload};
 use reuben_core::site::{BuildOptions, BuildReport, Failure, LoadOptions, RenderOptions, Site};
+
+/// How long `serve` waits after a rebuild with no further change before writing the cache, so the write never
+/// delays the next rebuild of a burst of edits.
+const IDLE_SAVE: Duration = Duration::from_secs(1);
 
 /// The tastiest SSG.
 #[derive(Parser)]
@@ -239,6 +243,7 @@ fn build(
         CacheSaver {
             dir: Some(cache_path),
             last_error: None,
+            pending: false,
         }
         .save(&session);
         // The process exits next, so the session is left for the operating system to reclaim.
@@ -467,9 +472,18 @@ struct CacheSaver {
     dir: Option<PathBuf>,
     /// The last error printed, so a read-only folder warns once rather than after every save.
     last_error: Option<String>,
+    /// A rebuild changed the session since the last save.
+    pending: bool,
 }
 
 impl CacheSaver {
+    /// Writes the session if a rebuild changed it since the last save.
+    fn save_pending(&mut self, session: &Incremental) {
+        if std::mem::take(&mut self.pending) {
+            self.save(session);
+        }
+    }
+
     fn save(&mut self, session: &Incremental) {
         let Some(dir) = &self.dir else { return };
         match session.save(dir) {
@@ -514,6 +528,7 @@ fn serve(
     let mut saver = CacheSaver {
         dir: (!cache.no_cache).then_some(cache_path),
         last_error: None,
+        pending: false,
     };
     let Rebuilt {
         config,
@@ -557,7 +572,20 @@ fn serve(
     saver.save(&session);
     println!("Serving at http://{}", server.local_addr());
 
-    for batch in debounce(events, Duration::from_millis(150), Duration::from_secs(1)) {
+    let wakes = debounce(
+        events,
+        Duration::from_millis(150),
+        Duration::from_secs(1),
+        Some(IDLE_SAVE),
+    );
+    for wake in wakes {
+        let batch = match wake {
+            Wake::Batch(batch) => batch,
+            Wake::Idle => {
+                saver.save_pending(&session);
+                continue;
+            }
+        };
         // Adding a watch can drop events for a moment (macOS restarts its event stream), so when the watches
         // change, one more rebuild picks up anything saved meanwhile: the session compares every file it depends
         // on, reported or not, so a missed event (`batch.rescan`) needs nothing more.
@@ -623,8 +651,9 @@ fn rebuild_and_serve(
                 plural(stats.rendered + stats.reused, "page", "pages"),
                 started.elapsed().as_millis()
             );
+            // Written once edits pause, so a burst of them never waits on the cache.
             if stats.rendered > 0 {
-                saver.save(session);
+                saver.pending = true;
             }
         }
         Err(failure) => {

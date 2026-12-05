@@ -499,3 +499,55 @@ fn serve_clean_deletes_the_cache_first() {
     assert!(!tmp.path().join(".reuben-cache/marker").exists());
     assert!(tmp.path().join(".reuben-cache/state").is_file());
 }
+
+fn state_modified(root: &Path) -> std::time::SystemTime {
+    std::fs::metadata(root.join(".reuben-cache/state"))
+        .and_then(|m| m.modified())
+        .unwrap()
+}
+
+#[test]
+fn serve_saves_the_cache_after_an_idle_second() {
+    let tmp = site("Hello\n");
+    let serve = start(tmp.path());
+    let before = state_modified(tmp.path());
+    tmp.child("content/index.md")
+        .write_str(&page("Edited"))
+        .unwrap();
+    wait_rebuilt(&serve);
+    let rebuilt = Instant::now();
+    while rebuilt.elapsed() < Duration::from_millis(300) {
+        assert_eq!(
+            state_modified(tmp.path()),
+            before,
+            "saved {:?} after the rebuild",
+            rebuilt.elapsed()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        wait_until(Duration::from_secs(3), || state_modified(tmp.path())
+            != before),
+        "no save within 3 s of the rebuild; stderr: {}",
+        serve_stderr(&serve)
+    );
+}
+
+#[test]
+fn serve_stopped_before_its_idle_save_starts_correctly_next_time() {
+    let tmp = site("Hello\n");
+    {
+        let serve = start(tmp.path());
+        tmp.child("content/index.md")
+            .write_str(&page("Edited"))
+            .unwrap();
+        wait_rebuilt(&serve);
+        // Dropping `serve` kills it at once, before its idle save.
+    }
+    let serve = start(tmp.path());
+    assert!(
+        body_contains(serve.port, "Edited"),
+        "stderr: {}",
+        serve_stderr(&serve)
+    );
+}

@@ -110,30 +110,53 @@ impl Batch {
     }
 }
 
-/// Collapses a burst of events into one [`Batch`] once no event has arrived for `quiet`, or once `max_wait` has
-/// passed since the burst's first event, so a steady stream of changes still rebuilds.
+/// What [`debounce`] yields.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// A burst of changes, as before.
+    Batch(Batch),
+    /// `idle` passed after the last batch with no event. Sent at most once between two batches.
+    Idle,
+}
+
+/// Collapses a burst of events into one [`Wake::Batch`] once no event has arrived for `quiet`, or once `max_wait`
+/// has passed since the burst's first event, so a steady stream of changes still rebuilds. With an `idle`, a
+/// [`Wake::Idle`] follows a batch when no event arrives for that long after it.
 /// Ends when the sender is gone and nothing is pending.
 pub fn debounce(
     rx: Receiver<notify::Result<Event>>,
     quiet: Duration,
     max_wait: Duration,
-) -> impl Iterator<Item = Batch> {
+    idle: Option<Duration>,
+) -> impl Iterator<Item = Wake> {
+    let mut since_batch = false;
     std::iter::from_fn(move || {
+        let first = match idle.filter(|_| since_batch) {
+            Some(idle) => match rx.recv_timeout(idle) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => {
+                    since_batch = false;
+                    return Some(Wake::Idle);
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+            },
+            None => rx.recv().ok()?,
+        };
         let mut batch = Batch::default();
-        batch.add(rx.recv().ok()?);
+        batch.add(first);
         let deadline = Instant::now() + max_wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Some(batch);
+                break;
             }
             match rx.recv_timeout(quiet.min(left)) {
                 Ok(event) => batch.add(event),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                    return Some(batch);
-                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
             }
         }
+        since_batch = true;
+        Some(Wake::Batch(batch))
     })
 }
 
@@ -375,7 +398,7 @@ mod tests {
     #[test]
     fn debounce_collapses_bursts() {
         let (tx, rx) = mpsc::channel();
-        let mut signals = debounce(rx, Duration::from_millis(150), Duration::from_secs(1));
+        let mut signals = debounce(rx, Duration::from_millis(150), Duration::from_secs(1), None);
         // Each burst is queued at once, so no scheduling delay can split it, and the gap between bursts is
         // far longer than the quiet period, so none can merge them.
         let sender = thread::spawn(move || {
@@ -403,8 +426,8 @@ mod tests {
             tx.send(event_for(p)).unwrap();
         }
         drop(tx);
-        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1));
-        let batch = batches.next().unwrap();
+        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None);
+        let batch = batch_of(batches.next());
         assert_eq!(
             batch.paths,
             BTreeSet::from([PathBuf::from("/s/a"), PathBuf::from("/s/b")])
@@ -419,25 +442,116 @@ mod tests {
         tx.send(Err(notify::Error::generic("x"))).unwrap();
         tx.send(event_for("/s/a")).unwrap();
         drop(tx);
-        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1));
-        let batch = batches.next().unwrap();
+        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None);
+        let batch = batch_of(batches.next());
         assert!(batch.rescan);
         assert_eq!(batch.paths, BTreeSet::from([PathBuf::from("/s/a")]));
 
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(Event::new(EventKind::Other))).unwrap();
         drop(tx);
-        let batch = debounce(rx, Duration::from_millis(50), Duration::from_secs(1))
-            .next()
-            .unwrap();
+        let batch =
+            batch_of(debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None).next());
         assert!(batch.rescan);
         assert!(batch.paths.is_empty());
+    }
+
+    fn batch_of(wake: Option<Wake>) -> Batch {
+        match wake {
+            Some(Wake::Batch(batch)) => batch,
+            other => panic!("expected a batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debounce_reports_idle_once_after_a_batch() {
+        let idle = Duration::from_millis(200);
+        let (tx, rx) = mpsc::channel();
+        let mut wakes = debounce(
+            rx,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            Some(idle),
+        );
+        tx.send(event_for("/s/a")).unwrap();
+        batch_of(wakes.next());
+        let batched = Instant::now();
+        assert_eq!(wakes.next(), Some(Wake::Idle));
+        assert!(
+            batched.elapsed() >= idle,
+            "idle after {:?}",
+            batched.elapsed()
+        );
+        // After an `Idle` the wait blocks, so the next item is the next batch however long it takes.
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            tx.send(event_for("/s/b")).unwrap();
+            tx
+        });
+        let batch = batch_of(wakes.next());
+        assert_eq!(batch.paths, BTreeSet::from([PathBuf::from("/s/b")]));
+        drop(sender.join().unwrap());
+        assert_eq!(wakes.next(), None, "channel closed");
+    }
+
+    #[test]
+    fn debounce_never_reports_idle_during_a_steady_stream() {
+        let (tx, rx) = mpsc::channel();
+        let mut wakes = debounce(
+            rx,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            Some(Duration::from_millis(200)),
+        );
+        // The sender keeps `tx` alive after its last event, so the stream's end is a quiet channel, not a closed one.
+        let sender = thread::spawn(move || {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(1500) {
+                tx.send(Ok(Event::default())).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            }
+            (tx, Instant::now())
+        });
+        let mut batches = 0;
+        let idle_at = loop {
+            match wakes.next() {
+                Some(Wake::Batch(_)) => batches += 1,
+                Some(Wake::Idle) => break Instant::now(),
+                None => panic!("channel closed"),
+            }
+        };
+        let (tx, ended) = sender.join().unwrap();
+        assert!(idle_at >= ended, "idle before the stream ended");
+        assert!(batches >= 2, "{batches} batches");
+        drop(tx);
+        assert_eq!(wakes.next(), None, "channel closed");
+    }
+
+    #[test]
+    fn debounce_without_idle_never_reports_idle() {
+        let (tx, rx) = mpsc::channel();
+        let mut wakes = debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None);
+        tx.send(event_for("/s/a")).unwrap();
+        batch_of(wakes.next());
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            tx.send(event_for("/s/b")).unwrap();
+        });
+        let batch = batch_of(wakes.next());
+        assert_eq!(batch.paths, BTreeSet::from([PathBuf::from("/s/b")]));
+        sender.join().unwrap();
+        assert_eq!(wakes.next(), None, "channel closed");
     }
 
     #[test]
     fn debounce_signals_during_a_steady_stream() {
         let (tx, rx) = mpsc::channel();
-        let mut signals = debounce(rx, Duration::from_millis(150), Duration::from_millis(500));
+        let mut signals = debounce(
+            rx,
+            Duration::from_millis(150),
+            Duration::from_millis(500),
+            None,
+        );
         let started = Instant::now();
         let sender = thread::spawn(move || {
             while started.elapsed() < Duration::from_secs(4)
