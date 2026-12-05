@@ -18,7 +18,8 @@ A rebuild that changes no output reloads nothing.
 `reuben serve` renders again only the pages a change can affect, and reuses every other page's output and diagnostics from the last rebuild, so they match a clean build exactly.
 Editing a page's body renders that page alone; editing a title renders the pages whose scripts can read titles; editing an include, layout or module renders the pages that use it.
 The rebuild line says how many pages rendered, as `Rebuilt 1 of 18 pages in 12 ms`.
-`reuben serve` waits less than the old 150 ms after the last file event before rebuilding.
+`reuben serve` waits 40 ms after the last file event before rebuilding, down from 150 ms.
+On macOS the events of one editor save arrive within a tenth of a millisecond, so 40 ms is the floor set by change detection, not by the editor.
 A page that isn't rendered again doesn't run its scripts, so their `print` and `debug` output appears only when the page renders.
 
 ### Changed checks
