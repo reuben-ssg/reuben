@@ -18,9 +18,22 @@ use reuben_core::config::Config;
 use reuben_core::highlight;
 use reuben_core::incremental::{Incremental, Rebuilt, cache_dir, remove_cache};
 use reuben_core::output::{Output, remove_output};
-use reuben_core::serve::watch::{Watcher, debounce};
+use reuben_core::serve::watch::{Wake, Watcher, debounce};
 use reuben_core::serve::{DevServer, LiveReload};
 use reuben_core::site::{BuildOptions, BuildReport, Failure, LoadOptions, RenderOptions, Site};
+
+/// How long `serve` waits after a rebuild with no further change before writing the cache, so the write never
+/// delays the next rebuild of a burst of edits.
+const IDLE_SAVE: Duration = Duration::from_secs(1);
+
+/// How long `serve` waits with no new file event before it rebuilds.
+/// The rule: twice the longest gap measured between the events of one editor save (`measure_save_event_gaps` in
+/// `serve/watch.rs`), at least 40 ms, rounded up to 10 ms, at most 150 ms.
+/// Measured on macOS 2026-12-04: the longest gap in 120 saves of four styles was 0.057 ms, so the 40 ms floor applies.
+const QUIET: Duration = Duration::from_millis(40);
+
+/// The longest `serve` lets a steady stream of events delay a rebuild.
+const MAX_WAIT: Duration = Duration::from_secs(1);
 
 /// The tastiest SSG.
 #[derive(Parser)]
@@ -58,15 +71,12 @@ enum Command {
         /// and one per core elsewhere. Deleting the previous output after a build isn't limited by it.
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
-        /// Build from .reuben-cache/: render only what changed and keep unchanged files.
-        #[arg(long, conflicts_with_all = ["clean", "no_cache"])]
+        /// Build from .reuben-cache/ and update it: render only what changed and keep unchanged files.
+        #[arg(long, conflicts_with = "clean")]
         cached: bool,
         /// Delete .reuben-cache/ and the output folder before building.
         #[arg(long)]
         clean: bool,
-        /// Don't read or write .reuben-cache/.
-        #[arg(long)]
-        no_cache: bool,
     },
     /// Serve the site from memory, rebuild on change and reload the browser.
     Serve {
@@ -152,18 +162,13 @@ fn main() -> ExitCode {
             jobs,
             cached,
             clean,
-            no_cache,
         } => build(
             root,
             out,
             drafts,
             env,
             resolve(jobs),
-            BuildCache {
-                cached,
-                clean,
-                no_cache,
-            },
+            BuildCache { cached, clean },
         ),
         Command::Serve {
             root,
@@ -209,7 +214,6 @@ fn main() -> ExitCode {
 struct BuildCache {
     cached: bool,
     clean: bool,
-    no_cache: bool,
 }
 
 fn build(
@@ -236,23 +240,19 @@ fn build(
             return ExitCode::FAILURE;
         }
     }
-    let result = if cache.no_cache {
+    let result = if !cache.cached {
         Site::load_and_build_for_exit(&root, &LoadOptions { env }, &opts)
     } else {
         let load = LoadOptions { env };
         let render = RenderOptions { drafts, jobs };
-        let mut session = if cache.cached {
-            Incremental::warm(&root, load, render, &cache_path)
-        } else {
-            Incremental::new(&root, load, render)
-        }
-        .for_exit();
+        let mut session = Incremental::warm(&root, load, render, &cache_path).for_exit();
         // The cache's output index records the path, so it must mean the same folder from any working directory.
         let abs_out = std::path::absolute(&opts.out).unwrap_or_else(|_| opts.out.clone());
         let result = session.build(&abs_out);
         CacheSaver {
             dir: Some(cache_path),
             last_error: None,
+            pending: false,
         }
         .save(&session);
         // The process exits next, so the session is left for the operating system to reclaim.
@@ -481,9 +481,20 @@ struct CacheSaver {
     dir: Option<PathBuf>,
     /// The last error printed, so a read-only folder warns once rather than after every save.
     last_error: Option<String>,
+    /// A rebuild changed the session since the last save.
+    pending: bool,
 }
 
 impl CacheSaver {
+    /// Writes the session if a rebuild changed it since the last save.
+    /// This may write the state left by a failed rebuild that followed a successful one, which is a valid cache:
+    /// a failed warm rebuild keeps its results, and after a panic `save` writes nothing.
+    fn save_pending(&mut self, session: &Incremental) {
+        if std::mem::take(&mut self.pending) {
+            self.save(session);
+        }
+    }
+
     fn save(&mut self, session: &Incremental) {
         let Some(dir) = &self.dir else { return };
         match session.save(dir) {
@@ -528,6 +539,7 @@ fn serve(
     let mut saver = CacheSaver {
         dir: (!cache.no_cache).then_some(cache_path),
         last_error: None,
+        pending: false,
     };
     let Rebuilt {
         config,
@@ -571,7 +583,15 @@ fn serve(
     saver.save(&session);
     println!("Serving at http://{}", server.local_addr());
 
-    for batch in debounce(events, Duration::from_millis(150), Duration::from_secs(1)) {
+    let wakes = debounce(events, QUIET, MAX_WAIT, Some(IDLE_SAVE));
+    for wake in wakes {
+        let batch = match wake {
+            Wake::Batch(batch) => batch,
+            Wake::Idle => {
+                saver.save_pending(&session);
+                continue;
+            }
+        };
         // Adding a watch can drop events for a moment (macOS restarts its event stream), so when the watches
         // change, one more rebuild picks up anything saved meanwhile: the session compares every file it depends
         // on, reported or not, so a missed event (`batch.rescan`) needs nothing more.
@@ -637,8 +657,9 @@ fn rebuild_and_serve(
                 plural(stats.rendered + stats.reused, "page", "pages"),
                 started.elapsed().as_millis()
             );
+            // Written once edits pause, so a burst of them never waits on the cache.
             if stats.rendered > 0 {
-                saver.save(session);
+                saver.pending = true;
             }
         }
         Err(failure) => {

@@ -88,6 +88,20 @@ Update it in one pull request to that repo:
 
 npm provenance points at `publish-npm.yml` on the commit of `main` at publish time, not at the tagged commit.
 
+## Benchmarks
+
+Time the three measures on the Mac, on AC power, from a checkout in a folder whose name ends in `.noindex`, with Firefox and Delta quit.
+
+1. A clean build against the last release: `scripts/bench-against.sh vX.Y.Z`.
+   It saves the tag's `build` bench numbers as a criterion baseline, then runs the bench here against them.
+   The spec wants the difference within noise.
+2. A one-page edit on a 10,000-page site: `cargo bench -p reuben-core --bench incremental`.
+   The spec wants the rebuild in tens of milliseconds.
+3. Save to reload on the docs site: `REUBEN_LATENCY_SITE=<docs folder> REUBEN_LATENCY_PAGE=<page, relative to it> cargo test --release -p reuben --test serve_cli save_to_reload_latency -- --ignored --nocapture`.
+   It prints the minimum, median and maximum over 20 saves, which the quiet period should dominate.
+4. Peak memory of `reuben build` on a 5,000-page `testsite` site, measured with `/usr/bin/time -l`, for the previous release and for the branch.
+   This guards the memory anti-goal, so the branch should not use more than the release.
+
 ## History
 
 Version 0.1.0 was published to npm as the unscoped `reuben-ssg`, which is deprecated in favour of `@reuben-ssg/reuben`.

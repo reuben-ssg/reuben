@@ -110,30 +110,53 @@ impl Batch {
     }
 }
 
-/// Collapses a burst of events into one [`Batch`] once no event has arrived for `quiet`, or once `max_wait` has
-/// passed since the burst's first event, so a steady stream of changes still rebuilds.
+/// What [`debounce`] yields.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// A burst of changes, collapsed by the quiet period.
+    Batch(Batch),
+    /// `idle` passed after the last batch with no event. Sent at most once between two batches.
+    Idle,
+}
+
+/// Collapses a burst of events into one [`Wake::Batch`] once no event has arrived for `quiet`, or once `max_wait`
+/// has passed since the burst's first event, so a steady stream of changes still rebuilds. With an `idle`, a
+/// [`Wake::Idle`] follows a batch when no event arrives for that long after it.
 /// Ends when the sender is gone and nothing is pending.
 pub fn debounce(
     rx: Receiver<notify::Result<Event>>,
     quiet: Duration,
     max_wait: Duration,
-) -> impl Iterator<Item = Batch> {
+    idle: Option<Duration>,
+) -> impl Iterator<Item = Wake> {
+    let mut since_batch = false;
     std::iter::from_fn(move || {
+        let first = match idle.filter(|_| since_batch) {
+            Some(idle) => match rx.recv_timeout(idle) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => {
+                    since_batch = false;
+                    return Some(Wake::Idle);
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+            },
+            None => rx.recv().ok()?,
+        };
         let mut batch = Batch::default();
-        batch.add(rx.recv().ok()?);
+        batch.add(first);
         let deadline = Instant::now() + max_wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Some(batch);
+                break;
             }
             match rx.recv_timeout(quiet.min(left)) {
                 Ok(event) => batch.add(event),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                    return Some(batch);
-                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
             }
         }
+        since_batch = true;
+        Some(Wake::Batch(batch))
     })
 }
 
@@ -370,12 +393,13 @@ mod tests {
     use crate::config;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+    use std::fs;
     use std::thread;
 
     #[test]
     fn debounce_collapses_bursts() {
         let (tx, rx) = mpsc::channel();
-        let mut signals = debounce(rx, Duration::from_millis(150), Duration::from_secs(1));
+        let mut signals = debounce(rx, Duration::from_millis(150), Duration::from_secs(1), None);
         // Each burst is queued at once, so no scheduling delay can split it, and the gap between bursts is
         // far longer than the quiet period, so none can merge them.
         let sender = thread::spawn(move || {
@@ -403,8 +427,8 @@ mod tests {
             tx.send(event_for(p)).unwrap();
         }
         drop(tx);
-        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1));
-        let batch = batches.next().unwrap();
+        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None);
+        let batch = batch_of(batches.next());
         assert_eq!(
             batch.paths,
             BTreeSet::from([PathBuf::from("/s/a"), PathBuf::from("/s/b")])
@@ -419,25 +443,116 @@ mod tests {
         tx.send(Err(notify::Error::generic("x"))).unwrap();
         tx.send(event_for("/s/a")).unwrap();
         drop(tx);
-        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1));
-        let batch = batches.next().unwrap();
+        let mut batches = debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None);
+        let batch = batch_of(batches.next());
         assert!(batch.rescan);
         assert_eq!(batch.paths, BTreeSet::from([PathBuf::from("/s/a")]));
 
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(Event::new(EventKind::Other))).unwrap();
         drop(tx);
-        let batch = debounce(rx, Duration::from_millis(50), Duration::from_secs(1))
-            .next()
-            .unwrap();
+        let batch =
+            batch_of(debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None).next());
         assert!(batch.rescan);
         assert!(batch.paths.is_empty());
+    }
+
+    fn batch_of(wake: Option<Wake>) -> Batch {
+        match wake {
+            Some(Wake::Batch(batch)) => batch,
+            other => panic!("expected a batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn debounce_reports_idle_once_after_a_batch() {
+        let idle = Duration::from_millis(200);
+        let (tx, rx) = mpsc::channel();
+        let mut wakes = debounce(
+            rx,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            Some(idle),
+        );
+        tx.send(event_for("/s/a")).unwrap();
+        batch_of(wakes.next());
+        let batched = Instant::now();
+        assert_eq!(wakes.next(), Some(Wake::Idle));
+        assert!(
+            batched.elapsed() >= idle,
+            "idle after {:?}",
+            batched.elapsed()
+        );
+        // After an `Idle` the wait blocks, so the next item is the next batch however long it takes.
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            tx.send(event_for("/s/b")).unwrap();
+            tx
+        });
+        let batch = batch_of(wakes.next());
+        assert_eq!(batch.paths, BTreeSet::from([PathBuf::from("/s/b")]));
+        drop(sender.join().unwrap());
+        assert_eq!(wakes.next(), None, "channel closed");
+    }
+
+    #[test]
+    fn debounce_never_reports_idle_during_a_steady_stream() {
+        let (tx, rx) = mpsc::channel();
+        let mut wakes = debounce(
+            rx,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            Some(Duration::from_millis(400)),
+        );
+        // The sender keeps `tx` alive after its last event, so the stream's end is a quiet channel, not a closed one.
+        let sender = thread::spawn(move || {
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(1500) {
+                tx.send(Ok(Event::default())).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            }
+            (tx, Instant::now())
+        });
+        let mut batches = 0;
+        let idle_at = loop {
+            match wakes.next() {
+                Some(Wake::Batch(_)) => batches += 1,
+                Some(Wake::Idle) => break Instant::now(),
+                None => panic!("channel closed"),
+            }
+        };
+        let (tx, ended) = sender.join().unwrap();
+        assert!(idle_at >= ended, "idle before the stream ended");
+        assert!(batches >= 2, "{batches} batches");
+        drop(tx);
+        assert_eq!(wakes.next(), None, "channel closed");
+    }
+
+    #[test]
+    fn debounce_without_idle_never_reports_idle() {
+        let (tx, rx) = mpsc::channel();
+        let mut wakes = debounce(rx, Duration::from_millis(50), Duration::from_secs(1), None);
+        tx.send(event_for("/s/a")).unwrap();
+        batch_of(wakes.next());
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            tx.send(event_for("/s/b")).unwrap();
+        });
+        let batch = batch_of(wakes.next());
+        assert_eq!(batch.paths, BTreeSet::from([PathBuf::from("/s/b")]));
+        sender.join().unwrap();
+        assert_eq!(wakes.next(), None, "channel closed");
     }
 
     #[test]
     fn debounce_signals_during_a_steady_stream() {
         let (tx, rx) = mpsc::channel();
-        let mut signals = debounce(rx, Duration::from_millis(150), Duration::from_millis(500));
+        let mut signals = debounce(
+            rx,
+            Duration::from_millis(150),
+            Duration::from_millis(500),
+            None,
+        );
         let started = Instant::now();
         let sender = thread::spawn(move || {
             while started.elapsed() < Duration::from_secs(4)
@@ -583,5 +698,113 @@ mod tests {
         assert!(!state.accepts(&root.join("content/index.md~")));
         assert!(!state.accepts(&root.join("content/.hidden")));
         assert!(state.accepts(&root.join("content/index.md")));
+    }
+
+    /// Prints the gaps between the events of one editor save, for choosing the quiet period.
+    /// Run it on an otherwise idle machine: `cargo test -p reuben-core --lib measure_save_event_gaps -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing measurement, run by hand"]
+    fn measure_save_event_gaps() {
+        const SAVES: usize = 30;
+        let tmp = TempDir::new().unwrap();
+        tmp.child("content/a.md").write_str("# A\n").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = config::load(&root, None).unwrap();
+        let (mut watcher, events) = Watcher::new(&root).unwrap();
+        watcher.sync(Some(&cfg), None);
+        let page = root.join("content/a.md");
+
+        type Save = fn(&Path);
+        let styles: [(&str, Save); 4] = [
+            ("write in place", |page| {
+                fs::write(page, "# A\nedit\n").unwrap();
+            }),
+            ("temp file then rename", |page| {
+                let temp = page.with_file_name(".a.md.tmp");
+                fs::write(&temp, "# A\nedit\n").unwrap();
+                fs::File::open(&temp).unwrap().sync_all().unwrap();
+                fs::rename(&temp, page).unwrap();
+            }),
+            ("remove then create", |page| {
+                fs::remove_file(page).unwrap();
+                fs::write(page, "# A\nedit\n").unwrap();
+            }),
+            ("backup then write in place", |page| {
+                let backup = page.with_file_name("a.md~");
+                fs::write(&backup, "# A\n").unwrap();
+                fs::File::open(&backup).unwrap().sync_all().unwrap();
+                fs::write(page, "# A\nedit\n").unwrap();
+            }),
+        ];
+
+        let mut longest = Duration::ZERO;
+        for (name, save) in styles {
+            let mut gaps_ms: Vec<f64> = Vec::new();
+            let mut late = 0usize;
+            for _ in 0..SAVES {
+                // Events still arriving from the previous save.
+                while events.try_recv().is_ok() {
+                    late += 1;
+                }
+                save(&page);
+                let window_end = Instant::now() + Duration::from_millis(250);
+                let mut arrivals = Vec::new();
+                while let Some(left) = window_end.checked_duration_since(Instant::now()) {
+                    match events.recv_timeout(left) {
+                        Ok(_) => arrivals.push(Instant::now()),
+                        Err(_) => break,
+                    }
+                }
+                assert!(!arrivals.is_empty(), "{name}: a save produced no event");
+                for pair in arrivals.windows(2) {
+                    let gap = pair[1] - pair[0];
+                    longest = longest.max(gap);
+                    gaps_ms.push(gap.as_secs_f64() * 1000.0);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            gaps_ms.sort_by(f64::total_cmp);
+            let (median, p99, max) = match gaps_ms.len() {
+                0 => (0.0, 0.0, 0.0),
+                n => (
+                    gaps_ms[n / 2],
+                    gaps_ms[((n * 99).div_ceil(100)).saturating_sub(1).min(n - 1)],
+                    gaps_ms[n - 1],
+                ),
+            };
+            println!(
+                "{name}: {} gaps, median {median:.3} ms, p99 {p99:.3} ms, max {max:.3} ms, {late} late events",
+                gaps_ms.len()
+            );
+            if late > 0 {
+                println!(
+                    "{name}: events arrived after the 250 ms window, so its gaps may exceed the window and the cap applies"
+                );
+            }
+        }
+
+        println!(
+            "longest gap {:.3} ms, so the quiet period is {} ms",
+            longest.as_secs_f64() * 1000.0,
+            quiet_for(longest).as_millis()
+        );
+    }
+
+    /// The quiet period is twice the longest gap, at least 40 ms (the incremental change detection
+    /// distrusts files modified within 20 ms of a rebuild), rounded up to 10 ms and capped at 150 ms.
+    fn quiet_for(longest: Duration) -> Duration {
+        let doubled_ms = (longest.as_nanos() * 2).div_ceil(1_000_000);
+        let quiet_ms = doubled_ms.max(40).div_ceil(10) * 10;
+        Duration::from_millis(quiet_ms.min(150) as u64)
+    }
+
+    #[test]
+    fn quiet_period_rule() {
+        let ms = Duration::from_millis;
+        assert_eq!(quiet_for(Duration::ZERO), ms(40));
+        assert_eq!(quiet_for(ms(20)), ms(40));
+        assert_eq!(quiet_for(ms(21)), ms(50));
+        assert_eq!(quiet_for(ms(74)), ms(150));
+        assert_eq!(quiet_for(Duration::from_secs(1)), ms(150));
     }
 }

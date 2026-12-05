@@ -18,6 +18,8 @@ A rebuild that changes no output reloads nothing.
 `reuben serve` renders again only the pages a change can affect, and reuses every other page's output and diagnostics from the last rebuild, so they match a clean build exactly.
 Editing a page's body renders that page alone; editing a title renders the pages whose scripts can read titles; editing an include, layout or module renders the pages that use it.
 The rebuild line says how many pages rendered, as `Rebuilt 1 of 18 pages in 12 ms`.
+`reuben serve` waits 40 ms after the last file event before rebuilding, down from 150 ms.
+On macOS the events of one editor save arrive within a tenth of a millisecond, so 40 ms is the floor set by change detection, not by the editor.
 A page that isn't rendered again doesn't run its scripts, so their `print` and `debug` output appears only when the page renders.
 
 ### Changed checks
@@ -49,13 +51,16 @@ Neither script rule warns about the blocks or sidecar of a draft that the build 
 `reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.
 `reuben serve` saves what it rendered to `.reuben-cache/` and starts from it when the cache matches the run (the same Reuben version, `--env`, `--drafts` and site root), so only the pages that changed since render again.
 `reuben serve --clean` deletes `.reuben-cache/` before starting, and `--no-cache` neither reads nor writes it.
-`reuben build` saves what it rendered to `.reuben-cache/` too, and `reuben build --cached` builds from it, rendering only what changed and keeping the unchanged files in the output folder.
-`reuben build --clean` deletes `.reuben-cache/` and the output folder before building, and `--no-cache` neither reads nor writes the cache.
+`reuben build --cached` builds from `.reuben-cache/` and updates it, rendering only what changed and keeping the unchanged files in the output folder.
+A plain `reuben build` neither reads nor writes the cache.
+`reuben build --clean` deletes `.reuben-cache/` and the output folder before building.
 `reuben new` adds `.reuben-cache/` to the site's `.gitignore`.
 
 ### Library API
 
-`serve::DevServer::start` takes a `serve::LiveReload`, and `serve::watch::debounce` yields a `serve::watch::Batch` of the changed paths.
+`serve::DevServer::start` takes a `serve::LiveReload`.
+`serve::watch::debounce` now takes `idle: Option<Duration>` as a fourth argument and yields `serve::watch::Wake`, which is `Batch(Batch)` or `Idle`.
+`Idle` is sent at most once after a batch, when `idle` passes with no event.
 New module `incremental`: `Incremental` is the session `serve` keeps between rebuilds, with `rebuild`, `reset` and the `Rebuilt` and `RebuildStats` it returns.
 `Incremental::warm` starts a session from a saved cache, `save` writes one, and `build` builds into an output folder, linking unchanged files from the last build.
 `incremental::cache_dir` names the cache folder for a site root, and `remove_cache` deletes it.

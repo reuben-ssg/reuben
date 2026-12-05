@@ -330,21 +330,10 @@ fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-fn build_writes_the_cache_by_default() {
+fn build_writes_no_cache_by_default() {
     let tmp = fixture("basic");
     reuben()
         .args(["build", "--root"])
-        .arg(tmp.path())
-        .assert()
-        .success();
-    assert!(tmp.path().join(".reuben-cache/state").is_file());
-}
-
-#[test]
-fn build_no_cache_writes_no_cache() {
-    let tmp = fixture("basic");
-    reuben()
-        .args(["build", "--no-cache", "--root"])
         .arg(tmp.path())
         .assert()
         .success();
@@ -352,13 +341,24 @@ fn build_no_cache_writes_no_cache() {
 }
 
 #[test]
-fn build_cached_matches_a_clean_build() {
+fn build_has_no_no_cache_flag() {
     let tmp = fixture("basic");
     reuben()
-        .args(["build", "--root"])
+        .args(["build", "--no-cache", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn build_cached_writes_the_cache_and_reuses_it() {
+    let tmp = fixture("basic");
+    reuben()
+        .args(["build", "--cached", "--root"])
         .arg(tmp.path())
         .assert()
         .success();
+    assert!(tmp.path().join(".reuben-cache/state").is_file());
     let page = tmp.path().join("content/about.md");
     let text = std::fs::read_to_string(&page).unwrap();
     std::fs::write(&page, format!("{text}\nAn added paragraph.\n")).unwrap();
@@ -369,7 +369,7 @@ fn build_cached_matches_a_clean_build() {
         .success();
     let clean = tmp.path().join("clean");
     reuben()
-        .args(["build", "--no-cache", "--root"])
+        .args(["build", "--root"])
         .arg(tmp.path())
         .arg("--out")
         .arg(&clean)
@@ -378,6 +378,38 @@ fn build_cached_matches_a_clean_build() {
     let cached = tree(&tmp.path().join("dist"));
     assert!(cached.contains_key("about/index.html"));
     assert_eq!(cached, tree(&clean));
+}
+
+#[test]
+fn build_cached_after_a_plain_build_matches_a_clean_build() {
+    let tmp = fixture("basic");
+    let cached_build = || {
+        reuben()
+            .args(["build", "--cached", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success();
+    };
+    cached_build();
+    let page = tmp.path().join("content/about.md");
+    let text = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, format!("{text}\nAn added paragraph.\n")).unwrap();
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    std::fs::write(&page, &text).unwrap();
+    cached_build();
+    let clean = tmp.path().join("clean");
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .arg("--out")
+        .arg(&clean)
+        .assert()
+        .success();
+    assert_eq!(tree(&tmp.path().join("dist")), tree(&clean));
 }
 
 #[test]
@@ -419,15 +451,13 @@ fn build_clean_refuses_a_foreign_output_folder() {
 }
 
 #[test]
-fn build_cached_conflicts_with_clean_and_no_cache() {
+fn build_cached_conflicts_with_clean() {
     let tmp = fixture("basic");
-    for other in ["--clean", "--no-cache"] {
-        reuben()
-            .args(["build", "--cached", other, "--root"])
-            .arg(tmp.path())
-            .assert()
-            .code(2);
-    }
+    reuben()
+        .args(["build", "--cached", "--clean", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .code(2);
 }
 
 #[test]
@@ -437,7 +467,7 @@ fn build_succeeds_when_the_cache_cannot_be_written() {
         .write_str("not a folder")
         .unwrap();
     reuben()
-        .args(["build", "--root"])
+        .args(["build", "--cached", "--root"])
         .arg(tmp.path())
         .assert()
         .success()

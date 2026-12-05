@@ -499,3 +499,176 @@ fn serve_clean_deletes_the_cache_first() {
     assert!(!tmp.path().join(".reuben-cache/marker").exists());
     assert!(tmp.path().join(".reuben-cache/state").is_file());
 }
+
+fn state_modified(root: &Path) -> std::time::SystemTime {
+    std::fs::metadata(root.join(".reuben-cache/state"))
+        .and_then(|m| m.modified())
+        .unwrap()
+}
+
+#[test]
+fn serve_saves_the_cache_after_an_idle_second() {
+    let tmp = site("Hello\n");
+    let serve = start(tmp.path());
+    let before = state_modified(tmp.path());
+    tmp.child("content/index.md")
+        .write_str(&page("Edited"))
+        .unwrap();
+    wait_rebuilt(&serve);
+    let rebuilt = Instant::now();
+    while rebuilt.elapsed() < Duration::from_millis(300) {
+        assert_eq!(
+            state_modified(tmp.path()),
+            before,
+            "saved {:?} after the rebuild",
+            rebuilt.elapsed()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        wait_until(Duration::from_secs(3), || state_modified(tmp.path())
+            != before),
+        "no save within 3 s of the rebuild; stderr: {}",
+        serve_stderr(&serve)
+    );
+}
+
+#[test]
+fn serve_stopped_before_its_idle_save_starts_correctly_next_time() {
+    let tmp = site("Hello\n");
+    {
+        let serve = start(tmp.path());
+        tmp.child("content/index.md")
+            .write_str(&page("Edited"))
+            .unwrap();
+        wait_rebuilt(&serve);
+        // Dropping `serve` kills it at once, before its idle save.
+    }
+    let serve = start(tmp.path());
+    assert!(
+        body_contains(serve.port, "Edited"),
+        "stderr: {}",
+        serve_stderr(&serve)
+    );
+}
+
+/// Copies the folder `from` to `to`, skipping entries whose name starts with a dot (a checkout's `.git` and
+/// `.worktrees` are large) and symlinks.
+fn copy_site(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_site(&entry.path(), &target);
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Measures the time from saving a page to the live-reload stream announcing it, 20 times.
+/// Run by hand: `cargo test -p reuben --test serve_cli save_to_reload_latency -- --ignored --nocapture`.
+/// `REUBEN_LATENCY_SITE` names the site to copy and `REUBEN_LATENCY_PAGE` the page in it to edit, relative to
+/// the site; they default to the core crate's `docs_like` fixture and its `content/cli.md`.
+#[test]
+#[ignore = "measures time; run by hand"]
+fn save_to_reload_latency() {
+    let site_dir = std::env::var_os("REUBEN_LATENCY_SITE").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../reuben-core/tests/fixtures/docs_like"),
+        Into::into,
+    );
+    let page_rel = std::env::var("REUBEN_LATENCY_PAGE").unwrap_or_else(|_| "content/cli.md".into());
+    let tmp = TempDir::new().unwrap();
+    copy_site(&site_dir, tmp.path());
+    settle(tmp.path());
+    let page = tmp.path().join(&page_rel);
+    let serve = start(tmp.path());
+
+    let mut live = TcpStream::connect(("127.0.0.1", serve.port)).unwrap();
+    write!(
+        live,
+        "GET /__reuben/live HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"
+    )
+    .unwrap();
+    live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut events = BufReader::new(live);
+    // The response head, so what follows is the event stream.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        events.read_line(&mut line).expect("live response head");
+        if line == "\r\n" {
+            break;
+        }
+    }
+
+    let mut text = std::fs::read_to_string(&page).unwrap();
+    let mut times = Vec::new();
+    let mut saved = state_modified(tmp.path());
+    for round in 0..20 {
+        if round > 0 {
+            // The serve loop saves its cache after an idle second, on the loop thread, which would delay a
+            // rebuild that started meanwhile. So wait for that save (the state file's modified time changes),
+            // then a further 50 ms. The save comes over a second after the last rebuild, so this write's
+            // modified time also differs from the last write's, and the session sees a change, not a racy file.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while state_modified(tmp.path()) == saved {
+                assert!(
+                    Instant::now() < deadline,
+                    "no cache save within 5 s of reload {}; stderr: {}",
+                    round - 1,
+                    serve_stderr(&serve)
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        saved = state_modified(tmp.path());
+        // Drop anything still pending on the stream, so a stale `event: change` can't match this round.
+        events
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        while events.read_line(&mut line).is_ok_and(|n| n > 0) {}
+        events
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        text.push('x');
+        let start = Instant::now();
+        std::fs::write(&page, &text).unwrap();
+        loop {
+            line.clear();
+            let n = events.read_line(&mut line).unwrap_or_else(|e| {
+                panic!(
+                    "no reload within 5 s of save {round}: {e}; stderr: {}",
+                    serve_stderr(&serve)
+                )
+            });
+            assert!(n > 0, "live stream closed");
+            if line.starts_with("event: change") {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no reload within 5 s of save {round}"
+            );
+        }
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(5), "save {round} took {took:?}");
+        times.push(took);
+    }
+    times.sort();
+    println!(
+        "save to reload over {} saves: min {} ms, median {} ms, max {} ms",
+        times.len(),
+        times[0].as_millis(),
+        times[times.len() / 2].as_millis(),
+        times[times.len() - 1].as_millis()
+    );
+}
