@@ -281,7 +281,10 @@ fn parse(bytes: &[u8]) -> Option<Loaded> {
             (Some(mut rendered), Some((offset, len))) => {
                 let start = usize::try_from(offset).ok()?;
                 let end = start.checked_add(usize::try_from(len).ok()?)?;
-                rendered.html = std::str::from_utf8(html.get(start..end)?).ok()?.to_owned();
+                rendered.html = std::str::from_utf8(html.get(start..end)?)
+                    .ok()?
+                    .to_owned()
+                    .into();
                 results.insert(page.source.clone(), rendered);
             }
             (None, None) => {}
@@ -353,9 +356,11 @@ pub(crate) mod local_links {
         }))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<LocalLink>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>, T: From<Vec<LocalLink>>>(
+        d: D,
+    ) -> Result<T, D::Error> {
         let links = Vec::<Link>::deserialize(d)?;
-        Ok(links
+        let links: Vec<LocalLink> = links
             .into_iter()
             .map(|l| LocalLink {
                 href: l.href,
@@ -365,6 +370,7 @@ pub(crate) mod local_links {
                     Kind::Resource => LinkKind::Resource,
                 },
             })
-            .collect())
+            .collect();
+        Ok(links.into())
     }
 }

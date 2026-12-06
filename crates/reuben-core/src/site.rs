@@ -185,21 +185,22 @@ impl From<Vec<Error>> for Failure {
     }
 }
 
-/// A page's rendered text and what the checks found in it.
+/// A page's rendered text and what the checks found in it. Everything but the findings is shared, so a session
+/// reusing the result copies only those.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Rendered {
     /// Kept out of the cache's JSON: the cache file holds every page's HTML in a section of its own.
     #[serde(skip)]
-    pub(crate) html: String,
+    pub(crate) html: Arc<String>,
     findings: Vec<Finding>,
     /// Local links of the page, to be checked once every output file is known.
     #[serde(with = "crate::incremental::cache::local_links")]
-    links: Vec<LocalLink>,
+    links: Arc<Vec<LocalLink>>,
     /// Every id in the page, for the anchors other pages link to. `None` when the HTML pass was skipped: the ids are
     /// then collected only if a link asks for one of them.
-    ids: Option<HashSet<String>>,
+    ids: Option<Arc<HashSet<String>>>,
     /// The `#anchor`s this page's source links ask for, to be checked against their target's ids.
-    anchors: Vec<AnchorRequest>,
+    anchors: Arc<Vec<AnchorRequest>>,
 }
 
 /// Gives a render earlier results for pages whose inputs haven't changed.
@@ -230,11 +231,11 @@ struct Session<'r> {
 impl Rendered {
     fn unchecked(html: String) -> Self {
         Self {
-            html,
+            html: html.into(),
             findings: Vec::new(),
-            links: Vec::new(),
+            links: Arc::default(),
             ids: None,
-            anchors: Vec::new(),
+            anchors: Arc::default(),
         }
     }
 }
@@ -248,12 +249,12 @@ struct Merged<'a> {
     templates: CssTemplates,
     partial_pages: usize,
     findings: Vec<Finding>,
-    page_links: Vec<(&'a Page, Vec<LocalLink>)>,
+    page_links: Vec<(&'a Page, Arc<Vec<LocalLink>>)>,
     /// Only Markdown pages are anchor targets, keyed by their path under `content/`.
-    page_ids: HashMap<&'a Path, HashSet<String>>,
+    page_ids: HashMap<&'a Path, Arc<HashSet<String>>>,
     /// Markdown pages whose ids weren't collected as they rendered, keyed like `page_ids`.
     unscanned: HashMap<&'a Path, &'a Page>,
-    page_anchors: Vec<(&'a Page, Vec<AnchorRequest>)>,
+    page_anchors: Vec<(&'a Page, Arc<Vec<AnchorRequest>>)>,
     /// HTML pages were written to staging as they rendered.
     staged: bool,
     /// The `keep` globs when hashing is on.
@@ -684,11 +685,11 @@ impl Site {
                 if let Err(e) = stage.write(&page.route.file, done.html.as_bytes()) {
                     return Err(Failed {
                         errors: vec![e],
-                        anchors: done.anchors,
+                        anchors: Arc::unwrap_or_clone(done.anchors),
                     });
                 }
                 let hash = session.map(|_| xxhash_rust::xxh3::xxh3_64(done.html.as_bytes()));
-                done.html = String::new();
+                done.html = Arc::default();
                 Ok((done, hash))
             };
         let render_one =
@@ -1004,7 +1005,7 @@ impl Site {
         for (page, result) in wanted.into_iter().zip(scanned) {
             match result {
                 Some(Ok(ids)) => {
-                    page_ids.insert(page.rel.as_path(), ids);
+                    page_ids.insert(page.rel.as_path(), Arc::new(ids));
                 }
                 Some(Err(e)) => errors.push(e),
                 None => debug_assert!(
@@ -1017,7 +1018,7 @@ impl Site {
         // Unlike `link-target`, this runs on a failed build too: a target that didn't render is skipped, not blamed.
         for (page, anchors) in &page_anchors {
             let start = findings.len();
-            for anchor in anchors {
+            for anchor in anchors.iter() {
                 let missing = page_ids
                     .get(anchor.target.as_path())
                     .is_some_and(|ids| !ids.contains(&anchor.fragment));
@@ -1117,7 +1118,7 @@ impl Site {
             if is_css(&page.route.file) {
                 let text = result
                     .as_ref()
-                    .map_or_else(|_| String::new(), |r| r.html.clone());
+                    .map_or_else(|_| String::new(), |r| r.html.to_string());
                 m.templates
                     .rendered
                     .insert(css::normalize(&page.source), text);
@@ -1129,7 +1130,7 @@ impl Site {
                         &page.route.file,
                         &page.source,
                         page.from_static,
-                        CssInput::Text(done.html),
+                        CssInput::Text(Arc::unwrap_or_clone(done.html)),
                     );
                     let hashable = m.hashable(&page.route.file);
                     m.css_jobs.push((job, hashable));
@@ -1151,13 +1152,14 @@ impl Site {
                     let file = if m.staged {
                         OutputFile::Staged
                     } else {
-                        OutputFile::Bytes(done.html.into_bytes())
+                        // Copied only when a session keeps the text for the next rebuild.
+                        OutputFile::Bytes(Arc::unwrap_or_clone(done.html).into_bytes())
                     };
                     m.output.files.insert(page.route.file.clone(), file);
                 }
                 Err(mut failed) => {
                     m.errors.append(&mut failed.errors);
-                    m.page_anchors.push((page, failed.anchors));
+                    m.page_anchors.push((page, Arc::new(failed.anchors)));
                 }
             }
         }
@@ -1592,13 +1594,13 @@ fn check_html(
         tree.map_or_else(Default::default, |t| (t.findings, t.reported_ids));
     if !page.rules.any_html_rule() {
         check::presort(&mut findings);
-        let ids = ids_now.then(|| check::page_ids(&page.source, &html));
+        let ids = ids_now.then(|| Arc::new(check::page_ids(&page.source, &html)));
         return Rendered {
-            html,
+            html: html.into(),
             findings,
-            links: Vec::new(),
+            links: Arc::default(),
             ids,
-            anchors,
+            anchors: Arc::new(anchors),
         };
     }
     let report = check::html_pass(
@@ -1611,11 +1613,11 @@ fn check_html(
     findings.extend(report.findings);
     check::presort(&mut findings);
     Rendered {
-        html,
+        html: html.into(),
         findings,
-        links: report.links,
-        ids: Some(report.ids),
-        anchors,
+        links: Arc::new(report.links),
+        ids: Some(Arc::new(report.ids)),
+        anchors: Arc::new(anchors),
     }
 }
 
@@ -2390,6 +2392,38 @@ mod tests {
         assert_eq!(again, clean);
     }
 
+    /// A result handed out for reuse shares its text, links, ids and anchors with the stored one; only its findings are
+    /// copied.
+    #[test]
+    fn a_reused_result_shares_all_but_its_findings() {
+        let tmp = reuse_site(false);
+        let site = Site::load(tmp.path()).unwrap();
+        let opts = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let (_, done) = site.render_reusing(&opts, &Stored(HashMap::new()));
+        let stored = Stored(
+            done.into_iter()
+                .map(|d| (d.source, d.result.unwrap()))
+                .collect(),
+        );
+        let index = site.pages.iter().find(|p| p.rel == Path::new("index.md"));
+        let index = index.unwrap();
+        let reused = stored
+            .reuse(index, &AssetMap::new(false, "/"), false)
+            .unwrap();
+        let kept = &stored.0[&index.source];
+        assert!(Arc::ptr_eq(&reused.html, &kept.html));
+        assert!(Arc::ptr_eq(&reused.links, &kept.links));
+        assert!(Arc::ptr_eq(&reused.anchors, &kept.anchors));
+        assert!(Arc::ptr_eq(
+            reused.ids.as_ref().unwrap(),
+            kept.ids.as_ref().unwrap()
+        ));
+        assert!(!reused.links.is_empty());
+    }
+
     /// Tests that switch [`check::LEGACY_SORT`] take turns.
     static LEGACY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2550,7 +2584,7 @@ mod tests {
         );
         let skipped = check_html(&page, html.to_string(), None, Vec::new(), false);
         assert_eq!(skipped.findings, full.findings);
-        assert_eq!(skipped.links, full.links);
+        assert_eq!(*skipped.links, full.links);
         assert_eq!(skipped.ids, None);
         assert_eq!(check::page_ids(&page.source, html), full.ids);
     }
