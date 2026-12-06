@@ -27,8 +27,8 @@ use crate::links::PageIndex;
 use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of, prepare_staging};
 use crate::scan::ScanCache;
 use crate::site::{
-    BuildReport, Done, Failure, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult,
-    Rendered, Reuse, Site, Teardown,
+    BuildReport, Done, Failure, LinkCache, LoadOptions, Page, PageKind, Pool, RenderOptions,
+    RenderResult, Rendered, Reuse, Site, Teardown,
 };
 use analysis::Unit;
 use changes::{ItemChanges, Prints};
@@ -78,6 +78,8 @@ struct State {
     /// Pages a cold build streamed into the output folder, so their results keep no text: by source, the file their
     /// HTML went to and its hash. They are never reused; `save` reads their HTML back from those files.
     staged: HashMap<PathBuf, (PathBuf, u64)>,
+    /// The last render's `link-target` findings for unbuilt files, when it ran that check. Not cached on disk.
+    links: Option<LinkCache>,
 }
 
 /// The session's cache folder for the site at `root`.
@@ -127,6 +129,8 @@ pub struct Incremental {
 struct Work {
     /// Rebuilds that pruned the prints and parses to the files some node still names.
     retains: usize,
+    /// Pages whose links were checked against the output keys.
+    links_checked: usize,
 }
 
 impl Incremental {
@@ -340,6 +344,8 @@ impl Incremental {
         if std::mem::take(&mut self.panic_next) {
             panic!("rebuild panicked on request");
         }
+        let mut previous = previous;
+        let last_links = previous.as_mut().and_then(|s| s.links.take());
         let (empty_nodes, empty_staged) = (HashMap::new(), HashMap::new());
         let reuser = Reuser {
             plan: &plan,
@@ -348,14 +354,18 @@ impl Incremental {
             staged: previous.as_ref().map_or(&empty_staged, |s| &s.staged),
             index: &index,
         };
-        let (result, done) = site.render_reusing_on(
+        let (result, done, links) = site.render_reusing_on(
             &self.render,
             &reuser,
             pool,
             &self.scans,
             stage,
             self.teardown,
+            last_links,
         );
+        if let Some(links) = &links {
+            self.work.links_checked += links.checked;
+        }
         let built: HashSet<PathBuf> = site
             .pages
             .iter()
@@ -445,6 +455,7 @@ impl Incremental {
             results,
             outputs,
             staged: old_staged,
+            links,
         });
         let rebuilt = Rebuilt {
             config: Some(config),
@@ -1038,6 +1049,37 @@ mod tests {
         );
         assert_eq!(stats.rendered, 1);
         assert_eq!(session.work.retains, before);
+    }
+
+    #[test]
+    fn a_body_edit_checks_only_its_own_links() {
+        let (_tmp, mut session) = bookkeeping_site();
+        assert_eq!(
+            session.work.links_checked, 2,
+            "the first rebuild checks both"
+        );
+        edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\n[b](/b/)\n",
+        );
+        assert_eq!(session.work.links_checked, 3);
+        // A new page adds an output key, which can answer any page's link.
+        edit(&mut session, "content/c.md", "---\ntitle: C\n---\nC\n");
+        assert_eq!(session.work.links_checked, 6);
+        // A failed rebuild runs no check and leaves nothing to reuse, so the next one checks everything.
+        edit(
+            &mut session,
+            "content/c.md",
+            "---\ntitle: C\n---\n{{ nope() }}\n",
+        );
+        assert_eq!(session.work.links_checked, 6);
+        edit(
+            &mut session,
+            "content/c.md",
+            "---\ntitle: C\n---\nC again\n",
+        );
+        assert_eq!(session.work.links_checked, 9);
     }
 
     #[test]

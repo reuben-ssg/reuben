@@ -226,6 +226,21 @@ pub(crate) struct Done {
 struct Session<'r> {
     reuse: &'r dyn Reuse,
     done: Mutex<Vec<Done>>,
+    /// The last render's `link-target` findings going in, and this render's coming out.
+    links: Mutex<Option<LinkCache>>,
+}
+
+/// Each page's `link-target` findings for unbuilt files, with the output keys and base path they were worked out
+/// against. A reused page keeps its links, so while the keys and the base path stay the same its findings do too.
+/// Only a render that ran the check, one with no errors, leaves a cache.
+#[derive(Debug, Default)]
+pub(crate) struct LinkCache {
+    keys: Vec<PathBuf>,
+    base: String,
+    /// By page source.
+    pages: HashMap<PathBuf, Arc<Vec<Finding>>>,
+    /// How many pages the render that left this cache checked, for tests.
+    pub(crate) checked: usize,
 }
 
 impl Rendered {
@@ -540,20 +555,24 @@ impl Site {
         opts: &RenderOptions,
         reuse: &dyn Reuse,
     ) -> (RenderResult, Vec<Done>) {
-        self.render_reusing_on(
+        let (result, done, _) = self.render_reusing_on(
             opts,
             reuse,
             &Pool::new(opts.jobs),
             &ScanCache::new(),
             None,
             Teardown::Drop,
-        )
+            None,
+        );
+        (result, done)
     }
 
     /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`, reusing the scans in `scans` of
     /// the site's code that hasn't changed. With a `stage`, every page but CSS is written there as `Site::build`
     /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text. The render's
-    /// working state goes as `teardown` says.
+    /// working state goes as `teardown` says. `links` is the last render's [`LinkCache`], whose findings stand for
+    /// the pages `reuse` gave; the render's own comes back, if it ran the check.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_reusing_on(
         &self,
         opts: &RenderOptions,
@@ -562,10 +581,12 @@ impl Site {
         scans: &ScanCache,
         stage: Option<&Path>,
         teardown: Teardown,
-    ) -> (RenderResult, Vec<Done>) {
+        links: Option<LinkCache>,
+    ) -> (RenderResult, Vec<Done>, Option<LinkCache>) {
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
+            links: Mutex::new(links),
         };
         let result = pool
             .install(|| self.render_into(opts, stage, pool, teardown, Some(&session), Some(scans)));
@@ -573,7 +594,11 @@ impl Site {
             .done
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (result, done)
+        let links = session
+            .links
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (result, done, links)
     }
 
     /// Loads the site at `root` and renders it into memory, both on one pool of `opts.jobs` threads. The site comes
@@ -1052,19 +1077,62 @@ impl Site {
         }
 
         // A failed build is missing pages, so a link to one would be reported as broken for no fault of the page.
+        // In a session, a reused page's findings come from the last render while the output keys are the same.
+        let last = session.and_then(|s| {
+            s.links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
         if errors.is_empty() {
             let base = check::base_path(&self.config.base_url);
+            let last =
+                last.filter(|last| last.base == base && last.keys.iter().eq(output.files.keys()));
+            let rendered: HashSet<PathBuf> = session.map_or_else(HashSet::new, |s| {
+                s.done
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .map(|d| d.source.clone())
+                    .collect()
+            });
+            let mut next = LinkCache::default();
             for (page, links) in &page_links {
-                let mut unbuilt = check::unbuilt_links(
-                    &page.source,
-                    &page.route.file,
-                    &page.route.url,
-                    &base,
-                    links,
-                    |key| output.files.contains_key(Path::new(key)),
-                );
-                check::presort(&mut unbuilt);
-                findings.append(&mut unbuilt);
+                let kept = last
+                    .as_ref()
+                    .filter(|_| !rendered.contains(&page.source))
+                    .and_then(|last| last.pages.get(&page.source));
+                let unbuilt = match kept {
+                    Some(kept) => Arc::clone(kept),
+                    None => {
+                        next.checked += 1;
+                        let mut unbuilt = check::unbuilt_links(
+                            &page.source,
+                            &page.route.file,
+                            &page.route.url,
+                            &base,
+                            links,
+                            |key| output.files.contains_key(Path::new(key)),
+                        );
+                        check::presort(&mut unbuilt);
+                        Arc::new(unbuilt)
+                    }
+                };
+                findings.extend(unbuilt.iter().cloned());
+                if session.is_some() {
+                    next.pages.insert(page.source.clone(), unbuilt);
+                }
+            }
+            if let Some(session) = session {
+                next.keys = match last {
+                    Some(last) => last.keys,
+                    None => output.files.keys().cloned().collect(),
+                };
+                next.base = base;
+                *session
+                    .links
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
             }
         }
         // The scan reads the site's code, not what rendered, so a failed build still reports its reads.
