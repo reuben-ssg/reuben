@@ -1,6 +1,6 @@
 //! What changed between two loads of a site: files, `data` keys, collection items and membership.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -80,8 +80,14 @@ impl Prints {
         self.files.insert(path.to_path_buf(), print_of(path, since));
     }
 
+    /// Whether `path` has a print.
+    #[cfg(test)]
+    pub fn knows(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+
     /// Forgets every print not in `keep`.
-    pub fn retain(&mut self, keep: &BTreeSet<&Path>) {
+    pub fn retain(&mut self, keep: &HashSet<&Path>) {
         self.files.retain(|p, _| keep.contains(p.as_path()));
     }
 }

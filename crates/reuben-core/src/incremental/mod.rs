@@ -118,6 +118,15 @@ pub struct Incremental {
     panic_next: bool,
     /// What happens to each rebuild's loaded site and render state once it is done with.
     teardown: Teardown,
+    /// Counts of the work over every page that rebuilds did, for tests that check it is skipped.
+    work: Work,
+}
+
+/// How often the session did work that goes over every page, kept for tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Work {
+    /// Rebuilds that pruned the prints and parses to the files some node still names.
+    retains: usize,
 }
 
 impl Incremental {
@@ -132,6 +141,7 @@ impl Incremental {
             scans: ScanCache::new(),
             panic_next: false,
             teardown: Teardown::Drop,
+            work: Work::default(),
         }
     }
 
@@ -322,14 +332,14 @@ impl Incremental {
             self.parsed = Parsed::default();
             self.scans = ScanCache::new();
         }
+        let index = site.page_index(self.render.drafts);
         let plan = match &previous {
-            Some(state) => self.plan(state, &site, reported),
+            Some(state) => self.plan(state, &site, reported, &index),
             None => Plan::everything(),
         };
         if std::mem::take(&mut self.panic_next) {
             panic!("rebuild panicked on request");
         }
-        let index = site.page_index(self.render.drafts);
         let (empty_nodes, empty_staged) = (HashMap::new(), HashMap::new());
         let reuser = Reuser {
             plan: &plan,
@@ -381,6 +391,9 @@ impl Incremental {
             None => (None, HashMap::new(), HashMap::new(), HashMap::new()),
         };
         let mut staged = Vec::new();
+        // Whether every file a node names is one a node named before, so no print or parse can have lost its last
+        // user: no page joined or left the build, and every page that rendered names the files it named last time.
+        let mut same_files = old_snapshot.is_some();
         for (source, node, rendered, written) in self.record(&site, done, started, pool) {
             match rendered {
                 Some(r) => results.insert(source.clone(), r),
@@ -391,26 +404,38 @@ impl Incremental {
             if let Some((rel, hash)) = written {
                 staged.push((source.clone(), rel, hash));
             }
+            same_files &= nodes
+                .get(&source)
+                .is_some_and(|old| old.own == node.own && old.deps.files == node.deps.files);
             nodes.insert(source, node);
         }
-        // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back.
+        // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back. Results
+        // and staged pages are only ever kept for pages with nodes, so they lose something only when nodes do.
+        let before = nodes.len();
         nodes.retain(|s, _| built.contains(s));
-        results.retain(|s, _| built.contains(s));
-        old_staged.retain(|s, _| built.contains(s));
-        let keep: BTreeSet<&Path> = nodes
-            .values()
-            .flat_map(|n| n.own.iter().chain(&n.deps.files))
-            .map(PathBuf::as_path)
-            .collect();
-        self.prints.retain(&keep);
-        self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
+        if nodes.len() != before {
+            same_files = false;
+            results.retain(|s, _| built.contains(s));
+            old_staged.retain(|s, _| built.contains(s));
+        }
+        if !same_files {
+            self.work.retains += 1;
+            let keep: HashSet<&Path> = nodes
+                .values()
+                .flat_map(|n| n.own.iter().chain(&n.deps.files))
+                .map(PathBuf::as_path)
+                .collect();
+            self.prints.retain(&keep);
+            self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
+        }
         let recompute = (!plan.all).then_some(&plan.candidates);
-        let snapshot = Snapshot::of(
+        let snapshot = Snapshot::next(
             &site,
             code_files,
             self.render.drafts,
-            old_snapshot.as_ref(),
+            old_snapshot,
             recompute,
+            &index,
         );
         let config = site.config.clone();
         self.teardown.finish(site);
@@ -445,7 +470,13 @@ impl Incremental {
     }
 
     /// Which pages must render, comparing `site` with the last rebuild's.
-    fn plan(&mut self, state: &State, site: &Site, reported: &BTreeSet<PathBuf>) -> Plan {
+    fn plan(
+        &mut self,
+        state: &State,
+        site: &Site,
+        reported: &BTreeSet<PathBuf>,
+        index: &PageIndex,
+    ) -> Plan {
         let drafts = self.render.drafts;
         let mut checked: HashMap<PathBuf, bool> = HashMap::new();
         let prints = &mut self.prints;
@@ -494,7 +525,7 @@ impl Incremental {
             .index
             .iter()
             .map(|(rel, target)| (rel, target))
-            .eq(site.page_index(drafts).entries());
+            .eq(index.entries());
         for page in &site.pages {
             if dirty.contains(&page.source) {
                 continue;
@@ -974,6 +1005,78 @@ mod tests {
             ]
         );
         assert_eq!(check.scans.groups_scanned(), 2);
+    }
+
+    /// A small site under a default session, rebuilt once.
+    fn bookkeeping_site() -> (assert_fs::TempDir, Incremental) {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "layouts/default.html", "<main>{{ content }}</main>\n");
+        write(root, "includes/note.md", "Note\n");
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
+        let mut session = session(root, false);
+        session.rebuild(&BTreeSet::new());
+        (tmp, session)
+    }
+
+    /// Rewrites `rel` under the session's root and rebuilds, reporting it.
+    fn edit(session: &mut Incremental, rel: &str, text: &str) -> RebuildStats {
+        let path = session.root.join(rel);
+        write(&session.root, rel, text);
+        session.rebuild(&BTreeSet::from([path])).stats
+    }
+
+    #[test]
+    fn a_body_edit_prunes_no_prints() {
+        let (_tmp, mut session) = bookkeeping_site();
+        let before = session.work.retains;
+        let stats = edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\nA, edited\n",
+        );
+        assert_eq!(stats.rendered, 1);
+        assert_eq!(session.work.retains, before);
+    }
+
+    #[test]
+    fn a_page_that_comes_goes_or_uses_new_files_prunes_prints() {
+        let (_tmp, mut session) = bookkeeping_site();
+        let mut retains = session.work.retains;
+        let mut prunes = |session: &mut Incremental, rel: &str, text: Option<&str>| {
+            match text {
+                Some(text) => edit(session, rel, text),
+                None => {
+                    let path = session.root.join(rel);
+                    std::fs::remove_file(&path).unwrap();
+                    session.rebuild(&BTreeSet::from([path])).stats
+                }
+            };
+            let pruned = session.work.retains > retains;
+            retains = session.work.retains;
+            pruned
+        };
+        assert!(prunes(
+            &mut session,
+            "content/c.md",
+            Some("---\ntitle: C\n---\nC\n")
+        ));
+        assert!(prunes(&mut session, "content/c.md", None));
+        let include = "---\ntitle: B\n---\n{{ include(\"note.md\") }}\n";
+        assert!(prunes(&mut session, "content/b.md", Some(include)));
+        assert!(!prunes(
+            &mut session,
+            "content/b.md",
+            Some(&format!("{include}More\n"))
+        ));
+        assert!(prunes(
+            &mut session,
+            "content/b.md",
+            Some("---\ntitle: B\n---\nB\n")
+        ));
+        // The include's print went with its last user.
+        assert!(!session.prints.knows(&session.root.join("includes/note.md")));
     }
 
     #[test]
