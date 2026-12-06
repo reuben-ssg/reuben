@@ -185,14 +185,15 @@ impl From<Vec<Error>> for Failure {
     }
 }
 
-/// A page's rendered text and what the checks found in it. Everything but the findings is shared, so a session
-/// reusing the result copies only those.
+/// A page's rendered text and what the checks found in it, all shared, so a session reusing the result copies
+/// nothing.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Rendered {
     /// Kept out of the cache's JSON: the cache file holds every page's HTML in a section of its own.
     #[serde(skip)]
     pub(crate) html: Arc<String>,
-    findings: Vec<Finding>,
+    /// Sorted, repeats kept.
+    findings: Arc<Vec<Finding>>,
     /// Local links of the page, to be checked once every output file is known.
     #[serde(with = "crate::incremental::cache::local_links")]
     links: Arc<Vec<LocalLink>>,
@@ -232,24 +233,44 @@ struct Session<'r> {
     git: &'r lastmod::GitCache,
 }
 
-/// Each page's `link-target` findings for unbuilt files, with the output keys and base path they were worked out
-/// against. A reused page keeps its links, so while the keys and the base path stay the same its findings do too.
-/// Only a render that ran the check, one with no errors, leaves a cache.
+/// The pages' findings of a render that ran the `link-target` check for unbuilt files (one with no errors), with the
+/// output keys and base path that check was worked out against.
+///
+/// A reused page keeps its own findings and links, so while the keys and the base path stay the same, so does its
+/// part of the list: only pages that rendered, and pages with anchors (whose targets may have changed), are worked
+/// out again and spliced in.
 #[derive(Debug, Default)]
 pub(crate) struct LinkCache {
     keys: Vec<PathBuf>,
     base: String,
-    /// By page source.
-    pages: HashMap<PathBuf, Arc<Vec<Finding>>>,
+    /// The source of every page the render merged, in path order.
+    sources: Vec<PathBuf>,
+    /// Every finding of those pages, `link-target` and anchor ones included, without the script findings: sorted and
+    /// without repeats, so one run per page, in `sources` order, since findings sort by path first.
+    findings: Vec<Finding>,
     /// How many pages the render that left this cache checked, for tests.
     pub(crate) checked: usize,
+    /// How many pages' runs that render worked out, for tests.
+    pub(crate) worked: usize,
 }
+
+/// One page a render merged: what it found, and what it links to, for the checks that need every page.
+struct Entry<'a> {
+    page: &'a Page,
+    /// The page's own findings and local links, `None` when it failed.
+    findings: Option<Arc<Vec<Finding>>>,
+    links: Option<Arc<Vec<LocalLink>>>,
+    anchors: Arc<Vec<AnchorRequest>>,
+}
+
+/// More pages to splice in than this, and a render assembles the list afresh instead.
+const SPLICE_LIMIT: usize = 64;
 
 impl Rendered {
     fn unchecked(html: String) -> Self {
         Self {
             html: html.into(),
-            findings: Vec::new(),
+            findings: Arc::default(),
             links: Arc::default(),
             ids: None,
             anchors: Arc::default(),
@@ -265,13 +286,12 @@ struct Merged<'a> {
     css_jobs: Vec<(CssJob, bool)>,
     templates: CssTemplates,
     partial_pages: usize,
-    findings: Vec<Finding>,
-    page_links: Vec<(&'a Page, Arc<Vec<LocalLink>>)>,
+    /// Every page but the stylesheets that rendered, in merge order.
+    entries: Vec<Entry<'a>>,
     /// Only Markdown pages are anchor targets, keyed by their path under `content/`.
     page_ids: HashMap<&'a Path, Arc<HashSet<String>>>,
     /// Markdown pages whose ids weren't collected as they rendered, keyed like `page_ids`.
     unscanned: HashMap<&'a Path, &'a Page>,
-    page_anchors: Vec<(&'a Page, Arc<Vec<AnchorRequest>>)>,
     /// HTML pages were written to staging as they rendered.
     staged: bool,
     /// The `keep` globs when hashing is on.
@@ -300,11 +320,9 @@ impl<'a> Merged<'a> {
                     .collect(),
             },
             partial_pages: 0,
-            findings: Vec::new(),
-            page_links: Vec::new(),
+            entries: Vec::new(),
             page_ids: HashMap::new(),
             unscanned: HashMap::new(),
-            page_anchors: Vec::new(),
             staged,
             keep: site
                 .config
@@ -936,11 +954,9 @@ impl Site {
             mut output,
             mut errors,
             partial_pages,
-            mut findings,
-            page_links,
+            entries,
             mut page_ids,
             unscanned,
-            page_anchors,
             ..
         } = m;
 
@@ -1019,9 +1035,9 @@ impl Site {
         }
         // The ids of a page whose HTML pass was skipped are collected now, and only if a link asks for one.
         // Scanned in parallel, then added in path order, so the errors don't depend on which thread finished first.
-        let wanted: Vec<&Page> = page_anchors
+        let wanted: Vec<&Page> = entries
             .iter()
-            .flat_map(|(_, anchors)| anchors.iter().map(|a| a.target.as_path()))
+            .flat_map(|e| e.anchors.iter().map(|a| a.target.as_path()))
             .filter_map(|target| unscanned.get(target).copied())
             .map(|page| (page.rel.as_path(), page))
             .collect::<BTreeMap<_, _>>()
@@ -1050,100 +1066,174 @@ impl Site {
             }
         }
         // Unlike `link-target`, this runs on a failed build too: a target that didn't render is skipped, not blamed.
-        for (page, anchors) in &page_anchors {
-            let start = findings.len();
-            for anchor in anchors.iter() {
-                let missing = page_ids
-                    .get(anchor.target.as_path())
-                    .is_some_and(|ids| !ids.contains(&anchor.fragment));
-                if missing && anchor.plain {
-                    findings.push(Finding {
-                        path: page.source.clone(),
-                        location: Some(anchor.location),
-                        rule: Rule::LinkTarget,
-                        message: LinkProblem::NoAnchor {
-                            target: anchor.target.clone(),
-                            fragment: anchor.fragment.clone(),
-                        }
-                        .to_string(),
-                        include: None,
-                        built: None,
-                    });
-                } else if missing {
-                    errors.push(Error::new(
-                        &page.source,
-                        ErrorKind::Link {
-                            problem: LinkProblem::NoAnchor {
-                                target: anchor.target.clone(),
-                                fragment: anchor.fragment.clone(),
+        let anchor_findings: Vec<Vec<Finding>> = entries
+            .iter()
+            .map(|e| {
+                let mut found = Vec::new();
+                for anchor in e.anchors.iter() {
+                    let missing = page_ids
+                        .get(anchor.target.as_path())
+                        .is_some_and(|ids| !ids.contains(&anchor.fragment));
+                    let problem = || LinkProblem::NoAnchor {
+                        target: anchor.target.clone(),
+                        fragment: anchor.fragment.clone(),
+                    };
+                    if missing && anchor.plain {
+                        found.push(Finding {
+                            path: e.page.source.clone(),
+                            location: Some(anchor.location),
+                            rule: Rule::LinkTarget,
+                            message: problem().to_string(),
+                            include: None,
+                            built: None,
+                        });
+                    } else if missing {
+                        errors.push(Error::new(
+                            &e.page.source,
+                            ErrorKind::Link {
+                                problem: problem(),
+                                location: anchor.location,
                             },
-                            location: anchor.location,
-                        },
-                    ));
+                        ));
+                    }
                 }
-            }
-            check::presort(&mut findings[start..]);
-        }
+                found
+            })
+            .collect();
 
+        // Each page's findings form one run of the sorted list, since findings sort by path first, so the list is
+        // every page's own findings, anchor findings and `link-target` findings, each page sorted on its own, in
+        // path order. Pages merge in render order, stylesheets first when hashing; the site's own order, which
+        // `entries` point into, is the path order already unless a page under `static/` sorts before `content/`.
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_unstable_by_key(|&i| std::ptr::from_ref(entries[i].page) as usize);
+        if !order.is_sorted_by(|&a, &b| entries[a].page.source <= entries[b].page.source) {
+            order.sort_by(|&a, &b| entries[a].page.source.cmp(&entries[b].page.source));
+        }
         // A failed build is missing pages, so a link to one would be reported as broken for no fault of the page.
-        // In a session, a reused page's findings come from the last render while the output keys are the same.
-        let last = session.and_then(|s| {
-            s.links
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-        });
-        if errors.is_empty() {
-            let base = check::base_path(&self.config.base_url);
-            let last =
-                last.filter(|last| last.base == base && last.keys.iter().eq(output.files.keys()));
-            let rendered: HashSet<PathBuf> = session.map_or_else(HashSet::new, |s| {
-                s.done
+        let check_links = errors.is_empty();
+        let base = check::base_path(&self.config.base_url);
+        let mut checked = 0;
+        let mut unbuilt = |e: &Entry| -> Vec<Finding> {
+            match &e.links {
+                Some(links) if check_links => {
+                    checked += 1;
+                    check::unbuilt_links(
+                        &e.page.source,
+                        &e.page.route.file,
+                        &e.page.route.url,
+                        &base,
+                        links,
+                        |key| output.files.contains_key(Path::new(key)),
+                    )
+                }
+                _ => Vec::new(),
+            }
+        };
+        let run = |own: &[Finding], anchors: &[Finding], unbuilt: Vec<Finding>| -> Vec<Finding> {
+            let mut run = Vec::with_capacity(own.len() + anchors.len() + unbuilt.len());
+            run.extend_from_slice(own);
+            run.extend_from_slice(anchors);
+            run.extend(unbuilt);
+            check::sort(&mut run);
+            run
+        };
+        // In a session, while the same pages merged and the output keys and base path are the ones the last render
+        // checked against, a page that was reused and asks for no anchor keeps its run; only the others are spliced
+        // in.
+        let last = session
+            .and_then(|s| {
+                s.links
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .iter()
-                    .map(|d| d.source.clone())
-                    .collect()
+                    .take()
+            })
+            .filter(|last| {
+                check_links
+                    && last.base == base
+                    && last.sources.len() == order.len()
+                    && last
+                        .sources
+                        .iter()
+                        .zip(&order)
+                        .all(|(s, &i)| s.as_os_str() == entries[i].page.source.as_os_str())
+                    && last.keys.iter().eq(output.files.keys())
             });
-            let mut next = LinkCache::default();
-            for (page, links) in &page_links {
-                let kept = last
-                    .as_ref()
-                    .filter(|_| !rendered.contains(&page.source))
-                    .and_then(|last| last.pages.get(&page.source));
-                let unbuilt = match kept {
-                    Some(kept) => Arc::clone(kept),
-                    None => {
-                        next.checked += 1;
-                        let mut unbuilt = check::unbuilt_links(
-                            &page.source,
-                            &page.route.file,
-                            &page.route.url,
-                            &base,
-                            links,
-                            |key| output.files.contains_key(Path::new(key)),
-                        );
-                        check::presort(&mut unbuilt);
-                        Arc::new(unbuilt)
-                    }
-                };
-                findings.extend(unbuilt.iter().cloned());
-                if session.is_some() {
-                    next.pages.insert(page.source.clone(), unbuilt);
+        let done = session.map(|s| {
+            s.done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let rendered: HashSet<&Path> = done
+            .iter()
+            .flat_map(|d| d.iter().map(|d| d.source.as_path()))
+            .collect();
+        let respliced: Vec<usize> = match &last {
+            Some(_) => order
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    rendered.contains(entries[i].page.source.as_path())
+                        || !entries[i].anchors.is_empty()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let (page_findings, sources, keys, worked) = match last {
+            Some(last) if respliced.len() <= SPLICE_LIMIT => {
+                let worked = respliced.len();
+                let mut list = last.findings;
+                for i in respliced {
+                    let e = &entries[i];
+                    let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
+                    let fresh = run(own, &anchor_findings[i], unbuilt(e));
+                    let source = &e.page.source;
+                    let start = list.partition_point(|f| f.path < *source);
+                    let len = list[start..].partition_point(|f| f.path == *source);
+                    list.splice(start..start + len, fresh);
                 }
+                (list, last.sources, last.keys, worked)
             }
-            if let Some(session) = session {
-                next.keys = match last {
-                    Some(last) => last.keys,
-                    None => output.files.keys().cloned().collect(),
+            _ => {
+                let mut list = Vec::new();
+                for &i in &order {
+                    let e = &entries[i];
+                    let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
+                    list.extend(run(own, &anchor_findings[i], unbuilt(e)));
+                }
+                let (sources, keys) = match session {
+                    Some(_) if check_links => (
+                        order
+                            .iter()
+                            .map(|&i| entries[i].page.source.clone())
+                            .collect(),
+                        output.files.keys().cloned().collect(),
+                    ),
+                    _ => (Vec::new(), Vec::new()),
                 };
-                next.base = base;
+                (list, sources, keys, order.len())
+            }
+        };
+        drop(rendered);
+        drop(done);
+        let mut findings = match session {
+            Some(session) if check_links => {
+                let findings = page_findings.clone();
                 *session
                     .links
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LinkCache {
+                    keys,
+                    base,
+                    sources,
+                    findings: page_findings,
+                    checked,
+                    worked,
+                });
+                findings
             }
-        }
+            _ => page_findings,
+        };
         // The scan reads the site's code, not what rendered, so a failed build still reports its reads.
         let fresh;
         let scans = match scans {
@@ -1153,16 +1243,12 @@ impl Site {
                 &fresh
             }
         };
-        findings.extend(scan::site_findings(self, pool, scans, opts.drafts));
-        check::sort(&mut findings);
-        teardown.finish((
-            page_links,
-            page_ids,
-            page_anchors,
-            unscanned,
-            index,
-            collections,
-        ));
+        let script = scan::site_findings(self, pool, scans, opts.drafts);
+        if !script.is_empty() {
+            findings.extend(script);
+            check::sort(&mut findings);
+        }
+        teardown.finish((entries, page_ids, unscanned, index, collections));
 
         if !errors.is_empty() {
             Error::sort(&mut errors);
@@ -1213,8 +1299,12 @@ impl Site {
                     m.css_jobs.push((job, hashable));
                 }
                 Ok(done) => {
-                    m.findings.extend(done.findings);
-                    m.page_links.push((page, done.links));
+                    m.entries.push(Entry {
+                        page,
+                        findings: Some(done.findings),
+                        links: Some(done.links),
+                        anchors: done.anchors,
+                    });
                     if page.kind == PageKind::Markdown {
                         match done.ids {
                             Some(ids) => {
@@ -1225,7 +1315,6 @@ impl Site {
                             }
                         }
                     }
-                    m.page_anchors.push((page, done.anchors));
                     let file = if m.staged {
                         OutputFile::Staged
                     } else {
@@ -1236,7 +1325,12 @@ impl Site {
                 }
                 Err(mut failed) => {
                     m.errors.append(&mut failed.errors);
-                    m.page_anchors.push((page, Arc::new(failed.anchors)));
+                    m.entries.push(Entry {
+                        page,
+                        findings: None,
+                        links: None,
+                        anchors: Arc::new(failed.anchors),
+                    });
                 }
             }
         }
@@ -1674,7 +1768,7 @@ fn check_html(
         let ids = ids_now.then(|| Arc::new(check::page_ids(&page.source, &html)));
         return Rendered {
             html: html.into(),
-            findings,
+            findings: Arc::new(findings),
             links: Arc::default(),
             ids,
             anchors: Arc::new(anchors),
@@ -1691,7 +1785,7 @@ fn check_html(
     check::presort(&mut findings);
     Rendered {
         html: html.into(),
-        findings,
+        findings: Arc::new(findings),
         links: Arc::new(report.links),
         ids: Some(Arc::new(report.ids)),
         anchors: Arc::new(anchors),
@@ -2469,10 +2563,9 @@ mod tests {
         assert_eq!(again, clean);
     }
 
-    /// A result handed out for reuse shares its text, links, ids and anchors with the stored one; only its findings are
-    /// copied.
+    /// A result handed out for reuse shares its text, findings, links, ids and anchors with the stored one.
     #[test]
-    fn a_reused_result_shares_all_but_its_findings() {
+    fn a_reused_result_shares_everything() {
         let tmp = reuse_site(false);
         let site = Site::load(tmp.path()).unwrap();
         let opts = RenderOptions {
@@ -2492,6 +2585,7 @@ mod tests {
             .unwrap();
         let kept = &stored.0[&index.source];
         assert!(Arc::ptr_eq(&reused.html, &kept.html));
+        assert!(Arc::ptr_eq(&reused.findings, &kept.findings));
         assert!(Arc::ptr_eq(&reused.links, &kept.links));
         assert!(Arc::ptr_eq(&reused.anchors, &kept.anchors));
         assert!(Arc::ptr_eq(
@@ -2672,7 +2766,7 @@ mod tests {
             &HashSet::new(),
         );
         let skipped = check_html(&page, html.to_string(), None, Vec::new(), false);
-        assert_eq!(skipped.findings, full.findings);
+        assert_eq!(*skipped.findings, full.findings);
         assert_eq!(*skipped.links, full.links);
         assert_eq!(skipped.ids, None);
         assert_eq!(check::page_ids(&page.source, html), full.ids);

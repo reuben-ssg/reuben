@@ -179,6 +179,78 @@ fn a_failed_rebuild_between_two_good_ones() {
     h.rebuild();
 }
 
+/// Pages with findings of their own: an image with no text, a skipped heading level.
+fn findings_site() -> Vec<(&'static str, String)> {
+    vec![
+        ("reuben.toml", "title = \"T\"\n".into()),
+        ("layouts/default.html", LAYOUT.into()),
+        ("content/index.md", page("Home", "# Home\n\n![](/x.png)\n")),
+        ("content/a.md", page("A", "# A\n\n#### Deep\n")),
+        (
+            "content/b.md",
+            page("B", "# B\n\n![](/y.png)\n\n[c](/c/)\n"),
+        ),
+        ("content/c.md", page("C", "# C\n\n![](/z.png)\n")),
+        ("static/x.png", "png".into()),
+        ("static/y.png", "png".into()),
+        ("static/z.png", "png".into()),
+    ]
+}
+
+#[test]
+fn a_page_whose_findings_change_while_the_others_stay() {
+    let mut h = harness(&findings_site());
+    let before = h.findings();
+    h.write(
+        "content/a.md",
+        &page("A", "# A\n\n## Fixed\n\n![](/x.png)\n"),
+    );
+    assert_eq!(h.rebuild().rendered, 1);
+    assert_ne!(h.findings(), before);
+    h.write("content/a.md", &page("A", "# A\n\n## Fixed\n"));
+    assert_eq!(h.rebuild().rendered, 1);
+    h.write("content/a.md", &page("A", "# A\n\n#### Deep\n"));
+    assert_eq!(h.rebuild().rendered, 1);
+    assert_eq!(h.findings(), before);
+}
+
+#[test]
+fn an_anchor_whose_target_changes_under_a_reused_page() {
+    let mut files = findings_site();
+    files.push((
+        "content/d.md",
+        page("D", "# D\n\n[to a](/a/#deep) [to c](/c/#c)\n"),
+    ));
+    let mut h = harness(&files);
+    assert!(!h.findings().contains("#deep"));
+    h.write("content/a.md", &page("A", "# A\n\n#### Shallow\n"));
+    assert_eq!(h.rebuild().rendered, 1);
+    assert!(h.findings().contains("deep"));
+    h.write("content/a.md", &page("A", "# A\n\n#### Deep\n"));
+    assert_eq!(h.rebuild().rendered, 1);
+    assert!(!h.findings().contains("deep"));
+}
+
+/// A page moved to a path with the same URL leaves the output keys as they were.
+#[test]
+fn a_page_moved_to_the_same_url() {
+    let mut h = harness(&findings_site());
+    h.remove("content/c.md");
+    h.write(
+        "content/c/index.md",
+        &page("C", "# C\n\n![](/z.png) moved\n"),
+    );
+    h.rebuild();
+    h.write(
+        "content/b.md",
+        &page("B", "# B\n\n![](/y.png)\n\n[c](/c/) edited\n"),
+    );
+    assert_eq!(h.rebuild().rendered, 1);
+    h.remove("content/c/index.md");
+    h.write("content/c.md", &page("C", "# C\n\n![](/z.png)\n"));
+    h.rebuild();
+}
+
 // ----- sitemap dates from git -----
 
 /// Runs git in `root` with no user or system config, dated `date` when one is given.

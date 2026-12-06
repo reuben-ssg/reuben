@@ -134,6 +134,8 @@ struct Work {
     retains: usize,
     /// Pages whose links were checked against the output keys.
     links_checked: usize,
+    /// Pages whose part of the sorted findings was worked out rather than kept.
+    findings_worked: usize,
 }
 
 impl Incremental {
@@ -371,6 +373,7 @@ impl Incremental {
         );
         if let Some(links) = &links {
             self.work.links_checked += links.checked;
+            self.work.findings_worked += links.worked;
         }
         let built: HashSet<PathBuf> = site
             .pages
@@ -1119,6 +1122,34 @@ mod tests {
             "---\ntitle: C\n---\nC again\n",
         );
         assert_eq!(session.work.links_checked, 9);
+    }
+
+    #[test]
+    fn a_body_edit_works_out_only_its_own_findings() {
+        let (_tmp, mut session) = bookkeeping_site();
+        assert_eq!(session.work.findings_worked, 2);
+        edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\nA, edited\n",
+        );
+        assert_eq!(session.work.findings_worked, 3);
+        // A page that asks for an anchor is worked out every time, since its target may have rendered.
+        edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\n[b](/b/#gone)\n",
+        );
+        assert_eq!(session.work.findings_worked, 4);
+        edit(
+            &mut session,
+            "content/b.md",
+            "---\ntitle: B\n---\nB, edited\n",
+        );
+        assert_eq!(session.work.findings_worked, 6);
+        // A new page adds an output key, which can answer any page's link, so every page is worked out.
+        edit(&mut session, "content/c.md", "---\ntitle: C\n---\nC\n");
+        assert_eq!(session.work.findings_worked, 9);
     }
 
     #[test]

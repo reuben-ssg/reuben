@@ -50,9 +50,10 @@ pub fn compare(a: &Finding, b: &Finding) -> std::cmp::Ordering {
 /// Orders findings by [`compare`] and drops repeats, so the result doesn't depend on render order.
 ///
 /// The sort is stable, so findings that compare equal keep their order, and the result depends only on the order of
-/// those. Each page sorts its own findings as it renders, which keeps that order within the page, so the list
-/// arrives as a few sorted runs (every page's findings, then the anchor and `link-target` findings, then the script
-/// findings), and the stable sort merges runs in a pass or two.
+/// those. Findings sort by path first, and every finding of a page's own checks is on its source, so a render sorts
+/// each page's findings on its own (its own, then its anchor and `link-target` findings, each a presorted run that
+/// the stable sort merges in a pass) and lays the pages out in path order; only the script findings, which may be on
+/// any file, are sorted in afterwards.
 pub fn sort(findings: &mut Vec<Finding>) {
     #[cfg(test)]
     if LEGACY_SORT.load(std::sync::atomic::Ordering::Relaxed) {
