@@ -30,6 +30,20 @@ pub enum Print {
     },
 }
 
+/// What [`Prints::look`] saw of a file: whether it changed, and the print to keep in place of the old one, if any.
+#[derive(Debug)]
+pub(crate) struct Look {
+    pub(crate) changed: bool,
+    print: Option<Print>,
+}
+
+impl Look {
+    /// Whether there is a print to keep.
+    pub(crate) fn keeps(&self) -> bool {
+        self.print.is_some()
+    }
+}
+
 /// Every file the graph depends on, as last seen. Size and modification time are compared first, as Git's index and
 /// Cargo do, and the content is hashed only when they differ, when the print is racy, or when the watcher reported
 /// the path.
@@ -41,15 +55,27 @@ pub struct Prints {
 impl Prints {
     /// Whether `path` differs from its print, updating the print. A path never seen before, or whose print was
     /// racy, counts as changed. `reported` forces a content comparison.
+    #[cfg(test)]
     pub fn changed(&mut self, path: &Path, reported: bool) -> bool {
+        let look = self.look(path, reported);
+        let changed = look.changed;
+        self.apply(path, look);
+        changed
+    }
+
+    /// Looks at `path` as [`Prints::changed`] does, changing nothing, so many files can be looked at in parallel and
+    /// what was seen kept with [`Prints::apply`] only once it is acted on.
+    pub(crate) fn look(&self, path: &Path, reported: bool) -> Look {
         let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file);
-        let Some(old) = self.files.get_mut(path) else {
-            let new = match meta {
-                None => Print::Missing,
-                Some(_) => print_of(path, SystemTime::now()),
+        let fresh = || match meta {
+            None => Print::Missing,
+            Some(_) => print_of(path, SystemTime::now()),
+        };
+        let Some(old) = self.files.get(path) else {
+            return Look {
+                changed: true,
+                print: Some(fresh()),
             };
-            self.files.insert(path.to_path_buf(), new);
-            return true;
         };
         // The common case, a file whose size and time are as printed, keeps its print as it is.
         if let (
@@ -60,25 +86,39 @@ impl Prints {
                 ..
             },
             Some(meta),
-        ) = (&*old, &meta)
+        ) = (old, &meta)
             && !reported
             && *len == meta.len()
             && *modified == meta.modified().ok()
         {
-            return false;
+            return Look {
+                changed: false,
+                print: None,
+            };
         }
-        let new = match meta {
-            None => Print::Missing,
-            Some(_) => print_of(path, SystemTime::now()),
-        };
-        let changed = match (&*old, &new) {
+        let new = fresh();
+        let changed = match (old, &new) {
             (Print::File { racy: true, .. }, _) => true,
             (Print::Missing, Print::Missing) => false,
             (Print::File { hash: a, .. }, Print::File { hash: b, .. }) => a != b,
             _ => true,
         };
-        *old = new;
-        changed
+        Look {
+            changed,
+            print: Some(new),
+        }
+    }
+
+    /// Keeps what [`Prints::look`] saw of `path`.
+    pub(crate) fn apply(&mut self, path: &Path, look: Look) {
+        if let Some(print) = look.print {
+            match self.files.get_mut(path) {
+                Some(old) => *old = print,
+                None => {
+                    self.files.insert(path.to_path_buf(), print);
+                }
+            }
+        }
     }
 
     /// Prints `path` as it is after a render that started at `since` and read it. A file modified since then may
