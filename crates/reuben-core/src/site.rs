@@ -233,6 +233,8 @@ struct Session<'r> {
     output: Mutex<Option<KeptOutput>>,
     /// The git state the sitemap's dates come from, kept between rebuilds.
     git: &'r lastmod::GitCache,
+    /// The site's page index for the render's `drafts`, when the caller has already worked it out.
+    index: Option<Arc<PageIndex>>,
 }
 
 /// The pages' findings of a render that ran the `link-target` check for unbuilt files (one with no errors), with the
@@ -628,6 +630,7 @@ impl Site {
             Teardown::Drop,
             Kept::default(),
             &lastmod::GitCache::default(),
+            None,
         );
         (result, done)
     }
@@ -637,7 +640,8 @@ impl Site {
     /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text. The render's
     /// working state goes as `teardown` says. `kept` is what the last render kept, whose findings and output entries
     /// stand for the pages `reuse` gave; what this render keeps comes back. The sitemap's dates come from the git
-    /// state in `git`, read again only when it may have changed.
+    /// state in `git`, read again only when it may have changed. `index`, if given, must be
+    /// `self.page_index(opts.drafts)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_reusing_on(
         &self,
@@ -649,6 +653,7 @@ impl Site {
         teardown: Teardown,
         kept: Kept,
         git: &lastmod::GitCache,
+        index: Option<Arc<PageIndex>>,
     ) -> (RenderResult, Vec<Done>, Kept) {
         let session = Session {
             reuse,
@@ -656,6 +661,7 @@ impl Site {
             links: Mutex::new(kept.links),
             output: Mutex::new(kept.output),
             git,
+            index,
         };
         let result = pool
             .install(|| self.render_into(opts, stage, pool, teardown, Some(&session), Some(scans)));
@@ -762,7 +768,15 @@ impl Site {
             rhai::Map::new()
         };
 
-        let index = Arc::new(self.page_index(opts.drafts));
+        let index = session
+            .and_then(|s| s.index.clone())
+            .unwrap_or_else(|| Arc::new(self.page_index(opts.drafts)));
+        #[cfg(test)]
+        assert_eq!(
+            index.entries(),
+            self.page_index(opts.drafts).entries(),
+            "the caller's page index is the site's"
+        );
         let scopes = page::SiteScopes {
             site: &self.site_map,
             data: &self.data.value,
@@ -1787,14 +1801,16 @@ impl Site {
     /// Fails if two sources (pages or static files) would write the same output file. Also returns the colliding
     /// output paths, lowercased.
     fn check_collisions(&self, pages: &[&Page], drafts: bool) -> (Vec<Error>, HashSet<String>) {
+        let statics = self.static_sources(drafts);
         let sources = pages
             .iter()
-            .map(|p| (p.route.file.clone(), p.source.clone()))
-            .chain(self.static_sources(drafts));
+            .map(|p| (p.route.file.as_path(), p.source.as_path()))
+            .chain(statics.iter().map(|(f, s)| (f.as_path(), s.as_path())));
 
         // Keyed case-insensitively: on macOS and Windows `Notes/` and `notes/` are the same directory, and a site
         // that relies on the difference can't be deployed portably anyway.
-        let mut seen: HashMap<String, PathBuf> = HashMap::new();
+        let mut seen: HashMap<Cow<'_, str>, &Path> =
+            HashMap::with_capacity(pages.len() + statics.len());
         let mut errors = Vec::new();
         let mut colliding = HashSet::new();
         for (file, source) in sources {
@@ -1804,20 +1820,25 @@ impl Site {
                 .is_some_and(|c| c.as_os_str() == "__reuben")
             {
                 errors.push(Error::new(
-                    &source,
-                    ErrorKind::ReservedOutputPath(file.clone()),
+                    source,
+                    ErrorKind::ReservedOutputPath(file.to_path_buf()),
                 ));
             }
-            let key = file.to_string_lossy().to_lowercase();
+            let key = match file.to_string_lossy() {
+                Cow::Borrowed(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
+                    Cow::Borrowed(s)
+                }
+                text => Cow::Owned(text.to_lowercase()),
+            };
             if let Some(other) = seen.get(&key) {
                 errors.push(Error::new(
-                    &source,
+                    source,
                     ErrorKind::OutputCollision {
-                        other: other.clone(),
-                        file: file.clone(),
+                        other: other.to_path_buf(),
+                        file: file.to_path_buf(),
                     },
                 ));
-                colliding.insert(key);
+                colliding.insert(key.into_owned());
             } else {
                 seen.insert(key, source);
             }
@@ -2951,6 +2972,40 @@ mod tests {
             "{failure:?}"
         );
         assert_eq!(no_anchor_fragments(&failure), Vec::<String>::new());
+    }
+
+    #[test]
+    fn collisions_ignore_case_in_and_beyond_ascii() {
+        // Routes are set by hand: a case-insensitive file system can't hold both spellings of a source.
+        let routes = [
+            "Notes/a/index.html",
+            "notes/a/index.html",
+            "Été/index.html",
+            "été/index.html",
+            "ǅ/index.html",
+            "ǆ/index.html",
+            "other/index.html",
+        ];
+        let files: Vec<(String, &str)> = (0..routes.len())
+            .map(|i| (format!("content/p{i}.md"), "---\ntitle: P\n---\nP\n"))
+            .collect();
+        let mut all: Vec<(&str, &str)> = vec![("reuben.toml", ALL_RULES_OFF)];
+        all.extend(files.iter().map(|(p, b)| (p.as_str(), *b)));
+        let tmp = site_dir(&all);
+        let mut site = Site::load(tmp.path()).unwrap();
+        for (page, route) in site.pages.iter_mut().zip(routes) {
+            page.route.file = route.into();
+        }
+        let pages: Vec<&Page> = site.pages.iter().collect();
+        let (errors, colliding) = site.check_collisions(&pages, false);
+        let mut colliding: Vec<String> = colliding.into_iter().collect();
+        colliding.sort();
+        assert_eq!(
+            colliding,
+            ["notes/a/index.html", "été/index.html", "ǆ/index.html"],
+            "{errors:?}"
+        );
+        assert_eq!(errors.len(), 3);
     }
 
     /// A site with the HTML rules on, where `lazy.md` (front matter) and `quiet/` (`_dir.toml`) switch them all off

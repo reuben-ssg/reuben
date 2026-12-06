@@ -348,7 +348,7 @@ impl Incremental {
             self.parsed = Parsed::default();
             self.scans = ScanCache::new();
         }
-        let index = site.page_index(self.render.drafts);
+        let index = Arc::new(site.page_index(self.render.drafts));
         let plan = match &previous {
             Some(state) => self.plan(state, &site, reported, &index, pool),
             None => Plan::everything(),
@@ -378,6 +378,7 @@ impl Incremental {
             self.teardown,
             last_kept,
             &self.git,
+            Some(Arc::clone(&index)),
         );
         if let Some(links) = &kept.links {
             self.work.links_checked += links.checked;
@@ -386,11 +387,11 @@ impl Incremental {
         if let Some(output) = &kept.output {
             self.work.entries_written += output.written;
         }
-        let built: HashSet<PathBuf> = site
+        let built: HashSet<&Path> = site
             .pages
             .iter()
             .filter(|p| self.render.drafts || !p.draft_excluded)
-            .map(|p| p.source.clone())
+            .map(|p| p.source.as_path())
             .collect();
         // Counted as `build` counts pages written: a CSS partial renders, but only into the stylesheets that import it.
         let partials: HashSet<&Path> = site
@@ -399,13 +400,12 @@ impl Incremental {
             .filter(|p| crate::css::is_partial_css(&p.route.file))
             .map(|p| p.source.as_path())
             .collect();
-        let pages = built
-            .iter()
-            .filter(|s| !partials.contains(s.as_path()))
-            .count();
+        let pages = built.iter().filter(|s| !partials.contains(*s)).count();
         let rendered = done
             .iter()
-            .filter(|d| built.contains(&d.source) && !partials.contains(d.source.as_path()))
+            .filter(|d| {
+                built.contains(d.source.as_path()) && !partials.contains(d.source.as_path())
+            })
             .count();
         let stats = RebuildStats {
             rendered,
@@ -442,11 +442,11 @@ impl Incremental {
         // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back. Results
         // and staged pages are only ever kept for pages with nodes, so they lose something only when nodes do.
         let before = nodes.len();
-        nodes.retain(|s, _| built.contains(s));
+        nodes.retain(|s, _| built.contains(s.as_path()));
         if nodes.len() != before {
             same_files = false;
-            results.retain(|s, _| built.contains(s));
-            old_staged.retain(|s, _| built.contains(s));
+            results.retain(|s, _| built.contains(s.as_path()));
+            old_staged.retain(|s, _| built.contains(s.as_path()));
         }
         if !same_files {
             self.work.retains += 1;
