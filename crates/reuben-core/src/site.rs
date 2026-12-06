@@ -191,7 +191,7 @@ impl From<Vec<Error>> for Failure {
 pub(crate) struct Rendered {
     /// Kept out of the cache's JSON: the cache file holds every page's HTML in a section of its own.
     #[serde(skip)]
-    pub(crate) html: Arc<String>,
+    pub(crate) html: Arc<str>,
     /// Sorted, repeats kept.
     findings: Arc<Vec<Finding>>,
     /// Local links of the page, to be checked once every output file is known.
@@ -229,6 +229,8 @@ struct Session<'r> {
     done: Mutex<Vec<Done>>,
     /// The last render's `link-target` findings going in, and this render's coming out.
     links: Mutex<Option<LinkCache>>,
+    /// The last render's output going in, and this render's coming out.
+    output: Mutex<Option<KeptOutput>>,
     /// The git state the sitemap's dates come from, kept between rebuilds.
     git: &'r lastmod::GitCache,
 }
@@ -254,6 +256,27 @@ pub(crate) struct LinkCache {
     pub(crate) worked: usize,
 }
 
+/// What a session keeps of one render for the next.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    pub(crate) links: Option<LinkCache>,
+    pub(crate) output: Option<KeptOutput>,
+}
+
+/// The output of a render with no errors that wrote nothing to a stage. The next render starts from it while the
+/// same pages are in the build, so a reused page's entry, which holds the same shared bytes, stays where it is.
+#[derive(Debug)]
+pub(crate) struct KeptOutput {
+    output: Output,
+    /// The source of every page whose entry is keyed by its output path (every page in the build but stylesheets),
+    /// in the site's order.
+    pages: Vec<PathBuf>,
+    /// Every other key: copied files, stylesheets, the sitemap and `_headers`, which a render works out afresh.
+    extras: Vec<PathBuf>,
+    /// How many pages' entries the render that kept this wrote, for tests.
+    pub(crate) written: usize,
+}
+
 /// One page a render merged: what it found, and what it links to, for the checks that need every page.
 struct Entry<'a> {
     page: &'a Page,
@@ -267,9 +290,9 @@ struct Entry<'a> {
 const SPLICE_LIMIT: usize = 64;
 
 impl Rendered {
-    fn unchecked(html: String) -> Self {
+    fn unchecked() -> Self {
         Self {
-            html: html.into(),
+            html: Arc::default(),
             findings: Arc::default(),
             links: Arc::default(),
             ids: None,
@@ -294,14 +317,29 @@ struct Merged<'a> {
     unscanned: HashMap<&'a Path, &'a Page>,
     /// HTML pages were written to staging as they rendered.
     staged: bool,
+    /// `output` started as the last render's, where every reused page's entry already is.
+    kept: bool,
+    /// The keys of `output` that no page's output path gave.
+    extras: Vec<PathBuf>,
+    /// Pages whose entries were written into `output`.
+    written: usize,
     /// The `keep` globs when hashing is on.
     keep: Option<Vec<glob::Pattern>>,
 }
 
 impl<'a> Merged<'a> {
-    fn new(site: &Site, errors: Vec<Error>, drafts: &[&Page], staged: bool) -> Self {
+    fn new(
+        site: &Site,
+        errors: Vec<Error>,
+        drafts: &[&Page],
+        staged: bool,
+        kept: Option<Output>,
+    ) -> Self {
         Self {
-            output: Output::default(),
+            kept: kept.is_some(),
+            output: kept.unwrap_or_default(),
+            extras: Vec::new(),
+            written: 0,
             errors,
             css_jobs: Vec::new(),
             // CSS templates are imported as their rendered text. One that failed to load or render is imported as
@@ -337,6 +375,12 @@ impl<'a> Merged<'a> {
         self.keep
             .as_ref()
             .is_some_and(|keep| assets::is_hashable(rel, keep))
+    }
+
+    /// Adds an output file that isn't a page's.
+    fn add_extra(&mut self, key: PathBuf, file: OutputFile) {
+        self.extras.push(key.clone());
+        self.output.files.insert(key, file);
     }
 }
 
@@ -582,7 +626,7 @@ impl Site {
             &ScanCache::new(),
             None,
             Teardown::Drop,
-            None,
+            Kept::default(),
             &lastmod::GitCache::default(),
         );
         (result, done)
@@ -591,9 +635,9 @@ impl Site {
     /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`, reusing the scans in `scans` of
     /// the site's code that hasn't changed. With a `stage`, every page but CSS is written there as `Site::build`
     /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text. The render's
-    /// working state goes as `teardown` says. `links` is the last render's [`LinkCache`], whose findings stand for
-    /// the pages `reuse` gave; the render's own comes back, if it ran the check. The sitemap's dates come from the
-    /// git state in `git`, read again only when it may have changed.
+    /// working state goes as `teardown` says. `kept` is what the last render kept, whose findings and output entries
+    /// stand for the pages `reuse` gave; what this render keeps comes back. The sitemap's dates come from the git
+    /// state in `git`, read again only when it may have changed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_reusing_on(
         &self,
@@ -603,13 +647,14 @@ impl Site {
         scans: &ScanCache,
         stage: Option<&Path>,
         teardown: Teardown,
-        links: Option<LinkCache>,
+        kept: Kept,
         git: &lastmod::GitCache,
-    ) -> (RenderResult, Vec<Done>, Option<LinkCache>) {
+    ) -> (RenderResult, Vec<Done>, Kept) {
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
-            links: Mutex::new(links),
+            links: Mutex::new(kept.links),
+            output: Mutex::new(kept.output),
             git,
         };
         let result = pool
@@ -618,11 +663,17 @@ impl Site {
             .done
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let links = session
-            .links
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (result, done, links)
+        let kept = Kept {
+            links: session
+                .links
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            output: session
+                .output
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        };
+        (result, done, kept)
     }
 
     /// Loads the site at `root` and renders it into memory, both on one pool of `opts.jobs` threads. The site comes
@@ -725,49 +776,57 @@ impl Site {
                 && colliding.contains(&page.route.file.to_string_lossy().to_lowercase())
         };
         // Writes a rendered page except CSS to the stage, if there is one, keeping none of its text. In a session it
-        // also returns the hash of what it wrote, for the next cached build to compare with.
-        let stage_one =
-            |page: &Page, mut done: Rendered| -> Result<(Rendered, Option<u64>), Failed> {
-                let Some(stage) = stager.as_ref().filter(|_| !is_css(&page.route.file)) else {
-                    return Ok((done, None));
-                };
-                if let Err(e) = stage.write(&page.route.file, done.html.as_bytes()) {
-                    return Err(Failed {
-                        errors: vec![e],
-                        anchors: Arc::unwrap_or_clone(done.anchors),
-                    });
+        // also returns the hash of what it wrote, for the next cached build to compare with. A fresh page's text comes
+        // as `html`, which becomes its result's text only when it isn't staged.
+        let stage_one = |page: &Page,
+                         mut done: Rendered,
+                         html: Option<String>|
+         -> Result<(Rendered, Option<u64>), Failed> {
+            let Some(stage) = stager.as_ref().filter(|_| !is_css(&page.route.file)) else {
+                if let Some(html) = html {
+                    done.html = html.into();
                 }
-                let hash = session.map(|_| xxhash_rust::xxh3::xxh3_64(done.html.as_bytes()));
-                done.html = Arc::default();
-                Ok((done, hash))
+                return Ok((done, None));
             };
+            let bytes = html.as_deref().unwrap_or(&done.html).as_bytes();
+            if let Err(e) = stage.write(&page.route.file, bytes) {
+                return Err(Failed {
+                    errors: vec![e],
+                    anchors: Arc::unwrap_or_clone(done.anchors),
+                });
+            }
+            let hash = session.map(|_| xxhash_rust::xxh3::xxh3_64(bytes));
+            done.html = Arc::default();
+            Ok((done, hash))
+        };
         let render_one =
             |page: &&Page, assets: &Arc<AssetMap>| -> Result<(Rendered, Option<u64>), Failed> {
                 let (html, tree, anchors) = self.render_page(page, &scopes, assets, &layouts)?;
                 splice::ensure_no_placeholders(&page.source, &html)
                     .map_err(|e| Failed::from(vec![e]))?;
-                stage_one(page, check_html(page, html, tree, anchors, ids_now(page)))
+                let checked = check_html(page, &html, tree, anchors, ids_now(page));
+                stage_one(page, checked, Some(html))
             };
         errors.extend(pool.error.clone());
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
-        // as empty.
+        // as empty. Each result comes with whether it was reused.
         let render_all =
-            |batch: &[&Page], assets: &Arc<AssetMap>| -> Vec<Result<Rendered, Failed>> {
+            |batch: &[&Page], assets: &Arc<AssetMap>| -> Vec<(Result<Rendered, Failed>, bool)> {
                 let Some(session) = session else {
                     return pool.install(|| {
                         batch
                             .par_iter()
-                            .map(|p| render_one(p, assets).map(|(done, _)| done))
+                            .map(|p| (render_one(p, assets).map(|(done, _)| done), false))
                             .collect()
                     });
                 };
                 // Pages whose stored result still stands are reused, and staged like a fresh one; the rest render while
                 // recording.
-                let mut results: Vec<Option<Result<Rendered, Failed>>> = batch
+                let mut results: Vec<Option<(Result<Rendered, Failed>, bool)>> = batch
                     .iter()
                     .map(|p| {
                         let reused = session.reuse.reuse(p, assets, ids_now(p))?;
-                        Some(stage_one(p, reused).map(|(done, _)| done))
+                        Some((stage_one(p, reused, None).map(|(done, _)| done), true))
                     })
                     .collect();
                 let todo: Vec<(usize, &Page)> = batch
@@ -797,7 +856,7 @@ impl Site {
                         ids_now: ids_now(page),
                         staged: result.as_ref().ok().and_then(|(_, hash)| *hash),
                     });
-                    results[i] = Some(result.map(|(done, _)| done));
+                    results[i] = Some((result.map(|(done, _)| done), false));
                 }
                 results
                     .into_iter()
@@ -812,7 +871,39 @@ impl Site {
                         .collect::<Vec<_>>()
                 })
             };
-        let mut m = Merged::new(self, errors, &drafts, stage.is_some());
+        // The last render's output, while every page that gives an entry by its output path is the one that gave it
+        // then, so only those that render replace theirs.
+        let non_css = || pages.iter().filter(|p| !is_css(&p.route.file));
+        let kept = session
+            .and_then(|s| {
+                s.output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            })
+            .filter(|k| {
+                stage.is_none()
+                    && k.pages.len() == non_css().count()
+                    && k.pages
+                        .iter()
+                        .zip(non_css())
+                        .all(|(s, p)| s.as_os_str() == p.source.as_os_str())
+            });
+        let (kept, kept_pages) = match kept {
+            Some(KeptOutput {
+                mut output,
+                pages,
+                extras,
+                ..
+            }) => {
+                for key in &extras {
+                    output.files.remove(key);
+                }
+                (Some(output), Some(pages))
+            }
+            None => (None, None),
+        };
+        let mut m = Merged::new(self, errors, &drafts, stage.is_some(), kept);
         let statics = self.static_sources(opts.drafts);
         let mut static_copied = 0;
         // The output names that carry a content hash.
@@ -856,7 +947,7 @@ impl Site {
                             hashed.insert(name.clone());
                         }
                         map.insert(rel.clone(), name.clone());
-                        m.output.files.insert(name, OutputFile::Copy(src.clone()));
+                        m.add_extra(name, OutputFile::Copy(src.clone()));
                     }
                     Err(e) => unreadable(&mut m.errors, &mut map, rel, src, e),
                 }
@@ -892,9 +983,7 @@ impl Site {
                         if hashable {
                             hashed.insert(name.clone());
                         }
-                        m.output
-                            .files
-                            .insert(name, OutputFile::Bytes(css.into_bytes()));
+                        m.add_extra(name, OutputFile::Bytes(css.into_bytes().into()));
                     }
                     Err(e) => {
                         m.errors.extend(e);
@@ -928,20 +1017,14 @@ impl Site {
                     m.css_jobs.push((job, false));
                 } else {
                     static_copied += 1;
-                    m.output
-                        .files
-                        .insert(rel.clone(), OutputFile::Copy(src.clone()));
+                    m.add_extra(rel.clone(), OutputFile::Copy(src.clone()));
                 }
             }
             let jobs = std::mem::take(&mut m.css_jobs);
             let processed = run_css(&jobs, &m.templates, None);
             for ((job, _), result) in jobs.into_iter().zip(processed) {
                 match result {
-                    Ok(css) => {
-                        m.output
-                            .files
-                            .insert(job.rel, OutputFile::Bytes(css.into_bytes()));
-                    }
+                    Ok(css) => m.add_extra(job.rel, OutputFile::Bytes(css.into_bytes().into())),
                     Err(e) => m.errors.extend(e),
                 }
             }
@@ -957,6 +1040,8 @@ impl Site {
             entries,
             mut page_ids,
             unscanned,
+            mut extras,
+            written,
             ..
         } = m;
 
@@ -992,9 +1077,11 @@ impl Site {
                     })
                     .collect();
                 urls.sort_by(|a, b| a.0.cmp(&b.0));
+                let key = PathBuf::from("sitemap.xml");
+                extras.push(key.clone());
                 output.files.insert(
-                    PathBuf::from("sitemap.xml"),
-                    OutputFile::Bytes(sitemap::render(&urls).into_bytes()),
+                    key,
+                    OutputFile::Bytes(sitemap::render(&urls).into_bytes().into()),
                 );
             } else {
                 warnings.push(
@@ -1024,10 +1111,11 @@ impl Site {
             let base = check::base_path(&self.config.base_url);
             match assets::headers_file(&base, &files, existing.as_deref()) {
                 Ok(text) if !text.is_empty() => {
-                    output.files.insert(
-                        PathBuf::from("_headers"),
-                        OutputFile::Bytes(text.into_bytes()),
-                    );
+                    let key = PathBuf::from("_headers");
+                    extras.push(key.clone());
+                    output
+                        .files
+                        .insert(key, OutputFile::Bytes(text.into_bytes().into()));
                 }
                 Ok(_) => {}
                 Err(msg) => errors.push(Error::new("reuben.toml", ErrorKind::Config(msg))),
@@ -1248,6 +1336,28 @@ impl Site {
             findings.extend(script);
             check::sort(&mut findings);
         }
+        if let Some(session) = session.filter(|_| errors.is_empty() && stage.is_none()) {
+            let all_rendered = entries.iter().all(|e| e.findings.is_some());
+            let pages = match kept_pages {
+                Some(pages) if all_rendered => pages,
+                _ => entries
+                    .iter()
+                    .filter(|e| e.findings.is_some())
+                    .map(|e| e.page.source.clone())
+                    .collect(),
+            };
+            *session
+                .output
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(KeptOutput {
+                output: Output {
+                    files: output.files.clone(),
+                },
+                pages,
+                extras,
+                written,
+            });
+        }
         teardown.finish((entries, page_ids, unscanned, index, collections));
 
         if !errors.is_empty() {
@@ -1269,9 +1379,9 @@ impl Site {
         &self,
         m: &mut Merged<'a>,
         batch: &[&'a Page],
-        rendered: Vec<Result<Rendered, Failed>>,
+        rendered: Vec<(Result<Rendered, Failed>, bool)>,
     ) {
-        for (&page, result) in batch.iter().zip(rendered) {
+        for (&page, (result, reused)) in batch.iter().zip(rendered) {
             let is_partial = is_partial_css(&page.route.file);
             m.partial_pages += usize::from(is_partial);
             let result = match result {
@@ -1293,7 +1403,7 @@ impl Site {
                         &page.route.file,
                         &page.source,
                         page.from_static,
-                        CssInput::Text(Arc::unwrap_or_clone(done.html)),
+                        CssInput::Text(done.html.to_string()),
                     );
                     let hashable = m.hashable(&page.route.file);
                     m.css_jobs.push((job, hashable));
@@ -1315,13 +1425,16 @@ impl Site {
                             }
                         }
                     }
-                    let file = if m.staged {
-                        OutputFile::Staged
-                    } else {
-                        // Copied only when a session keeps the text for the next rebuild.
-                        OutputFile::Bytes(Arc::unwrap_or_clone(done.html).into_bytes())
-                    };
-                    m.output.files.insert(page.route.file.clone(), file);
+                    if m.staged {
+                        m.output
+                            .files
+                            .insert(page.route.file.clone(), OutputFile::Staged);
+                    } else if !(reused && m.kept) {
+                        m.written += 1;
+                        m.output
+                            .files
+                            .insert(page.route.file.clone(), OutputFile::Bytes(done.html.into()));
+                    }
                 }
                 Err(mut failed) => {
                     m.errors.append(&mut failed.errors);
@@ -1747,9 +1860,11 @@ impl Site {
 /// With every HTML-pass rule off the pass has nothing to find, so it is skipped and the page's ids are left to be
 /// collected later, only if a link asks for one. `ids_now` collects them anyway, for a page whose output another
 /// file may replace before then.
+///
+/// The result's text is left empty, for the caller to fill in unless it stages the page.
 fn check_html(
     page: &Page,
-    html: String,
+    html: &str,
     tree: Option<TreeReport>,
     anchors: Vec<AnchorRequest>,
     ids_now: bool,
@@ -1759,15 +1874,15 @@ fn check_html(
         PageKind::Template { .. } => page.route.file.extension().is_some_and(|e| e == "html"),
     };
     if !is_html {
-        return Rendered::unchecked(html);
+        return Rendered::unchecked();
     }
     let (mut findings, reported_ids) =
         tree.map_or_else(Default::default, |t| (t.findings, t.reported_ids));
     if !page.rules.any_html_rule() {
         check::presort(&mut findings);
-        let ids = ids_now.then(|| Arc::new(check::page_ids(&page.source, &html)));
+        let ids = ids_now.then(|| Arc::new(check::page_ids(&page.source, html)));
         return Rendered {
-            html: html.into(),
+            html: Arc::default(),
             findings: Arc::new(findings),
             links: Arc::default(),
             ids,
@@ -1777,14 +1892,14 @@ fn check_html(
     let report = check::html_pass(
         &page.source,
         &page.route.file,
-        &html,
+        html,
         &page.rules,
         &reported_ids,
     );
     findings.extend(report.findings);
     check::presort(&mut findings);
     Rendered {
-        html: html.into(),
+        html: Arc::default(),
         findings: Arc::new(findings),
         links: Arc::new(report.links),
         ids: Some(Arc::new(report.ids)),
@@ -2740,7 +2855,7 @@ mod tests {
         assert_eq!(html_scans(tmp.path()), 0);
         assert_eq!(report.findings, []);
         let html = |rel: &str| match output.files.get(Path::new(rel)) {
-            Some(OutputFile::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+            Some(OutputFile::Bytes(b)) => String::from_utf8(b.to_vec()).unwrap(),
             other => panic!("{rel}: {other:?}"),
         };
         assert!(html("index.html").contains("href=\"/b/\""));
@@ -2765,7 +2880,7 @@ mod tests {
             &rules,
             &HashSet::new(),
         );
-        let skipped = check_html(&page, html.to_string(), None, Vec::new(), false);
+        let skipped = check_html(&page, html, None, Vec::new(), false);
         assert_eq!(*skipped.findings, full.findings);
         assert_eq!(*skipped.links, full.links);
         assert_eq!(skipped.ids, None);
@@ -3268,7 +3383,7 @@ mod tests {
 
     fn html_of(output: &Output, file: &str) -> String {
         match output.files.get(Path::new(file)) {
-            Some(OutputFile::Bytes(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+            Some(OutputFile::Bytes(bytes)) => String::from_utf8(bytes.to_vec()).unwrap(),
             other => panic!("{file}: {other:?}"),
         }
     }

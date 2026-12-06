@@ -74,6 +74,7 @@ This change to `reuben-a11y` breaks code that matches on `Rule` exhaustively or 
 `RuleSet::enable` switches a rule on.
 This change to `reuben-core` breaks code that builds `site::LoadOptions` with a literal: it gains `lint`, which turns the script rules on as `reuben check` does, so add `..Default::default()`.
 `config::load_with` takes `lint` too, and `config::load` leaves it off; `config::LINT_RULES` names the script rules; `A11yConfig` gains `enable`, and `check::switch_on` joins `switch_off`.
+This change to `reuben-core` breaks code that builds or matches `output::OutputFile::Bytes` as a `Vec<u8>`: it now holds an `Arc<[u8]>`, so a `serve` rebuild hands on an unchanged page's bytes without copying them.
 
 ## 0.5.0 (2026-11-29)
 

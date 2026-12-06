@@ -233,7 +233,7 @@ fn handle(request: Request, shared: &Arc<Shared>) {
 
 fn read(output: &Output, key: &std::path::Path) -> io::Result<Vec<u8>> {
     match output.files.get(key) {
-        Some(OutputFile::Bytes(b)) => Ok(b.clone()),
+        Some(OutputFile::Bytes(b)) => Ok(b.to_vec()),
         Some(OutputFile::Copy(src)) => std::fs::read(src),
         Some(OutputFile::Staged) | None => Err(io::ErrorKind::NotFound.into()),
     }

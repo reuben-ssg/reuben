@@ -194,7 +194,7 @@ fn streamed_build_matches_in_memory() {
         .iter()
         .map(|(rel, file)| {
             let bytes = match file {
-                OutputFile::Bytes(b) => b.clone(),
+                OutputFile::Bytes(b) => b.to_vec(),
                 OutputFile::Copy(src) => fs::read(src).unwrap(),
                 other => panic!("{rel:?} is {other:?}"),
             };

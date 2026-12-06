@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use xxhash_rust::xxh3::Xxh3;
@@ -153,13 +154,26 @@ fn extension_is(key: &Path, wanted: &[&str]) -> bool {
 /// Compares two outputs and updates `prints` to describe `new`.
 ///
 /// A `Staged` entry is always counted as changed, since its bytes can't be compared; `Site::render` never makes one.
+/// Bytes shared by both outputs are the same without a look at them, as an incremental rebuild leaves a reused page's.
 pub fn changes(old: &Output, new: &Output, prints: &mut Fingerprints) -> Changes {
     let mut result = Changes::default();
-    let mut stale: Vec<PathBuf> = Vec::new();
+    let removed = |result: &mut Changes, key: &Path| {
+        let url = url_of(key);
+        if extension_is(key, &["html", "htm"]) {
+            result.removed.push(url);
+        } else {
+            result.assets.push(url);
+        }
+    };
+    // Both maps are sorted, so they're walked side by side rather than looked up key by key.
+    let mut olds = old.files.iter().peekable();
     for (key, file) in &new.files {
-        let before = old.files.get(key);
+        while let Some((gone, _)) = olds.next_if(|(k, _)| *k < key) {
+            removed(&mut result, gone);
+        }
+        let before = olds.next_if(|(k, _)| *k == key).map(|(_, f)| f);
         let changed = match (before, file) {
-            (Some(OutputFile::Bytes(a)), OutputFile::Bytes(b)) => a != b,
+            (Some(OutputFile::Bytes(a)), OutputFile::Bytes(b)) => !Arc::ptr_eq(a, b) && a != b,
             (Some(OutputFile::Copy(_)), OutputFile::Copy(src)) => prints.differs(key, src),
             (_, OutputFile::Copy(src)) => {
                 prints.record(key, src);
@@ -167,9 +181,6 @@ pub fn changes(old: &Output, new: &Output, prints: &mut Fingerprints) -> Changes
             }
             _ => true,
         };
-        if !matches!(file, OutputFile::Copy(_)) {
-            stale.push(key.clone());
-        }
         if !changed {
             continue;
         }
@@ -182,18 +193,12 @@ pub fn changes(old: &Output, new: &Output, prints: &mut Fingerprints) -> Changes
             result.assets.push(url);
         }
     }
-    for key in &stale {
-        prints.prints.remove(key);
+    for (gone, _) in olds {
+        removed(&mut result, gone);
     }
-    prints.prints.retain(|key, _| new.files.contains_key(key));
-    for key in old.files.keys().filter(|k| !new.files.contains_key(*k)) {
-        let url = url_of(key);
-        if extension_is(key, &["html", "htm"]) {
-            result.removed.push(url);
-        } else {
-            result.assets.push(url);
-        }
-    }
+    prints
+        .prints
+        .retain(|key, _| matches!(new.files.get(key), Some(OutputFile::Copy(_))));
     result.pages.sort();
     result.removed.sort();
     result.styles.sort();
@@ -210,7 +215,7 @@ mod tests {
     fn output(files: &[(&str, &str)]) -> Output {
         let mut output = Output::default();
         for (key, body) in files {
-            let file = OutputFile::Bytes(body.as_bytes().to_vec());
+            let file = OutputFile::Bytes(body.as_bytes().into());
             output.files.insert(PathBuf::from(key), file);
         }
         output
@@ -232,6 +237,34 @@ mod tests {
     fn identical_outputs_have_no_changes() {
         let files = [("index.html", "x"), ("site.css", "y")];
         assert!(diff(&output(&files), &output(&files)).is_empty());
+    }
+
+    #[test]
+    fn shared_or_equal_bytes_are_unchanged_and_others_changed() {
+        let old = output(&[
+            ("a/index.html", "a"),
+            ("b/index.html", "b"),
+            ("c/index.html", "c"),
+        ]);
+        let mut new = Output {
+            files: old.files.clone(),
+        };
+        new.files.insert(
+            "b/index.html".into(),
+            OutputFile::Bytes(b"b".as_slice().into()),
+        );
+        new.files.insert(
+            "c/index.html".into(),
+            OutputFile::Bytes(b"c2".as_slice().into()),
+        );
+        new.files.remove(Path::new("a/index.html"));
+        new.files.insert(
+            "0/index.html".into(),
+            OutputFile::Bytes(b"0".as_slice().into()),
+        );
+        let got = diff(&old, &new);
+        assert_eq!(got.pages, ["/0/", "/c/"]);
+        assert_eq!(got.removed, ["/a/"]);
     }
 
     #[test]

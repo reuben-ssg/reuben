@@ -14,7 +14,7 @@ fn output(files: &[(&str, &str)]) -> Output {
     let mut out = Output::default();
     for (k, v) in files {
         out.files
-            .insert((*k).into(), OutputFile::Bytes(v.as_bytes().to_vec()));
+            .insert((*k).into(), OutputFile::Bytes(v.as_bytes().into()));
     }
     out
 }
@@ -270,7 +270,7 @@ fn serve_rebuild_sees_an_edited_include() {
             })
             .unwrap();
         match out.files.get(std::path::Path::new("index.html")) {
-            Some(OutputFile::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+            Some(OutputFile::Bytes(b)) => String::from_utf8(b.to_vec()).unwrap(),
             other => panic!("{other:?}"),
         }
     };

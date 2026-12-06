@@ -209,7 +209,12 @@ mod tests {
 
     fn files(keys: &[&str]) -> BTreeMap<PathBuf, OutputFile> {
         keys.iter()
-            .map(|k| (PathBuf::from(k), OutputFile::Bytes(Vec::new())))
+            .map(|k| {
+                (
+                    PathBuf::from(k),
+                    OutputFile::Bytes(std::sync::Arc::default()),
+                )
+            })
             .collect()
     }
 

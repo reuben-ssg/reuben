@@ -28,7 +28,7 @@ use crate::links::PageIndex;
 use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of, prepare_staging};
 use crate::scan::ScanCache;
 use crate::site::{
-    BuildReport, Done, Failure, LinkCache, LoadOptions, Page, PageKind, Pool, RenderOptions,
+    BuildReport, Done, Failure, Kept, LoadOptions, Page, PageKind, Pool, RenderOptions,
     RenderResult, Rendered, Reuse, Site, Teardown,
 };
 use analysis::Unit;
@@ -79,8 +79,9 @@ struct State {
     /// Pages a cold build streamed into the output folder, so their results keep no text: by source, the file their
     /// HTML went to and its hash. They are never reused; `save` reads their HTML back from those files.
     staged: HashMap<PathBuf, (PathBuf, u64)>,
-    /// The last render's `link-target` findings for unbuilt files, when it ran that check. Not cached on disk.
-    links: Option<LinkCache>,
+    /// What the last render kept for the next: its findings, when it ran the `link-target` check, and its output.
+    /// Not cached on disk.
+    kept: Kept,
 }
 
 /// The session's cache folder for the site at `root`.
@@ -136,6 +137,8 @@ struct Work {
     links_checked: usize,
     /// Pages whose part of the sorted findings was worked out rather than kept.
     findings_worked: usize,
+    /// Pages whose output entries were written rather than kept.
+    entries_written: usize,
 }
 
 impl Incremental {
@@ -352,7 +355,10 @@ impl Incremental {
             panic!("rebuild panicked on request");
         }
         let mut previous = previous;
-        let last_links = previous.as_mut().and_then(|s| s.links.take());
+        let last_kept = previous
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.kept))
+            .unwrap_or_default();
         let (empty_nodes, empty_staged) = (HashMap::new(), HashMap::new());
         let reuser = Reuser {
             plan: &plan,
@@ -361,19 +367,22 @@ impl Incremental {
             staged: previous.as_ref().map_or(&empty_staged, |s| &s.staged),
             index: &index,
         };
-        let (result, done, links) = site.render_reusing_on(
+        let (result, done, kept) = site.render_reusing_on(
             &self.render,
             &reuser,
             pool,
             &self.scans,
             stage,
             self.teardown,
-            last_links,
+            last_kept,
             &self.git,
         );
-        if let Some(links) = &links {
+        if let Some(links) = &kept.links {
             self.work.links_checked += links.checked;
             self.work.findings_worked += links.worked;
+        }
+        if let Some(output) = &kept.output {
+            self.work.entries_written += output.written;
         }
         let built: HashSet<PathBuf> = site
             .pages
@@ -464,7 +473,7 @@ impl Incremental {
             results,
             outputs,
             staged: old_staged,
-            links,
+            kept,
         });
         let rebuilt = Rebuilt {
             config: Some(config),
@@ -1150,6 +1159,52 @@ mod tests {
         // A new page adds an output key, which can answer any page's link, so every page is worked out.
         edit(&mut session, "content/c.md", "---\ntitle: C\n---\nC\n");
         assert_eq!(session.work.findings_worked, 9);
+    }
+
+    /// The output entry of `rel` in `rebuilt`.
+    fn bytes_of(rebuilt: &Rebuilt, rel: &str) -> Arc<[u8]> {
+        let Ok((output, _)) = &rebuilt.result else {
+            panic!("the rebuild failed");
+        };
+        match output.files.get(Path::new(rel)) {
+            Some(crate::output::OutputFile::Bytes(bytes)) => Arc::clone(bytes),
+            other => panic!("{rel}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_body_edit_writes_only_its_own_output_entry() {
+        let (tmp, mut session) = bookkeeping_site();
+        assert_eq!(session.work.entries_written, 2);
+        let first = session.rebuild(&BTreeSet::new());
+        assert_eq!(session.work.entries_written, 2, "nothing changed");
+        write(
+            tmp.path(),
+            "content/a.md",
+            "---\ntitle: A\n---\nA, edited\n",
+        );
+        let second = session.rebuild(&BTreeSet::from([tmp.path().join("content/a.md")]));
+        assert_eq!(session.work.entries_written, 3);
+        // The reused page hands on the very bytes it had, uncopied.
+        assert!(Arc::ptr_eq(
+            &bytes_of(&first, "b/index.html"),
+            &bytes_of(&second, "b/index.html")
+        ));
+        assert!(!Arc::ptr_eq(
+            &bytes_of(&first, "a/index.html"),
+            &bytes_of(&second, "a/index.html")
+        ));
+        // A failed rebuild keeps no output, so the next good one writes every entry.
+        write(
+            tmp.path(),
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ nope() }}\n",
+        );
+        session.rebuild(&BTreeSet::from([tmp.path().join("content/a.md")]));
+        assert_eq!(session.work.entries_written, 3);
+        write(tmp.path(), "content/a.md", "---\ntitle: A\n---\nA again\n");
+        session.rebuild(&BTreeSet::from([tmp.path().join("content/a.md")]));
+        assert_eq!(session.work.entries_written, 5);
     }
 
     #[test]

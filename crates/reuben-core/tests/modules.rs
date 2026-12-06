@@ -26,7 +26,7 @@ fn render(tmp: &TempDir) -> Result<String, Vec<Error>> {
         })
         .map_err(|f| f.errors)?;
     match output.files.get(Path::new("index.html")) {
-        Some(OutputFile::Bytes(b)) => Ok(String::from_utf8(b.clone()).unwrap()),
+        Some(OutputFile::Bytes(b)) => Ok(String::from_utf8(b.to_vec()).unwrap()),
         other => panic!("{other:?}"),
     }
 }

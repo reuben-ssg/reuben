@@ -231,6 +231,43 @@ fn an_anchor_whose_target_changes_under_a_reused_page() {
     assert!(!h.findings().contains("deep"));
 }
 
+/// Every kind of output file that isn't a page's: hashed copies and stylesheets, a templated stylesheet, the sitemap
+/// and `_headers`, which a rebuild works out afresh beside the pages' entries it keeps.
+#[test]
+fn files_that_are_not_pages_beside_kept_entries() {
+    let mut h = harness(&[
+        (
+            "reuben.toml",
+            "title = \"T\"\nbase_url = \"https://x.dev/\"\nsitemap = true\n[assets]\nhash = true\nheaders = true\n"
+                .into(),
+        ),
+        (
+            "layouts/default.html",
+            "<!doctype html>\n<html lang=\"en\"><head><title>{{ page.title }}</title><link rel=\"stylesheet\" href=\"{{ asset(\"site.css\") }}\"></head><body><main>{{ content }}</main></body></html>\n".into(),
+        ),
+        ("static/site.css", "body { color: red }\n".into()),
+        ("static/img/a.png", "png".into()),
+        ("static/theme.css", "---\ntitle: t\n---\nmain { color: {{ \"blue\" }} }\n".into()),
+        ("content/index.md", page("Home", "# Home\n\n![logo](/img/a.png)\n")),
+        ("content/a.md", page("A", "# A\n")),
+    ]);
+    h.write("content/a.md", &page("A", "# A\n\nEdited.\n"));
+    assert_eq!(h.rebuild().rendered, 1);
+    h.write("static/site.css", "body { color: green }\n");
+    h.rebuild();
+    h.write("static/img/a.png", "png2");
+    h.rebuild();
+    h.write(
+        "static/theme.css",
+        "---\ntitle: t\n---\nmain { color: {{ \"red\" }} }\n",
+    );
+    h.rebuild();
+    h.remove("static/img/a.png");
+    h.rebuild();
+    h.write("content/a.md", &page("A", "# A\n\nAgain.\n"));
+    h.rebuild();
+}
+
 /// A page moved to a path with the same URL leaves the output keys as they were.
 #[test]
 fn a_page_moved_to_the_same_url() {
@@ -307,7 +344,7 @@ fn commits_and_checkouts_between_rebuilds_update_lastmod() {
             Site::load_and_render(&h.root, &LoadOptions::default(), &options(false)).unwrap();
         let (output, _) = result.unwrap();
         match &output.files[Path::new("sitemap.xml")] {
-            reuben_core::output::OutputFile::Bytes(b) => String::from_utf8(b.clone()).unwrap(),
+            reuben_core::output::OutputFile::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
             other => panic!("{other:?}"),
         }
     };

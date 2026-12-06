@@ -115,7 +115,7 @@ fn pre_block_toc_computed_once() {
     let reuben_core::output::OutputFile::Bytes(bytes) = home else {
         panic!("expected bytes");
     };
-    let html = String::from_utf8(bytes.clone()).unwrap();
+    let html = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(html.contains("one") && html.contains("one-1"), "{html}");
 }
 
