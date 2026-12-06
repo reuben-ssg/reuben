@@ -298,6 +298,7 @@ fn parse(bytes: &[u8]) -> Option<Loaded> {
             outputs: contents.outputs,
             staged: HashMap::new(),
             kept: Kept::default(),
+            load: None,
         },
         prints: contents.prints,
     })

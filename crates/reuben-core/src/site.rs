@@ -77,6 +77,36 @@ pub struct Page {
     pub(crate) pre_block: Option<Box<PreBlock>>,
     /// The shared modules the page's blocks and layout call by namespace.
     pub(crate) modules: ModuleSet,
+    /// The page's own front matter has a `modules` list, whose names were resolved against the site's modules.
+    pub(crate) binds_modules: bool,
+}
+
+/// Pages of an earlier load that a new load may take in place of reading them again: each one's own files (its
+/// source, its sidecar and every `_dir.toml` over it) are as they were, and it binds no modules itself.
+pub(crate) struct LoadReuse {
+    /// [`crate::incremental::snapshot::config_print`] of the earlier load's config; the pages are taken only if
+    /// the new config's is the same.
+    pub config: u64,
+    /// [`LoadOutcome::walk`] of the earlier load; the pages are taken only if `content/` holds the same files.
+    pub walk: u64,
+    /// [`LoadOutcome::dir_sets`] of the earlier load; the pages are taken only if every `_dir.toml` binds the same
+    /// modules, which can change without a `_dir.toml` changing when a module file comes or goes.
+    pub dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// By source.
+    pub pages: HashMap<PathBuf, Page>,
+}
+
+/// What [`Site::load_reusing`] found besides the site.
+#[derive(Debug, Default)]
+pub(crate) struct LoadOutcome {
+    /// A hash of every path the walk of `content/` found.
+    pub walk: u64,
+    /// The modules each `_dir.toml` that binds any binds, keyed by the file.
+    pub dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// Pages taken from the [`LoadReuse`] rather than read again.
+    pub reused: usize,
+    /// Pages read from their files under `content/`.
+    pub read: usize,
 }
 
 impl Page {
@@ -394,8 +424,29 @@ impl Site {
     /// Reads every page and static file. Only a broken config (`reuben.toml` and its `include` files) stops the
     /// load; a bad page, data file, `_dir.toml` or module is kept in `load_errors` and the rest still loads.
     pub fn load_with(root: &Path, opts: &LoadOptions) -> Result<Site, Vec<Error>> {
+        Self::load_inner(root, opts, None, false).map(|(site, _)| site)
+    }
+
+    /// [`Site::load_with`], taking the pages of `reuse` in place of reading them again when its config and its walk
+    /// of `content/` are the new load's. Every other step runs as a fresh load runs it: draft marking, module
+    /// compiling, the scan for `collections` and the summaries it needs work out the same from the same pages.
+    pub(crate) fn load_reusing(
+        root: &Path,
+        opts: &LoadOptions,
+        reuse: Option<LoadReuse>,
+    ) -> Result<(Site, LoadOutcome), Vec<Error>> {
+        Self::load_inner(root, opts, reuse, true)
+    }
+
+    fn load_inner(
+        root: &Path,
+        opts: &LoadOptions,
+        reuse: Option<LoadReuse>,
+        hash_walk: bool,
+    ) -> Result<(Site, LoadOutcome), Vec<Error>> {
         let mut errors = Vec::new();
         let mut pages = Vec::new();
+        let mut outcome = LoadOutcome::default();
 
         let config =
             config::load_with(root, opts.env.as_deref(), opts.lint).map_err(|e| vec![e])?;
@@ -422,6 +473,14 @@ impl Site {
         let content = root.join("content");
         let mut walk_errors = Vec::new();
         let (walked, listing) = walk(&content, &mut walk_errors);
+        if hash_walk {
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            for (path, _) in &walked {
+                hasher.update(path.as_os_str().as_encoded_bytes());
+                hasher.update(&[0]);
+            }
+            outcome.walk = hasher.digest();
+        }
         let (dirs, mut dir_errors) =
             dirs::from_files(&content, walked.iter().map(|(path, _)| path.as_path()));
         errors.append(&mut dir_errors);
@@ -429,6 +488,17 @@ impl Site {
         let mut broken_dirs = dirs.broken().clone();
         let registry = engine.module_registry();
         let folders = Folders::content(&dirs, registry, &mut errors, &mut broken_dirs);
+        if hash_walk {
+            outcome.dir_sets = folders.dir_sets.clone();
+        }
+        let mut reusable = reuse
+            .filter(|r| {
+                r.walk == outcome.walk
+                    && r.dir_sets == folders.dir_sets
+                    && r.config == crate::incremental::snapshot::config_print(&config)
+            })
+            .map(|r| r.pages)
+            .unwrap_or_default();
         let mut asset_rels = Vec::new();
         let mut failed_markdown = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
@@ -460,20 +530,44 @@ impl Site {
                     || is_junk(rel))
             })
             .collect();
+        let taken: Vec<Option<Page>> = if reusable.is_empty() {
+            Vec::new()
+        } else {
+            to_load
+                .iter()
+                .map(|(path, rel)| reusable.remove(path).filter(|p| p.rel == *rel))
+                .collect()
+        };
+        // Pages the walk no longer reaches, if any, go with the rest of the earlier load.
+        drop(reusable);
+        outcome.reused = taken.iter().flatten().count();
+        outcome.read = to_load.len() - outcome.reused;
+        let load_one = |path: &PathBuf, rel: &PathBuf| {
+            #[cfg(test)]
+            record_work_thread(path);
+            if path.extension().is_some_and(|e| e == "md") {
+                let kind = PageKind::Markdown;
+                load_page(path, rel, &folders, &listing, kind, config.a11y).map(Some)
+            } else {
+                load_template(path, rel, &folders, &listing, config.a11y)
+            }
+        };
         // Loaded in parallel; zipping the results back with the walk list keeps walk order.
-        let loaded_all: Vec<_> = to_load
-            .par_iter()
-            .map(|(path, rel)| {
-                #[cfg(test)]
-                record_work_thread(path);
-                if path.extension().is_some_and(|e| e == "md") {
-                    let kind = PageKind::Markdown;
-                    load_page(path, rel, &folders, &listing, kind, config.a11y).map(Some)
-                } else {
-                    load_template(path, rel, &folders, &listing, config.a11y)
-                }
-            })
-            .collect();
+        let loaded_all: Vec<_> = if taken.is_empty() {
+            to_load
+                .par_iter()
+                .map(|(path, rel)| load_one(path, rel))
+                .collect()
+        } else {
+            to_load
+                .par_iter()
+                .zip(taken)
+                .map(|((path, rel), page)| match page {
+                    Some(page) => Ok(Some(page)),
+                    None => load_one(path, rel),
+                })
+                .collect()
+        };
         for ((path, rel), loaded) in to_load.into_iter().zip(loaded_all) {
             let is_markdown = path.extension().is_some_and(|e| e == "md");
             match loaded {
@@ -546,16 +640,22 @@ impl Site {
         // Only a script that names `collections` can read them, so without one the items go without and each page
         // is parsed only when it renders.
         let collections_named = collections_named(root, &config, &pages, &engine);
+        // A reused page keeps the summary it was given, worked out from the same body under the same config, and
+        // loses one that this load wouldn't give it.
         if collections_named {
             let math = config.markdown.math;
             pages.par_iter_mut().for_each(|p| {
-                if collections::is_member(p) {
+                if collections::is_member(p) && p.pre_block.is_none() {
                     p.pre_block = Some(Box::new(page::pre_block(p, math)));
                 }
             });
+        } else if outcome.reused > 0 {
+            for page in &mut pages {
+                page.pre_block = None;
+            }
         }
 
-        Ok(Site {
+        let site = Site {
             data: site_data,
             root: root.to_path_buf(),
             pages,
@@ -569,7 +669,8 @@ impl Site {
             failed_markdown,
             site_map: site_scope,
             collections_named,
-        })
+        };
+        Ok((site, outcome))
     }
 
     /// Every Markdown page a link can name, drafts included but marked as excluded unless `drafts` is set.
@@ -2405,6 +2506,7 @@ fn load_page_from(
         draft_excluded: false,
         pre_block: None,
         modules,
+        binds_modules: own_modules.is_some(),
         rules,
     })
 }
@@ -2535,6 +2637,7 @@ mod tests {
             draft_excluded: false,
             pre_block: None,
             modules: ModuleSet::default(),
+            binds_modules: false,
             rules: RuleSet::all(),
         }
     }

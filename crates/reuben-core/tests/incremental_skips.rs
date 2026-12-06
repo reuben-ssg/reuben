@@ -388,3 +388,157 @@ fn commits_and_checkouts_between_rebuilds_update_lastmod() {
     h.rebuild();
     assert!(!sitemap(&h).contains("2021-03-04"));
 }
+
+/// A site whose pages load with more than their own file: a `_dir.toml` over a folder, a sidecar, a module bound by a
+/// `_dir.toml` and one bound by a page's own front matter, and a collection that reads summaries.
+fn loaded_site() -> Vec<(&'static str, String)> {
+    vec![
+        ("reuben.toml", "title = \"T\"\n".into()),
+        (
+            "layouts/default.html",
+            "<!doctype html>\n<html lang=\"en\"><head><title>{{ page.title }}</title></head><body><main>{{ content }}</main><p>{{ page.tone ?? \"-\" }}</p></body></html>\n".into(),
+        ),
+        ("modules/m.rhai", "fn one() { 1 }\n".into()),
+        ("modules/n.rhai", "fn two() { 2 }\n".into()),
+        ("content/docs/_dir.toml", "tone = \"calm\"\nmodules = [\"m\"]\n".into()),
+        ("content/docs/a.md", page("A", "# A\n\nA {{ m::one() }}\n")),
+        ("content/docs/b.md", page("B", "# B\n\nB {{ shout(\"b\") }}\n")),
+        ("content/docs/b.rhai", "fn shout(s) { s }\n".into()),
+        (
+            "content/own.md",
+            "---\ntitle: Own\nmodules: [\"n\"]\n---\n# Own\n\n{{ n::two() }}\n".into(),
+        ),
+        (
+            "content/index.md",
+            page(
+                "Home",
+                "# Home\n\n{{ collections.docs.map(|p| p.summary).reduce(|s, x| s + \" \" + x, \"\") }}\n",
+            ),
+        ),
+    ]
+}
+
+/// Each kind of file a page loads with, edited between rebuilds that take the other pages from the last load.
+#[test]
+fn edits_to_what_pages_load_with() {
+    let mut h = harness(&loaded_site());
+    h.write(
+        "content/docs/a.md",
+        &page("A", "# A\n\nA edited {{ m::one() }}\n"),
+    );
+    h.rebuild();
+    h.write(
+        "content/docs/_dir.toml",
+        "tone = \"loud\"\nmodules = [\"m\"]\n",
+    );
+    h.rebuild();
+    h.write(
+        "content/docs/b.md",
+        &page("B", "# B\n\nB again {{ shout(\"b\") }}\n"),
+    );
+    h.rebuild();
+    h.write("modules/m.rhai", "fn one() { 11 }\n");
+    h.rebuild();
+    h.write("content/docs/b.rhai", "fn shout(s) { s + \"!\" }\n");
+    h.rebuild();
+    h.write(
+        "layouts/default.html",
+        "<!doctype html>\n<html lang=\"en\"><head><title>{{ page.title }}!</title></head><body><main>{{ content }}</main></body></html>\n",
+    );
+    h.rebuild();
+    h.write("reuben.toml", "title = \"T2\"\n[markdown]\nmath = true\n");
+    h.rebuild();
+    h.write(
+        "content/docs/a.md",
+        &page("A", "# A\n\nA $x$ {{ m::one() }}\n"),
+    );
+    h.rebuild();
+    h.write(
+        "content/docs/b.md",
+        &page("B", "# B\n\nB $y$ {{ shout(\"b\") }}\n"),
+    );
+    h.rebuild();
+}
+
+/// A module that comes or goes changes which modules a `_dir.toml` or a page binds, though no page file changes.
+#[test]
+fn a_bound_module_that_goes_and_comes_back() {
+    let mut h = harness(&loaded_site());
+    h.remove("modules/n.rhai");
+    h.rebuild();
+    h.write(
+        "content/docs/a.md",
+        &page("A", "# A\n\nA edited {{ m::one() }}\n"),
+    );
+    h.rebuild();
+    h.write("modules/n.rhai", "fn two() { 2 }\n");
+    h.rebuild();
+    h.remove("modules/m.rhai");
+    h.rebuild();
+    h.write(
+        "content/own.md",
+        "---\ntitle: Own\nmodules: [\"n\"]\n---\n# Own\n\nOwn {{ n::two() }}\n",
+    );
+    h.rebuild();
+    h.write("modules/m.rhai", "fn one() { 1 }\n");
+    h.rebuild();
+}
+
+/// Pages that come and go, and a page that fails to load and is then fixed, beside pages taken from the last load.
+#[test]
+fn pages_that_come_go_or_fail_to_load() {
+    let mut h = harness(&loaded_site());
+    h.write("content/docs/c.md", &page("C", "# C\n\nNew.\n"));
+    h.rebuild();
+    h.write(
+        "content/docs/a.md",
+        &page("A", "# A\n\nA edited {{ m::one() }}\n"),
+    );
+    h.rebuild();
+    h.remove("content/docs/c.md");
+    h.rebuild();
+    h.write("content/docs/b.md", "---\ntitle: [\n---\nbroken\n");
+    let failed = h.session.rebuild(&std::mem::take(&mut h.touched));
+    assert!(failed.result.is_err());
+    h.write(
+        "content/docs/a.md",
+        &page("A", "# A\n\nA again {{ m::one() }}\n"),
+    );
+    let failed = h.session.rebuild(&std::mem::take(&mut h.touched));
+    assert!(failed.result.is_err());
+    h.write(
+        "content/docs/b.md",
+        &page("B", "# B\n\nB fixed {{ shout(\"b\") }}\n"),
+    );
+    h.rebuild();
+    h.write(
+        "content/own.md",
+        "---\ntitle: Own\nmodules: [\"n\"]\n---\n# Own\n\nOwn edited {{ n::two() }}\n",
+    );
+    h.rebuild();
+}
+
+/// The `missing-field` rule switched on by the config reads every page's front matter, the ones taken from the last
+/// load included.
+#[test]
+fn missing_field_across_a_reused_load() {
+    let mut h = harness(&[
+        ("reuben.toml", "title = \"T\"\n[a11y]\nenable = [\"missing-field\"]\n".into()),
+        (
+            "layouts/default.html",
+            "<!doctype html>\n<html lang=\"en\"><head><title>{{ page.title }}</title></head><body><main>{{ content }}</main><p>{{ page.hero }}</p></body></html>\n".into(),
+        ),
+        ("content/a.md", page("A", "# A\n")),
+        ("content/b.md", page("B", "# B\n")),
+    ]);
+    assert!(h.findings().contains("hero"), "{}", h.findings());
+    h.write("content/a.md", "---\ntitle: A\nhero: big\n---\n# A\n");
+    h.rebuild();
+    assert!(!h.findings().contains("missing-field"), "{}", h.findings());
+    h.write("content/b.md", &page("B", "# B\n\nEdited.\n"));
+    h.rebuild();
+    assert!(!h.findings().contains("missing-field"), "{}", h.findings());
+    h.write("content/a.md", &page("A", "# A\n\nNo hero now.\n"));
+    h.rebuild();
+    assert!(h.findings().contains("hero"), "{}", h.findings());
+}
