@@ -30,20 +30,68 @@ pub struct Finding {
     pub built: Option<(PathBuf, usize)>,
 }
 
-type SortKey = (
-    PathBuf,
-    usize,
-    usize,
-    Option<(PathBuf, usize)>,
-    Rule,
-    String,
-    Option<(PathBuf, usize)>,
-);
+/// The order of [`sort`]: by path, then line and column (a finding with no location counts as line 0 and is ordered
+/// by its built line, which stands in for a location), then rule, message and include. Findings that differ only in
+/// whether a location of line 0, column 0 is there compare equal.
+pub fn compare(a: &Finding, b: &Finding) -> std::cmp::Ordering {
+    let place = |f: &Finding| f.location.map_or((0, 0), |s| (s.line, s.column));
+    fn include(f: &Finding) -> Option<(&Path, usize)> {
+        f.include.as_ref().map(|o| (o.file.as_path(), o.line))
+    }
+    a.path
+        .cmp(&b.path)
+        .then_with(|| place(a).cmp(&place(b)))
+        .then_with(|| a.built.cmp(&b.built))
+        .then_with(|| a.rule.cmp(&b.rule))
+        .then_with(|| a.message.cmp(&b.message))
+        .then_with(|| include(a).cmp(&include(b)))
+}
 
-/// Orders findings by path, then line and column (a finding with no location counts as line 0 and is ordered by its
-/// built line, which stands in for a location), then rule and message, and drops repeats, so the result doesn't
-/// depend on render order.
+/// Orders findings by [`compare`] and drops repeats, so the result doesn't depend on render order.
+///
+/// The sort is stable, so findings that compare equal keep their order, and the result depends only on the order of
+/// those. Each page sorts its own findings as it renders, which keeps that order within the page, so the list
+/// arrives as a few sorted runs (every page's findings, then the anchor and `link-target` findings, then the script
+/// findings), and the stable sort merges runs in a pass or two.
 pub fn sort(findings: &mut Vec<Finding>) {
+    #[cfg(test)]
+    if LEGACY_SORT.load(std::sync::atomic::Ordering::Relaxed) {
+        legacy_sort(findings);
+        return;
+    }
+    findings.sort_by(compare);
+    findings.dedup();
+}
+
+/// Sorts one page's findings in [`sort`]'s order, keeping repeats, so the site's list arrives as sorted runs. The
+/// final sort is stable and this keeps the order of findings that compare equal, so the result is the same either
+/// way.
+pub(crate) fn presort(findings: &mut [Finding]) {
+    #[cfg(test)]
+    if LEGACY_SORT.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    findings.sort_by(compare);
+}
+
+/// Makes [`sort`] the key sort it replaced and [`presort`] do nothing, for tests that compare the two paths. Every
+/// test still gets the same findings while it is set, which is what those tests check.
+#[cfg(test)]
+pub(crate) static LEGACY_SORT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The sort [`sort`] replaced: a cached key of cloned fields, on findings in render order.
+#[cfg(test)]
+fn legacy_sort(findings: &mut Vec<Finding>) {
+    type SortKey = (
+        PathBuf,
+        usize,
+        usize,
+        Option<(PathBuf, usize)>,
+        Rule,
+        String,
+        Option<(PathBuf, usize)>,
+    );
     let key = |f: &Finding| -> SortKey {
         let (line, column) = f.location.map_or((0, 0), |s| (s.line, s.column));
         (
@@ -701,6 +749,56 @@ mod tests {
         assert_eq!(base_path("https://e.x"), "/");
         assert_eq!(base_path("/"), "/");
         assert_eq!(base_path("/blog"), "/blog/");
+    }
+
+    /// Random findings, many of them alike in every compared field, and some that compare equal without being equal
+    /// (no location against line 0, column 0), sorted the new way (each chunk presorted, then the stable sort) and
+    /// the old way (the cloned key, on the list as it came).
+    #[test]
+    fn presorted_chunks_sort_exactly_as_the_key_sort() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as usize
+        };
+        let rules = [Rule::LinkText, Rule::ImgAlt, Rule::LinkTarget];
+        for round in 0..200 {
+            let len = next(60);
+            let findings: Vec<Finding> = (0..len)
+                .map(|_| Finding {
+                    path: ["a.md", "b.md", "a/b.md"][next(3)].into(),
+                    location: match next(4) {
+                        0 => None,
+                        1 => Some(Span { line: 0, column: 0 }),
+                        _ => Some(Span {
+                            line: next(3),
+                            column: next(2),
+                        }),
+                    },
+                    rule: rules[next(3)],
+                    message: ["x", "y"][next(2)].into(),
+                    include: (next(3) == 0).then(|| Origin {
+                        file: "i.md".into(),
+                        line: next(2),
+                    }),
+                    built: (next(2) == 0).then(|| (PathBuf::from("a.html"), next(3))),
+                })
+                .collect();
+            let mut old = findings.clone();
+            legacy_sort(&mut old);
+            let mut new = findings;
+            let mut start = 0;
+            while start < new.len() {
+                let end = (start + 1 + next(8)).min(new.len());
+                new[start..end].sort_by(compare);
+                start = end;
+            }
+            new.sort_by(compare);
+            new.dedup();
+            assert_eq!(new, old, "round {round}");
+        }
     }
 
     #[test]

@@ -1016,6 +1016,7 @@ impl Site {
         }
         // Unlike `link-target`, this runs on a failed build too: a target that didn't render is skipped, not blamed.
         for (page, anchors) in &page_anchors {
+            let start = findings.len();
             for anchor in anchors {
                 let missing = page_ids
                     .get(anchor.target.as_path())
@@ -1046,20 +1047,23 @@ impl Site {
                     ));
                 }
             }
+            check::presort(&mut findings[start..]);
         }
 
         // A failed build is missing pages, so a link to one would be reported as broken for no fault of the page.
         if errors.is_empty() {
             let base = check::base_path(&self.config.base_url);
             for (page, links) in &page_links {
-                findings.extend(check::unbuilt_links(
+                let mut unbuilt = check::unbuilt_links(
                     &page.source,
                     &page.route.file,
                     &page.route.url,
                     &base,
                     links,
                     |key| output.files.contains_key(Path::new(key)),
-                ));
+                );
+                check::presort(&mut unbuilt);
+                findings.append(&mut unbuilt);
             }
         }
         // The scan reads the site's code, not what rendered, so a failed build still reports its reads.
@@ -1587,6 +1591,7 @@ fn check_html(
     let (mut findings, reported_ids) =
         tree.map_or_else(Default::default, |t| (t.findings, t.reported_ids));
     if !page.rules.any_html_rule() {
+        check::presort(&mut findings);
         let ids = ids_now.then(|| check::page_ids(&page.source, &html));
         return Rendered {
             html,
@@ -1604,6 +1609,7 @@ fn check_html(
         &reported_ids,
     );
     findings.extend(report.findings);
+    check::presort(&mut findings);
     Rendered {
         html,
         findings,
@@ -2382,6 +2388,80 @@ mod tests {
         };
         assert_eq!(done.len(), 1);
         assert_eq!(again, clean);
+    }
+
+    /// Tests that switch [`check::LEGACY_SORT`] take turns.
+    static LEGACY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A site whose findings come from every page, from its layout and an include, from links and images a data file
+    /// supplies, from anchors, unbuilt links and a static template, sorted the new way and the old way.
+    #[test]
+    fn findings_sort_the_same_as_the_key_sort_on_a_whole_site() {
+        let mut files: Vec<(String, String)> = vec![
+            (
+                "reuben.toml".into(),
+                "title = \"T\"\nbase_url = \"https://x.dev/\"\n".into(),
+            ),
+            (
+                "layouts/default.html".into(),
+                "<html><head></head><body><h3>Skip</h3><a href=\"/gone/\">here</a>{{ include(\"bad.md\") }}<main>{{ content }}</main><img src=\"/x.png\"></body></html>".into(),
+            ),
+            (
+                "includes/bad.md".into(),
+                "<a href=\"/nope/\">click here</a> <img src=\"/i.png\">\n".into(),
+            ),
+            (
+                "data/links.toml".into(),
+                "[[items]]\nurl = \"/missing/\"\nlabel = \"here\"\n[[items]]\nurl = \"/also-missing.png\"\nlabel = \"more\"\n".into(),
+            ),
+            (
+                "static/page.html".into(),
+                "---\ntitle: S\n---\n<html><body><a href=\"/nowhere/\">read more</a><h1>A</h1><h1>B</h1></body></html>\n".into(),
+            ),
+        ];
+        for folder in ["", "b/", "a/", "a/b/", "z/"] {
+            for name in ["x", "c", "m", "index", "c-d"] {
+                files.push((
+                    format!("content/{folder}{name}.md"),
+                    format!(
+                        "---\ntitle: {name}\n---\n# One\n\n# Two\n\n#### Deep\n\n[here](/{folder}none/) [x](/#nope) ![](/p.png)\n\n{{{{ data.links.items.map(|i| `<a href=\"${{i.url}}\">${{i.label}}</a>`) }}}}\n\n<img src=\"/q.png\">\n\n{{{{ include(\"bad.md\") }}}}\n"
+                    ),
+                ));
+            }
+        }
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        let tmp = site_dir(&refs);
+        let _turn = LEGACY_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new = render_site(tmp.path());
+        if let Err(failure) = &new {
+            panic!("{:#?}", failure.errors);
+        }
+        check::LEGACY_SORT.store(true, std::sync::atomic::Ordering::Relaxed);
+        let old = render_site(tmp.path());
+        check::LEGACY_SORT.store(false, std::sync::atomic::Ordering::Relaxed);
+        let findings = |r: &Result<(Output, BuildReport), Failure>| match r {
+            Ok((_, report)) => report.findings.clone(),
+            Err(failure) => failure.findings.clone(),
+        };
+        let (new, old) = (findings(&new), findings(&old));
+        assert!(new.len() > 150, "{} findings", new.len());
+        let rules: HashSet<Rule> = new.iter().map(|f| f.rule).collect();
+        assert!(rules.len() >= 5, "{rules:?}");
+        assert!(new.iter().any(|f| f.include.is_some()));
+        assert!(
+            new.iter()
+                .any(|f| f.rule == Rule::LinkTarget && f.built.is_some())
+        );
+        assert!(
+            new.iter()
+                .any(|f| f.rule == Rule::LinkTarget && f.location.is_some())
+        );
+        assert_eq!(new, old);
     }
 
     fn render_site(dir: &Path) -> Result<(Output, BuildReport), Failure> {
