@@ -42,35 +42,42 @@ impl Prints {
     /// Whether `path` differs from its print, updating the print. A path never seen before, or whose print was
     /// racy, counts as changed. `reported` forces a content comparison.
     pub fn changed(&mut self, path: &Path, reported: bool) -> bool {
-        let old = self.files.get(path).cloned();
         let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file);
-        let new = match (&old, meta) {
-            (_, None) => Print::Missing,
-            (
-                Some(Print::File {
-                    len,
-                    modified,
-                    hash,
-                    racy: false,
-                }),
-                Some(meta),
-            ) if !reported && *len == meta.len() && *modified == meta.modified().ok() => {
-                Print::File {
-                    len: *len,
-                    modified: *modified,
-                    hash: *hash,
-                    racy: false,
-                }
-            }
-            (_, Some(_)) => print_of(path, SystemTime::now()),
+        let Some(old) = self.files.get_mut(path) else {
+            let new = match meta {
+                None => Print::Missing,
+                Some(_) => print_of(path, SystemTime::now()),
+            };
+            self.files.insert(path.to_path_buf(), new);
+            return true;
         };
-        let changed = match (&old, &new) {
-            (None, _) | (Some(Print::File { racy: true, .. }), _) => true,
-            (Some(Print::Missing), Print::Missing) => false,
-            (Some(Print::File { hash: a, .. }), Print::File { hash: b, .. }) => a != b,
+        // The common case, a file whose size and time are as printed, keeps its print as it is.
+        if let (
+            Print::File {
+                len,
+                modified,
+                racy: false,
+                ..
+            },
+            Some(meta),
+        ) = (&*old, &meta)
+            && !reported
+            && *len == meta.len()
+            && *modified == meta.modified().ok()
+        {
+            return false;
+        }
+        let new = match meta {
+            None => Print::Missing,
+            Some(_) => print_of(path, SystemTime::now()),
+        };
+        let changed = match (&*old, &new) {
+            (Print::File { racy: true, .. }, _) => true,
+            (Print::Missing, Print::Missing) => false,
+            (Print::File { hash: a, .. }, Print::File { hash: b, .. }) => a != b,
             _ => true,
         };
-        self.files.insert(path.to_path_buf(), new);
+        *old = new;
         changed
     }
 

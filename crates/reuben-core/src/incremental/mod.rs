@@ -492,20 +492,22 @@ impl Incremental {
         let mut checked: HashMap<PathBuf, bool> = HashMap::new();
         let prints = &mut self.prints;
         let mut changed = |path: &Path| -> bool {
-            *checked
-                .entry(path.to_path_buf())
-                .or_insert_with(|| prints.changed(path, reported.contains(path)))
+            if let Some(&seen) = checked.get(path) {
+                return seen;
+            }
+            let seen = prints.changed(path, reported.contains(path));
+            checked.insert(path.to_path_buf(), seen);
+            seen
         };
         // Pages whose own files changed, that are new, or whose draft state changed. Only their items can differ.
         let mut dirty = HashSet::new();
         let mut candidates = BTreeSet::new();
         for page in &site.pages {
-            let own = own_files(site, page);
             let own_changed = match state.nodes.get(&page.source) {
                 Some(node) => {
-                    node.own != own
+                    !own_files_are(site, page, &node.own)
                         || node.draft_excluded != page.draft_excluded
-                        || own.iter().any(|f| changed(f))
+                        || node.own.iter().any(|f| changed(f))
                 }
                 None => true,
             };
@@ -675,6 +677,26 @@ fn own_files(site: &Site, page: &Page) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+/// Whether `own` is [`own_files`] of `page`, without building that list. For one source under one root, only the
+/// sidecar can differ: the source comes first, then the sidecar if any, then a `_dir.toml` for each folder above a
+/// page under `content/`.
+fn own_files_are(site: &Site, page: &Page, own: &[PathBuf]) -> bool {
+    let folders = match page.from_static {
+        true => 0,
+        false => 1 + page.rel.parent().map_or(0, |p| p.components().count()),
+    };
+    let same = own.first() == Some(&page.source)
+        && own.len() == 1 + usize::from(page.sidecar.is_some()) + folders
+        && page.sidecar.as_ref().is_none_or(|s| own.get(1) == Some(s));
+    debug_assert_eq!(
+        same,
+        own == own_files(site, page),
+        "{}",
+        page.source.display()
+    );
+    same
 }
 
 /// Every file under the site's and the theme's `layouts/`, `includes/` and `modules/`.
@@ -1049,6 +1071,17 @@ mod tests {
         );
         assert_eq!(stats.rendered, 1);
         assert_eq!(session.work.retains, before);
+    }
+
+    #[test]
+    fn a_sidecar_that_comes_and_goes_renders_its_page() {
+        let (_tmp, mut session) = bookkeeping_site();
+        let stats = edit(&mut session, "content/a.rhai", "let x = 1;\n");
+        assert_eq!(stats.rendered, 1);
+        let path = session.root.join("content/a.rhai");
+        std::fs::remove_file(&path).unwrap();
+        let stats = session.rebuild(&BTreeSet::from([path])).stats;
+        assert_eq!(stats.rendered, 1);
     }
 
     #[test]
