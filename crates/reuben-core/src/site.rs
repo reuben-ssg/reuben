@@ -228,6 +228,8 @@ struct Session<'r> {
     done: Mutex<Vec<Done>>,
     /// The last render's `link-target` findings going in, and this render's coming out.
     links: Mutex<Option<LinkCache>>,
+    /// The git state the sitemap's dates come from, kept between rebuilds.
+    git: &'r lastmod::GitCache,
 }
 
 /// Each page's `link-target` findings for unbuilt files, with the output keys and base path they were worked out
@@ -563,6 +565,7 @@ impl Site {
             None,
             Teardown::Drop,
             None,
+            &lastmod::GitCache::default(),
         );
         (result, done)
     }
@@ -571,7 +574,8 @@ impl Site {
     /// the site's code that hasn't changed. With a `stage`, every page but CSS is written there as `Site::build`
     /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text. The render's
     /// working state goes as `teardown` says. `links` is the last render's [`LinkCache`], whose findings stand for
-    /// the pages `reuse` gave; the render's own comes back, if it ran the check.
+    /// the pages `reuse` gave; the render's own comes back, if it ran the check. The sitemap's dates come from the
+    /// git state in `git`, read again only when it may have changed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_reusing_on(
         &self,
@@ -582,11 +586,13 @@ impl Site {
         stage: Option<&Path>,
         teardown: Teardown,
         links: Option<LinkCache>,
+        git: &lastmod::GitCache,
     ) -> (RenderResult, Vec<Done>, Option<LinkCache>) {
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
             links: Mutex::new(links),
+            git,
         };
         let result = pool
             .install(|| self.render_into(opts, stage, pool, teardown, Some(&session), Some(scans)));
@@ -956,7 +962,10 @@ impl Site {
                     })
                     .collect();
                 let sources: Vec<&Path> = listed.iter().map(|p| p.source.as_path()).collect();
-                let dates = lastmod::source_dates(&self.root, &sources);
+                let dates = match session {
+                    Some(session) => session.git.source_dates(&self.root, &sources),
+                    None => lastmod::source_dates(&self.root, &sources),
+                };
                 let mut urls: Vec<(String, Option<jiff::civil::Date>)> = listed
                     .iter()
                     .map(|p| {

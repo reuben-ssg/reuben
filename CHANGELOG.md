@@ -20,6 +20,7 @@ Editing a page's body renders that page alone; editing a title renders the pages
 The rebuild line says how many pages rendered, as `Rebuilt 1 of 18 pages in 12 ms`.
 `reuben serve` waits 40 ms after the last file event before rebuilding, down from 150 ms.
 On macOS the events of one editor save arrive within a tenth of a millisecond, so 40 ms is the floor set by change detection, not by the editor.
+A `serve` rebuild no longer re-sorts, re-copies and re-checks the findings and results of every reused page, and with `sitemap = true` it runs `git` again only after a commit, checkout or `git add`.
 A page that isn't rendered again doesn't run its scripts, so their `print` and `debug` output appears only when the page renders.
 
 ### Changed checks

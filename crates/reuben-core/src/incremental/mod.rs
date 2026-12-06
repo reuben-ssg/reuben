@@ -23,6 +23,7 @@ use crate::assets::AssetMap;
 use crate::config::Config;
 use crate::doc::Span;
 use crate::error::Error;
+use crate::lastmod::GitCache;
 use crate::links::PageIndex;
 use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of, prepare_staging};
 use crate::scan::ScanCache;
@@ -122,6 +123,8 @@ pub struct Incremental {
     teardown: Teardown,
     /// Counts of the work over every page that rebuilds did, for tests that check it is skipped.
     work: Work,
+    /// The git state the sitemap's dates come from, read again only when it may have changed.
+    git: GitCache,
 }
 
 /// How often the session did work that goes over every page, kept for tests.
@@ -146,6 +149,7 @@ impl Incremental {
             panic_next: false,
             teardown: Teardown::Drop,
             work: Work::default(),
+            git: GitCache::default(),
         }
     }
 
@@ -281,6 +285,7 @@ impl Incremental {
         self.prints = Prints::default();
         self.parsed = Parsed::default();
         self.scans = ScanCache::new();
+        self.git = GitCache::default();
     }
 
     /// Loads the site and renders what changed since the last rebuild. `reported` are the paths the watcher saw
@@ -362,6 +367,7 @@ impl Incremental {
             stage,
             self.teardown,
             last_links,
+            &self.git,
         );
         if let Some(links) = &links {
             self.work.links_checked += links.checked;
