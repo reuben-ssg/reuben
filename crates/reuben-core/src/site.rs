@@ -2501,8 +2501,22 @@ mod tests {
         assert!(!reused.links.is_empty());
     }
 
-    /// Tests that switch [`check::LEGACY_SORT`] take turns.
-    static LEGACY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Keeps [`check::LEGACY_SORT`] set while it lives, and clears it when dropped, a panic included, so no test can
+    /// leave the rest of the binary on the old path. Only one test sets it.
+    struct LegacySort;
+
+    impl LegacySort {
+        fn on() -> Self {
+            check::LEGACY_SORT.store(true, std::sync::atomic::Ordering::Relaxed);
+            LegacySort
+        }
+    }
+
+    impl Drop for LegacySort {
+        fn drop(&mut self) {
+            check::LEGACY_SORT.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 
     /// A site whose findings come from every page, from its layout and an include, from links and images a data file
     /// supplies, from anchors, unbuilt links and a static template, sorted the new way and the old way.
@@ -2545,16 +2559,14 @@ mod tests {
             .map(|(p, t)| (p.as_str(), t.as_str()))
             .collect();
         let tmp = site_dir(&refs);
-        let _turn = LEGACY_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let new = render_site(tmp.path());
         if let Err(failure) = &new {
             panic!("{:#?}", failure.errors);
         }
-        check::LEGACY_SORT.store(true, std::sync::atomic::Ordering::Relaxed);
-        let old = render_site(tmp.path());
-        check::LEGACY_SORT.store(false, std::sync::atomic::Ordering::Relaxed);
+        let old = {
+            let _legacy = LegacySort::on();
+            render_site(tmp.path())
+        };
         let findings = |r: &Result<(Output, BuildReport), Failure>| match r {
             Ok((_, report)) => report.findings.clone(),
             Err(failure) => failure.findings.clone(),
