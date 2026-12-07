@@ -672,3 +672,94 @@ fn save_to_reload_latency() {
         times[times.len() - 1].as_millis()
     );
 }
+
+const TWO_WARNINGS: &str = "# T\n\n[click here](/)\n\n[read more](/)\n";
+
+/// Replaces the page in one step and returns what `serve` printed to stderr about the rebuild that followed.
+fn edit_and_read(serve: &Serve, tmp: &TempDir, body: &str) -> String {
+    let before = serve_stderr(serve).len();
+    tmp.child("content/.index.md.tmp")
+        .write_str(&page(body))
+        .unwrap();
+    std::fs::rename(
+        tmp.path().join("content/.index.md.tmp"),
+        tmp.path().join("content/index.md"),
+    )
+    .unwrap();
+    wait_rebuilt(serve);
+    let summary = |tail: &str| {
+        tail.lines()
+            .any(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l.contains(" warning"))
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), || summary(
+            &serve_stderr(serve)[before..]
+        )),
+        "stderr: {}",
+        serve_stderr(serve)
+    );
+    serve_stderr(serve)[before..].to_string()
+}
+
+fn warning_lines(text: &str) -> usize {
+    text.lines().filter(|l| l.starts_with("warning[")).count()
+}
+
+#[test]
+fn serve_prints_only_new_warnings_after_a_rebuild() {
+    let tmp = site(TWO_WARNINGS);
+    let serve = start(tmp.path());
+    let first = serve_stderr(&serve);
+    assert_eq!(warning_lines(&first), 2, "stderr: {first}");
+    assert!(first.contains("2 warnings in 1 file"), "stderr: {first}");
+
+    let added = edit_and_read(&serve, &tmp, &format!("{TWO_WARNINGS}\n[learn more](/)\n"));
+    assert_eq!(warning_lines(&added), 1, "stderr: {added}");
+    assert!(added.contains("[learn more](/)"), "stderr: {added}");
+    assert!(
+        added.lines().any(|l| l == "3 warnings (1 new)"),
+        "stderr: {added}"
+    );
+
+    let removed = edit_and_read(&serve, &tmp, "# T\n\n[click here](/)\n\n[read more](/)\n");
+    assert_eq!(warning_lines(&removed), 0, "stderr: {removed}");
+    assert!(
+        removed.lines().any(|l| l == "2 warnings (1 fixed)"),
+        "stderr: {removed}"
+    );
+
+    let same = edit_and_read(
+        &serve,
+        &tmp,
+        "# Other title\n\n[click here](/)\n\n[read more](/)\n",
+    );
+    assert_eq!(warning_lines(&same), 0, "stderr: {same}");
+    assert!(same.lines().any(|l| l == "2 warnings"), "stderr: {same}");
+}
+
+#[test]
+fn serve_does_not_repeat_warnings_after_a_failed_rebuild() {
+    let tmp = site(TWO_WARNINGS);
+    let serve = start(tmp.path());
+    assert_eq!(warning_lines(&serve_stderr(&serve)), 2);
+
+    let before = serve_stderr(&serve).len();
+    tmp.child("content/.index.md.tmp")
+        .write_str(&page(BROKEN))
+        .unwrap();
+    std::fs::rename(
+        tmp.path().join("content/.index.md.tmp"),
+        tmp.path().join("content/index.md"),
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || serve_stderr(&serve)[before..]
+            .contains("error")),
+        "stderr: {}",
+        serve_stderr(&serve)
+    );
+
+    let fixed = edit_and_read(&serve, &tmp, TWO_WARNINGS);
+    assert_eq!(warning_lines(&fixed), 0, "stderr: {fixed}");
+    assert!(fixed.lines().any(|l| l == "2 warnings"), "stderr: {fixed}");
+}

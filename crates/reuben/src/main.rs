@@ -554,9 +554,10 @@ fn serve(
         result: first,
         ..
     } = session.rebuild(&BTreeSet::new());
+    let mut reported = None;
     let output = match first {
         Ok((output, report)) => {
-            print_warnings(&report, root);
+            print_new_warnings(&mut reported, &report, root);
             output
         }
         Err(failure) => {
@@ -613,6 +614,7 @@ fn serve(
                 &server,
                 &mut watcher,
                 &mut saver,
+                &mut reported,
             );
             if !(watches_changed && again) {
                 break;
@@ -625,6 +627,7 @@ fn serve(
 
 /// One rebuild in the serve loop: the watches follow the new config before its output goes live, so an edit
 /// made right after a page appears is never missed. Returns whether the watches changed.
+#[allow(clippy::too_many_arguments)]
 fn rebuild_and_serve(
     session: &mut Incremental,
     changed: &BTreeSet<PathBuf>,
@@ -633,6 +636,7 @@ fn rebuild_and_serve(
     server: &DevServer,
     watcher: &mut Watcher,
     saver: &mut CacheSaver,
+    reported: &mut Option<Reported>,
 ) -> bool {
     let started = Instant::now();
     // A panic in a rebuild is a failed rebuild, not the end of the server. The session may be half updated, so it
@@ -658,7 +662,7 @@ fn rebuild_and_serve(
     match result {
         Ok((output, report)) => {
             server.replace(output);
-            print_warnings(&report, root);
+            print_new_warnings(reported, &report, root);
             println!(
                 "Rebuilt {} of {} in {} ms",
                 stats.rendered,
@@ -689,6 +693,134 @@ fn print_warnings(report: &BuildReport, root: &Path) {
     if let Some(line) = warning_summary(&report.findings, report.warnings.len()) {
         eprintln!("{line}");
     }
+}
+
+/// What a warning shows the user, so two warnings that match here are the same warning: a finding's rule, message,
+/// file, location, built-as target, include note and the source line its location points at.
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Shown {
+    Plain(String),
+    Finding {
+        rule: &'static str,
+        message: String,
+        path: PathBuf,
+        location: Option<(usize, usize)>,
+        built: Option<(PathBuf, usize)>,
+        include: Option<(PathBuf, usize)>,
+        snippet: Option<String>,
+    },
+}
+
+/// The warnings of the last successful report, to tell which of the next report's are new.
+#[derive(Debug)]
+struct Reported(HashSet<Shown>);
+
+/// What changed between two reports: the positions of the new warnings, and how many are fixed.
+#[derive(Debug, PartialEq, Eq)]
+struct Changes {
+    new_plain: Vec<usize>,
+    new_findings: Vec<usize>,
+    fixed: usize,
+}
+
+impl Reported {
+    /// The identities of `report`, with the snippet of each located finding; each file is read once per run of
+    /// findings, which come sorted by path.
+    fn shown(report: &BuildReport) -> Vec<Shown> {
+        let mut shown: Vec<Shown> = report
+            .warnings
+            .iter()
+            .map(|w| Shown::Plain(w.clone()))
+            .collect();
+        shown.reserve(report.findings.len());
+        let mut source: Option<(&Path, Option<String>)> = None;
+        for f in &report.findings {
+            let snippet = f.location.and_then(|span| {
+                if source.as_ref().is_none_or(|(p, _)| *p != f.path.as_path()) {
+                    source = Some((&f.path, std::fs::read_to_string(&f.path).ok()));
+                }
+                let text = source.as_ref()?.1.as_deref()?;
+                text.lines()
+                    .nth(span.line.saturating_sub(1))
+                    .map(str::to_string)
+            });
+            shown.push(Shown::Finding {
+                rule: f.rule.id(),
+                message: f.message.clone(),
+                path: f.path.clone(),
+                location: f.location.map(|s| (s.line, s.column)),
+                built: f.built.clone(),
+                include: f.include.as_ref().map(|o| (o.file.clone(), o.line)),
+                snippet,
+            });
+        }
+        shown
+    }
+}
+
+/// Compares `report` with the last successful one: the warnings it adds, in the report's order, and the count of
+/// the last report's that it no longer has. Returns the new state too.
+fn changes_since(previous: &Reported, report: &BuildReport) -> (Changes, Reported) {
+    let shown = Reported::shown(report);
+    let plain = report.warnings.len();
+    let (mut new_plain, mut new_findings) = (Vec::new(), Vec::new());
+    for (i, s) in shown.iter().enumerate() {
+        if !previous.0.contains(s) {
+            if i < plain {
+                new_plain.push(i);
+            } else {
+                new_findings.push(i - plain);
+            }
+        }
+    }
+    let current = Reported(shown.into_iter().collect());
+    let fixed = previous.0.iter().filter(|s| !current.0.contains(s)).count();
+    (
+        Changes {
+            new_plain,
+            new_findings,
+            fixed,
+        },
+        current,
+    )
+}
+
+/// The line after a rebuild: the total, and what is new or fixed since the last one. Nothing at all when there are
+/// no warnings and none were fixed.
+fn changes_summary(total: usize, new: usize, fixed: usize) -> Option<String> {
+    if total == 0 && fixed == 0 {
+        return None;
+    }
+    let counts = plural(total, "warning", "warnings");
+    Some(match (new, fixed) {
+        (0, 0) => counts,
+        (n, 0) => format!("{counts} ({n} new)"),
+        (0, f) => format!("{counts} ({f} fixed)"),
+        (n, f) => format!("{counts} ({n} new, {f} fixed)"),
+    })
+}
+
+/// What `serve` prints after a successful rebuild: only the warnings that weren't in the last successful report,
+/// then the summary. The first build prints everything. Remembers `report` as the one to compare with next.
+fn print_new_warnings(reported: &mut Option<Reported>, report: &BuildReport, root: &Path) {
+    let Some(previous) = reported.as_ref() else {
+        print_warnings(report, root);
+        *reported = Some(Reported(Reported::shown(report).into_iter().collect()));
+        return;
+    };
+    let (changes, current) = changes_since(previous, report);
+    for &i in &changes.new_plain {
+        eprintln!("warning: {}", report.warnings[i]);
+    }
+    for &i in &changes.new_findings {
+        print_findings(std::slice::from_ref(&report.findings[i]), root);
+    }
+    let total = report.findings.len() + report.warnings.len();
+    let new = changes.new_plain.len() + changes.new_findings.len();
+    if let Some(line) = changes_summary(total, new, changes.fixed) {
+        eprintln!("{line}");
+    }
+    *reported = Some(current);
 }
 
 fn summary(r: &BuildReport) -> String {
@@ -754,4 +886,128 @@ fn check_summary(errors: &[Error], findings: &[Finding], plain_warnings: usize) 
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reuben_a11y::Rule;
+    use reuben_core::doc::Span;
+
+    fn finding(dir: &Path, line: usize, message: &str) -> Finding {
+        Finding {
+            path: dir.join("p.md"),
+            location: Some(Span { line, column: 1 }),
+            rule: Rule::LinkText,
+            message: message.into(),
+            include: None,
+            built: None,
+        }
+    }
+
+    fn report(warnings: &[&str], findings: Vec<Finding>) -> BuildReport {
+        BuildReport {
+            warnings: warnings.iter().map(|w| w.to_string()).collect(),
+            findings,
+            pages_written: 0,
+            static_copied: 0,
+            drafts_skipped: 0,
+        }
+    }
+
+    fn compare(before: &BuildReport, after: &BuildReport) -> Changes {
+        let previous = Reported(Reported::shown(before).into_iter().collect());
+        changes_since(&previous, after).0
+    }
+
+    #[test]
+    fn same_warnings_are_unchanged() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("p.md"), "a\nb\n").unwrap();
+        let r = report(&["x"], vec![finding(tmp.path(), 1, "m")]);
+        let c = compare(&r, &r);
+        assert_eq!((c.new_plain, c.new_findings, c.fixed), (vec![], vec![], 0));
+    }
+
+    #[test]
+    fn counts_new_and_fixed_by_position_in_the_report() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("p.md"), "a\nb\nc\n").unwrap();
+        let before = report(
+            &["x"],
+            vec![finding(tmp.path(), 1, "m"), finding(tmp.path(), 2, "m")],
+        );
+        let after = report(
+            &["y"],
+            vec![finding(tmp.path(), 2, "m"), finding(tmp.path(), 3, "m")],
+        );
+        let c = compare(&before, &after);
+        assert_eq!(
+            (c.new_plain, c.new_findings, c.fixed),
+            (vec![0], vec![1], 2)
+        );
+    }
+
+    #[test]
+    fn a_moved_line_is_one_fixed_and_one_new() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("p.md"), "a\nb\n").unwrap();
+        let before = report(&[], vec![finding(tmp.path(), 1, "m")]);
+        let after = report(&[], vec![finding(tmp.path(), 2, "m")]);
+        let c = compare(&before, &after);
+        assert_eq!((c.new_findings, c.fixed), (vec![0], 1));
+    }
+
+    #[test]
+    fn a_changed_snippet_is_a_different_warning() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let r = report(&[], vec![finding(tmp.path(), 1, "m")]);
+        std::fs::write(tmp.path().join("p.md"), "one\n").unwrap();
+        let previous = Reported(Reported::shown(&r).into_iter().collect());
+        std::fs::write(tmp.path().join("p.md"), "two\n").unwrap();
+        let c = changes_since(&previous, &r).0;
+        assert_eq!((c.new_findings, c.fixed), (vec![0], 1));
+    }
+
+    #[test]
+    fn built_target_and_include_tell_findings_apart() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let base = Finding {
+            location: None,
+            ..finding(tmp.path(), 1, "m")
+        };
+        let built = |name: &str, line| Finding {
+            built: Some((name.into(), line)),
+            ..base.clone()
+        };
+        let before = report(&[], vec![built("a/index.html", 3)]);
+        let after = report(
+            &[],
+            vec![built("a/index.html", 3), built("b/index.html", 3)],
+        );
+        let c = compare(&before, &after);
+        assert_eq!((c.new_findings, c.fixed), (vec![1], 0));
+    }
+
+    #[test]
+    fn summary_wording() {
+        assert_eq!(changes_summary(0, 0, 0), None);
+        assert_eq!(changes_summary(2, 0, 0).as_deref(), Some("2 warnings"));
+        assert_eq!(
+            changes_summary(1, 1, 0).as_deref(),
+            Some("1 warning (1 new)")
+        );
+        assert_eq!(
+            changes_summary(2, 0, 1).as_deref(),
+            Some("2 warnings (1 fixed)")
+        );
+        assert_eq!(
+            changes_summary(55000, 3, 1).as_deref(),
+            Some("55000 warnings (3 new, 1 fixed)")
+        );
+        assert_eq!(
+            changes_summary(0, 0, 2).as_deref(),
+            Some("0 warnings (2 fixed)")
+        );
+    }
 }

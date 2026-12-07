@@ -123,6 +123,10 @@ Add `--clean` to delete `.reuben-cache/` and the output folder first.
 Add `--drafts` to include draft pages, `--env <name>` to merge `reuben.<name>.toml`, and `--no-reload` to skip the reload script.
 Add `--clean` to delete `.reuben-cache/` before starting, and `--no-cache` to neither read nor write it.
 
+The first build prints every warning, as `build` does.
+After a rebuild, `serve` prints only the warnings that weren't in the last successful build, then a line such as `55000 warnings (3 new, 1 fixed)`.
+A warning whose line moved counts as one fixed and one new.
+
 `.reuben-cache/` is a folder at the site root where `serve` and `build --cached` save what they rendered, so the next start renders only what changed in between.
 `serve` starts from it by default, and `build` only with `--cached`, since a plain `build` renders everything and doesn't read or write it.
 The cache is kept for the site root as you give it, so running from another spelling of the same root, such as an absolute path instead of `.`, starts cold, which is only slower.
