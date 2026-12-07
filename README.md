@@ -125,6 +125,7 @@ Add `--clean` to delete `.reuben-cache/` before starting, and `--no-cache` to ne
 
 The first build prints every warning, as `build` does.
 After a rebuild, `serve` prints only the warnings that weren't in the last successful build, then a line such as `55000 warnings (3 new, 1 fixed)`.
+A rebuild that fails prints its errors in full, and only the warnings that weren't in the last successful build.
 A warning whose line moved counts as one fixed and one new.
 
 `.reuben-cache/` is a folder at the site root where `serve` and `build --cached` save what they rendered, so the next start renders only what changed in between.

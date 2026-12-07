@@ -457,6 +457,25 @@ fn print_failure(failure: &Failure, root: &Path) {
     eprintln!("{}", error_summary(&failure.errors));
 }
 
+/// A failed rebuild in `serve`: the findings that weren't in the last successful report, then the errors in full,
+/// then the line with the new warnings and the error count. The last successful report stays the baseline, so the
+/// rebuild that fixes the error doesn't count them as new again.
+fn print_failure_since(failure: &Failure, reported: &Option<Reported>, root: &Path) {
+    let Some(reported) = reported else {
+        print_failure(failure, root);
+        return;
+    };
+    let new = reported.new_findings(&failure.findings);
+    for &i in &new {
+        print_findings(std::slice::from_ref(&failure.findings[i]), root);
+    }
+    print_errors(&failure.errors, root);
+    if let Some(line) = changes_summary(failure.findings.len(), new.len(), 0) {
+        eprintln!("{line}");
+    }
+    eprintln!("{}", error_summary(&failure.errors));
+}
+
 type Rendered = Result<(Output, BuildReport), Failure>;
 
 /// One full load and render, as `check` makes it, so the script rules are on unless the site disables them. The config
@@ -686,7 +705,7 @@ fn rebuild_and_serve(
         Err(failure) => {
             // Empty only after a panic, which has already been reported.
             if !failure.errors.is_empty() {
-                print_failure(&failure, root);
+                print_failure_since(&failure, reported, root);
             }
             server.notify_error();
         }
@@ -771,6 +790,22 @@ struct Changes {
 }
 
 impl Reported {
+    /// The positions of the `findings` that go beyond the last successful report's count of their identity, as
+    /// `compare` would find them, but leaving the baseline as it is.
+    fn new_findings(&self, findings: &[Finding]) -> Vec<usize> {
+        let mut seen: Counts = Counts::default();
+        let mut new = Vec::new();
+        for (i, f) in findings.iter().enumerate() {
+            let id = finding_identity(f);
+            let n = seen.entry(id).or_insert(0);
+            *n += 1;
+            if *n > self.counts.get(&id).copied().unwrap_or(0) {
+                new.push(i);
+            }
+        }
+        new
+    }
+
     /// Compares `report` with the last successful one and remembers it instead. The warnings it adds are the
     /// occurrences beyond the previous count of their identity, in the report's order; the fixed ones are the
     /// previous occurrences beyond the current count.

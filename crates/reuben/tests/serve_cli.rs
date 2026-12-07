@@ -740,26 +740,49 @@ fn serve_prints_only_new_warnings_after_a_rebuild() {
 #[test]
 fn serve_does_not_repeat_warnings_after_a_failed_rebuild() {
     let tmp = site(TWO_WARNINGS);
+    tmp.child("content/other.md")
+        .write_str(&page("Fine"))
+        .unwrap();
     let serve = start(tmp.path());
     assert_eq!(warning_lines(&serve_stderr(&serve)), 2);
 
+    // The other page fails, while the first page still renders with its two warnings.
     let before = serve_stderr(&serve).len();
-    tmp.child("content/.index.md.tmp")
+    tmp.child("content/.other.md.tmp")
         .write_str(&page(BROKEN))
         .unwrap();
     std::fs::rename(
-        tmp.path().join("content/.index.md.tmp"),
-        tmp.path().join("content/index.md"),
+        tmp.path().join("content/.other.md.tmp"),
+        tmp.path().join("content/other.md"),
     )
     .unwrap();
     assert!(
         wait_until(Duration::from_secs(20), || serve_stderr(&serve)[before..]
-            .contains("error")),
+            .contains("Found 1 error")),
         "stderr: {}",
         serve_stderr(&serve)
     );
+    let failure = serve_stderr(&serve)[before..].to_string();
+    assert_eq!(warning_lines(&failure), 0, "stderr: {failure}");
+    assert!(failure.contains("error"), "stderr: {failure}");
 
-    let fixed = edit_and_read(&serve, &tmp, TWO_WARNINGS);
+    let before = serve_stderr(&serve).len();
+    tmp.child("content/.other.md.tmp")
+        .write_str(&page("Fine"))
+        .unwrap();
+    std::fs::rename(
+        tmp.path().join("content/.other.md.tmp"),
+        tmp.path().join("content/other.md"),
+    )
+    .unwrap();
+    wait_rebuilt(&serve);
+    assert!(
+        wait_until(Duration::from_secs(5), || serve_stderr(&serve)[before..]
+            .lines()
+            .any(|l| l == "2 warnings")),
+        "stderr: {}",
+        serve_stderr(&serve)
+    );
+    let fixed = serve_stderr(&serve)[before..].to_string();
     assert_eq!(warning_lines(&fixed), 0, "stderr: {fixed}");
-    assert!(fixed.lines().any(|l| l == "2 warnings"), "stderr: {fixed}");
 }
