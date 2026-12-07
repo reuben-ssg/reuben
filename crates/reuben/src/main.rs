@@ -5,7 +5,9 @@ mod diagnostic;
 mod jobs;
 mod new;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -702,24 +704,63 @@ fn print_warnings(report: &BuildReport, root: &Path) {
     }
 }
 
-/// What a warning shows the user, so two warnings that match here are the same warning: a finding's rule, message,
-/// file, location, built-as target and include note. The snippet's text isn't compared, so no file is read.
-#[derive(Debug, PartialEq, Eq, Hash)]
-enum Shown {
-    Plain(String),
-    Finding {
-        rule: &'static str,
-        message: String,
-        path: PathBuf,
-        location: Option<(usize, usize)>,
-        built: Option<(PathBuf, usize)>,
-        include: Option<(PathBuf, usize)>,
-    },
+/// Passes a hash that is already a hash through, so the maps below don't hash twice.
+#[derive(Default)]
+struct Passthrough(u64);
+
+impl std::hash::Hasher for Passthrough {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
 }
 
-/// The warnings of the last successful report, to tell which of the next report's are new.
-#[derive(Debug)]
-struct Reported(HashSet<Shown>);
+type Counts = HashMap<u64, usize, BuildHasherDefault<Passthrough>>;
+
+/// A plain warning's identity: its text.
+fn plain_identity(warning: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    0u8.hash(&mut h);
+    warning.hash(&mut h);
+    h.finish()
+}
+
+/// What a finding shows the user, so two findings with the same identity are the same warning: rule, message, file,
+/// location, built-as target and include note. The snippet's text isn't included, so no file is read, and nothing
+/// is copied: the fields are hashed where they are. A 64-bit hash can in theory take two warnings for one, which
+/// would hide a new warning from the rebuild summary and nothing worse.
+fn finding_identity(f: &Finding) -> u64 {
+    let mut h = DefaultHasher::new();
+    1u8.hash(&mut h);
+    f.rule.id().hash(&mut h);
+    f.message.hash(&mut h);
+    f.path.as_os_str().hash(&mut h);
+    f.location.hash(&mut h);
+    f.built.hash(&mut h);
+    f.include
+        .as_ref()
+        .map(|o| (o.file.as_os_str(), o.line))
+        .hash(&mut h);
+    h.finish()
+}
+
+/// How many times each warning appeared in the last successful report, to tell which of the next report's are new.
+/// Repeats count: a warning is new for every occurrence beyond the previous count.
+#[derive(Debug, Default)]
+struct Reported {
+    counts: Counts,
+    /// The next report's counts; swapped in after a comparison, so the allocation is reused.
+    scratch: Counts,
+}
 
 /// What changed between two reports: the positions of the new warnings, and how many are fixed.
 #[derive(Debug, PartialEq, Eq)]
@@ -730,53 +771,40 @@ struct Changes {
 }
 
 impl Reported {
-    /// The identities of `report`: plain warnings first, then findings, each in the report's order. No file is read.
-    fn shown(report: &BuildReport) -> Vec<Shown> {
-        let mut shown: Vec<Shown> = report
-            .warnings
-            .iter()
-            .map(|w| Shown::Plain(w.clone()))
-            .collect();
-        shown.reserve(report.findings.len());
-        for f in &report.findings {
-            shown.push(Shown::Finding {
-                rule: f.rule.id(),
-                message: f.message.clone(),
-                path: f.path.clone(),
-                location: f.location.map(|s| (s.line, s.column)),
-                built: f.built.clone(),
-                include: f.include.as_ref().map(|o| (o.file.clone(), o.line)),
-            });
-        }
-        shown
-    }
-}
-
-/// Compares `report` with the last successful one: the warnings it adds, in the report's order, and the count of
-/// the last report's that it no longer has. Returns the new state too.
-fn changes_since(previous: &Reported, report: &BuildReport) -> (Changes, Reported) {
-    let shown = Reported::shown(report);
-    let plain = report.warnings.len();
-    let (mut new_plain, mut new_findings) = (Vec::new(), Vec::new());
-    for (i, s) in shown.iter().enumerate() {
-        if !previous.0.contains(s) {
-            if i < plain {
+    /// Compares `report` with the last successful one and remembers it instead. The warnings it adds are the
+    /// occurrences beyond the previous count of their identity, in the report's order; the fixed ones are the
+    /// previous occurrences beyond the current count.
+    fn compare(&mut self, report: &BuildReport) -> Changes {
+        let (mut new_plain, mut new_findings) = (Vec::new(), Vec::new());
+        let current = &mut self.scratch;
+        current.clear();
+        let mut seen = |id: u64| {
+            let n = current.entry(id).or_insert(0);
+            *n += 1;
+            *n > self.counts.get(&id).copied().unwrap_or(0)
+        };
+        for (i, w) in report.warnings.iter().enumerate() {
+            if seen(plain_identity(w)) {
                 new_plain.push(i);
-            } else {
-                new_findings.push(i - plain);
             }
         }
-    }
-    let current = Reported(shown.into_iter().collect());
-    let fixed = previous.0.iter().filter(|s| !current.0.contains(s)).count();
-    (
+        for (i, f) in report.findings.iter().enumerate() {
+            if seen(finding_identity(f)) {
+                new_findings.push(i);
+            }
+        }
+        let fixed = self
+            .counts
+            .iter()
+            .map(|(id, &n)| n.saturating_sub(current.get(id).copied().unwrap_or(0)))
+            .sum();
+        std::mem::swap(&mut self.counts, &mut self.scratch);
         Changes {
             new_plain,
             new_findings,
             fixed,
-        },
-        current,
-    )
+        }
+    }
 }
 
 /// The line after a rebuild: the total, and what is new or fixed since the last one. Nothing at all when there are
@@ -797,12 +825,14 @@ fn changes_summary(total: usize, new: usize, fixed: usize) -> Option<String> {
 /// What `serve` prints after a successful rebuild: only the warnings that weren't in the last successful report,
 /// then the summary. The first build prints everything. Remembers `report` as the one to compare with next.
 fn print_new_warnings(reported: &mut Option<Reported>, report: &BuildReport, root: &Path) {
-    let Some(previous) = reported.as_ref() else {
+    let Some(previous) = reported.as_mut() else {
         print_warnings(report, root);
-        *reported = Some(Reported(Reported::shown(report).into_iter().collect()));
+        let mut first = Reported::default();
+        first.compare(report);
+        *reported = Some(first);
         return;
     };
-    let (changes, current) = changes_since(previous, report);
+    let changes = previous.compare(report);
     for &i in &changes.new_plain {
         eprintln!("warning: {}", report.warnings[i]);
     }
@@ -814,7 +844,6 @@ fn print_new_warnings(reported: &mut Option<Reported>, report: &BuildReport, roo
     if let Some(line) = changes_summary(total, new, changes.fixed) {
         eprintln!("{line}");
     }
-    *reported = Some(current);
 }
 
 fn summary(r: &BuildReport) -> String {
@@ -910,8 +939,9 @@ mod tests {
     }
 
     fn compare(before: &BuildReport, after: &BuildReport) -> Changes {
-        let previous = Reported(Reported::shown(before).into_iter().collect());
-        changes_since(&previous, after).0
+        let mut previous = Reported::default();
+        previous.compare(before);
+        previous.compare(after)
     }
 
     #[test]
@@ -954,9 +984,10 @@ mod tests {
         let tmp = assert_fs::TempDir::new().unwrap();
         let r = report(&[], vec![finding(tmp.path(), 1, "m")]);
         std::fs::write(tmp.path().join("p.md"), "one\n").unwrap();
-        let previous = Reported(Reported::shown(&r).into_iter().collect());
+        let mut previous = Reported::default();
+        previous.compare(&r);
         std::fs::write(tmp.path().join("p.md"), "two\n").unwrap();
-        let c = changes_since(&previous, &r).0;
+        let c = previous.compare(&r);
         assert_eq!((c.new_findings, c.fixed), (vec![], 0));
         let missing = report(&[], vec![finding(&tmp.path().join("gone"), 1, "m")]);
         assert_eq!(compare(&missing, &missing).fixed, 0);
@@ -980,6 +1011,43 @@ mod tests {
         );
         let c = compare(&before, &after);
         assert_eq!((c.new_findings, c.fixed), (vec![1], 0));
+    }
+
+    #[test]
+    fn repeated_warnings_are_counted() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let x = || finding(tmp.path(), 1, "x");
+        let y = || finding(tmp.path(), 2, "y");
+        let c = compare(
+            &report(&["p"], vec![x()]),
+            &report(&["p", "p"], vec![x(), x()]),
+        );
+        assert_eq!(
+            (c.new_plain, c.new_findings, c.fixed),
+            (vec![1], vec![1], 0)
+        );
+        let c = compare(
+            &report(&["p", "p"], vec![x(), x()]),
+            &report(&["p"], vec![x()]),
+        );
+        assert_eq!((c.new_plain, c.new_findings, c.fixed), (vec![], vec![], 2));
+        let c = compare(&report(&[], vec![x(), x(), y()]), &report(&[], vec![y()]));
+        assert_eq!((c.new_findings, c.fixed), (vec![], 2));
+    }
+
+    #[test]
+    fn comparing_again_uses_the_last_report() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let x = finding(tmp.path(), 1, "x");
+        let mut reported = Reported::default();
+        assert_eq!(
+            reported.compare(&report(&[], vec![x.clone()])).new_findings,
+            vec![0]
+        );
+        let c = reported.compare(&report(&[], vec![x.clone()]));
+        assert_eq!((c.new_findings, c.fixed), (vec![], 0));
+        let c = reported.compare(&report(&[], vec![]));
+        assert_eq!(c.fixed, 1);
     }
 
     #[test]
