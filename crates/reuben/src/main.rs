@@ -518,6 +518,14 @@ impl CacheSaver {
     }
 }
 
+/// What the serve loop carries between rebuilds.
+struct LoopState {
+    watcher: Watcher,
+    saver: CacheSaver,
+    /// The warnings of the last successful rebuild, to print only what is new.
+    reported: Option<Reported>,
+}
+
 fn serve(
     root: &Path,
     port: u16,
@@ -591,13 +599,18 @@ fn serve(
     // The output is already live, so writing the cache delays nothing.
     saver.save(&session);
     println!("Serving at http://{}", server.local_addr());
+    let mut state = LoopState {
+        watcher,
+        saver,
+        reported,
+    };
 
     let wakes = debounce(events, QUIET, MAX_WAIT, Some(IDLE_SAVE));
     for wake in wakes {
         let batch = match wake {
             Wake::Batch(batch) => batch,
             Wake::Idle => {
-                saver.save_pending(&session);
+                state.saver.save_pending(&session);
                 continue;
             }
         };
@@ -606,16 +619,8 @@ fn serve(
         // on, reported or not, so a missed event (`batch.rescan`) needs nothing more.
         let mut again = true;
         loop {
-            let watches_changed = rebuild_and_serve(
-                &mut session,
-                &batch.paths,
-                &env,
-                root,
-                &server,
-                &mut watcher,
-                &mut saver,
-                &mut reported,
-            );
+            let watches_changed =
+                rebuild_and_serve(&mut session, &batch.paths, &env, root, &server, &mut state);
             if !(watches_changed && again) {
                 break;
             }
@@ -627,17 +632,19 @@ fn serve(
 
 /// One rebuild in the serve loop: the watches follow the new config before its output goes live, so an edit
 /// made right after a page appears is never missed. Returns whether the watches changed.
-#[allow(clippy::too_many_arguments)]
 fn rebuild_and_serve(
     session: &mut Incremental,
     changed: &BTreeSet<PathBuf>,
     env: &Option<String>,
     root: &Path,
     server: &DevServer,
-    watcher: &mut Watcher,
-    saver: &mut CacheSaver,
-    reported: &mut Option<Reported>,
+    state: &mut LoopState,
 ) -> bool {
+    let LoopState {
+        watcher,
+        saver,
+        reported,
+    } = state;
     let started = Instant::now();
     // A panic in a rebuild is a failed rebuild, not the end of the server. The session may be half updated, so it
     // starts over and the next rebuild renders everything.
@@ -696,7 +703,7 @@ fn print_warnings(report: &BuildReport, root: &Path) {
 }
 
 /// What a warning shows the user, so two warnings that match here are the same warning: a finding's rule, message,
-/// file, location, built-as target, include note and the source line its location points at.
+/// file, location, built-as target and include note. The snippet's text isn't compared, so no file is read.
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Shown {
     Plain(String),
@@ -707,7 +714,6 @@ enum Shown {
         location: Option<(usize, usize)>,
         built: Option<(PathBuf, usize)>,
         include: Option<(PathBuf, usize)>,
-        snippet: Option<String>,
     },
 }
 
@@ -724,8 +730,7 @@ struct Changes {
 }
 
 impl Reported {
-    /// The identities of `report`, with the snippet of each located finding; each file is read once per run of
-    /// findings, which come sorted by path.
+    /// The identities of `report`: plain warnings first, then findings, each in the report's order. No file is read.
     fn shown(report: &BuildReport) -> Vec<Shown> {
         let mut shown: Vec<Shown> = report
             .warnings
@@ -733,17 +738,7 @@ impl Reported {
             .map(|w| Shown::Plain(w.clone()))
             .collect();
         shown.reserve(report.findings.len());
-        let mut source: Option<(&Path, Option<String>)> = None;
         for f in &report.findings {
-            let snippet = f.location.and_then(|span| {
-                if source.as_ref().is_none_or(|(p, _)| *p != f.path.as_path()) {
-                    source = Some((&f.path, std::fs::read_to_string(&f.path).ok()));
-                }
-                let text = source.as_ref()?.1.as_deref()?;
-                text.lines()
-                    .nth(span.line.saturating_sub(1))
-                    .map(str::to_string)
-            });
             shown.push(Shown::Finding {
                 rule: f.rule.id(),
                 message: f.message.clone(),
@@ -751,7 +746,6 @@ impl Reported {
                 location: f.location.map(|s| (s.line, s.column)),
                 built: f.built.clone(),
                 include: f.include.as_ref().map(|o| (o.file.clone(), o.line)),
-                snippet,
             });
         }
         shown
@@ -923,7 +917,6 @@ mod tests {
     #[test]
     fn same_warnings_are_unchanged() {
         let tmp = assert_fs::TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("p.md"), "a\nb\n").unwrap();
         let r = report(&["x"], vec![finding(tmp.path(), 1, "m")]);
         let c = compare(&r, &r);
         assert_eq!((c.new_plain, c.new_findings, c.fixed), (vec![], vec![], 0));
@@ -932,7 +925,6 @@ mod tests {
     #[test]
     fn counts_new_and_fixed_by_position_in_the_report() {
         let tmp = assert_fs::TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("p.md"), "a\nb\nc\n").unwrap();
         let before = report(
             &["x"],
             vec![finding(tmp.path(), 1, "m"), finding(tmp.path(), 2, "m")],
@@ -951,7 +943,6 @@ mod tests {
     #[test]
     fn a_moved_line_is_one_fixed_and_one_new() {
         let tmp = assert_fs::TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("p.md"), "a\nb\n").unwrap();
         let before = report(&[], vec![finding(tmp.path(), 1, "m")]);
         let after = report(&[], vec![finding(tmp.path(), 2, "m")]);
         let c = compare(&before, &after);
@@ -959,14 +950,16 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_snippet_is_a_different_warning() {
+    fn the_source_text_is_not_compared_and_no_file_is_read() {
         let tmp = assert_fs::TempDir::new().unwrap();
         let r = report(&[], vec![finding(tmp.path(), 1, "m")]);
         std::fs::write(tmp.path().join("p.md"), "one\n").unwrap();
         let previous = Reported(Reported::shown(&r).into_iter().collect());
         std::fs::write(tmp.path().join("p.md"), "two\n").unwrap();
         let c = changes_since(&previous, &r).0;
-        assert_eq!((c.new_findings, c.fixed), (vec![0], 1));
+        assert_eq!((c.new_findings, c.fixed), (vec![], 0));
+        let missing = report(&[], vec![finding(&tmp.path().join("gone"), 1, "m")]);
+        assert_eq!(compare(&missing, &missing).fixed, 0);
     }
 
     #[test]
