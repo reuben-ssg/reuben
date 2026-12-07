@@ -51,6 +51,15 @@ Neither script rule warns about the blocks or sidecar of a draft that the build 
 Both script rules read every script on the site a second time, so `reuben check` runs them, and `build` and `serve` run them only when `reuben.toml` lists them, as in `[a11y] enable = ["missing-field", "shadowed-function"]`.
 `a11y.enable` takes rule ids as `a11y.disable` does, and `a11y.disable` beats both `a11y.enable` and `reuben check`.
 
+### Performance
+
+Measured on a 4-core Intel i7-6700 running Linux, with the CPU governor set to `performance` and no other heavy work, alternating 0.5.0 and this release.
+The `build` benchmark is 6% to 12% faster than 0.5.0 at every size, and criterion reports the gain as significant at 5,000 and 10,000 pages.
+`reuben build` on a 5,000-page site takes 1.76 s and 84.4 MB at its peak, against 1.85 s and 91.4 MB for 0.5.0 (medians of five runs).
+On a 10,000-page site, a one-page body edit under `reuben serve` rebuilds in 163 ms on the `serve_edit` benchmark, where 0.5.0 rebuilds every page in about 3.6 s.
+After four such edits, `reuben serve` holds 379 MB, against 455 MB for 0.5.0.
+On the documentation site, a save reaches the browser in a median of 62 ms, of which 40 ms is the quiet period.
+
 ### Added
 
 `reuben serve --no-reload` rebuilds on change but injects no reload script and opens no event stream.
