@@ -19,6 +19,7 @@ A rebuild that changes no output reloads nothing.
 Editing a page's body renders that page alone; editing a title renders the pages whose scripts can read titles; editing an include, layout or module renders the pages that use it.
 The rebuild line says how many pages rendered, as `Rebuilt 1 of 18 pages in 12 ms`.
 After the first build, `reuben serve` prints only the warnings that are new since the last successful rebuild, then a line with the total and what changed, as `55000 warnings (3 new, 1 fixed)`.
+A rebuild that fails prints its errors in full, and only the warnings that are new since the last successful rebuild.
 `reuben serve` waits 40 ms after the last file event before rebuilding, down from 150 ms.
 On macOS the events of one editor save arrive within a tenth of a millisecond, so 40 ms is the floor set by change detection, not by the editor.
 A `serve` rebuild no longer re-sorts, re-copies and re-checks the findings and results of every reused page, and with `sitemap = true` it runs `git` again only after a commit, checkout or `git add`.
@@ -56,8 +57,8 @@ Both script rules read every script on the site a second time, so `reuben check`
 Measured on a 4-core Intel i7-6700 running Linux, with the CPU governor set to `performance` and no other heavy work, alternating 0.5.0 and this release.
 The `build` benchmark is 6% to 12% faster than 0.5.0 at every size, and criterion reports the gain as significant at 5,000 and 10,000 pages.
 `reuben build` on a 5,000-page site takes 1.76 s and 84.4 MB at its peak, against 1.85 s and 91.4 MB for 0.5.0 (medians of five runs).
-On a 10,000-page site, a one-page body edit under `reuben serve` rebuilds in 163 ms on the `serve_edit` benchmark, where 0.5.0 rebuilds every page in about 3.6 s.
-After four such edits, `reuben serve` holds 379 MB, against 455 MB for 0.5.0.
+On a 10,000-page site with about 110,000 warnings, a one-page body edit rebuilds in 163 ms on the `serve_edit` benchmark, and `reuben serve` reports about 230 ms for it, comparing the warnings included, where 0.5.0 rebuilds every page in about 3.6 s.
+`reuben serve` on that site holds 210 MB after its first build, against 184 MB for 0.5.0, because it keeps the last load to reuse unchanged pages; after four edits it holds 379 MB, against 455 MB for 0.5.0.
 On the documentation site, a save reaches the browser in a median of 62 ms, of which 40 ms is the quiet period.
 
 ### Added
