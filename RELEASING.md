@@ -94,6 +94,11 @@ Time the measures on a dedicated Linux machine with no other heavy work running 
 Nothing else should build on it while the benchmarks run.
 Set the CPU frequency governor to `performance` for the run and restore it afterwards.
 
+```sh
+sudo cpupower frequency-set -g performance
+sudo cpupower frequency-set -g powersave
+```
+
 1. A clean build against the last release: `scripts/bench-against.sh vX.Y.Z`.
    It saves the tag's `build` bench numbers as a criterion baseline, then runs the bench here against them.
    The spec wants the difference within noise.

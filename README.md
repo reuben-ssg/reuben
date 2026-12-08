@@ -124,7 +124,7 @@ Add `--drafts` to include draft pages, `--env <name>` to merge `reuben.<name>.to
 Add `--clean` to delete `.reuben-cache/` before starting, and `--no-cache` to neither read nor write it.
 
 The first build prints every warning, as `build` does.
-After a rebuild, `serve` prints only the warnings that weren't in the last successful build, then a line such as `55000 warnings (3 new, 1 fixed)`.
+After a rebuild, `serve` prints only the warnings that weren't in the last successful build, then a line such as `55000 warnings in 2 files (3 new, 1 fixed)`.
 A rebuild that fails prints its errors in full, and only the warnings that weren't in the last successful build.
 A warning whose line moved counts as one fixed and one new.
 

@@ -286,7 +286,7 @@ fn check(
     jobs: Option<usize>,
     fail_on_warning: bool,
 ) -> ExitCode {
-    let (_, rendered) = rebuild(root, &env, drafts, jobs);
+    let (_, rendered) = check_render(root, &env, drafts, jobs);
     match rendered {
         Ok((_, report)) => {
             for w in &report.warnings {
@@ -470,7 +470,8 @@ fn print_failure_since(failure: &Failure, reported: &Option<Reported>, root: &Pa
         print_findings(std::slice::from_ref(&failure.findings[i]), root);
     }
     print_errors(&failure.errors, root);
-    if let Some(line) = changes_summary(failure.findings.len(), new.len(), 0) {
+    let files = finding_files(&failure.findings).len();
+    if let Some(line) = changes_summary(failure.findings.len(), files, new.len(), 0) {
         eprintln!("{line}");
     }
     eprintln!("{}", error_summary(&failure.errors));
@@ -478,9 +479,9 @@ fn print_failure_since(failure: &Failure, reported: &Option<Reported>, root: &Pa
 
 type Rendered = Result<(Output, BuildReport), Failure>;
 
-/// One full load and render, as `check` makes it, so the script rules are on unless the site disables them. The config
-/// comes back even when the render fails, so the watches can follow it.
-fn rebuild(
+/// One full load and render for `check`, with the script rules on unless the site disables them. The config comes back
+/// even when the render fails.
+fn check_render(
     root: &Path,
     env: &Option<String>,
     drafts: bool,
@@ -843,12 +844,15 @@ impl Reported {
 }
 
 /// The line after a rebuild: the total, and what is new or fixed since the last one. Nothing at all when there are
-/// no warnings and none were fixed.
-fn changes_summary(total: usize, new: usize, fixed: usize) -> Option<String> {
+/// no warnings and none were fixed. The files are those of the findings, so the count is left out when there are none.
+fn changes_summary(total: usize, files: usize, new: usize, fixed: usize) -> Option<String> {
     if total == 0 && fixed == 0 {
         return None;
     }
-    let counts = plural(total, "warning", "warnings");
+    let mut counts = plural(total, "warning", "warnings");
+    if files > 0 {
+        counts += &format!(" in {}", plural(files, "file", "files"));
+    }
     Some(match (new, fixed) {
         (0, 0) => counts,
         (n, 0) => format!("{counts} ({n} new)"),
@@ -876,7 +880,8 @@ fn print_new_warnings(reported: &mut Option<Reported>, report: &BuildReport, roo
     }
     let total = report.findings.len() + report.warnings.len();
     let new = changes.new_plain.len() + changes.new_findings.len();
-    if let Some(line) = changes_summary(total, new, changes.fixed) {
+    let files = finding_files(&report.findings).len();
+    if let Some(line) = changes_summary(total, files, new, changes.fixed) {
         eprintln!("{line}");
     }
 }
@@ -1087,22 +1092,30 @@ mod tests {
 
     #[test]
     fn summary_wording() {
-        assert_eq!(changes_summary(0, 0, 0), None);
-        assert_eq!(changes_summary(2, 0, 0).as_deref(), Some("2 warnings"));
+        assert_eq!(changes_summary(0, 0, 0, 0), None);
+        assert_eq!(changes_summary(2, 0, 0, 0).as_deref(), Some("2 warnings"));
         assert_eq!(
-            changes_summary(1, 1, 0).as_deref(),
-            Some("1 warning (1 new)")
+            changes_summary(2, 0, 1, 0).as_deref(),
+            Some("2 warnings (1 new)")
         );
         assert_eq!(
-            changes_summary(2, 0, 1).as_deref(),
-            Some("2 warnings (1 fixed)")
+            changes_summary(1, 1, 0, 0).as_deref(),
+            Some("1 warning in 1 file")
         );
         assert_eq!(
-            changes_summary(55000, 3, 1).as_deref(),
+            changes_summary(3, 2, 1, 2).as_deref(),
+            Some("3 warnings in 2 files (1 new, 2 fixed)")
+        );
+        assert_eq!(
+            changes_summary(2, 1, 0, 1).as_deref(),
+            Some("2 warnings in 1 file (1 fixed)")
+        );
+        assert_eq!(
+            changes_summary(55000, 0, 3, 1).as_deref(),
             Some("55000 warnings (3 new, 1 fixed)")
         );
         assert_eq!(
-            changes_summary(0, 0, 2).as_deref(),
+            changes_summary(0, 0, 0, 2).as_deref(),
             Some("0 warnings (2 fixed)")
         );
     }

@@ -19,7 +19,7 @@ fi
 
 cat >&2 <<'MSG'
 Benchmark conditions: a dedicated Linux machine with no other heavy work or builds running,
-and the CPU frequency governor set to performance for the run.
+and the CPU frequency governor set to performance for the run and back to powersave afterwards.
 MSG
 
 work=$(mktemp -d)

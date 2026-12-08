@@ -46,7 +46,8 @@ impl Look {
 
 /// Every file the graph depends on, as last seen. Size and modification time are compared first, as Git's index and
 /// Cargo do, and the content is hashed only when they differ, when the print is racy, or when the watcher reported
-/// the path.
+/// the path. A file rewritten with the same size and modified time, outside the racy window, is seen as unchanged
+/// until something else changes it, as in `git`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Prints {
     files: HashMap<PathBuf, Print>,
