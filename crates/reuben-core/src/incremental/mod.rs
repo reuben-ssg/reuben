@@ -1372,6 +1372,27 @@ mod tests {
             loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA4\n"),
             (2, 2)
         );
+        // A folder whose `index.md` is a draft makes every page in it one. A draft is not in the build, so it has no
+        // node and is read every time: the edited page, the folder's `index.md` and `own`, and the reused load is
+        // the same as a fresh one.
+        write(
+            &root,
+            "content/wip/index.md",
+            "---\ntitle: W\ndraft: true\n---\nW\n",
+        );
+        assert_eq!(
+            loads(&mut session, "content/wip/x.md", "---\ntitle: X\n---\nX\n"),
+            (6, 0)
+        );
+        assert_eq!(
+            loads(&mut session, "content/wip/x.md", "---\ntitle: X\n---\nX2\n"),
+            (3, 3)
+        );
+        // An edit elsewhere reads the drafts again too, and leaves every built page but `own` as it was.
+        assert_eq!(
+            loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA5\n"),
+            (4, 2)
+        );
     }
 
     #[test]
@@ -1530,6 +1551,33 @@ mod tests {
         write(tmp.path(), "content/a.md", "---\ntitle: A\n---\nA again\n");
         session.rebuild(&BTreeSet::from([tmp.path().join("content/a.md")]));
         assert_eq!(session.work.entries_written, 5);
+    }
+
+    /// A site that hashes its assets, with a stylesheet a page names, so the render lists stylesheets apart.
+    #[test]
+    fn a_body_edit_writes_only_its_own_entry_on_a_hashed_site() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "reuben.toml", "[assets]\nhash = true\n");
+        write(
+            root,
+            "layouts/default.html",
+            "<link rel=\"stylesheet\" href=\"{{ asset(\"site.css\") }}\"><main>{{ content }}</main>\n",
+        );
+        write(root, "static/site.css", "body { color: red }\n");
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
+        write(root, "content/c.md", "---\ntitle: C\n---\nC\n");
+        let mut session = session(root, false);
+        session.rebuild(&BTreeSet::new());
+        let before = session.work.entries_written;
+        let stats = edit(
+            &mut session,
+            "content/b.md",
+            "---\ntitle: B\n---\nB, edited\n",
+        );
+        assert_eq!(stats.rendered, 1);
+        assert_eq!(session.work.entries_written - before, stats.rendered);
     }
 
     #[test]

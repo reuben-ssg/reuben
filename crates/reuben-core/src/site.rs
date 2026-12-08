@@ -312,6 +312,8 @@ pub(crate) struct KeptOutput {
 /// One page a render merged: what it found, and what it links to, for the checks that need every page.
 struct Entry<'a> {
     page: &'a Page,
+    /// The page's position in `Site::pages`.
+    index: usize,
     /// The page's own findings and local links, `None` when it failed.
     findings: Option<Arc<Vec<Finding>>>,
     links: Option<Arc<Vec<LocalLink>>>,
@@ -1309,7 +1311,7 @@ impl Site {
         // path order. Pages merge in render order, stylesheets first when hashing; the site's own order, which
         // `entries` point into, is the path order already unless a page under `static/` sorts before `content/`.
         let mut order: Vec<usize> = (0..entries.len()).collect();
-        order.sort_unstable_by_key(|&i| std::ptr::from_ref(entries[i].page) as usize);
+        order.sort_unstable_by_key(|&i| entries[i].index);
         if !order.is_sorted_by(|&a, &b| entries[a].page.source <= entries[b].page.source) {
             order.sort_by(|&a, &b| entries[a].page.source.cmp(&entries[b].page.source));
         }
@@ -1489,6 +1491,14 @@ impl Site {
         Ok((output, report))
     }
 
+    /// `page`'s position in `self.pages`, which it is a reference into.
+    fn page_position(&self, page: &Page) -> usize {
+        let start = self.pages.as_ptr() as usize;
+        let at = (std::ptr::from_ref(page) as usize - start) / std::mem::size_of::<Page>();
+        debug_assert!(std::ptr::eq(&raw const self.pages[at], page));
+        at
+    }
+
     /// Adds the rendered `batch` to `m`: HTML pages to the output, stylesheets to the CSS jobs.
     fn merge_rendered<'a>(
         &self,
@@ -1526,6 +1536,7 @@ impl Site {
                 Ok(done) => {
                     m.entries.push(Entry {
                         page,
+                        index: self.page_position(page),
                         findings: Some(done.findings),
                         links: Some(done.links),
                         anchors: done.anchors,
@@ -1555,6 +1566,7 @@ impl Site {
                     m.errors.append(&mut failed.errors);
                     m.entries.push(Entry {
                         page,
+                        index: self.page_position(page),
                         findings: None,
                         links: None,
                         anchors: Arc::new(failed.anchors),
