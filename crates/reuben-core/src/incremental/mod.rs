@@ -174,6 +174,8 @@ struct Work {
     entries_written: usize,
     /// Files looked at against their prints.
     files_looked: usize,
+    /// Files looked at a second time, after the load, because the load read them.
+    files_relooked: usize,
     /// Content pages read from their files by a rebuild's load, and taken from the last load instead.
     pages_read: usize,
     pages_reused: usize,
@@ -447,17 +449,23 @@ impl Incremental {
         let index = Arc::new(site.page_index(self.render.drafts));
         let plan = match &previous {
             Some(state) => {
-                // A load that took no page read every page after the look, so the plan looks again; otherwise the
-                // pages it read are looked at again, as one of their files may have changed since.
-                let looked = looked.filter(|_| outcome.reused > 0).map(|mut looked| {
+                // The pages the load read, after the look, are looked at again, as one of their files may have
+                // changed since: every page when it took none, and otherwise the ones it wasn't offered.
+                let looked = looked.map(|mut looked| {
                     let again: Vec<&Path> = site
                         .pages
                         .iter()
                         .filter_map(|p| Some((p, state.nodes.get(&p.source)?)))
-                        .filter(|(p, node)| !offerable(p, node, &looked.changed))
+                        .filter(|(p, node)| {
+                            outcome.reused == 0 || !offerable(p, node, &looked.changed)
+                        })
                         .flat_map(|(_, node)| node.own.iter().map(PathBuf::as_path))
                         .collect();
                     looked.again(&self.prints, &again, reported);
+                    #[cfg(test)]
+                    {
+                        self.work.files_relooked += looked.relooked;
+                    }
                     looked
                 });
                 self.plan(state, &site, reported, &index, pool, looked)
@@ -632,8 +640,8 @@ impl Incremental {
     }
 
     /// Before a load: looks at every file the last rebuild's nodes name, and offers the load each page of the last
-    /// load whose own files are unchanged. Nothing is offered, and no look comes back, when a `_dir.toml` changed
-    /// or the last load left nothing.
+    /// load whose own files are unchanged. Nothing is offered when a `_dir.toml` changed, and nothing is looked at
+    /// when the last load left nothing.
     fn offer_pages(
         &mut self,
         state: &mut State,
@@ -649,7 +657,7 @@ impl Incremental {
             self.work.files_looked += looked.files;
         }
         if looked.dir_file_changed() {
-            return (None, None);
+            return (Some(looked), None);
         }
         let pages = last
             .pages
@@ -929,6 +937,9 @@ struct Looked {
     /// How many files were looked at, for tests.
     #[cfg(test)]
     files: usize,
+    /// How many files [`Looked::again`] looked at, for tests.
+    #[cfg(test)]
+    relooked: usize,
 }
 
 impl Looked {
@@ -966,6 +977,8 @@ impl Looked {
                 by_path: None,
                 #[cfg(test)]
                 files: looks.len(),
+                #[cfg(test)]
+                relooked: 0,
                 prints: looks
                     .into_iter()
                     .filter(|(_, look)| look.keeps())
@@ -982,6 +995,10 @@ impl Looked {
                 continue;
             }
             let look = prints.look(path, reported.contains(path));
+            #[cfg(test)]
+            {
+                self.relooked += 1;
+            }
             if look.changed {
                 self.changed.insert(path.to_path_buf());
             }
@@ -1813,6 +1830,109 @@ mod tests {
         );
         assert_eq!(stats.rendered, 1);
         assert_eq!(session.work.files_looked - before, named.len());
+    }
+
+    /// The output of `result`, each file's entry as text, in path order.
+    fn output_text(result: &RenderResult) -> std::collections::BTreeMap<PathBuf, String> {
+        match result {
+            Ok((output, _)) => output
+                .files
+                .iter()
+                .map(|(rel, file)| (rel.clone(), format!("{file:?}")))
+                .collect(),
+            Err(_) => std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Checks `rebuilt`'s output and findings against a clean render of `root`.
+    #[track_caller]
+    fn assert_clean(rebuilt: &Rebuilt, root: &Path, after: &str) {
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let (_, clean) =
+            Site::load_and_render(root, &LoadOptions::default(), &render).expect("the site loads");
+        assert_eq!(
+            findings_text(&rebuilt.result),
+            findings_text(&clean),
+            "findings after {after}"
+        );
+        assert_eq!(rebuilt.result.is_ok(), clean.is_ok(), "after {after}");
+        assert_eq!(
+            output_text(&rebuilt.result),
+            output_text(&clean),
+            "output after {after}"
+        );
+    }
+
+    /// [`rebuild_and_recycle`], checking the output and findings against a clean render first.
+    #[track_caller]
+    fn rebuild_clean(session: &mut Incremental, reported: &BTreeSet<PathBuf>, after: &str) {
+        let mut rebuilt = session.rebuild(reported);
+        assert_clean(&rebuilt, &session.root.clone(), after);
+        let generation = rebuilt.generation();
+        if let Ok((_, report)) = &mut rebuilt.result {
+            session.recycle(generation, std::mem::take(&mut report.findings));
+        }
+    }
+
+    /// Every file the session's nodes name, each once: what a look before the next load sees.
+    fn named_files(session: &Incremental) -> usize {
+        let state = session.state.as_ref().unwrap();
+        state
+            .nodes
+            .values()
+            .flat_map(|n| n.own.iter().chain(&n.deps.files))
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    #[test]
+    fn a_load_that_takes_no_page_looks_at_each_file_once() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        write(
+            &root,
+            "layouts/default.html",
+            "<main>{{ include(\"one.md\") }}{{ include(\"two.md\") }}{{ content }}</main>\n",
+        );
+        write(&root, "includes/one.md", "One\n");
+        write(&root, "includes/two.md", "Two\n");
+        write(&root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        let mut session = session(&root, false);
+        rebuild_and_recycle(&mut session, &BTreeSet::new());
+        let steps: [(&str, Option<&str>); 4] = [
+            ("content/c.md", Some("---\ntitle: C\n---\nC\n")),
+            ("content/c.md", None),
+            ("reuben.toml", Some("title = \"T2\"\n")),
+            ("content/_dir.toml", Some("layout = \"default\"\n")),
+        ];
+        for (rel, text) in steps {
+            let named = named_files(&session);
+            let before = session.work.files_looked + session.work.files_relooked;
+            let path = root.join(rel);
+            match text {
+                Some(text) => write(&root, rel, text),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            let reused = session.work.pages_reused;
+            rebuild_clean(&mut session, &BTreeSet::from([path]), rel);
+            assert_eq!(session.work.pages_reused, reused, "{rel}: nothing taken");
+            let own: usize = session
+                .state
+                .as_ref()
+                .unwrap()
+                .nodes
+                .values()
+                .map(|n| n.own.len())
+                .sum();
+            let looked = session.work.files_looked + session.work.files_relooked - before;
+            assert!(
+                looked <= named + own,
+                "{rel}: looked at {looked} files, more than the {named} the look saw and {own} own files"
+            );
+        }
     }
 
     /// The output entry of `rel` in `rebuilt`.
