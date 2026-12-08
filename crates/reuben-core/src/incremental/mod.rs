@@ -488,7 +488,7 @@ impl Incremental {
                         })
                         .flat_map(|(_, node)| node.own.iter().map(PathBuf::as_path))
                         .collect();
-                    looked.again(&self.prints, &again, reported);
+                    looked.again(&self.prints, again, reported, pool);
                     #[cfg(test)]
                     {
                         self.work.files_relooked += looked.relooked;
@@ -1082,17 +1082,35 @@ impl Looked {
         })
     }
 
-    /// Looks at each of `paths` again that was seen unchanged, keeping what is seen now in place of what was.
-    fn again(&mut self, prints: &Prints, paths: &[&Path], reported: &BTreeSet<PathBuf>) {
-        for &path in paths {
-            if self.changed.contains(path) {
-                continue;
-            }
-            let look = prints.look(path, reported.contains(path));
-            #[cfg(test)]
-            {
-                self.relooked += 1;
-            }
+    /// Looks at each of `paths` again that was seen unchanged, once however often it is named, on `pool`, keeping
+    /// what is seen now in place of what was.
+    fn again(
+        &mut self,
+        prints: &Prints,
+        mut paths: Vec<&Path>,
+        reported: &BTreeSet<PathBuf>,
+        pool: &Pool,
+    ) {
+        let looks: Vec<(&Path, Look)> = pool.install(|| {
+            // Sorted only to find the repeats, as in `Looked::new`.
+            paths.par_sort_unstable_by(|a, b| {
+                a.as_os_str()
+                    .as_encoded_bytes()
+                    .cmp(b.as_os_str().as_encoded_bytes())
+            });
+            paths.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
+            let changed = &self.changed;
+            paths
+                .par_iter()
+                .filter(|&&path| !changed.contains(path))
+                .map(|&path| (path, prints.look(path, reported.contains(path))))
+                .collect()
+        });
+        #[cfg(test)]
+        {
+            self.relooked += looks.len();
+        }
+        for (path, look) in looks {
             if look.changed {
                 self.changed.insert(path.to_path_buf());
             }
@@ -1117,9 +1135,7 @@ impl Looked {
 
     /// Whether any file named `_dir.toml` changed.
     fn dir_file_changed(&self) -> bool {
-        self.changed
-            .iter()
-            .any(|f| f.file_name().is_some_and(|n| n == "_dir.toml"))
+        self.changed.iter().any(|f| is_dir_file(f))
     }
 
     /// Keeps in `prints` what was seen.
@@ -1991,13 +2007,22 @@ mod tests {
         write(&root, "includes/one.md", "One\n");
         write(&root, "includes/two.md", "Two\n");
         write(&root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        // Pages that share their folders' `_dir.toml` files, which each one names among its own.
+        for name in ["x", "y", "z"] {
+            write(
+                &root,
+                &format!("content/docs/{name}.md"),
+                &format!("---\ntitle: {name}\n---\n{name}\n"),
+            );
+        }
         let mut session = session(&root, false);
         rebuild_and_recycle(&mut session, &BTreeSet::new());
-        let steps: [(&str, Option<&str>); 4] = [
+        let steps: [(&str, Option<&str>); 5] = [
             ("content/c.md", Some("---\ntitle: C\n---\nC\n")),
             ("content/c.md", None),
             ("reuben.toml", Some("title = \"T2\"\n")),
             ("content/_dir.toml", Some("layout = \"default\"\n")),
+            ("content/docs/_dir.toml", Some("layout = \"default\"\n")),
         ];
         for (rel, text) in steps {
             let named = named_files(&session);
@@ -2010,18 +2035,19 @@ mod tests {
             let reused = session.work.pages_reused;
             rebuild_clean(&mut session, &BTreeSet::from([path]), rel);
             assert_eq!(session.work.pages_reused, reused, "{rel}: nothing taken");
-            let own: usize = session
+            let own = session
                 .state
                 .as_ref()
                 .unwrap()
                 .nodes
                 .values()
-                .map(|n| n.own.len())
-                .sum();
+                .flat_map(|n| &n.own)
+                .collect::<HashSet<_>>()
+                .len();
             let looked = session.work.files_looked + session.work.files_relooked - before;
             assert!(
                 looked <= named + own,
-                "{rel}: looked at {looked} files, more than the {named} the look saw and {own} own files"
+                "{rel}: looked at {looked} files, more than the {named} the look saw and {own} distinct own files"
             );
         }
     }
