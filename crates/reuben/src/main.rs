@@ -450,30 +450,44 @@ impl LastSource {
     }
 }
 
-fn render_findings<'a>(findings: impl IntoIterator<Item = &'a Finding>, root: &Path) -> String {
+fn write_findings<'a>(
+    out: &mut impl std::io::Write,
+    findings: impl IntoIterator<Item = &'a Finding>,
+    root: &Path,
+) -> std::io::Result<()> {
     let mut last = LastSource::default();
-    let mut out = String::new();
     for f in findings {
-        out.push_str(&diagnostic::render_finding(f, last.get(&f.path), root));
+        write!(
+            out,
+            "{}",
+            diagnostic::render_finding(f, last.get(&f.path), root)
+        )?;
     }
-    out
+    Ok(())
 }
 
-fn render_errors<'a>(errors: impl IntoIterator<Item = &'a Error>, root: &Path) -> String {
+fn write_errors<'a>(
+    out: &mut impl std::io::Write,
+    errors: impl IntoIterator<Item = &'a Error>,
+    root: &Path,
+) -> std::io::Result<()> {
     let mut last = LastSource::default();
-    let mut out = String::new();
     for e in errors {
-        out.push_str(&diagnostic::render(e, last.get(&e.path), root));
+        write!(out, "{}", diagnostic::render(e, last.get(&e.path), root))?;
     }
-    out
+    Ok(())
 }
 
+/// Streams to stderr through a buffer, so a site with many warnings never holds them all at once.
+/// Stops quietly on the first write error.
 fn print_findings<'a>(findings: impl IntoIterator<Item = &'a Finding>, root: &Path) {
-    eprint!("{}", render_findings(findings, root));
+    let mut out = std::io::BufWriter::new(std::io::stderr().lock());
+    let _ = write_findings(&mut out, findings, root).and_then(|()| std::io::Write::flush(&mut out));
 }
 
 fn print_errors<'a>(errors: impl IntoIterator<Item = &'a Error>, root: &Path) {
-    eprint!("{}", render_errors(errors, root));
+    let mut out = std::io::BufWriter::new(std::io::stderr().lock());
+    let _ = write_errors(&mut out, errors, root).and_then(|()| std::io::Write::flush(&mut out));
 }
 
 /// A failed build: the findings, then the errors, then the warning line, and the error count last.
@@ -1026,6 +1040,7 @@ mod tests {
             on("p.md", 1),
             on("p.md", 3),
             on("q.md", 2),
+            on("p.md", 2),
             on("missing.md", 1),
         ];
         let expected: String = findings
@@ -1035,7 +1050,47 @@ mod tests {
                 diagnostic::render_finding(f, source.as_deref(), dir)
             })
             .collect();
-        assert_eq!(render_findings(&findings, dir), expected);
+        let mut out = Vec::new();
+        write_findings(&mut out, &findings, dir).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
+    #[test]
+    fn errors_render_as_if_each_file_were_read_per_error() {
+        use reuben_core::error::ErrorKind;
+        use reuben_core::script::ScriptError;
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("p.md"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("q.md"), "alpha\nbeta\n").unwrap();
+        let on = |name: &str, line: usize| {
+            Error::new(
+                dir.join(name),
+                ErrorKind::Script(ScriptError {
+                    message: "bad".into(),
+                    location: Some(Span { line, column: 1 }),
+                    stack: vec![],
+                    pages: vec![],
+                }),
+            )
+        };
+        let errors = vec![
+            on("p.md", 1),
+            on("p.md", 3),
+            on("q.md", 2),
+            on("p.md", 2),
+            on("missing.md", 1),
+        ];
+        let expected: String = errors
+            .iter()
+            .map(|e| {
+                let source = std::fs::read_to_string(&e.path).ok();
+                diagnostic::render(e, source.as_deref(), dir)
+            })
+            .collect();
+        let mut out = Vec::new();
+        write_errors(&mut out, &errors, dir).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 
     #[test]
