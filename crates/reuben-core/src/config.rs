@@ -54,8 +54,9 @@ impl Default for MarkdownConfig {
 /// The `[a11y]` table: rules switched on and off site-wide, by id.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
 pub struct A11yConfig {
-    /// Switches on a rule that's off by default, which only the script rules are outside `reuben check`.
+    /// Rules to switch on that are off by default. Only the script rules are, and `reuben check` switches them on anyway.
     pub enable: Vec<String>,
     /// Beats `enable` and `reuben check`.
     pub disable: Vec<String>,

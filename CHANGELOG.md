@@ -5,6 +5,10 @@
 ### Changed output
 
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
+### Library API
+
+`A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
+The new `enable` field in 0.6.0 already broke struct literals.
 
 ## 0.6.0 (2026-12-07)
 
