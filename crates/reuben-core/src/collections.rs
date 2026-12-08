@@ -279,6 +279,7 @@ mod tests {
             draft_excluded: false,
             pre_block: None,
             modules: Default::default(),
+            binds_modules: false,
             rules: reuben_a11y::RuleSet::all(),
         }
     }

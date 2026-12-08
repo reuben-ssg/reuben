@@ -15,15 +15,153 @@ use jiff::tz::TimeZone;
 /// Reuben never reads working-tree content through git (no `status`, no diff) and never fetches, so filters, remotes and other repository config can't run commands.
 /// A source with neither a commit nor a file time is absent. Git problems of any kind fall back to modification times.
 pub fn source_dates(root: &Path, sources: &[&Path]) -> HashMap<PathBuf, Date> {
-    let git = GitState::read(root);
+    dates_from(GitState::read(root).as_ref(), sources)
+}
+
+fn dates_from(git: Option<&GitState>, sources: &[&Path]) -> HashMap<PathBuf, Date> {
     let mut dates = HashMap::new();
     for &source in sources {
-        let committed = git.as_ref().and_then(|g| g.committed(source));
+        let committed = git.and_then(|g| g.committed(source));
         if let Some(date) = committed.or_else(|| mtime_date(source)) {
             dates.insert(source.to_path_buf(), date);
         }
     }
     dates
+}
+
+/// The git state [`source_dates`] reads, kept between the rebuilds of a session while the repository's state stays
+/// the same.
+///
+/// Commit times depend only on the commit `HEAD` names, and the tracked set only on the index, so the state is read
+/// again only when one of those may have changed: the text of `HEAD` or of the ref it names (loose, in the worktree's
+/// and the common git folder), the size or time of `packed-refs`, of the index or of a reftable repository's
+/// `reftable/tables.list` (in either git folder), which every ref update rewrites, or which folders from the site up
+/// hold a `.git`, which a `git init` or a new worktree changes. A file time too recent to vouch for its content, or a
+/// change while the state was being read, reads it again next time. When `GIT_DIR` or a variable like it is set the
+/// state is read every time, since it can point anywhere. Edits to the sources themselves need nothing: a tracked file
+/// keeps its commit date, and an untracked one's file time is read on every call.
+#[derive(Default)]
+pub(crate) struct GitCache {
+    kept: std::sync::Mutex<Option<Kept>>,
+    /// How many times the state was read from git, for tests.
+    pub(crate) reads: std::sync::atomic::AtomicUsize,
+}
+
+struct Kept {
+    key: Key,
+    /// The repository's folders, when the site is in one.
+    dirs: Option<GitDirs>,
+    state: Option<GitState>,
+    /// Read again next time, whatever the key says.
+    stale: bool,
+}
+
+/// The worktree's git folder and the common one, which differ in a linked worktree.
+#[derive(Clone, PartialEq, Eq)]
+struct GitDirs {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+/// What a commit, a checkout, `git add` or `git init` changes.
+#[derive(PartialEq, Eq)]
+struct Key {
+    /// Whether each folder from the site's root up holds a `.git`.
+    chain: Vec<bool>,
+    head: Option<Vec<u8>>,
+    /// The ref `HEAD` names, as a loose file in the worktree's and the common git folder.
+    refs: Vec<Option<Vec<u8>>>,
+    /// `packed-refs`, the index and the reftable list in each git folder: size and time.
+    stats: Vec<Option<(u64, Option<SystemTime>)>>,
+}
+
+/// Variables that move the repository or its index somewhere a key can't follow.
+const GIT_ENV: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+];
+
+impl GitCache {
+    /// [`source_dates`], reading the git state only when it may have changed since the last call.
+    pub(crate) fn source_dates(&self, root: &Path, sources: &[&Path]) -> HashMap<PathBuf, Date> {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let uncached = GIT_ENV.iter().any(|v| std::env::var_os(v).is_some());
+        let dirs = kept.as_ref().and_then(|k| k.dirs.clone());
+        let before = key(root, dirs.as_ref());
+        let fresh = kept
+            .as_ref()
+            .is_some_and(|k| !uncached && !k.stale && k.key == before);
+        if !fresh {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let started = SystemTime::now();
+            let (state, dirs) = GitState::read_with_dirs(root);
+            let after = key(root, dirs.as_ref());
+            let now = SystemTime::now();
+            let racy =
+                after.stats.iter().flatten().any(|(_, modified)| {
+                    crate::incremental::changes::racy(*modified, started, now)
+                });
+            *kept = Some(Kept {
+                stale: racy || after != before,
+                key: after,
+                dirs,
+                state,
+            });
+        }
+        let state = kept.as_ref().and_then(|k| k.state.as_ref());
+        dates_from(state, sources)
+    }
+}
+
+/// The key of the repository at `dirs`, or of no repository, for the site at `root`.
+fn key(root: &Path, dirs: Option<&GitDirs>) -> Key {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let chain = root
+        .ancestors()
+        .map(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .collect();
+    let Some(dirs) = dirs else {
+        return Key {
+            chain,
+            head: None,
+            refs: Vec::new(),
+            stats: Vec::new(),
+        };
+    };
+    let head = std::fs::read(dirs.git_dir.join("HEAD")).ok();
+    let named = head
+        .as_deref()
+        .and_then(|h| h.strip_prefix(b"ref: "))
+        .and_then(|r| std::str::from_utf8(r).ok())
+        .map(|r| r.trim_end().to_string());
+    let refs = match &named {
+        Some(name) => [&dirs.git_dir, &dirs.common_dir]
+            .iter()
+            .map(|dir| std::fs::read(dir.join(name)).ok())
+            .collect(),
+        None => Vec::new(),
+    };
+    let stat = |path: PathBuf| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    Key {
+        chain,
+        head,
+        refs,
+        stats: vec![
+            stat(dirs.common_dir.join("packed-refs")),
+            stat(dirs.git_dir.join("index")),
+            // A reftable repository keeps every ref there, and `HEAD` never changes.
+            stat(dirs.common_dir.join("reftable/tables.list")),
+            stat(dirs.git_dir.join("reftable/tables.list")),
+        ],
+    }
 }
 
 struct GitState {
@@ -34,8 +172,18 @@ struct GitState {
 
 impl GitState {
     fn read(root: &Path) -> Option<GitState> {
-        let top = git(root, &["rev-parse", "--show-toplevel"])?;
-        let top = PathBuf::from(String::from_utf8(top).ok()?.trim_end_matches('\n'));
+        Self::read_with_dirs(root).0
+    }
+
+    /// The state, and the repository's git folders, which a repository with no commit yet has without a state.
+    fn read_with_dirs(root: &Path) -> (Option<GitState>, Option<GitDirs>) {
+        match Self::dirs(root) {
+            Some((top, dirs)) => (Self::read_at(root, top), Some(dirs)),
+            None => (None, None),
+        }
+    }
+
+    fn read_at(root: &Path, top: PathBuf) -> Option<GitState> {
         let top = top.canonicalize().ok()?;
         let log = git(
             root,
@@ -55,6 +203,30 @@ impl GitState {
             commit_times: parse_log(&log),
             tracked: parse_tracked(&tracked),
         })
+    }
+
+    /// The repository's top folder and git folders, when the site is in one.
+    fn dirs(root: &Path) -> Option<(PathBuf, GitDirs)> {
+        let out = git(
+            root,
+            &[
+                "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ],
+        )?;
+        let out = String::from_utf8(out).ok()?;
+        let mut lines = out.lines();
+        let top = PathBuf::from(lines.next()?);
+        let git_dir = PathBuf::from(lines.next()?);
+        // Relative to the folder git ran in when it isn't absolute.
+        let common_dir = root.join(lines.next()?);
+        let dirs = GitDirs {
+            git_dir,
+            common_dir,
+        };
+        Some((top, dirs))
     }
 
     fn committed(&self, source: &Path) -> Option<Date> {
@@ -508,5 +680,165 @@ mod tests {
         fs::write(&file, "x").unwrap();
         assert!(one(&repo, &file).is_some());
         assert!(!marker.exists(), "repository config ran a clean filter");
+    }
+
+    /// The cache reads git only after something that can change the dates, and then gives what a fresh read gives.
+    #[test]
+    fn the_cache_reads_git_again_only_when_the_repository_changes() {
+        if !git_available() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let (a, b) = (root.join("a.md"), root.join("b.md"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let back = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+        let cache = super::GitCache::default();
+        let sources = [a.as_path(), b.as_path()];
+        // Reads git as often as `step` needs, then checks the cache against a fresh read.
+        let reads = |what: &str| -> usize {
+            let before = cache.reads.load(Relaxed);
+            // Twice, so the second shows whether the first left anything stale.
+            for _ in 0..2 {
+                assert_eq!(
+                    cache.source_dates(root, &sources),
+                    source_dates(root, &sources),
+                    "{what}"
+                );
+            }
+            cache.reads.load(Relaxed) - before
+        };
+        // Dates every file in `.git` back, so none is too recent to trust.
+        let settle = || {
+            for entry in walkdir::WalkDir::new(root.join(".git"))
+                .into_iter()
+                .flatten()
+            {
+                if entry.file_type().is_file() {
+                    // Objects are read-only, and never part of the key.
+                    if let Ok(f) = fs::File::options().write(true).open(entry.path()) {
+                        f.set_modified(back).unwrap();
+                    }
+                }
+            }
+        };
+        assert_eq!(reads("no repository"), 1);
+        assert_eq!(reads("nothing changed"), 0);
+        run_git(root, &["init", "-q"], None);
+        settle();
+        assert!(reads("git init") >= 1);
+        assert_eq!(reads("nothing changed"), 0);
+        run_git(root, &["add", "a.md"], None);
+        settle();
+        assert!(reads("git add") >= 1);
+        run_git(
+            root,
+            &["commit", "-q", "-m", "one"],
+            Some("2020-01-02T12:00:00Z"),
+        );
+        settle();
+        assert!(reads("git commit") >= 1);
+        assert_eq!(one(root, &a), Some(date(2020, 1, 2)));
+        assert_eq!(reads("nothing changed"), 0);
+        fs::write(&a, "edited").unwrap();
+        fs::write(&b, "edited").unwrap();
+        assert_eq!(reads("edited sources"), 0);
+        run_git(root, &["checkout", "-q", "-b", "side"], None);
+        run_git(root, &["add", "a.md", "b.md"], None);
+        run_git(
+            root,
+            &["commit", "-q", "-m", "two"],
+            Some("2021-03-04T12:00:00Z"),
+        );
+        settle();
+        assert!(reads("a commit on a new branch") >= 1);
+        run_git(root, &["checkout", "-q", "-"], None);
+        settle();
+        assert!(reads("checkout") >= 1);
+        assert_eq!(reads("nothing changed"), 0);
+        run_git(root, &["rm", "-q", "--cached", "a.md"], None);
+        settle();
+        assert!(reads("git rm --cached") >= 1);
+        assert_eq!(reads("nothing changed"), 0);
+    }
+
+    /// In a reftable repository `HEAD` never changes and there are no loose refs, so a reset or an amend that leaves
+    /// the index alone is seen only through `reftable/tables.list`.
+    #[test]
+    fn the_cache_sees_ref_updates_in_a_reftable_repository() {
+        if !git_available() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let reftable = Command::new("git")
+            .args(["init", "-q", "--ref-format=reftable"])
+            .arg(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !reftable {
+            eprintln!("skipping: git can't make a reftable repository");
+            return;
+        }
+        let a = root.join("a.md");
+        fs::write(&a, "a").unwrap();
+        commit_all(root, "2020-01-02T12:00:00Z");
+        fs::write(&a, "b").unwrap();
+        commit_all(root, "2021-03-04T12:00:00Z");
+        let cache = super::GitCache::default();
+        let sources = [a.as_path()];
+        let reads = |what: &str| -> usize {
+            let before = cache.reads.load(Relaxed);
+            for _ in 0..2 {
+                assert_eq!(
+                    cache.source_dates(root, &sources),
+                    source_dates(root, &sources),
+                    "{what}"
+                );
+            }
+            cache.reads.load(Relaxed) - before
+        };
+        // Dates the files in `.git` that git just wrote ten minutes back, so none is too recent to trust, and leaves
+        // the rest alone, so a file git didn't touch keeps its size and time.
+        let settle = || {
+            let now = std::time::SystemTime::now();
+            let recent = now - std::time::Duration::from_secs(60);
+            for entry in walkdir::WalkDir::new(root.join(".git"))
+                .into_iter()
+                .flatten()
+            {
+                let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+                if entry.file_type().is_file()
+                    && modified.is_some_and(|m| m > recent)
+                    && let Ok(f) = fs::File::options().write(true).open(entry.path())
+                {
+                    f.set_modified(now - std::time::Duration::from_secs(600))
+                        .unwrap();
+                }
+            }
+        };
+        settle();
+        assert!(reads("first read") >= 1);
+        assert_eq!(reads("nothing changed"), 0);
+        assert_eq!(one(root, &a), Some(date(2021, 3, 4)));
+        run_git(root, &["reset", "-q", "--soft", "HEAD~1"], None);
+        settle();
+        assert!(reads("git reset --soft") >= 1);
+        assert_eq!(one(root, &a), Some(date(2020, 1, 2)));
+        assert_eq!(reads("nothing changed"), 0);
+        run_git(
+            root,
+            &["commit", "-q", "--amend", "-m", "amended"],
+            Some("2023-05-06T12:00:00Z"),
+        );
+        settle();
+        assert!(reads("git commit --amend") >= 1);
+        assert_eq!(one(root, &a), Some(date(2023, 5, 6)));
+        assert_eq!(reads("nothing changed"), 0);
     }
 }

@@ -128,7 +128,7 @@ mod tests {
             .get(Path::new(rel))
             .unwrap_or_else(|| panic!("{rel} missing"))
         {
-            OutputFile::Bytes(b) => String::from_utf8(b.clone()).unwrap(),
+            OutputFile::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
             OutputFile::Copy(_) => panic!("{rel} is a copy"),
             OutputFile::Staged => panic!("{rel} was staged"),
         }

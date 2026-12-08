@@ -16,7 +16,8 @@ html5ever = "0.40"
 comrak = { version = "0.59", default-features = false }
 pulldown-latex = "0.8"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "html", "parsing", "plist-load", "regex-fancy"] }
-serde = { version = "1.0", features = ["derive"] }
+# `rc` lets a session's cached page results share their ids, links and anchors as `Arc`s.
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 serde-saphyr = "2.1"
 # `internals` exposes Rhai's syntax tree, which `missing_read` and `own_imports` in `script/include.rs` walk.

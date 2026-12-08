@@ -90,7 +90,9 @@ npm provenance points at `publish-npm.yml` on the commit of `main` at publish ti
 
 ## Benchmarks
 
-Time the three measures on the Mac, on AC power, from a checkout in a folder whose name ends in `.noindex`, with Firefox and Delta quit.
+Time the measures on a dedicated Linux machine with no other heavy work running during the run.
+Nothing else should build on it while the benchmarks run.
+Set the CPU frequency governor to `performance` for the run and restore it afterwards.
 
 1. A clean build against the last release: `scripts/bench-against.sh vX.Y.Z`.
    It saves the tag's `build` bench numbers as a criterion baseline, then runs the bench here against them.
@@ -99,7 +101,7 @@ Time the three measures on the Mac, on AC power, from a checkout in a folder who
    The spec wants the rebuild in tens of milliseconds.
 3. Save to reload on the docs site: `REUBEN_LATENCY_SITE=<docs folder> REUBEN_LATENCY_PAGE=<page, relative to it> cargo test --release -p reuben --test serve_cli save_to_reload_latency -- --ignored --nocapture`.
    It prints the minimum, median and maximum over 20 saves, which the quiet period should dominate.
-4. Peak memory of `reuben build` on a 5,000-page `testsite` site, measured with `/usr/bin/time -l`, for the previous release and for the branch.
+4. Peak memory of `reuben build` on a 5,000-page `testsite` site, measured with `/usr/bin/time -v` on Linux (`-l` on macOS), for the previous release and for the branch.
    This guards the memory anti-goal, so the branch should not use more than the release.
 
 ## History

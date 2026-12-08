@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use assert_fs::TempDir;
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -12,11 +12,19 @@ use reuben_core::site::{LoadOptions, RenderOptions};
 use reuben_core::testsite::{self, Features};
 
 /// Dates `path` a second back, so the session's 20 ms window for a file saved mid-render doesn't count it as
-/// possibly changed again.
+/// possibly changed again. A time on a whole second reads as one from a file system that keeps whole seconds, whose
+/// window is 2 s, and a fine-grained clock or file system ticks in microseconds, so about one file in a million would land on one; a
+/// microsecond more keeps it off.
 fn settle(path: &Path) {
+    let mut time = SystemTime::now() - Duration::from_secs(1);
+    if time
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|d| d.subsec_nanos() == 0)
+    {
+        time += Duration::from_micros(1);
+    }
     let file = fs::File::options().write(true).open(path).unwrap();
-    file.set_modified(SystemTime::now() - Duration::from_secs(1))
-        .unwrap();
+    file.set_modified(time).unwrap();
 }
 
 fn serve_edit(c: &mut Criterion) {
@@ -44,8 +52,10 @@ fn serve_edit(c: &mut Criterion) {
     let original = fs::read_to_string(&edited).unwrap();
     let mut group = c.benchmark_group("serve_edit");
     group.sample_size(20);
+    // Outside the closure, which criterion calls once per warm-up step and sample: reset there, a call could write
+    // the text the file already holds, and nothing would render.
+    let mut flip = false;
     group.bench_function("10000_pages", |b| {
-        let mut flip = false;
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
             for _ in 0..iters {

@@ -1,12 +1,15 @@
 //! The script warnings: `missing-field`, reads of a page field, data file or data key that no page or data file
 //! has, and `shadowed-function`, script functions that replace one of Reuben's helpers or a Rhai built-in.
 
+use std::collections::BTreeSet;
+
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_a11y::Rule;
 use reuben_core::check::Finding;
 use reuben_core::doc::Span;
-use reuben_core::site::{Failure, RenderOptions, Site};
+use reuben_core::incremental::{Incremental, cache_dir};
+use reuben_core::site::{Failure, LoadOptions, RenderOptions, RenderResult, Site};
 
 fn site(files: &[(&str, &str)]) -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -16,24 +19,52 @@ fn site(files: &[(&str, &str)]) -> TempDir {
     tmp
 }
 
-/// Every finding of `rule` in a render, with drafts or without, whether or not it failed.
-fn findings(tmp: &TempDir, rule: Rule, drafts: bool) -> Vec<Finding> {
-    let site = Site::load(tmp.path()).unwrap();
-    let findings = match site.render(&RenderOptions { drafts, jobs: None }) {
+/// The load `reuben check` makes, which turns `missing-field` on unless the site switches it off.
+fn lint() -> LoadOptions {
+    LoadOptions {
+        lint: true,
+        ..Default::default()
+    }
+}
+
+/// Every finding of `rule` in a result, whether or not the render failed.
+fn of_rule(result: RenderResult, rule: Rule) -> Vec<Finding> {
+    let findings = match result {
         Ok((_, report)) => report.findings,
         Err(Failure { findings, .. }) => findings,
     };
     findings.into_iter().filter(|f| f.rule == rule).collect()
 }
 
-/// Every `missing-field` finding of a render without drafts, whether or not it failed.
+/// Every finding of `rule` in a render loaded with `load`, with drafts or without.
+fn findings_with(tmp: &TempDir, load: &LoadOptions, rule: Rule, drafts: bool) -> Vec<Finding> {
+    let site = Site::load_with(tmp.path(), load).unwrap();
+    of_rule(site.render(&RenderOptions { drafts, jobs: None }), rule)
+}
+
+/// Every finding of `rule` in a render loaded as `check` loads, with drafts or without.
+fn findings(tmp: &TempDir, rule: Rule, drafts: bool) -> Vec<Finding> {
+    findings_with(tmp, &lint(), rule, drafts)
+}
+
+/// Every `missing-field` finding of a render without drafts, loaded as `check` loads.
 fn missing(tmp: &TempDir) -> Vec<Finding> {
     findings(tmp, Rule::MissingField, false)
+}
+
+/// Every `missing-field` finding of a render without drafts, loaded as `build` and `serve` load.
+fn missing_in_build(tmp: &TempDir) -> Vec<Finding> {
+    findings_with(tmp, &LoadOptions::default(), Rule::MissingField, false)
 }
 
 /// Every `shadowed-function` finding of a render without drafts, whether or not it failed.
 fn shadowed(tmp: &TempDir) -> Vec<Finding> {
     findings(tmp, Rule::ShadowedFunction, false)
+}
+
+/// Every `shadowed-function` finding of a render without drafts, loaded as `build` and `serve` load.
+fn shadowed_in_build(tmp: &TempDir) -> Vec<Finding> {
+    findings_with(tmp, &LoadOptions::default(), Rule::ShadowedFunction, false)
 }
 
 fn page(title: &str, extra: &str, body: &str) -> String {
@@ -211,7 +242,7 @@ fn assigning_a_new_key_still_works() {
             "{{ let m = #{}; m.x = 1; m.x }} and {{ page.extra = 2; page.extra }}",
         ),
     )]);
-    let s = Site::load(tmp.path()).unwrap();
+    let s = Site::load_with(tmp.path(), &lint()).unwrap();
     let (output, report) = s
         .render(&RenderOptions {
             drafts: false,
@@ -231,18 +262,119 @@ fn assigning_a_new_key_still_works() {
     assert_eq!(found, Vec::<&Finding>::new());
 }
 
-#[test]
-fn config_can_switch_the_rule_off() {
-    let tmp = site(&[
-        ("reuben.toml", "[a11y]\ndisable = [\"missing-field\"]\n"),
+/// A site whose layout reads `page.titel` on every page, with `config` as its `reuben.toml`.
+fn layout_typo_site(config: &str) -> TempDir {
+    site(&[
+        ("reuben.toml", config),
         ("layouts/default.html", LAYOUT),
-        ("content/a.md", &page("A", "", "{{ page.colour }}")),
-    ]);
-    assert_eq!(missing(&tmp), vec![]);
+        ("content/a.md", &page("A", "", "A")),
+        ("content/b.md", &page("B", "", "B")),
+    ])
+}
+
+#[track_caller]
+fn assert_layout_typo(found: &[Finding]) {
+    assert_eq!(found.len(), 1, "{found:?}");
+    let f = &found[0];
+    assert!(f.path.ends_with("layouts/default.html"), "{f:?}");
+    assert_eq!(
+        f.location,
+        Some(Span {
+            line: 3,
+            column: 12
+        })
+    );
+    assert_eq!(
+        f.message,
+        "no page has a field named `titel`; did you mean `title`?"
+    );
 }
 
 #[test]
-fn a_page_can_switch_the_rule_off() {
+fn build_skips_missing_field_by_default() {
+    let tmp = layout_typo_site("");
+    assert_eq!(missing_in_build(&tmp), vec![]);
+}
+
+#[test]
+fn check_reports_missing_field_by_default() {
+    let tmp = layout_typo_site("");
+    assert_layout_typo(&missing(&tmp));
+}
+
+#[test]
+fn enable_turns_missing_field_on_for_build() {
+    let tmp = layout_typo_site("[a11y]\nenable = [\"missing-field\"]\n");
+    let found = missing_in_build(&tmp);
+    assert_layout_typo(&found);
+    assert_eq!(found, missing(&tmp));
+}
+
+/// The scan itself running no group is asserted where its counter is reachable, in `incremental`'s unit tests.
+#[test]
+fn disable_beats_check_and_runs_no_scan() {
+    let tmp = layout_typo_site("[a11y]\ndisable = [\"missing-field\"]\n");
+    assert_eq!(missing(&tmp), vec![]);
+    let tmp =
+        layout_typo_site("[a11y]\nenable = [\"missing-field\"]\ndisable = [\"missing-field\"]\n");
+    assert_eq!(missing(&tmp), vec![]);
+    assert_eq!(missing_in_build(&tmp), vec![]);
+}
+
+fn render_options() -> RenderOptions {
+    RenderOptions {
+        drafts: false,
+        jobs: None,
+    }
+}
+
+#[test]
+fn serve_picks_up_enable_from_a_config_edit() {
+    let tmp = layout_typo_site("");
+    let root = tmp.path();
+    let mut session = Incremental::new(root, LoadOptions::default(), render_options());
+    let first = session.rebuild(&BTreeSet::new());
+    assert_eq!(of_rule(first.result, Rule::MissingField), vec![]);
+
+    tmp.child("reuben.toml")
+        .write_str("[a11y]\nenable = [\"missing-field\"]\n")
+        .unwrap();
+    let second = session.rebuild(&BTreeSet::from([root.join("reuben.toml")]));
+    assert_layout_typo(&of_rule(second.result, Rule::MissingField));
+}
+
+#[test]
+fn a_cached_build_after_enabling_reports_findings() {
+    let tmp = layout_typo_site("");
+    let root = tmp.path();
+    let cache = cache_dir(root);
+    let mut session = Incremental::new(root, LoadOptions::default(), render_options());
+    let report = session.build(&root.join("dist")).unwrap();
+    assert!(
+        report.findings.iter().all(|f| f.rule != Rule::MissingField),
+        "{:?}",
+        report.findings
+    );
+    assert!(session.save(&cache).unwrap());
+
+    tmp.child("reuben.toml")
+        .write_str("[a11y]\nenable = [\"missing-field\"]\n")
+        .unwrap();
+    let mut warm = Incremental::warm(root, LoadOptions::default(), render_options(), &cache);
+    let built = warm.build(&root.join("dist"));
+    let findings = match built {
+        Ok(report) => report.findings,
+        Err(Failure { findings, .. }) => findings,
+    };
+    let found: Vec<Finding> = findings
+        .into_iter()
+        .filter(|f| f.rule == Rule::MissingField)
+        .collect();
+    assert_layout_typo(&found);
+}
+
+#[test]
+fn a_page_disable_still_quiets_its_reads_in_check() {
     let tmp = site(&[
         (
             "content/a.md",
@@ -265,7 +397,7 @@ fn a_typo_still_warns_when_another_page_fails() {
         ("content/a.md", &page("A", "", "{{ page.titel }}")),
         ("content/b.md", &page("B", "", "{{ undefined_function() }}")),
     ]);
-    let s = Site::load(tmp.path()).unwrap();
+    let s = Site::load_with(tmp.path(), &lint()).unwrap();
     let failure = s
         .render(&RenderOptions {
             drafts: false,
@@ -379,6 +511,53 @@ fn a_block_function_named_escape_warns_at_its_name() {
     assert_eq!(found[0].message, helper_message("fn escape(s)", "escape/1"));
     assert_eq!(found[1].location, Some(Span { line: 9, column: 6 }));
     assert_eq!(found[1].message, helper_message("fn raw(text)", "raw/1"));
+}
+
+/// A site whose module defines `fn len(s)`, with `config` as its `reuben.toml`.
+fn shadowing_module_site(config: &str) -> TempDir {
+    site(&[
+        ("reuben.toml", config),
+        ("modules/m.rhai", "fn len(s) { 0 }\n"),
+        ("content/index.md", &page("Home", "", "Home")),
+    ])
+}
+
+#[track_caller]
+fn assert_len_shadowed(found: &[Finding]) {
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.ends_with("modules/m.rhai"));
+    assert_eq!(found[0].location, Some(Span { line: 1, column: 4 }));
+}
+
+#[test]
+fn build_skips_shadowed_function_by_default() {
+    let tmp = shadowing_module_site("");
+    assert_eq!(shadowed_in_build(&tmp), vec![]);
+}
+
+#[test]
+fn check_reports_shadowed_function_by_default() {
+    let tmp = shadowing_module_site("");
+    assert_len_shadowed(&shadowed(&tmp));
+}
+
+#[test]
+fn enable_turns_shadowed_function_on_for_build() {
+    let tmp = shadowing_module_site("[a11y]\nenable = [\"shadowed-function\"]\n");
+    let found = shadowed_in_build(&tmp);
+    assert_len_shadowed(&found);
+    assert_eq!(found, shadowed(&tmp));
+    // Enabling one script rule leaves the other off.
+    assert_eq!(missing_in_build(&tmp), vec![]);
+}
+
+#[test]
+fn disable_beats_check_for_shadowed_function() {
+    let tmp = shadowing_module_site(
+        "[a11y]\nenable = [\"shadowed-function\"]\ndisable = [\"shadowed-function\"]\n",
+    );
+    assert_eq!(shadowed(&tmp), vec![]);
+    assert_eq!(shadowed_in_build(&tmp), vec![]);
 }
 
 #[test]

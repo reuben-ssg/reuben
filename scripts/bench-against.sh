@@ -18,8 +18,8 @@ if ! git rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null; then
 fi
 
 cat >&2 <<'MSG'
-Benchmark conditions: the Mac on AC power, this checkout in a folder whose name ends in .noindex,
-and Firefox and Delta quit.
+Benchmark conditions: a dedicated Linux machine with no other heavy work or builds running,
+and the CPU frequency governor set to performance for the run.
 MSG
 
 work=$(mktemp -d)

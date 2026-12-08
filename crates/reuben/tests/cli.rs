@@ -223,6 +223,29 @@ fn build_warns_but_succeeds() {
 }
 
 #[test]
+fn check_warns_on_a_missing_field_and_build_does_not() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("content/a.md")
+        .write_str("---\ntitle: A\n---\n# A\n\n{{ page.titel }}\n")
+        .unwrap();
+    reuben()
+        .args(["check", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("warning[missing-field]"))
+        .stderr(predicates::str::contains("did you mean `title`?"));
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .stderr(predicates::prelude::PredicateBooleanExt::not(
+            predicates::str::contains("missing-field"),
+        ));
+}
+
+#[test]
 fn broken_source_link_shows_a_snippet() {
     let tmp = broken_site(&[
         ("content/index.md", "---\ntitle: Home\n---\nhi\n"),

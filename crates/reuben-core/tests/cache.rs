@@ -162,6 +162,7 @@ fn a_cache_from_another_run_starts_cold() {
 
     let env = LoadOptions {
         env: Some("x".into()),
+        ..Default::default()
     };
     assert_cold(warm_rebuild(&root, env, false, &cache), "env");
 

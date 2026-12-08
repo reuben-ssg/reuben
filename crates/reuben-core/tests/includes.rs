@@ -30,7 +30,7 @@ fn render_file(tmp: &TempDir, file: &str) -> Result<String, Vec<Error>> {
         })
         .map_err(|f| f.errors)?;
     match output.files.get(Path::new(file)) {
-        Some(OutputFile::Bytes(b)) => Ok(String::from_utf8(b.clone()).unwrap()),
+        Some(OutputFile::Bytes(b)) => Ok(String::from_utf8(b.to_vec()).unwrap()),
         other => panic!("{file}: {other:?}"),
     }
 }
@@ -431,7 +431,7 @@ fn different_argument_sets_render_separately() {
         .files
         .get(Path::new("index.html"))
     {
-        Some(OutputFile::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+        Some(OutputFile::Bytes(b)) => String::from_utf8(b.to_vec()).unwrap(),
         other => panic!("{other:?}"),
     };
     assert_eq!(html.matches("<strong>A</strong>").count(), 2, "{html}");
@@ -887,7 +887,7 @@ fn shared_include_gets_ids_per_page_at_any_job_count() {
             })
             .unwrap();
         ["a/index.html", "b/index.html"].map(|file| match output.files.get(Path::new(file)) {
-            Some(OutputFile::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+            Some(OutputFile::Bytes(b)) => String::from_utf8(b.to_vec()).unwrap(),
             other => panic!("{file}: {other:?}"),
         })
     };

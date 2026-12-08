@@ -23,15 +23,17 @@ use crate::assets::AssetMap;
 use crate::config::Config;
 use crate::doc::Span;
 use crate::error::Error;
+use crate::lastmod::GitCache;
 use crate::links::PageIndex;
 use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of, prepare_staging};
 use crate::scan::ScanCache;
+use crate::script::bindings::ModuleSet;
 use crate::site::{
-    BuildReport, Done, Failure, LoadOptions, Page, PageKind, Pool, RenderOptions, RenderResult,
-    Rendered, Reuse, Site, Teardown,
+    BuildReport, Done, Failure, Kept, LoadOptions, LoadReuse, Page, PageKind, Pool, RenderOptions,
+    RenderResult, Rendered, Reuse, Site, Teardown,
 };
 use analysis::Unit;
-use changes::{ItemChanges, Prints};
+use changes::{ItemChanges, Look, Prints};
 use graph::Reads;
 use record::Deps;
 use snapshot::{Snapshot, config_print};
@@ -78,6 +80,20 @@ struct State {
     /// Pages a cold build streamed into the output folder, so their results keep no text: by source, the file their
     /// HTML went to and its hash. They are never reused; `save` reads their HTML back from those files.
     staged: HashMap<PathBuf, (PathBuf, u64)>,
+    /// What the last render kept for the next: its findings, when it ran the `link-target` check, and its output.
+    /// Not cached on disk.
+    kept: Kept,
+    /// The last load's content pages, for the next load to take the unchanged ones from. Not cached on disk.
+    load: Option<LastLoad>,
+}
+
+/// What a load leaves for the next one.
+struct LastLoad {
+    pages: Vec<Page>,
+    /// [`crate::site::LoadOutcome::walk`].
+    walk: u64,
+    /// [`crate::site::LoadOutcome::dir_sets`].
+    dir_sets: HashMap<PathBuf, ModuleSet>,
 }
 
 /// The session's cache folder for the site at `root`.
@@ -118,6 +134,28 @@ pub struct Incremental {
     panic_next: bool,
     /// What happens to each rebuild's loaded site and render state once it is done with.
     teardown: Teardown,
+    /// Counts of the work over every page that rebuilds did, for tests that check it is skipped.
+    work: Work,
+    /// The git state the sitemap's dates come from, read again only when it may have changed.
+    git: GitCache,
+}
+
+/// How often the session did work that goes over every page, kept for tests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Work {
+    /// Rebuilds that pruned the prints and parses to the files some node still names.
+    retains: usize,
+    /// Pages whose links were checked against the output keys.
+    links_checked: usize,
+    /// Pages whose part of the sorted findings was worked out rather than kept.
+    findings_worked: usize,
+    /// Pages whose output entries were written rather than kept.
+    entries_written: usize,
+    /// Files looked at against their prints.
+    files_looked: usize,
+    /// Content pages read from their files by a rebuild's load, and taken from the last load instead.
+    pages_read: usize,
+    pages_reused: usize,
 }
 
 impl Incremental {
@@ -132,6 +170,8 @@ impl Incremental {
             scans: ScanCache::new(),
             panic_next: false,
             teardown: Teardown::Drop,
+            work: Work::default(),
+            git: GitCache::default(),
         }
     }
 
@@ -267,6 +307,7 @@ impl Incremental {
         self.prints = Prints::default();
         self.parsed = Parsed::default();
         self.scans = ScanCache::new();
+        self.git = GitCache::default();
     }
 
     /// Loads the site and renders what changed since the last rebuild. `reported` are the paths the watcher saw
@@ -289,13 +330,19 @@ impl Incremental {
         let reported = self.as_given(reported);
         let reported = &reported;
         // Taken until the rebuild finishes, so a panic part way leaves a session that renders everything next time.
-        let previous = self.state.take();
+        let mut previous = self.state.take();
         // Before the load reads any file: a file saved after this may have been read either side of the save.
         let started = std::time::SystemTime::now();
+        let (looked, reuse) = match previous.as_mut() {
+            Some(state) => self.offer_pages(state, reported, pool),
+            None => (None, None),
+        };
         let (root, load) = (&self.root, &self.load);
-        let site = match pool.install(|| Site::load_with(root, load)) {
-            Ok(site) => site,
+        let loaded = pool.install(|| Site::load_reusing(root, load, reuse));
+        let (mut site, outcome) = match loaded {
+            Ok(loaded) => loaded,
             Err(errors) => {
+                // The pages offered went with the failed load; the next load reads every page.
                 self.state = previous;
                 let rebuilt = Rebuilt {
                     config: None,
@@ -322,14 +369,46 @@ impl Incremental {
             self.parsed = Parsed::default();
             self.scans = ScanCache::new();
         }
+        self.work.pages_read += outcome.read;
+        self.work.pages_reused += outcome.reused;
+        #[cfg(test)]
+        if outcome.reused > 0
+            && let Ok(fresh) = Site::load_with(&self.root, &self.load)
+        {
+            assert_eq!(
+                format!("{:?}", (&site.pages, &site.load_errors)),
+                format!("{:?}", (&fresh.pages, &fresh.load_errors)),
+                "a load taking pages from the last one gives what a fresh load gives"
+            );
+        }
+        let index = Arc::new(site.page_index(self.render.drafts));
         let plan = match &previous {
-            Some(state) => self.plan(state, &site, reported),
+            Some(state) => {
+                // A load that took no page read every page after the look, so the plan looks again; otherwise the
+                // pages it read are looked at again, as one of their files may have changed since.
+                let looked = looked.filter(|_| outcome.reused > 0).map(|mut looked| {
+                    let again: Vec<&Path> = site
+                        .pages
+                        .iter()
+                        .filter_map(|p| Some((p, state.nodes.get(&p.source)?)))
+                        .filter(|(p, node)| !offerable(p, node, &looked.changed))
+                        .flat_map(|(_, node)| node.own.iter().map(PathBuf::as_path))
+                        .collect();
+                    looked.again(&self.prints, &again, reported);
+                    looked
+                });
+                self.plan(state, &site, reported, &index, pool, looked)
+            }
             None => Plan::everything(),
         };
         if std::mem::take(&mut self.panic_next) {
             panic!("rebuild panicked on request");
         }
-        let index = site.page_index(self.render.drafts);
+        let mut previous = previous;
+        let last_kept = previous
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.kept))
+            .unwrap_or_default();
         let (empty_nodes, empty_staged) = (HashMap::new(), HashMap::new());
         let reuser = Reuser {
             plan: &plan,
@@ -338,19 +417,29 @@ impl Incremental {
             staged: previous.as_ref().map_or(&empty_staged, |s| &s.staged),
             index: &index,
         };
-        let (result, done) = site.render_reusing_on(
+        let (result, done, kept) = site.render_reusing_on(
             &self.render,
             &reuser,
             pool,
             &self.scans,
             stage,
             self.teardown,
+            last_kept,
+            &self.git,
+            Some(Arc::clone(&index)),
         );
-        let built: HashSet<PathBuf> = site
+        if let Some(links) = &kept.links {
+            self.work.links_checked += links.checked;
+            self.work.findings_worked += links.worked;
+        }
+        if let Some(output) = &kept.output {
+            self.work.entries_written += output.written;
+        }
+        let built: HashSet<&Path> = site
             .pages
             .iter()
             .filter(|p| self.render.drafts || !p.draft_excluded)
-            .map(|p| p.source.clone())
+            .map(|p| p.source.as_path())
             .collect();
         // Counted as `build` counts pages written: a CSS partial renders, but only into the stylesheets that import it.
         let partials: HashSet<&Path> = site
@@ -359,13 +448,12 @@ impl Incremental {
             .filter(|p| crate::css::is_partial_css(&p.route.file))
             .map(|p| p.source.as_path())
             .collect();
-        let pages = built
-            .iter()
-            .filter(|s| !partials.contains(s.as_path()))
-            .count();
+        let pages = built.iter().filter(|s| !partials.contains(*s)).count();
         let rendered = done
             .iter()
-            .filter(|d| built.contains(&d.source) && !partials.contains(d.source.as_path()))
+            .filter(|d| {
+                built.contains(d.source.as_path()) && !partials.contains(d.source.as_path())
+            })
             .count();
         let stats = RebuildStats {
             rendered,
@@ -381,6 +469,9 @@ impl Incremental {
             None => (None, HashMap::new(), HashMap::new(), HashMap::new()),
         };
         let mut staged = Vec::new();
+        // Whether every file a node names is one a node named before, so no print or parse can have lost its last
+        // user: no page joined or left the build, and every page that rendered names the files it named last time.
+        let mut same_files = old_snapshot.is_some();
         for (source, node, rendered, written) in self.record(&site, done, started, pool) {
             match rendered {
                 Some(r) => results.insert(source.clone(), r),
@@ -391,28 +482,47 @@ impl Incremental {
             if let Some((rel, hash)) = written {
                 staged.push((source.clone(), rel, hash));
             }
+            same_files &= nodes
+                .get(&source)
+                .is_some_and(|old| old.own == node.own && old.deps.files == node.deps.files);
             nodes.insert(source, node);
         }
-        // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back.
-        nodes.retain(|s, _| built.contains(s));
-        results.retain(|s, _| built.contains(s));
-        old_staged.retain(|s, _| built.contains(s));
-        let keep: BTreeSet<&Path> = nodes
-            .values()
-            .flat_map(|n| n.own.iter().chain(&n.deps.files))
-            .map(PathBuf::as_path)
-            .collect();
-        self.prints.retain(&keep);
-        self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
+        // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back. Results
+        // and staged pages are only ever kept for pages with nodes, so they lose something only when nodes do.
+        let before = nodes.len();
+        nodes.retain(|s, _| built.contains(s.as_path()));
+        if nodes.len() != before {
+            same_files = false;
+            results.retain(|s, _| built.contains(s.as_path()));
+            old_staged.retain(|s, _| built.contains(s.as_path()));
+        }
+        if !same_files {
+            self.work.retains += 1;
+            let keep: HashSet<&Path> = nodes
+                .values()
+                .flat_map(|n| n.own.iter().chain(&n.deps.files))
+                .map(PathBuf::as_path)
+                .collect();
+            self.prints.retain(&keep);
+            self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
+        }
         let recompute = (!plan.all).then_some(&plan.candidates);
-        let snapshot = Snapshot::of(
+        let snapshot = Snapshot::next(
             &site,
             code_files,
             self.render.drafts,
-            old_snapshot.as_ref(),
+            old_snapshot,
             recompute,
+            &index,
         );
         let config = site.config.clone();
+        let mut pages = std::mem::take(&mut site.pages);
+        pages.retain(|p| !p.from_static);
+        let load = LastLoad {
+            pages,
+            walk: outcome.walk,
+            dir_sets: outcome.dir_sets,
+        };
         self.teardown.finish(site);
         self.state = Some(State {
             snapshot,
@@ -420,6 +530,8 @@ impl Incremental {
             results,
             outputs,
             staged: old_staged,
+            kept,
+            load: Some(load),
         });
         let rebuilt = Rebuilt {
             config: Some(config),
@@ -444,43 +556,102 @@ impl Incremental {
         out
     }
 
-    /// Which pages must render, comparing `site` with the last rebuild's.
-    fn plan(&mut self, state: &State, site: &Site, reported: &BTreeSet<PathBuf>) -> Plan {
-        let drafts = self.render.drafts;
-        let mut checked: HashMap<PathBuf, bool> = HashMap::new();
-        let prints = &mut self.prints;
-        let mut changed = |path: &Path| -> bool {
-            *checked
-                .entry(path.to_path_buf())
-                .or_insert_with(|| prints.changed(path, reported.contains(path)))
+    /// Before a load: looks at every file the last rebuild's nodes name, and offers the load each page of the last
+    /// load whose own files are unchanged. Nothing is offered, and no look comes back, when a `_dir.toml` changed
+    /// or the last load left nothing.
+    fn offer_pages(
+        &mut self,
+        state: &mut State,
+        reported: &BTreeSet<PathBuf>,
+        pool: &Pool,
+    ) -> (Option<Looked>, Option<LoadReuse>) {
+        let Some(last) = state.load.take() else {
+            return (None, None);
         };
+        let looked = Looked::new(&self.prints, &state.nodes, reported, pool);
+        self.work.files_looked += looked.files;
+        if looked.dir_file_changed() {
+            return (None, None);
+        }
+        let pages = last
+            .pages
+            .into_iter()
+            .filter(|p| {
+                state
+                    .nodes
+                    .get(&p.source)
+                    .is_some_and(|node| offerable(p, node, &looked.changed))
+            })
+            .map(|p| (p.source.clone(), p))
+            .collect();
+        let reuse = LoadReuse {
+            config: state.snapshot.config,
+            walk: last.walk,
+            dir_sets: last.dir_sets,
+            pages,
+        };
+        (Some(looked), Some(reuse))
+    }
+
+    /// Which pages must render, comparing `site` with the last rebuild's. Every file a node names is looked at
+    /// once, on `pool`, unless `looked` already did so.
+    #[allow(clippy::too_many_arguments)]
+    fn plan(
+        &mut self,
+        state: &State,
+        site: &Site,
+        reported: &BTreeSet<PathBuf>,
+        index: &PageIndex,
+        pool: &Pool,
+        looked: Option<Looked>,
+    ) -> Plan {
+        let drafts = self.render.drafts;
+        let looked = looked.unwrap_or_else(|| {
+            let looked = Looked::new(&self.prints, &state.nodes, reported, pool);
+            self.work.files_looked += looked.files;
+            looked
+        });
+        let changed_files = looked.keep(&mut self.prints);
+        let changed = |path: &Path| changed_files.contains(path);
         // Pages whose own files changed, that are new, or whose draft state changed. Only their items can differ.
+        // Each page comes with its node and whether the last snapshot has it.
+        let firsts: Vec<(Option<&PageNode>, bool, bool)> = pool.install(|| {
+            site.pages
+                .par_iter()
+                .map(|page| {
+                    let node = state.nodes.get(&page.source);
+                    let own_changed = match node {
+                        Some(node) => {
+                            !own_files_are(site, page, &node.own)
+                                || node.draft_excluded != page.draft_excluded
+                                || node.own.iter().any(|f| changed(f))
+                        }
+                        None => true,
+                    };
+                    let old = state.snapshot.pages.get(&page.source);
+                    let old_differs =
+                        old.is_none_or(|old| old.draft_excluded != page.draft_excluded);
+                    (node, own_changed || old_differs, old.is_some())
+                })
+                .collect()
+        });
         let mut dirty = HashSet::new();
         let mut candidates = BTreeSet::new();
-        for page in &site.pages {
-            let own = own_files(site, page);
-            let own_changed = match state.nodes.get(&page.source) {
-                Some(node) => {
-                    node.own != own
-                        || node.draft_excluded != page.draft_excluded
-                        || own.iter().any(|f| changed(f))
-                }
-                None => true,
-            };
-            let old_differs = state
-                .snapshot
-                .pages
-                .get(&page.source)
-                .is_none_or(|old| old.draft_excluded != page.draft_excluded);
-            if own_changed || old_differs {
+        for (page, (_, candidate, _)) in site.pages.iter().zip(&firsts) {
+            if *candidate {
                 candidates.insert(page.source.clone());
                 dirty.insert(page.source.clone());
             }
         }
-        let new_sources: HashSet<&Path> = site.pages.iter().map(|p| p.source.as_path()).collect();
-        for source in state.snapshot.pages.keys() {
-            if !new_sources.contains(source.as_path()) {
-                candidates.insert(source.clone());
+        // Pages are distinct, so when as many have a snapshot entry as there are entries, none is gone.
+        let known = firsts.iter().filter(|(_, _, known)| *known).count();
+        if known != state.snapshot.pages.len() {
+            let new_sources: HashSet<&Path> =
+                site.pages.iter().map(|p| p.source.as_path()).collect();
+            for source in state.snapshot.pages.keys() {
+                if !new_sources.contains(source.as_path()) {
+                    candidates.insert(source.clone());
+                }
             }
         }
         let items = if site.collections_named {
@@ -494,25 +665,28 @@ impl Incremental {
             .index
             .iter()
             .map(|(rel, target)| (rel, target))
-            .eq(site.page_index(drafts).entries());
-        for page in &site.pages {
-            if dirty.contains(&page.source) {
-                continue;
-            }
-            let Some(node) = state.nodes.get(&page.source) else {
-                dirty.insert(page.source.clone());
-                continue;
-            };
-            let reads = &node.reads;
-            let files_changed = node.deps.files.iter().any(|f| changed(f));
-            let render = node.failed
-                || files_changed
-                || (node.deps.by_url && urls_changed)
-                || reads.data.touches(data.iter())
-                || (reads.collections
-                    && (items.membership
-                        || reads.fields.touches(items.fields.iter())
-                        || (reads.presence && items.presence)));
+            .eq(index.entries());
+        // A page with no node is a candidate, so every page left has one.
+        let renders: Vec<bool> = pool.install(|| {
+            firsts
+                .par_iter()
+                .map(|(node, candidate, _)| {
+                    let Some(node) = node.filter(|_| !candidate) else {
+                        return false;
+                    };
+                    let reads = &node.reads;
+                    node.failed
+                        || node.deps.files.iter().any(|f| changed(f))
+                        || (node.deps.by_url && urls_changed)
+                        || reads.data.touches(data.iter())
+                        || (reads.collections
+                            && (items.membership
+                                || reads.fields.touches(items.fields.iter())
+                                || (reads.presence && items.presence)))
+                })
+                .collect()
+        });
+        for (page, render) in site.pages.iter().zip(renders) {
             if render {
                 dirty.insert(page.source.clone());
             }
@@ -633,6 +807,119 @@ fn own_files(site: &Site, page: &Page) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+/// Whether `own` is [`own_files`] of `page`, without building that list. For one source under one root, only the
+/// sidecar can differ: the source comes first, then the sidecar if any, then a `_dir.toml` for each folder above a
+/// page under `content/`.
+fn own_files_are(site: &Site, page: &Page, own: &[PathBuf]) -> bool {
+    let folders = match page.from_static {
+        true => 0,
+        false => 1 + page.rel.parent().map_or(0, |p| p.components().count()),
+    };
+    let same = own.first() == Some(&page.source)
+        && own.len() == 1 + usize::from(page.sidecar.is_some()) + folders
+        && page.sidecar.as_ref().is_none_or(|s| own.get(1) == Some(s));
+    debug_assert_eq!(
+        same,
+        own == own_files(site, page),
+        "{}",
+        page.source.display()
+    );
+    same
+}
+
+/// Whether a load may take `page`, as the last load gave it, in place of reading it again: it is a content page,
+/// none of the files it was loaded from (its source, its sidecar and each `_dir.toml` over it, as its `node` names
+/// them) is in `changed`, and its own front matter binds no modules, whose names may resolve to other files now.
+fn offerable(page: &Page, node: &PageNode, changed: &HashSet<PathBuf>) -> bool {
+    !page.from_static && !page.binds_modules && !node.own.iter().any(|f| changed.contains(f))
+}
+
+/// Every file the last rebuild's nodes name, their own files and the files their renders read, each looked at once
+/// against its print.
+struct Looked {
+    /// The files that changed.
+    changed: HashSet<PathBuf>,
+    /// The prints to keep, once what was seen is acted on.
+    prints: Vec<(PathBuf, Look)>,
+    /// How many files were looked at, for tests.
+    files: usize,
+}
+
+impl Looked {
+    /// Looks at the files of `nodes` on `pool`, all at once, changing nothing.
+    fn new(
+        prints: &Prints,
+        nodes: &HashMap<PathBuf, PageNode>,
+        reported: &BTreeSet<PathBuf>,
+        pool: &Pool,
+    ) -> Self {
+        pool.install(|| {
+            let mut files: Vec<&Path> = nodes
+                .par_iter()
+                .flat_map_iter(|(_, n)| n.own.iter().chain(&n.deps.files).map(PathBuf::as_path))
+                .collect();
+            // Sorted only to find the repeats, so by bytes, which is cheaper than by components.
+            files.par_sort_unstable_by(|a, b| {
+                a.as_os_str()
+                    .as_encoded_bytes()
+                    .cmp(b.as_os_str().as_encoded_bytes())
+            });
+            files.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
+            let looks: Vec<(&Path, Look)> = files
+                .par_iter()
+                .map(|&f| (f, prints.look(f, reported.contains(f))))
+                .collect();
+            // Few files change or need a new print, so only those are copied out.
+            let changed = looks
+                .iter()
+                .filter(|(_, look)| look.changed)
+                .map(|(f, _)| f.to_path_buf())
+                .collect();
+            Self {
+                changed,
+                files: looks.len(),
+                prints: looks
+                    .into_iter()
+                    .filter(|(_, look)| look.keeps())
+                    .map(|(f, look)| (f.to_path_buf(), look))
+                    .collect(),
+            }
+        })
+    }
+
+    /// Looks at each of `paths` again that was seen unchanged, keeping what is seen now in place of what was.
+    fn again(&mut self, prints: &Prints, paths: &[&Path], reported: &BTreeSet<PathBuf>) {
+        for &path in paths {
+            if self.changed.contains(path) {
+                continue;
+            }
+            let look = prints.look(path, reported.contains(path));
+            if look.changed {
+                self.changed.insert(path.to_path_buf());
+            }
+            if look.keeps() {
+                self.prints.retain(|(p, _)| p != path);
+                self.prints.push((path.to_path_buf(), look));
+            }
+        }
+    }
+
+    /// Whether any file named `_dir.toml` changed.
+    fn dir_file_changed(&self) -> bool {
+        self.changed
+            .iter()
+            .any(|f| f.file_name().is_some_and(|n| n == "_dir.toml"))
+    }
+
+    /// Keeps in `prints` what was seen.
+    fn keep(self, prints: &mut Prints) -> HashSet<PathBuf> {
+        for (path, look) in self.prints {
+            prints.apply(&path, look);
+        }
+        self.changed
+    }
 }
 
 /// Every file under the site's and the theme's `layouts/`, `includes/` and `modules/`.
@@ -861,10 +1148,14 @@ mod tests {
             .collect()
     }
 
+    /// The config that turns `missing-field` on for `serve`.
+    const ENABLE_MISSING_FIELD: &str = "[a11y]\nenable = [\"missing-field\"]\n";
+
     #[test]
     fn serve_clears_a_warning_once_a_page_sets_the_field() {
         let tmp = assert_fs::TempDir::new().unwrap();
         let root = tmp.path();
+        write(root, "reuben.toml", ENABLE_MISSING_FIELD);
         write(
             root,
             "layouts/default.html",
@@ -893,10 +1184,398 @@ mod tests {
         assert_eq!(session.scans.groups_scanned() - before, 1);
     }
 
+    /// A site with a `missing-field` read in its layout and page, and a `shadowed-function` in its page, with
+    /// `config` as its `reuben.toml`.
+    fn script_problems_site(config: &str) -> assert_fs::TempDir {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "reuben.toml", config);
+        write(
+            root,
+            "layouts/default.html",
+            "<html><body>{{ page.titel }}{{ content }}</body></html>\n",
+        );
+        write(
+            root,
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ page.hero }} {{ fn escape(s) { s } escape(\"a\") }}\n",
+        );
+        tmp
+    }
+
+    /// A session over `root`, loaded as `check` loads when `lint`, and as `build` and `serve` load otherwise.
+    fn session(root: &Path, lint: bool) -> Incremental {
+        let load = LoadOptions {
+            lint,
+            ..Default::default()
+        };
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        Incremental::new(root, load, render)
+    }
+
+    /// The rules of the script findings of `rebuilt`.
+    fn script_rules(rebuilt: &Rebuilt) -> Vec<reuben_a11y::Rule> {
+        let findings = match &rebuilt.result {
+            Ok((_, report)) => &report.findings,
+            Err(failure) => &failure.findings,
+        };
+        findings
+            .iter()
+            .map(|f| f.rule)
+            .filter(|r| crate::config::LINT_RULES.contains(r))
+            .collect()
+    }
+
+    #[test]
+    fn disable_beats_check_and_runs_no_scan() {
+        let tmp =
+            script_problems_site("[a11y]\ndisable = [\"missing-field\", \"shadowed-function\"]\n");
+        let mut check = session(tmp.path(), true);
+        let rebuilt = check.rebuild(&BTreeSet::new());
+        assert_eq!(script_rules(&rebuilt), []);
+        assert_eq!(check.scans.groups_scanned(), 0);
+    }
+
+    #[test]
+    fn a_default_build_runs_no_scan() {
+        let tmp = script_problems_site("");
+        let mut build = session(tmp.path(), false);
+        let rebuilt = build.rebuild(&BTreeSet::new());
+        assert_eq!(script_rules(&rebuilt), []);
+        assert_eq!(build.scans.groups_scanned(), 0);
+
+        // The same site under `check` scans its page and layout and reports both rules.
+        let mut check = session(tmp.path(), true);
+        let rebuilt = check.rebuild(&BTreeSet::new());
+        let mut rules = script_rules(&rebuilt);
+        rules.sort();
+        rules.dedup();
+        assert_eq!(
+            rules,
+            [
+                reuben_a11y::Rule::MissingField,
+                reuben_a11y::Rule::ShadowedFunction
+            ]
+        );
+        assert_eq!(check.scans.groups_scanned(), 2);
+    }
+
+    /// A small site under a default session, rebuilt once.
+    fn bookkeeping_site() -> (assert_fs::TempDir, Incremental) {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "layouts/default.html", "<main>{{ content }}</main>\n");
+        write(root, "includes/note.md", "Note\n");
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
+        let mut session = session(root, false);
+        session.rebuild(&BTreeSet::new());
+        (tmp, session)
+    }
+
+    /// Rewrites `rel` under the session's root and rebuilds, reporting it.
+    fn edit(session: &mut Incremental, rel: &str, text: &str) -> RebuildStats {
+        let path = session.root.join(rel);
+        write(&session.root, rel, text);
+        session.rebuild(&BTreeSet::from([path])).stats
+    }
+
+    /// How many content pages the last rebuild's load read and took from the load before.
+    fn loads(session: &mut Incremental, rel: &str, text: &str) -> (usize, usize) {
+        let (read, reused) = (session.work.pages_read, session.work.pages_reused);
+        edit(session, rel, text);
+        (
+            session.work.pages_read - read,
+            session.work.pages_reused - reused,
+        )
+    }
+
+    #[test]
+    fn a_load_reads_again_only_pages_whose_own_files_changed() {
+        let (tmp, mut session) = bookkeeping_site();
+        let root = tmp.path().to_path_buf();
+        write(&root, "content/docs/c.md", "---\ntitle: C\n---\nC\n");
+        write(&root, "content/docs/_dir.toml", "layout = \"default\"\n");
+        write(&root, "content/b.rhai", "fn shout(s) { s }\n");
+        write(&root, "modules/m.rhai", "fn one() { 1 }\n");
+        write(
+            &root,
+            "content/own.md",
+            "---\ntitle: O\nmodules: [\"m\"]\n---\n{{ m::one() }}\n",
+        );
+        session.rebuild(&BTreeSet::new());
+        assert_eq!(
+            session.work.pages_reused, 0,
+            "files came, so nothing was taken"
+        );
+        // a, b, docs/c and own: a body edit reads its page, and own, whose names are resolved afresh.
+        assert_eq!(
+            loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA2\n"),
+            (2, 2)
+        );
+        assert_eq!(
+            loads(
+                &mut session,
+                "content/b.rhai",
+                "fn shout(s) { s + \"!\" }\n"
+            ),
+            (2, 2)
+        );
+        assert_eq!(
+            loads(
+                &mut session,
+                "layouts/default.html",
+                "<main>{{ content }}!</main>\n"
+            ),
+            (1, 3)
+        );
+        assert_eq!(
+            loads(&mut session, "modules/m.rhai", "fn one() { 2 }\n"),
+            (1, 3)
+        );
+        // A `_dir.toml`, the config, or a file that comes or goes reads every page.
+        assert_eq!(
+            loads(
+                &mut session,
+                "content/docs/_dir.toml",
+                "layout = \"default\"\ndraft = false\n"
+            ),
+            (4, 0)
+        );
+        assert_eq!(
+            loads(&mut session, "reuben.toml", "title = \"T2\"\n"),
+            (4, 0)
+        );
+        assert_eq!(
+            loads(&mut session, "content/d.md", "---\ntitle: D\n---\nD\n"),
+            (5, 0)
+        );
+        std::fs::remove_file(root.join("content/d.md")).unwrap();
+        session.rebuild(&BTreeSet::from([root.join("content/d.md")]));
+        assert_eq!(
+            loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA3\n"),
+            (2, 2)
+        );
+        // A page that fails to load has nothing to take, so it is read every time until it loads.
+        assert_eq!(
+            loads(&mut session, "content/a.md", "---\ntitle: [\n---\nA\n"),
+            (2, 2)
+        );
+        assert_eq!(
+            loads(&mut session, "content/b.md", "---\ntitle: B\n---\nB2\n"),
+            (3, 1)
+        );
+        assert_eq!(
+            loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA4\n"),
+            (2, 2)
+        );
+    }
+
+    #[test]
+    fn a_body_edit_prunes_no_prints() {
+        let (_tmp, mut session) = bookkeeping_site();
+        let before = session.work.retains;
+        let stats = edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\nA, edited\n",
+        );
+        assert_eq!(stats.rendered, 1);
+        assert_eq!(session.work.retains, before);
+    }
+
+    #[test]
+    fn a_sidecar_that_comes_and_goes_renders_its_page() {
+        let (_tmp, mut session) = bookkeeping_site();
+        let stats = edit(&mut session, "content/a.rhai", "let x = 1;\n");
+        assert_eq!(stats.rendered, 1);
+        let path = session.root.join("content/a.rhai");
+        std::fs::remove_file(&path).unwrap();
+        let stats = session.rebuild(&BTreeSet::from([path])).stats;
+        assert_eq!(stats.rendered, 1);
+    }
+
+    #[test]
+    fn a_body_edit_checks_only_its_own_links() {
+        let (_tmp, mut session) = bookkeeping_site();
+        assert_eq!(
+            session.work.links_checked, 2,
+            "the first rebuild checks both"
+        );
+        edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\n[b](/b/)\n",
+        );
+        assert_eq!(session.work.links_checked, 3);
+        // A new page adds an output key, which can answer any page's link.
+        edit(&mut session, "content/c.md", "---\ntitle: C\n---\nC\n");
+        assert_eq!(session.work.links_checked, 6);
+        // A failed rebuild runs no check and leaves nothing to reuse, so the next one checks everything.
+        edit(
+            &mut session,
+            "content/c.md",
+            "---\ntitle: C\n---\n{{ nope() }}\n",
+        );
+        assert_eq!(session.work.links_checked, 6);
+        edit(
+            &mut session,
+            "content/c.md",
+            "---\ntitle: C\n---\nC again\n",
+        );
+        assert_eq!(session.work.links_checked, 9);
+    }
+
+    #[test]
+    fn a_body_edit_works_out_only_its_own_findings() {
+        let (_tmp, mut session) = bookkeeping_site();
+        assert_eq!(session.work.findings_worked, 2);
+        edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\nA, edited\n",
+        );
+        assert_eq!(session.work.findings_worked, 3);
+        // A page that asks for an anchor is worked out every time, since its target may have rendered.
+        edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\n[b](/b/#gone)\n",
+        );
+        assert_eq!(session.work.findings_worked, 4);
+        edit(
+            &mut session,
+            "content/b.md",
+            "---\ntitle: B\n---\nB, edited\n",
+        );
+        assert_eq!(session.work.findings_worked, 6);
+        // A new page adds an output key, which can answer any page's link, so every page is worked out.
+        edit(&mut session, "content/c.md", "---\ntitle: C\n---\nC\n");
+        assert_eq!(session.work.findings_worked, 9);
+    }
+
+    #[test]
+    fn a_rebuild_looks_at_each_file_its_nodes_name_once() {
+        let (tmp, mut session) = bookkeeping_site();
+        write(
+            tmp.path(),
+            "content/b.md",
+            "---\ntitle: B\n---\n{{ include(\"note.md\") }}\n",
+        );
+        session.rebuild(&BTreeSet::from([tmp.path().join("content/b.md")]));
+        let named: BTreeSet<PathBuf> = session
+            .state
+            .as_ref()
+            .unwrap()
+            .nodes
+            .values()
+            .flat_map(|n| n.own.iter().chain(&n.deps.files).cloned())
+            .collect();
+        // Both pages' sources, the `_dir.toml` they share, the layout they share and the include.
+        assert_eq!(named.len(), 5, "{named:#?}");
+        let before = session.work.files_looked;
+        let stats = edit(
+            &mut session,
+            "content/a.md",
+            "---\ntitle: A\n---\nA, edited\n",
+        );
+        assert_eq!(stats.rendered, 1);
+        assert_eq!(session.work.files_looked - before, named.len());
+    }
+
+    /// The output entry of `rel` in `rebuilt`.
+    fn bytes_of(rebuilt: &Rebuilt, rel: &str) -> Arc<[u8]> {
+        let Ok((output, _)) = &rebuilt.result else {
+            panic!("the rebuild failed");
+        };
+        match output.files.get(Path::new(rel)) {
+            Some(crate::output::OutputFile::Bytes(bytes)) => Arc::clone(bytes),
+            other => panic!("{rel}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_body_edit_writes_only_its_own_output_entry() {
+        let (tmp, mut session) = bookkeeping_site();
+        assert_eq!(session.work.entries_written, 2);
+        let first = session.rebuild(&BTreeSet::new());
+        assert_eq!(session.work.entries_written, 2, "nothing changed");
+        write(
+            tmp.path(),
+            "content/a.md",
+            "---\ntitle: A\n---\nA, edited\n",
+        );
+        let second = session.rebuild(&BTreeSet::from([tmp.path().join("content/a.md")]));
+        assert_eq!(session.work.entries_written, 3);
+        // The reused page hands on the very bytes it had, uncopied.
+        assert!(Arc::ptr_eq(
+            &bytes_of(&first, "b/index.html"),
+            &bytes_of(&second, "b/index.html")
+        ));
+        assert!(!Arc::ptr_eq(
+            &bytes_of(&first, "a/index.html"),
+            &bytes_of(&second, "a/index.html")
+        ));
+        // A failed rebuild keeps no output, so the next good one writes every entry.
+        write(
+            tmp.path(),
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ nope() }}\n",
+        );
+        session.rebuild(&BTreeSet::from([tmp.path().join("content/a.md")]));
+        assert_eq!(session.work.entries_written, 3);
+        write(tmp.path(), "content/a.md", "---\ntitle: A\n---\nA again\n");
+        session.rebuild(&BTreeSet::from([tmp.path().join("content/a.md")]));
+        assert_eq!(session.work.entries_written, 5);
+    }
+
+    #[test]
+    fn a_page_that_comes_goes_or_uses_new_files_prunes_prints() {
+        let (_tmp, mut session) = bookkeeping_site();
+        let mut retains = session.work.retains;
+        let mut prunes = |session: &mut Incremental, rel: &str, text: Option<&str>| {
+            match text {
+                Some(text) => edit(session, rel, text),
+                None => {
+                    let path = session.root.join(rel);
+                    std::fs::remove_file(&path).unwrap();
+                    session.rebuild(&BTreeSet::from([path])).stats
+                }
+            };
+            let pruned = session.work.retains > retains;
+            retains = session.work.retains;
+            pruned
+        };
+        assert!(prunes(
+            &mut session,
+            "content/c.md",
+            Some("---\ntitle: C\n---\nC\n")
+        ));
+        assert!(prunes(&mut session, "content/c.md", None));
+        let include = "---\ntitle: B\n---\n{{ include(\"note.md\") }}\n";
+        assert!(prunes(&mut session, "content/b.md", Some(include)));
+        assert!(!prunes(
+            &mut session,
+            "content/b.md",
+            Some(&format!("{include}More\n"))
+        ));
+        assert!(prunes(
+            &mut session,
+            "content/b.md",
+            Some("---\ntitle: B\n---\nB\n")
+        ));
+        // The include's print went with its last user.
+        assert!(!session.prints.knows(&session.root.join("includes/note.md")));
+    }
+
     #[test]
     fn serve_keeps_no_read_sites_but_still_warns() {
         let tmp = assert_fs::TempDir::new().unwrap();
         let root = tmp.path();
+        write(root, "reuben.toml", ENABLE_MISSING_FIELD);
         write(
             root,
             "layouts/default.html",

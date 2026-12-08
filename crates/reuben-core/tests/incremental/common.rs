@@ -117,7 +117,7 @@ pub fn output_bytes(output: &Output) -> BTreeMap<PathBuf, Vec<u8>> {
         .iter()
         .map(|(rel, file)| {
             let bytes = match file {
-                OutputFile::Bytes(b) => b.clone(),
+                OutputFile::Bytes(b) => b.to_vec(),
                 OutputFile::Copy(src) => fs::read(src).unwrap(),
                 OutputFile::Staged => panic!("{} is staged in memory", rel.display()),
             };

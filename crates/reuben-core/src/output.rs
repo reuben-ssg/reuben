@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::SystemTime;
 
@@ -19,7 +19,8 @@ use crate::site::OUTPUT_MARKER;
 /// One file of the built site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputFile {
-    Bytes(Vec<u8>),
+    /// Shared, so an incremental rebuild hands on an unchanged page's bytes without copying them.
+    Bytes(Arc<[u8]>),
     /// Copied from this source path when the output is written.
     Copy(PathBuf),
     /// Already written into the staging directory while rendering. Only the streaming paths of `Site::build` and
@@ -559,7 +560,7 @@ mod tests {
         let mut output = Output::default();
         output
             .files
-            .insert("a.html".into(), OutputFile::Bytes(b"new".to_vec()));
+            .insert("a.html".into(), OutputFile::Bytes(b"new".as_slice().into()));
         output
     }
 

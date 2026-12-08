@@ -9,8 +9,8 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use super::changes::{item_hashes, value_hash};
 use crate::config::Config;
-use crate::links::Target;
-use crate::site::Site;
+use crate::links::{PageIndex, Target};
+use crate::site::{Page, Site};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
@@ -44,6 +44,7 @@ impl Snapshot {
     /// The snapshot of `site`, whose code files are `code_files`. Pages outside `recompute` keep their entry from
     /// `old`; `recompute == None` (or no `old`) computes every page. An item takes a parse of the page, so this is
     /// what an unchanged page saves.
+    #[cfg(test)]
     pub fn of(
         site: &Site,
         code_files: BTreeSet<PathBuf>,
@@ -51,25 +52,50 @@ impl Snapshot {
         old: Option<&Snapshot>,
         recompute: Option<&BTreeSet<PathBuf>>,
     ) -> Snapshot {
-        let pages = site
-            .pages
-            .iter()
-            .map(|page| {
-                let kept = old
-                    .zip(recompute)
-                    .filter(|(_, recompute)| !recompute.contains(&page.source))
-                    .and_then(|(old, _)| old.pages.get(&page.source));
-                let entry = kept.cloned().unwrap_or_else(|| SnapPage {
-                    draft_excluded: page.draft_excluded,
-                    item: if site.collections_named {
-                        item_hashes(site, page, drafts)
-                    } else {
-                        None
-                    },
-                });
-                (page.source.clone(), entry)
-            })
-            .collect();
+        let index = site.page_index(drafts);
+        Self::next(site, code_files, drafts, old.cloned(), recompute, &index)
+    }
+
+    /// [`Snapshot::of`], taking `old` to update in place and `index`, the site's page index. Only the pages in
+    /// `recompute` are looked at: every page that is new, gone or whose own files changed is in it, so the others'
+    /// entries stand.
+    pub fn next(
+        site: &Site,
+        code_files: BTreeSet<PathBuf>,
+        drafts: bool,
+        old: Option<Snapshot>,
+        recompute: Option<&BTreeSet<PathBuf>>,
+        index: &PageIndex,
+    ) -> Snapshot {
+        let entry = |page: &Page| SnapPage {
+            draft_excluded: page.draft_excluded,
+            item: if site.collections_named {
+                item_hashes(site, page, drafts)
+            } else {
+                None
+            },
+        };
+        let pages = match old.zip(recompute) {
+            Some((old, recompute)) => {
+                let mut pages = old.pages;
+                let mut gone: BTreeSet<&PathBuf> = recompute.iter().collect();
+                for page in &site.pages {
+                    if recompute.contains(&page.source) {
+                        gone.remove(&page.source);
+                        pages.insert(page.source.clone(), entry(page));
+                    }
+                }
+                for source in gone {
+                    pages.remove(source);
+                }
+                pages
+            }
+            None => site
+                .pages
+                .iter()
+                .map(|page| (page.source.clone(), entry(page)))
+                .collect(),
+        };
         Snapshot {
             config: config_print(&site.config),
             collections_named: site.collections_named,
@@ -81,8 +107,7 @@ impl Snapshot {
                 .iter()
                 .map(|(k, v)| (k.to_string(), value_hash(v)))
                 .collect(),
-            index: site
-                .page_index(drafts)
+            index: index
                 .entries()
                 .iter()
                 .map(|(rel, target)| (rel.clone(), target.clone()))
@@ -166,5 +191,43 @@ mod tests {
         );
         assert_eq!(next.pages[&a], old.pages[&a]);
         assert_eq!(next.pages[&b], fresh.pages[&b]);
+    }
+
+    /// Updated in place across an added, a removed and an edited page, with the changed sources to recompute as the
+    /// plan gives them, a snapshot is the one a fresh load gives.
+    #[test]
+    fn an_updated_snapshot_equals_a_fresh_one() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "layouts/default.html",
+            "{{ collections }}{{ content }}",
+        );
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
+        write(root, "content/c.md", "---\ntitle: C\n---\nC\n");
+        let site = Site::load(root).unwrap();
+        let old = Snapshot::of(&site, code_files(&site), false, None, None);
+        write(root, "content/b.md", "---\ntitle: B2\n---\nB\n");
+        std::fs::remove_file(root.join("content/c.md")).unwrap();
+        write(root, "content/d.md", "---\ntitle: D\ndraft: true\n---\nD\n");
+        let site = Site::load(root).unwrap();
+        let recompute: BTreeSet<PathBuf> = ["b", "c", "d"]
+            .iter()
+            .map(|n| root.join(format!("content/{n}.md")))
+            .collect();
+        let next = Snapshot::of(
+            &site,
+            code_files(&site),
+            false,
+            Some(&old),
+            Some(&recompute),
+        );
+        assert_eq!(
+            next,
+            Snapshot::of(&site, code_files(&site), false, None, None)
+        );
+        assert_ne!(next, old);
     }
 }

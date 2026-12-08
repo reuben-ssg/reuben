@@ -53,6 +53,7 @@ fn four_layers_show_the_winner() {
         tmp.path(),
         &LoadOptions {
             env: Some("production".into()),
+            ..Default::default()
         },
     )
     .unwrap();
