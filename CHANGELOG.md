@@ -6,6 +6,7 @@
 
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
+
 ### Library API
 
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
