@@ -258,8 +258,10 @@ pub(crate) struct Done {
 struct Session<'r> {
     reuse: &'r dyn Reuse,
     done: Mutex<Vec<Done>>,
-    /// The last render's `link-target` findings going in, and this render's coming out.
+    /// What the last render's `link-target` check was worked out against going in, and this render's coming out.
     links: Mutex<Option<LinkCache>>,
+    /// The last render's page findings, handed back by the caller, for this render to splice its changes into.
+    findings: Mutex<Option<Vec<Finding>>>,
     /// The last render's output going in, and this render's coming out.
     output: Mutex<Option<KeptOutput>>,
     /// The git state the sitemap's dates come from, kept between rebuilds.
@@ -268,21 +270,23 @@ struct Session<'r> {
     index: Option<Arc<PageIndex>>,
 }
 
-/// The pages' findings of a render that ran the `link-target` check for unbuilt files (one with no errors), with the
-/// output keys and base path that check was worked out against.
+/// What a render that ran the `link-target` check for unbuilt files (one with no errors) worked its pages' findings
+/// out against: the output keys and base path, and the pages.
 ///
 /// A reused page keeps its own findings and links, so while the keys and the base path stay the same, so does its
 /// part of the list: only pages that rendered, and pages with anchors (whose targets may have changed), are worked
-/// out again and spliced in.
+/// out again and spliced in. The list itself is the report's, which the caller hands back (see
+/// [`crate::incremental::Incremental::recycle`]), so no second copy is kept.
 #[derive(Debug, Default)]
 pub(crate) struct LinkCache {
     keys: Vec<PathBuf>,
     base: String,
     /// The source of every page the render merged, in path order.
     sources: Vec<PathBuf>,
-    /// Every finding of those pages, `link-target` and anchor ones included, without the script findings: sorted and
-    /// without repeats, so one run per page, in `sources` order, since findings sort by path first.
-    findings: Vec<Finding>,
+    /// How many findings those pages had, `link-target` and anchor ones included, without the script findings. They
+    /// are sorted and without repeats, so one run per page, in `sources` order, since findings sort by path first;
+    /// a list handed back to splice into must be that list, so it must have this many.
+    pub(crate) len: usize,
     /// How many pages the render that left this cache checked, for tests.
     #[cfg(test)]
     pub(crate) checked: usize,
@@ -299,6 +303,9 @@ pub(crate) struct Reusing<'a> {
     pub(crate) scans: &'a ScanCache,
     /// What the last render kept, whose findings and output entries stand for the pages `reuse` gave.
     pub(crate) kept: Kept,
+    /// The page findings of the render that left `kept.links`, which the render splices its changes into; without
+    /// them, it works out every page's findings.
+    pub(crate) findings: Option<Vec<Finding>>,
     /// The git state the sitemap's dates come from, read again only when it may have changed.
     pub(crate) git: &'a lastmod::GitCache,
     /// The site's page index, if given; it must be `Site::page_index(opts.drafts)`.
@@ -759,6 +766,7 @@ impl Site {
                 reuse,
                 scans: &ScanCache::new(),
                 kept: Kept::default(),
+                findings: None,
                 git: &lastmod::GitCache::default(),
                 index: None,
             },
@@ -782,6 +790,7 @@ impl Site {
             reuse,
             scans,
             kept,
+            findings,
             git,
             index,
         } = reusing;
@@ -789,6 +798,7 @@ impl Site {
             reuse,
             done: Mutex::new(Vec::new()),
             links: Mutex::new(kept.links),
+            findings: Mutex::new(findings),
             output: Mutex::new(kept.output),
             git,
             index,
@@ -1385,8 +1395,14 @@ impl Site {
             run
         };
         // In a session, while the same pages merged and the output keys and base path are the ones the last render
-        // checked against, a page that was reused and asks for no anchor keeps its run; only the others are spliced
-        // in.
+        // checked against, a page that was reused and asks for no anchor keeps its run in the last render's list,
+        // when the caller handed it back; only the others are spliced in.
+        let recycled = session.and_then(|s| {
+            s.findings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
         let last = session
             .and_then(|s| {
                 s.links
@@ -1394,8 +1410,10 @@ impl Site {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
             })
-            .filter(|last| {
+            .zip(recycled)
+            .filter(|(last, list)| {
                 check_links
+                    && last.len == list.len()
                     && last.base == base
                     && last.sources.len() == order.len()
                     && last
@@ -1428,12 +1446,11 @@ impl Site {
         #[cfg(test)]
         let worked;
         let (page_findings, sources, keys) = match last {
-            Some(last) if respliced.len() <= SPLICE_LIMIT => {
+            Some((last, mut list)) if respliced.len() <= SPLICE_LIMIT => {
                 #[cfg(test)]
                 {
                     worked = respliced.len();
                 }
-                let mut list = last.findings;
                 for i in respliced {
                     let e = &entries[i];
                     let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
@@ -1471,26 +1488,22 @@ impl Site {
         };
         drop(rendered);
         drop(done);
-        let mut findings = match session {
-            Some(session) if check_links => {
-                let findings = page_findings.clone();
-                *session
-                    .links
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LinkCache {
-                    keys,
-                    base,
-                    sources,
-                    findings: page_findings,
-                    #[cfg(test)]
-                    checked,
-                    #[cfg(test)]
-                    worked,
-                });
-                findings
-            }
-            _ => page_findings,
-        };
+        if let Some(session) = session.filter(|_| check_links) {
+            *session
+                .links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LinkCache {
+                keys,
+                base,
+                sources,
+                len: page_findings.len(),
+                #[cfg(test)]
+                checked,
+                #[cfg(test)]
+                worked,
+            });
+        }
+        let mut findings = page_findings;
         // The scan reads the site's code, not what rendered, so a failed build still reports its reads.
         let fresh;
         let scans = match scans {

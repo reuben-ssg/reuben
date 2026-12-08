@@ -20,10 +20,16 @@ struct Harness {
     root: PathBuf,
     session: Incremental,
     touched: BTreeSet<PathBuf>,
+    /// Whether each successful report's findings go back to the session, as `serve` hands them back.
+    recycle: bool,
 }
 
 impl Harness {
     fn new(files: &[(&str, &str)]) -> Self {
+        Self::with_recycling(files, true)
+    }
+
+    fn with_recycling(files: &[(&str, &str)], recycle: bool) -> Self {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("site");
         for (path, text) in files {
@@ -35,6 +41,7 @@ impl Harness {
             root,
             session,
             touched: BTreeSet::new(),
+            recycle,
         };
         h.rebuild();
         h
@@ -65,6 +72,9 @@ impl Harness {
             &comparable(&rebuilt.result, &self.root),
             &comparable(&clean, &self.root),
         );
+        if let (true, Ok((_, report))) = (self.recycle, rebuilt.result) {
+            self.session.recycle(report.findings);
+        }
         rebuilt.stats
     }
 
@@ -212,6 +222,24 @@ fn a_page_whose_findings_change_while_the_others_stay() {
     h.write("content/a.md", &page("A", "# A\n\n#### Deep\n"));
     assert_eq!(h.rebuild().rendered, 1);
     assert_eq!(h.findings(), before);
+}
+
+#[test]
+fn a_session_that_never_recycles_is_still_correct() {
+    let files = findings_site();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let mut h = Harness::with_recycling(&refs, false);
+    let before = h.findings();
+    h.write(
+        "content/a.md",
+        &page("A", "# A\n\n## Fixed\n\n![](/x.png)\n"),
+    );
+    assert_eq!(h.rebuild().rendered, 1);
+    assert_ne!(h.findings(), before);
+    h.write("content/b.md", &page("B", "# B\n\n[c](/c/)\n"));
+    assert_eq!(h.rebuild().rendered, 1);
+    h.write("content/a.md", &page("A", "# A\n\n#### Deep\n"));
+    assert_eq!(h.rebuild().rendered, 1);
 }
 
 #[test]

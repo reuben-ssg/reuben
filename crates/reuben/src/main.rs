@@ -629,6 +629,8 @@ fn serve(
     let output = match first {
         Ok((output, report)) => {
             print_new_warnings(&mut reported, &report, root);
+            // Done with the findings, which the next rebuild splices its changes into.
+            session.recycle(report.findings);
             output
         }
         Err(failure) => {
@@ -733,6 +735,7 @@ fn rebuild_and_serve(
         Ok((output, report)) => {
             server.replace(output);
             print_new_warnings(reported, &report, root);
+            session.recycle(report.findings);
             println!(
                 "Rebuilt {} of {} in {} ms",
                 stats.rendered,
