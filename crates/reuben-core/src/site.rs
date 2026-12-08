@@ -309,6 +309,9 @@ pub(crate) struct KeptOutput {
     pub(crate) written: usize,
 }
 
+/// A page with its position in `Site::pages`.
+type Positioned<'a> = (usize, &'a Page);
+
 /// One page a render merged: what it found, and what it links to, for the checks that need every page.
 struct Entry<'a> {
     page: &'a Page,
@@ -851,10 +854,14 @@ impl Site {
         session: Option<&Session<'_>>,
         scans: Option<&ScanCache>,
     ) -> Result<(Output, BuildReport), Failure> {
-        let (pages, drafts): (Vec<&Page>, Vec<&Page>) = self
+        // Each page with its position in `self.pages`, which the merge's order comes from.
+        let (indexed, left_out): (Vec<Positioned>, Vec<Positioned>) = self
             .pages
             .iter()
-            .partition(|p| opts.drafts || !p.draft_excluded);
+            .enumerate()
+            .partition(|(_, p)| opts.drafts || !p.draft_excluded);
+        let pages: Vec<&Page> = indexed.iter().map(|&(_, p)| p).collect();
+        let drafts: Vec<&Page> = left_out.iter().map(|&(_, p)| p).collect();
 
         // Everything below adds to one list, sorted once at the end, so no stage hides another's errors.
         let mut errors = self.load_errors.clone();
@@ -1070,8 +1077,12 @@ impl Site {
                 }
             }
 
-            let (css_pages, html_pages): (Vec<&Page>, Vec<&Page>) =
-                pages.iter().partition(|p| is_css(&p.route.file));
+            let (css_at, html_at): (Vec<Positioned>, Vec<Positioned>) = indexed
+                .iter()
+                .copied()
+                .partition(|(_, p)| is_css(&p.route.file));
+            let css_pages: Vec<&Page> = css_at.iter().map(|&(_, p)| p).collect();
+            let html_pages: Vec<&Page> = html_at.iter().map(|&(_, p)| p).collect();
             // Stylesheets get their names only after this step, so naming one from a stylesheet says why it can't.
             let stylesheets = m.css_jobs.iter().map(|(job, _)| job.rel.clone()).chain(
                 css_pages
@@ -1084,7 +1095,7 @@ impl Site {
             }
             let assets = Arc::new(map);
             let rendered = render_all(&css_pages, &assets);
-            self.merge_rendered(&mut m, &css_pages, rendered);
+            self.merge_rendered(&mut m, &css_at, rendered);
 
             let mut map = Arc::unwrap_or_clone(assets);
             let jobs = std::mem::take(&mut m.css_jobs);
@@ -1116,10 +1127,10 @@ impl Site {
             }
 
             let rendered = render_all(&html_pages, &Arc::new(map));
-            self.merge_rendered(&mut m, &html_pages, rendered);
+            self.merge_rendered(&mut m, &html_at, rendered);
         } else {
             let rendered = render_all(&pages, &self.asset_map(opts.drafts));
-            self.merge_rendered(&mut m, &pages, rendered);
+            self.merge_rendered(&mut m, &indexed, rendered);
             for (rel, src) in &statics {
                 if is_partial_css(rel) {
                     continue;
@@ -1491,22 +1502,15 @@ impl Site {
         Ok((output, report))
     }
 
-    /// `page`'s position in `self.pages`, which it is a reference into.
-    fn page_position(&self, page: &Page) -> usize {
-        let start = self.pages.as_ptr() as usize;
-        let at = (std::ptr::from_ref(page) as usize - start) / std::mem::size_of::<Page>();
-        debug_assert!(std::ptr::eq(&raw const self.pages[at], page));
-        at
-    }
-
-    /// Adds the rendered `batch` to `m`: HTML pages to the output, stylesheets to the CSS jobs.
+    /// Adds the rendered `batch`, each page with its position in `self.pages`, to `m`: HTML pages to the output,
+    /// stylesheets to the CSS jobs.
     fn merge_rendered<'a>(
         &self,
         m: &mut Merged<'a>,
-        batch: &[&'a Page],
+        batch: &[Positioned<'a>],
         rendered: Vec<(Result<Rendered, Failed>, bool)>,
     ) {
-        for (&page, (result, reused)) in batch.iter().zip(rendered) {
+        for (&(index, page), (result, reused)) in batch.iter().zip(rendered) {
             let is_partial = is_partial_css(&page.route.file);
             m.partial_pages += usize::from(is_partial);
             let result = match result {
@@ -1536,7 +1540,7 @@ impl Site {
                 Ok(done) => {
                     m.entries.push(Entry {
                         page,
-                        index: self.page_position(page),
+                        index,
                         findings: Some(done.findings),
                         links: Some(done.links),
                         anchors: done.anchors,
@@ -1566,7 +1570,7 @@ impl Site {
                     m.errors.append(&mut failed.errors);
                     m.entries.push(Entry {
                         page,
-                        index: self.page_position(page),
+                        index,
                         findings: None,
                         links: None,
                         anchors: Arc::new(failed.anchors),

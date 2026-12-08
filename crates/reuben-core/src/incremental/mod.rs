@@ -1372,9 +1372,11 @@ mod tests {
             loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA4\n"),
             (2, 2)
         );
-        // A folder whose `index.md` is a draft makes every page in it one. A draft is not in the build, so it has no
-        // node and is read every time: the edited page, the folder's `index.md` and `own`, and the reused load is
-        // the same as a fresh one.
+        // A folder whose `index.md` is a draft makes every page in it one. This session builds without drafts, so a
+        // draft never renders, and `rebuild` keeps nodes only for pages in the build (`nodes.retain(.. built ..)`);
+        // `offer_pages` offers a page only when it has a node, so every draft is read again on each load. That is
+        // today's behaviour, and making drafts reusable is expected to tighten these counts. Here a load reads the
+        // edited page, the folder's `index.md` and `own`, and the reused load is the same as a fresh one.
         write(
             &root,
             "content/wip/index.md",
@@ -1388,7 +1390,7 @@ mod tests {
             loads(&mut session, "content/wip/x.md", "---\ntitle: X\n---\nX2\n"),
             (3, 3)
         );
-        // An edit elsewhere reads the drafts again too, and leaves every built page but `own` as it was.
+        // Current behaviour, to tighten with reusable drafts: an edit elsewhere reads both drafts again, and `own`.
         assert_eq!(
             loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA5\n"),
             (4, 2)
