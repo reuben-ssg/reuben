@@ -44,6 +44,7 @@ fn dates_from(git: Option<&GitState>, sources: &[&Path]) -> HashMap<PathBuf, Dat
 pub(crate) struct GitCache {
     kept: std::sync::Mutex<Option<Kept>>,
     /// How many times the state was read from git, for tests.
+    #[cfg(test)]
     pub(crate) reads: std::sync::atomic::AtomicUsize,
     /// Makes the next read behave as if `git` failed, for tests.
     #[cfg(test)]
@@ -100,18 +101,20 @@ impl GitCache {
             .as_ref()
             .is_some_and(|k| !uncached && !k.stale && k.key == before);
         if !fresh {
+            #[cfg(test)]
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let started = SystemTime::now();
-            #[allow(unused_mut)]
-            let (mut state, dirs) = GitState::read_with_dirs(root);
+            let (state, dirs) = GitState::read_with_dirs(root);
             #[cfg(test)]
-            if self
+            let state = if self
                 .fail_next
                 .swap(false, std::sync::atomic::Ordering::Relaxed)
             {
-                state = None;
-            }
+                None
+            } else {
+                state
+            };
             let after = key(root, dirs.as_ref());
             let now = SystemTime::now();
             let racy = after

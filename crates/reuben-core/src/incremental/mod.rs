@@ -30,7 +30,7 @@ use crate::scan::ScanCache;
 use crate::script::bindings::ModuleSet;
 use crate::site::{
     BuildReport, Done, Failure, Kept, LoadOptions, LoadReuse, Page, PageKind, Pool, RenderOptions,
-    RenderResult, Rendered, Reuse, Site, Teardown,
+    RenderResult, Rendered, Reuse, Reusing, Site, Teardown,
 };
 use analysis::Unit;
 use changes::{ItemChanges, Look, Prints};
@@ -135,12 +135,14 @@ pub struct Incremental {
     /// What happens to each rebuild's loaded site and render state once it is done with.
     teardown: Teardown,
     /// Counts of the work over every page that rebuilds did, for tests that check it is skipped.
+    #[cfg(test)]
     work: Work,
     /// The git state the sitemap's dates come from, read again only when it may have changed.
     git: GitCache,
 }
 
 /// How often the session did work that goes over every page, kept for tests.
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Work {
     /// Rebuilds that pruned the prints and parses to the files some node still names.
@@ -170,6 +172,7 @@ impl Incremental {
             scans: ScanCache::new(),
             panic_next: false,
             teardown: Teardown::Drop,
+            #[cfg(test)]
             work: Work::default(),
             git: GitCache::default(),
         }
@@ -369,8 +372,11 @@ impl Incremental {
             self.parsed = Parsed::default();
             self.scans = ScanCache::new();
         }
-        self.work.pages_read += outcome.read;
-        self.work.pages_reused += outcome.reused;
+        #[cfg(test)]
+        {
+            self.work.pages_read += outcome.read;
+            self.work.pages_reused += outcome.reused;
+        }
         #[cfg(test)]
         if outcome.reused > 0
             && let Ok(fresh) = Site::load_with(&self.root, &self.load)
@@ -419,21 +425,26 @@ impl Incremental {
         };
         let (result, done, kept) = site.render_reusing_on(
             &self.render,
-            &reuser,
             pool,
-            &self.scans,
             stage,
             self.teardown,
-            last_kept,
-            &self.git,
-            Some(Arc::clone(&index)),
+            Reusing {
+                reuse: &reuser,
+                scans: &self.scans,
+                kept: last_kept,
+                git: &self.git,
+                index: Some(Arc::clone(&index)),
+            },
         );
-        if let Some(links) = &kept.links {
-            self.work.links_checked += links.checked;
-            self.work.findings_worked += links.worked;
-        }
-        if let Some(output) = &kept.output {
-            self.work.entries_written += output.written;
+        #[cfg(test)]
+        {
+            if let Some(links) = &kept.links {
+                self.work.links_checked += links.checked;
+                self.work.findings_worked += links.worked;
+            }
+            if let Some(output) = &kept.output {
+                self.work.entries_written += output.written;
+            }
         }
         let built: HashSet<&Path> = site
             .pages
@@ -497,7 +508,10 @@ impl Incremental {
             old_staged.retain(|s, _| built.contains(s.as_path()));
         }
         if !same_files {
-            self.work.retains += 1;
+            #[cfg(test)]
+            {
+                self.work.retains += 1;
+            }
             let keep: HashSet<&Path> = nodes
                 .values()
                 .flat_map(|n| n.own.iter().chain(&n.deps.files))
@@ -569,7 +583,10 @@ impl Incremental {
             return (None, None);
         };
         let looked = Looked::new(&self.prints, &state.nodes, reported, pool);
-        self.work.files_looked += looked.files;
+        #[cfg(test)]
+        {
+            self.work.files_looked += looked.files;
+        }
         if looked.dir_file_changed() {
             return (None, None);
         }
@@ -608,7 +625,10 @@ impl Incremental {
         let drafts = self.render.drafts;
         let looked = looked.unwrap_or_else(|| {
             let looked = Looked::new(&self.prints, &state.nodes, reported, pool);
-            self.work.files_looked += looked.files;
+            #[cfg(test)]
+            {
+                self.work.files_looked += looked.files;
+            }
             looked
         });
         let changed_files = looked.keep(&mut self.prints);
@@ -843,7 +863,10 @@ struct Looked {
     changed: HashSet<PathBuf>,
     /// The prints to keep, once what was seen is acted on.
     prints: Vec<(PathBuf, Look)>,
+    /// Each path's place in `prints`, built the first time [`Looked::again`] needs it.
+    by_path: Option<HashMap<PathBuf, usize>>,
     /// How many files were looked at, for tests.
+    #[cfg(test)]
     files: usize,
 }
 
@@ -879,6 +902,8 @@ impl Looked {
                 .collect();
             Self {
                 changed,
+                by_path: None,
+                #[cfg(test)]
                 files: looks.len(),
                 prints: looks
                     .into_iter()
@@ -900,8 +925,20 @@ impl Looked {
                 self.changed.insert(path.to_path_buf());
             }
             if look.keeps() {
-                self.prints.retain(|(p, _)| p != path);
-                self.prints.push((path.to_path_buf(), look));
+                let at = self.by_path.get_or_insert_with(|| {
+                    self.prints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (p, _))| (p.clone(), i))
+                        .collect()
+                });
+                match at.get(path) {
+                    Some(&i) => self.prints[i].1 = look,
+                    None => {
+                        at.insert(path.to_path_buf(), self.prints.len());
+                        self.prints.push((path.to_path_buf(), look));
+                    }
+                }
             }
         }
     }

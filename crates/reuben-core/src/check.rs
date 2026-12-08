@@ -55,11 +55,6 @@ pub fn compare(a: &Finding, b: &Finding) -> std::cmp::Ordering {
 /// the stable sort merges in a pass) and lays the pages out in path order; only the script findings, which may be on
 /// any file, are sorted in afterwards.
 pub fn sort(findings: &mut Vec<Finding>) {
-    #[cfg(test)]
-    if LEGACY_SORT.load(std::sync::atomic::Ordering::Relaxed) {
-        legacy_sort(findings);
-        return;
-    }
     findings.sort_by(compare);
     findings.dedup();
 }
@@ -68,22 +63,12 @@ pub fn sort(findings: &mut Vec<Finding>) {
 /// final sort is stable and this keeps the order of findings that compare equal, so the result is the same either
 /// way.
 pub(crate) fn presort(findings: &mut [Finding]) {
-    #[cfg(test)]
-    if LEGACY_SORT.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
     findings.sort_by(compare);
 }
 
-/// Makes [`sort`] the key sort it replaced and [`presort`] do nothing, for tests that compare the two paths. Every
-/// test still gets the same findings while it is set, which is what those tests check.
-#[cfg(test)]
-pub(crate) static LEGACY_SORT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// The sort [`sort`] replaced: a cached key of cloned fields, on findings in render order.
 #[cfg(test)]
-fn legacy_sort(findings: &mut Vec<Finding>) {
+pub(crate) fn legacy_sort(findings: &mut Vec<Finding>) {
     type SortKey = (
         PathBuf,
         usize,
