@@ -103,8 +103,29 @@ struct LastLoad {
     pages: Vec<Page>,
     /// [`crate::site::LoadOutcome::walk`].
     walk: u64,
+    /// [`crate::site::LoadOutcome::static_walk`].
+    static_walk: u64,
     /// [`crate::site::LoadOutcome::dir_sets`].
     dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// The pages left out of the build, which have no node, and their own files.
+    unbuilt: Unbuilt,
+}
+
+/// The pages a rebuild left out of the build (drafts, unless the session builds them), which keep no node: each
+/// one's own files, by source, and those files' prints, so the next load can take the pages whose files are unchanged.
+#[derive(Default)]
+struct Unbuilt {
+    own: HashMap<PathBuf, Vec<PathBuf>>,
+    prints: Prints,
+}
+
+/// What [`Incremental::offer_pages`] gives a rebuild: the look at the nodes' files, the pages for the load, and the
+/// unbuilt pages with their files looked at.
+#[derive(Default)]
+struct Offer {
+    looked: Option<Looked>,
+    reuse: Option<LoadReuse>,
+    unbuilt: Option<Unbuilt>,
 }
 
 /// The session's cache folder for the site at `root`.
@@ -392,9 +413,13 @@ impl Incremental {
         let generation = self.generation;
         // Before the load reads any file: a file saved after this may have been read either side of the save.
         let started = std::time::SystemTime::now();
-        let (looked, reuse) = match previous.as_mut() {
+        let Offer {
+            looked,
+            reuse,
+            unbuilt: last_unbuilt,
+        } = match previous.as_mut() {
             Some(state) => self.offer_pages(state, reported, pool),
-            None => (None, None),
+            None => Offer::default(),
         };
         let (root, load) = (&self.root, &self.load);
         let loaded = pool.install(|| Site::load_reusing(root, load, reuse));
@@ -450,14 +475,16 @@ impl Incremental {
         let plan = match &previous {
             Some(state) => {
                 // The pages the load read, after the look, are looked at again, as one of their files may have
-                // changed since: every page when it took none, and otherwise the ones it wasn't offered.
+                // changed since: every page when it took none, and otherwise the ones it wasn't offered or refused.
                 let looked = looked.map(|mut looked| {
                     let again: Vec<&Path> = site
                         .pages
                         .iter()
                         .filter_map(|p| Some((p, state.nodes.get(&p.source)?)))
                         .filter(|(p, node)| {
-                            outcome.reused == 0 || !offerable(p, node, &looked.changed)
+                            outcome.reused == 0
+                                || outcome.refused.contains(&p.source)
+                                || !offerable(&node.own, &looked.changed)
                         })
                         .flat_map(|(_, node)| node.own.iter().map(PathBuf::as_path))
                         .collect();
@@ -597,13 +624,14 @@ impl Incremental {
             recompute,
             &index,
         );
+        let unbuilt = unbuilt_after(&site, &built, last_unbuilt, started);
         let config = site.config.clone();
-        let mut pages = std::mem::take(&mut site.pages);
-        pages.retain(|p| !p.from_static);
         let load = LastLoad {
-            pages,
+            pages: std::mem::take(&mut site.pages),
             walk: outcome.walk,
+            static_walk: outcome.static_walk,
             dir_sets: outcome.dir_sets,
+            unbuilt,
         };
         self.teardown.finish(site);
         self.state = Some(State {
@@ -639,44 +667,56 @@ impl Incremental {
         out
     }
 
-    /// Before a load: looks at every file the last rebuild's nodes name, and offers the load each page of the last
-    /// load whose own files are unchanged. Nothing is offered when a `_dir.toml` changed, and nothing is looked at
-    /// when the last load left nothing.
+    /// Before a load: looks at every file the last rebuild's nodes name and every own file of the pages it left out
+    /// of the build, and offers the load each page of the last load whose own files are unchanged. Nothing is offered
+    /// when a `_dir.toml` changed, and nothing is looked at when the last load left nothing.
     fn offer_pages(
         &mut self,
         state: &mut State,
         reported: &BTreeSet<PathBuf>,
         pool: &Pool,
-    ) -> (Option<Looked>, Option<LoadReuse>) {
+    ) -> Offer {
         let Some(last) = state.load.take() else {
-            return (None, None);
+            return Offer::default();
         };
         let looked = Looked::new(&self.prints, &state.nodes, reported, pool);
+        let mut unbuilt = last.unbuilt;
+        let (unbuilt_changed, _unbuilt_looked) = unbuilt.look(reported);
         #[cfg(test)]
         {
-            self.work.files_looked += looked.files;
+            self.work.files_looked += looked.files + _unbuilt_looked;
         }
-        if looked.dir_file_changed() {
-            return (Some(looked), None);
+        if looked.dir_file_changed() || unbuilt_changed.iter().any(|f| is_dir_file(f)) {
+            return Offer {
+                looked: Some(looked),
+                reuse: None,
+                unbuilt: Some(unbuilt),
+            };
         }
         let pages = last
             .pages
             .into_iter()
-            .filter(|p| {
-                state
-                    .nodes
+            .filter(|p| match state.nodes.get(&p.source) {
+                Some(node) => offerable(&node.own, &looked.changed),
+                None => unbuilt
+                    .own
                     .get(&p.source)
-                    .is_some_and(|node| offerable(p, node, &looked.changed))
+                    .is_some_and(|own| offerable(own, &unbuilt_changed)),
             })
             .map(|p| (p.source.clone(), p))
             .collect();
         let reuse = LoadReuse {
             config: state.snapshot.config,
             walk: last.walk,
+            static_walk: last.static_walk,
             dir_sets: last.dir_sets,
             pages,
         };
-        (Some(looked), Some(reuse))
+        Offer {
+            looked: Some(looked),
+            reuse: Some(reuse),
+            unbuilt: Some(unbuilt),
+        }
     }
 
     /// Which pages must render, comparing `site` with the last rebuild's. Every file a node names is looked at
@@ -918,11 +958,65 @@ fn own_files_are(site: &Site, page: &Page, own: &[PathBuf]) -> bool {
     same
 }
 
-/// Whether a load may take `page`, as the last load gave it, in place of reading it again: it is a content page,
-/// none of the files it was loaded from (its source, its sidecar and each `_dir.toml` over it, as its `node` names
-/// them) is in `changed`, and its own front matter binds no modules, whose names may resolve to other files now.
-fn offerable(page: &Page, node: &PageNode, changed: &HashSet<PathBuf>) -> bool {
-    !page.from_static && !page.binds_modules && !node.own.iter().any(|f| changed.contains(f))
+/// Whether a load may take a page, as the last load gave it, in place of reading it again: none of the files it was
+/// loaded from, `own` (its source, its sidecar and, under `content/`, each `_dir.toml` over it), is in `changed`.
+/// Every class of page qualifies, since the load checks the rest before it takes one: the config, the files the
+/// walks of `content/` and `static/` find, and the modules every `_dir.toml` binds must be as they were, and a page
+/// whose front matter binds modules must resolve its names to the same files again. Whether a page is a draft is
+/// worked out afresh by every load, from the pages it holds.
+fn offerable(own: &[PathBuf], changed: &HashSet<PathBuf>) -> bool {
+    !own.iter().any(|f| changed.contains(f))
+}
+
+/// Whether `path` is a `_dir.toml`.
+fn is_dir_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "_dir.toml")
+}
+
+impl Unbuilt {
+    /// Looks at every own file once, keeping what is seen in place of the print. Returns the files that changed and
+    /// how many were looked at.
+    fn look(&mut self, reported: &BTreeSet<PathBuf>) -> (HashSet<PathBuf>, usize) {
+        let files: HashSet<&PathBuf> = self.own.values().flatten().collect();
+        let mut changed = HashSet::new();
+        for &file in &files {
+            let look = self.prints.look(file, reported.contains(file));
+            if look.changed {
+                changed.insert(file.clone());
+            }
+            self.prints.apply(file, look);
+        }
+        (changed, files.len())
+    }
+}
+
+/// The pages of `site` left out of the build (not in `built`), with their own files' prints. A page whose own files
+/// are those `last` looked at, before the load read it, keeps what that look saw: a print from before the read, which
+/// a later edit can only make differ. Any other page's files are printed now, as a rendered page's are, racy if they
+/// changed after `started`.
+fn unbuilt_after(
+    site: &Site,
+    built: &HashSet<&Path>,
+    last: Option<Unbuilt>,
+    started: std::time::SystemTime,
+) -> Unbuilt {
+    let last = last.unwrap_or_default();
+    let mut next = Unbuilt::default();
+    for page in site
+        .pages
+        .iter()
+        .filter(|p| !built.contains(p.source.as_path()))
+    {
+        let own = own_files(site, page);
+        let looked = last.own.get(&page.source) == Some(&own);
+        for file in &own {
+            if !(looked && next.prints.carry(&last.prints, file)) {
+                next.prints.take(file, started);
+            }
+        }
+        next.own.insert(page.source.clone(), own);
+    }
+    next
 }
 
 /// Every file the last rebuild's nodes name, their own files and the files their renders read, each looked at once
@@ -1634,10 +1728,10 @@ mod tests {
             session.work.pages_reused, 0,
             "files came, so nothing was taken"
         );
-        // a, b, docs/c and own: a body edit reads its page, and own, whose names are resolved afresh.
+        // a, b, docs/c and own: a body edit reads only its page; own's names resolve as they did, so it is taken.
         assert_eq!(
             loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA2\n"),
-            (2, 2)
+            (1, 3)
         );
         assert_eq!(
             loads(
@@ -1645,7 +1739,7 @@ mod tests {
                 "content/b.rhai",
                 "fn shout(s) { s + \"!\" }\n"
             ),
-            (2, 2)
+            (1, 3)
         );
         assert_eq!(
             loads(
@@ -1653,11 +1747,11 @@ mod tests {
                 "layouts/default.html",
                 "<main>{{ content }}!</main>\n"
             ),
-            (1, 3)
+            (0, 4)
         );
         assert_eq!(
             loads(&mut session, "modules/m.rhai", "fn one() { 2 }\n"),
-            (1, 3)
+            (0, 4)
         );
         // A `_dir.toml`, the config, or a file that comes or goes reads every page.
         assert_eq!(
@@ -1680,26 +1774,24 @@ mod tests {
         session.rebuild(&BTreeSet::from([root.join("content/d.md")]));
         assert_eq!(
             loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA3\n"),
-            (2, 2)
+            (1, 3)
         );
         // A page that fails to load has nothing to take, so it is read every time until it loads.
         assert_eq!(
             loads(&mut session, "content/a.md", "---\ntitle: [\n---\nA\n"),
-            (2, 2)
+            (1, 3)
         );
         assert_eq!(
             loads(&mut session, "content/b.md", "---\ntitle: B\n---\nB2\n"),
-            (3, 1)
+            (2, 2)
         );
         assert_eq!(
             loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA4\n"),
-            (2, 2)
+            (1, 3)
         );
         // A folder whose `index.md` is a draft makes every page in it one. This session builds without drafts, so a
-        // draft never renders, and `rebuild` keeps nodes only for pages in the build (`nodes.retain(.. built ..)`);
-        // `offer_pages` offers a page only when it has a node, so every draft is read again on each load. That is
-        // today's behaviour, and making drafts reusable is expected to tighten these counts. Here a load reads the
-        // edited page, the folder's `index.md` and `own`, and the reused load is the same as a fresh one.
+        // draft never renders and keeps no node; the session keeps its own files' prints apart, and a load takes it
+        // while they are unchanged. Here a load reads only the edited page, and is the same as a fresh one.
         write(
             &root,
             "content/wip/index.md",
@@ -1711,12 +1803,11 @@ mod tests {
         );
         assert_eq!(
             loads(&mut session, "content/wip/x.md", "---\ntitle: X\n---\nX2\n"),
-            (3, 3)
+            (1, 5)
         );
-        // Current behaviour, to tighten with reusable drafts: an edit elsewhere reads both drafts again, and `own`.
         assert_eq!(
             loads(&mut session, "content/a.md", "---\ntitle: A\n---\nA5\n"),
-            (4, 2)
+            (1, 5)
         );
     }
 
@@ -1933,6 +2024,179 @@ mod tests {
                 "{rel}: looked at {looked} files, more than the {named} the look saw and {own} own files"
             );
         }
+    }
+
+    /// Writes `rel` (or removes it, with no `text`), rebuilds checking against a clean render, and returns how many
+    /// files the load read and how many pages it took from the last load.
+    #[track_caller]
+    fn loads_clean(session: &mut Incremental, rel: &str, text: Option<&str>) -> (usize, usize) {
+        let root = session.root.clone();
+        let path = root.join(rel);
+        match text {
+            Some(text) => write(&root, rel, text),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let (read, reused) = (session.work.pages_read, session.work.pages_reused);
+        rebuild_clean(session, &BTreeSet::from([path]), rel);
+        (
+            session.work.pages_read - read,
+            session.work.pages_reused - reused,
+        )
+    }
+
+    /// A site of `files` and two plain pages, `a` and `b`, under a default session, rebuilt twice so the second load
+    /// is one that could take pages.
+    fn class_site(files: &[(&str, &str)]) -> (assert_fs::TempDir, Incremental) {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "layouts/default.html", "<main>{{ content }}</main>\n");
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
+        for (rel, text) in files {
+            write(root, rel, text);
+        }
+        let mut session = session(root, false);
+        rebuild_clean(&mut session, &BTreeSet::new(), "the first rebuild");
+        (tmp, session)
+    }
+
+    #[test]
+    fn a_page_that_binds_modules_is_taken_while_its_names_resolve_the_same() {
+        let (tmp, mut session) = class_site(&[
+            ("modules/m.rhai", "fn one() { 1 }\n"),
+            ("modules/n.rhai", "fn one() { 10 }\n"),
+            (
+                "content/own.md",
+                "---\ntitle: O\nmodules: [\"m\"]\n---\n{{ m::one() }}\n",
+            ),
+        ]);
+        let root = tmp.path().to_path_buf();
+        let a = |n: u32| format!("---\ntitle: A\n---\nA{n}\n");
+        // Another page's edit reads only that page.
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(1))),
+            (1, 2)
+        );
+        // The page's own edit reads it again.
+        let own = "---\ntitle: O\nmodules: [{ path: n, as: m }]\n---\n{{ m::one() }}!\n";
+        assert_eq!(
+            loads_clean(&mut session, "content/own.md", Some(own)),
+            (1, 2)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(2))),
+            (1, 2)
+        );
+        // A module's edit changes no name, so no page is read.
+        assert_eq!(
+            loads_clean(&mut session, "modules/n.rhai", Some("fn one() { 20 }\n")),
+            (0, 3)
+        );
+        // A module that goes leaves the page's name unresolved: the page is read again, and fails to load as it
+        // would in a clean build.
+        assert_eq!(loads_clean(&mut session, "modules/n.rhai", None), (1, 2));
+        // And it comes back, resolving again.
+        assert_eq!(
+            loads_clean(&mut session, "modules/n.rhai", Some("fn one() { 30 }\n")),
+            (1, 2)
+        );
+        assert!(root.join("modules/n.rhai").exists());
+    }
+
+    #[test]
+    fn a_draft_is_taken_while_its_own_files_are_unchanged() {
+        let (_tmp, mut session) = class_site(&[
+            (
+                "content/wip/index.md",
+                "---\ntitle: W\ndraft: true\n---\nW\n",
+            ),
+            ("content/wip/x.md", "---\ntitle: X\n---\nX\n"),
+            ("content/solo.md", "---\ntitle: S\ndraft: true\n---\nS\n"),
+        ]);
+        let a = |n: u32| format!("---\ntitle: A\n---\nA{n}\n");
+        // An edit elsewhere takes all three drafts.
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(1))),
+            (1, 4)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(2))),
+            (1, 4)
+        );
+        // A draft's own edit reads it again.
+        let x = "---\ntitle: X\n---\nX2\n";
+        assert_eq!(
+            loads_clean(&mut session, "content/wip/x.md", Some(x)),
+            (1, 4)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(3))),
+            (1, 4)
+        );
+        // The folder's `index.md` stops being a draft: its pages join the build, and leave it again.
+        let published = "---\ntitle: W\n---\nW\n";
+        let drafted = "---\ntitle: W\ndraft: true\n---\nW\n";
+        assert_eq!(
+            loads_clean(&mut session, "content/wip/index.md", Some(published)),
+            (1, 4)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/wip/index.md", Some(drafted)),
+            (1, 4)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(4))),
+            (1, 4)
+        );
+        // A sidecar that comes to a draft is a new file, which reads every page.
+        assert_eq!(
+            loads_clean(&mut session, "content/solo.rhai", Some("let x = 1;\n")),
+            (5, 0)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(5))),
+            (1, 4)
+        );
+    }
+
+    #[test]
+    fn a_static_template_is_taken_while_its_own_files_are_unchanged() {
+        let (_tmp, mut session) = class_site(&[
+            (
+                "static/feed.xml",
+                "---\ntitle: F\n---\n<f>{{ page.title }}</f>\n",
+            ),
+            ("static/site.css", "body { color: red }\n"),
+        ]);
+        let a = |n: u32| format!("---\ntitle: A\n---\nA{n}\n");
+        // Another page's edit reads only that page; the stylesheet, which isn't a template, is read every time.
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(1))),
+            (2, 2)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(2))),
+            (2, 2)
+        );
+        // The template's own edit reads it again.
+        let feed = "---\ntitle: F2\n---\n<f>{{ page.title }}</f>\n";
+        assert_eq!(
+            loads_clean(&mut session, "static/feed.xml", Some(feed)),
+            (2, 2)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(3))),
+            (2, 2)
+        );
+        // A file that comes to `static/`, here the template's sidecar, reads every static file.
+        assert_eq!(
+            loads_clean(&mut session, "static/feed.rhai", Some("let x = 1;\n")),
+            (3, 2)
+        );
+        assert_eq!(
+            loads_clean(&mut session, "content/a.md", Some(&a(4))),
+            (3, 2)
+        );
     }
 
     /// The output entry of `rel` in `rebuilt`.

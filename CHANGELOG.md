@@ -7,6 +7,10 @@
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
 
+### Performance
+
+`serve` now takes drafts, `static/` templates and pages whose front matter binds modules from the last load while their own files are unchanged, instead of reading them again on every rebuild, and a rebuild after a file comes or goes, or the config or a `_dir.toml` changes, looks at each file once instead of twice.
+
 ### Library API
 
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.

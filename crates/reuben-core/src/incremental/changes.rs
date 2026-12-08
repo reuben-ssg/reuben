@@ -128,6 +128,17 @@ impl Prints {
         self.files.insert(path.to_path_buf(), print_of(path, since));
     }
 
+    /// Copies `from`'s print of `path` here. Whether `from` had one.
+    pub(crate) fn carry(&mut self, from: &Prints, path: &Path) -> bool {
+        match from.files.get(path) {
+            Some(print) => {
+                self.files.insert(path.to_path_buf(), print.clone());
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether `path` has a print.
     #[cfg(test)]
     pub fn knows(&self, path: &Path) -> bool {

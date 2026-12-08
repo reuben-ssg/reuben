@@ -77,18 +77,23 @@ pub struct Page {
     pub(crate) pre_block: Option<Box<PreBlock>>,
     /// The shared modules the page's blocks and layout call by namespace.
     pub(crate) modules: ModuleSet,
-    /// The page's own front matter has a `modules` list, whose names were resolved against the site's modules.
-    pub(crate) binds_modules: bool,
+    /// The `modules` value of the page's own front matter, if it has one, whose names were resolved against the
+    /// site's modules. Kept so a later load can resolve them again before it takes the page.
+    pub(crate) own_modules: Option<Box<serde_json::Value>>,
 }
 
 /// Pages of an earlier load that a new load may take in place of reading them again: each one's own files (its
-/// source, its sidecar and every `_dir.toml` over it) are as they were, and it binds no modules itself.
+/// source, its sidecar and every `_dir.toml` over it) are as they were. A page whose front matter binds modules is
+/// taken only when its names resolve to the modules they did.
 pub(crate) struct LoadReuse {
     /// [`crate::incremental::snapshot::config_print`] of the earlier load's config; the pages are taken only if
     /// the new config's is the same.
     pub config: u64,
     /// [`LoadOutcome::walk`] of the earlier load; the pages are taken only if `content/` holds the same files.
     pub walk: u64,
+    /// [`LoadOutcome::static_walk`] of the earlier load; its `static/` templates are taken only if `static/` holds
+    /// the same files.
+    pub static_walk: u64,
     /// [`LoadOutcome::dir_sets`] of the earlier load; the pages are taken only if every `_dir.toml` binds the same
     /// modules, which can change without a `_dir.toml` changing when a module file comes or goes.
     pub dir_sets: HashMap<PathBuf, ModuleSet>,
@@ -101,11 +106,16 @@ pub(crate) struct LoadReuse {
 pub(crate) struct LoadOutcome {
     /// A hash of every path the walk of `content/` found.
     pub walk: u64,
+    /// A hash of every path the walk of `static/` found.
+    pub static_walk: u64,
     /// The modules each `_dir.toml` that binds any binds, keyed by the file.
     pub dir_sets: HashMap<PathBuf, ModuleSet>,
     /// Pages taken from the [`LoadReuse`] rather than read again.
     pub reused: usize,
-    /// Pages read from their files under `content/`.
+    /// Pages of the [`LoadReuse`] read again all the same, when it was taken from: each one's names now resolve to
+    /// other modules, or it is under `static/` and that folder's files changed.
+    pub refused: HashSet<PathBuf>,
+    /// Files read under `content/` and `static/`.
     #[cfg(test)]
     pub read: usize,
 }
@@ -506,12 +516,7 @@ impl Site {
         let mut walk_errors = Vec::new();
         let (walked, listing) = walk(&content, &mut walk_errors);
         if hash_walk {
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            for (path, _) in &walked {
-                hasher.update(path.as_os_str().as_encoded_bytes());
-                hasher.update(&[0]);
-            }
-            outcome.walk = hasher.digest();
+            outcome.walk = walk_print(&walked);
         }
         let (dirs, mut dir_errors) =
             dirs::from_files(&content, walked.iter().map(|(path, _)| path.as_path()));
@@ -523,14 +528,16 @@ impl Site {
         if hash_walk {
             outcome.dir_sets = folders.dir_sets.clone();
         }
-        let mut reusable = reuse
+        let (mut reusable, static_walk) = reuse
             .filter(|r| {
                 r.walk == outcome.walk
                     && r.dir_sets == folders.dir_sets
                     && r.config == crate::incremental::snapshot::config_print(&config)
             })
-            .map(|r| r.pages)
-            .unwrap_or_default();
+            .map_or_else(
+                || (HashMap::new(), None),
+                |r| (r.pages, Some(r.static_walk)),
+            );
         let mut asset_rels = Vec::new();
         let mut failed_markdown = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
@@ -567,11 +574,17 @@ impl Site {
         } else {
             to_load
                 .iter()
-                .map(|(path, rel)| reusable.remove(path).filter(|p| p.rel == *rel))
+                .map(|(path, rel)| {
+                    let page = reusable.remove(path)?;
+                    if page.rel == *rel && folders.binds_as_before(&page) {
+                        Some(page)
+                    } else {
+                        outcome.refused.insert(page.source);
+                        None
+                    }
+                })
                 .collect()
         };
-        // Pages the walk no longer reaches, if any, go with the rest of the earlier load.
-        drop(reusable);
         outcome.reused = taken.iter().flatten().count();
         #[cfg(test)]
         {
@@ -634,14 +647,45 @@ impl Site {
         let mut static_files = Vec::new();
         if static_dir.exists() {
             let (walked, listing) = walk(&static_dir, &mut errors);
+            if hash_walk {
+                outcome.static_walk = walk_print(&walked);
+            }
             let to_load: Vec<(PathBuf, PathBuf)> = walked
                 .into_iter()
                 .filter(|(_, rel)| !is_junk(rel))
                 .collect();
             let folders = Folders::static_dir(registry);
+            // A template's sidecar is found in the walk, so the same walk finds the same one.
+            let same_walk = static_walk == Some(outcome.static_walk);
+            let taken: Vec<Option<Page>> = to_load
+                .iter()
+                .map(|(path, rel)| {
+                    let page = reusable.remove(path)?;
+                    if same_walk
+                        && page.from_static
+                        && page.rel == *rel
+                        && folders.binds_as_before(&page)
+                    {
+                        Some(page)
+                    } else {
+                        outcome.refused.insert(page.source);
+                        None
+                    }
+                })
+                .collect();
+            let reused = taken.iter().flatten().count();
+            outcome.reused += reused;
+            #[cfg(test)]
+            {
+                outcome.read += to_load.len() - reused;
+            }
             let loaded_all: Vec<_> = to_load
                 .par_iter()
-                .map(|(path, rel)| load_template(path, rel, &folders, &listing, config.a11y))
+                .zip(taken)
+                .map(|((path, rel), page)| match page {
+                    Some(page) => Ok(Some(page)),
+                    None => load_template(path, rel, &folders, &listing, config.a11y),
+                })
                 .collect();
             for ((_, rel), loaded) in to_load.into_iter().zip(loaded_all) {
                 match loaded {
@@ -654,6 +698,9 @@ impl Site {
                 }
             }
         }
+
+        // Pages the walks no longer reach, if any, go with the rest of the earlier load.
+        drop(reusable);
 
         let theme_static_files = match config.theme.as_ref() {
             Some(theme) if theme.join("static").exists() => {
@@ -2296,6 +2343,16 @@ impl Listing {
     }
 }
 
+/// A hash of every path of a [`walk`], so a later load can tell whether its walk found the same files.
+fn walk_print(walked: &[(PathBuf, PathBuf)]) -> u64 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    for (path, _) in walked {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.digest()
+}
+
 /// Every file under `dir`, sorted, as (full path, path relative to `dir`), and the listing of what was seen.
 fn walk(dir: &Path, errors: &mut Vec<Error>) -> (Vec<(PathBuf, PathBuf)>, Listing) {
     #[cfg(test)]
@@ -2441,6 +2498,27 @@ impl<'a> Folders<'a> {
         Ok(set)
     }
 
+    /// Whether `page`, as an earlier load gave it, binds the modules it would if it were read again now. Only its own
+    /// `modules` list is resolved again: the caller has checked that its `_dir.toml` files and their bindings are
+    /// as they were. A name resolves by looking for files, so one can resolve to another module, or to none, once a
+    /// module file comes or goes, though no file the page was loaded from changed.
+    fn binds_as_before(&self, page: &Page) -> bool {
+        let Some(own) = page.own_modules.as_deref() else {
+            return true;
+        };
+        let rel_dir = page.rel.parent().unwrap_or(Path::new(""));
+        let layers = self.dirs.map_or_else(Vec::new, |d| d.layers_for(rel_dir));
+        let mut set = ModuleSet::default();
+        for (_, file) in &layers {
+            if let Some(dir_set) = self.dir_sets.get(*file) {
+                set.extend(dir_set);
+            }
+        }
+        let (own_set, errors) = bindings::module_set(&[], Some(own), &page.source, self.registry);
+        set.extend(&own_set);
+        errors.is_empty() && set == page.modules
+    }
+
     /// Compiles every module bound anywhere, each once. Modules already reported failing (`reported`) aren't
     /// reported again.
     fn compile(
@@ -2580,7 +2658,7 @@ fn load_page_from(
         draft_excluded: false,
         pre_block: None,
         modules,
-        binds_modules: own_modules.is_some(),
+        own_modules: own_modules.map(Box::new),
         rules,
     })
 }
@@ -2711,7 +2789,7 @@ mod tests {
             draft_excluded: false,
             pre_block: None,
             modules: ModuleSet::default(),
-            binds_modules: false,
+            own_modules: None,
             rules: RuleSet::all(),
         }
     }
