@@ -126,6 +126,7 @@ impl GitCache {
             *kept = Some(Kept {
                 // A read that failed in a repository with commits is read again, since nothing in the key says why it
                 // failed. One with no commit yet has nothing to read, and its first commit changes the key.
+                // A repository whose `git log` keeps failing reads git on every rebuild; dates fall back to file times.
                 stale: racy
                     || after != before
                     || (dirs.is_some() && state.is_none() && GitState::has_commit(root)),

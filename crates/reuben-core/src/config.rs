@@ -56,7 +56,8 @@ impl Default for MarkdownConfig {
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct A11yConfig {
-    /// Rules to switch on that are off by default. Only the script rules are, and `reuben check` switches them on anyway.
+    /// Rules to switch on that are off by default.
+    /// Only the script rules are, and `reuben check` switches them on anyway.
     pub enable: Vec<String>,
     /// Beats `enable` and `reuben check`.
     pub disable: Vec<String>,

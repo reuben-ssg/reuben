@@ -95,7 +95,9 @@ Nothing else should build on it while the benchmarks run.
 Set the CPU frequency governor to `performance` for the run and restore it afterwards.
 
 ```sh
+# Before the run: performance.
 sudo cpupower frequency-set -g performance
+# After the run: back to powersave.
 sudo cpupower frequency-set -g powersave
 ```
 

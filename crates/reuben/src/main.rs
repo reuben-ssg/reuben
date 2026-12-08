@@ -894,7 +894,8 @@ impl Reported {
 }
 
 /// The line after a rebuild: the total, and what is new or fixed since the last one. Nothing at all when there are
-/// no warnings and none were fixed. The files are those of the findings, so the count is left out when there are none.
+/// no warnings and none were fixed. The file count covers findings only: plain path-less warnings count in the total
+/// but not in "in N files", and the clause is left out when there are no findings.
 fn changes_summary(total: usize, files: usize, new: usize, fixed: usize) -> Option<String> {
     if total == 0 && fixed == 0 {
         return None;

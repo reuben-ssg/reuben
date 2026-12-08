@@ -10,12 +10,15 @@ The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2
 ### Performance
 
 `serve` now takes drafts, `static/` templates and pages whose front matter binds modules from the last load while their own files are unchanged, instead of reading them again on every rebuild, and a rebuild after a file comes or goes, or the config or a `_dir.toml` changes, looks at each file once instead of twice.
+`serve` keeps one copy of the findings between rebuilds instead of two.
+`build`, `check` and `serve` read each source file once when printing its warnings and stream them to stderr.
 
 ### Library API
 
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
 The new `enable` field in 0.6.0 already broke struct literals.
 `Incremental::recycle` takes the latest successful rebuild's findings back, with that rebuild's `Rebuilt::generation`, once the caller is done with them, so the next rebuild splices its changes into that list instead of keeping a second copy; a session that never calls it works out every page's findings on each rebuild.
+`Rebuilt` gained a private field, so struct literals and exhaustive destructures no longer compile; match it with `..` and read the new `generation()`.
 
 ## 0.6.0 (2026-12-07)
 
