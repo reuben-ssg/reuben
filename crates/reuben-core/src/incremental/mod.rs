@@ -169,6 +169,9 @@ pub struct Incremental {
     /// Counts of the work over every page that rebuilds did, for tests that check it is skipped.
     #[cfg(test)]
     work: Work,
+    /// Runs once in the next rebuild, between the look at the files and the load, for tests of a save in between.
+    #[cfg(test)]
+    between_look_and_load: Option<Box<dyn FnOnce() + Send>>,
     /// The git state the sitemap's dates come from, read again only when it may have changed.
     git: GitCache,
     /// The last successful rebuild's page findings, handed back by [`Incremental::recycle`] for the next rebuild to
@@ -216,6 +219,8 @@ impl Incremental {
             teardown: Teardown::Drop,
             #[cfg(test)]
             work: Work::default(),
+            #[cfg(test)]
+            between_look_and_load: None,
             git: GitCache::default(),
             recycled: None,
             recyclable: None,
@@ -421,6 +426,10 @@ impl Incremental {
             Some(state) => self.offer_pages(state, reported, pool),
             None => Offer::default(),
         };
+        #[cfg(test)]
+        if let Some(hook) = self.between_look_and_load.take() {
+            hook();
+        }
         let (root, load) = (&self.root, &self.load);
         let loaded = pool.install(|| Site::load_reusing(root, load, reuse));
         let (mut site, outcome) = match loaded {
@@ -477,7 +486,7 @@ impl Incremental {
                 // The pages the load read, after the look, are looked at again, as one of their files may have
                 // changed since: every page when it took none, and otherwise the ones it wasn't offered or refused.
                 let looked = looked.map(|mut looked| {
-                    let again: Vec<&Path> = site
+                    let mut again: Vec<&Path> = site
                         .pages
                         .iter()
                         .filter_map(|p| Some((p, state.nodes.get(&p.source)?)))
@@ -488,6 +497,17 @@ impl Incremental {
                         })
                         .flat_map(|(_, node)| node.own.iter().map(PathBuf::as_path))
                         .collect();
+                    // The load compiled the modules the pages bind, so a module saved since the look is compiled
+                    // new while the plan would see it unchanged.
+                    let registry = site.engine.module_registry();
+                    again.extend(
+                        state
+                            .nodes
+                            .values()
+                            .flat_map(|node| &node.deps.files)
+                            .filter(|f| registry.is_module(f))
+                            .map(PathBuf::as_path),
+                    );
                     looked.again(&self.prints, again, reported, pool);
                     #[cfg(test)]
                     {
@@ -2127,6 +2147,29 @@ mod tests {
             (1, 2)
         );
         assert!(root.join("modules/n.rhai").exists());
+    }
+
+    #[test]
+    fn a_module_saved_between_the_look_and_the_load_renders_its_pages() {
+        let (tmp, mut session) = class_site(&[
+            ("modules/m.rhai", "fn one() { 1 }\n"),
+            (
+                "content/own.md",
+                "---\ntitle: O\nmodules: [\"m\"]\n---\n{{ m::one() }}\n",
+            ),
+        ]);
+        let root = tmp.path().to_path_buf();
+        let hook_root = root.clone();
+        session.between_look_and_load = Some(Box::new(move || {
+            write(&hook_root, "modules/m.rhai", "fn one() { 22222 }\n");
+        }));
+        let rebuilt = session.rebuild(&BTreeSet::new());
+        // A clean build renders the new module's `22222`; so must the rebuild.
+        assert_clean(
+            &rebuilt,
+            &root,
+            "a module saved between the look and the load",
+        );
     }
 
     #[test]
