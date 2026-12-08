@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed output
+
+`serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
+
 ## 0.6.0 (2026-12-07)
 
 ### Changed scripting
