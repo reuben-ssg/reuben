@@ -433,18 +433,47 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-fn print_findings(findings: &[Finding], root: &Path) {
-    for f in findings {
-        let source = std::fs::read_to_string(&f.path).ok();
-        eprint!("{}", diagnostic::render_finding(f, source.as_deref(), root));
+/// The text of the file last read, so consecutive items on one file (reports are sorted by path) read it once.
+#[derive(Default)]
+struct LastSource {
+    path: Option<PathBuf>,
+    text: Option<String>,
+}
+
+impl LastSource {
+    fn get(&mut self, path: &Path) -> Option<&str> {
+        if self.path.as_deref() != Some(path) {
+            self.text = std::fs::read_to_string(path).ok();
+            self.path = Some(path.to_path_buf());
+        }
+        self.text.as_deref()
     }
 }
 
-fn print_errors(errors: &[Error], root: &Path) {
-    for e in errors {
-        let source = std::fs::read_to_string(&e.path).ok();
-        eprint!("{}", diagnostic::render(e, source.as_deref(), root));
+fn render_findings<'a>(findings: impl IntoIterator<Item = &'a Finding>, root: &Path) -> String {
+    let mut last = LastSource::default();
+    let mut out = String::new();
+    for f in findings {
+        out.push_str(&diagnostic::render_finding(f, last.get(&f.path), root));
     }
+    out
+}
+
+fn render_errors<'a>(errors: impl IntoIterator<Item = &'a Error>, root: &Path) -> String {
+    let mut last = LastSource::default();
+    let mut out = String::new();
+    for e in errors {
+        out.push_str(&diagnostic::render(e, last.get(&e.path), root));
+    }
+    out
+}
+
+fn print_findings<'a>(findings: impl IntoIterator<Item = &'a Finding>, root: &Path) {
+    eprint!("{}", render_findings(findings, root));
+}
+
+fn print_errors<'a>(errors: impl IntoIterator<Item = &'a Error>, root: &Path) {
+    eprint!("{}", render_errors(errors, root));
 }
 
 /// A failed build: the findings, then the errors, then the warning line, and the error count last.
@@ -466,9 +495,7 @@ fn print_failure_since(failure: &Failure, reported: &Option<Reported>, root: &Pa
         return;
     };
     let new = reported.new_findings(&failure.findings);
-    for &i in &new {
-        print_findings(std::slice::from_ref(&failure.findings[i]), root);
-    }
+    print_findings(new.iter().map(|&i| &failure.findings[i]), root);
     print_errors(&failure.errors, root);
     let files = finding_files(&failure.findings).len();
     if let Some(line) = changes_summary(failure.findings.len(), files, new.len(), 0) {
@@ -875,9 +902,10 @@ fn print_new_warnings(reported: &mut Option<Reported>, report: &BuildReport, roo
     for &i in &changes.new_plain {
         eprintln!("warning: {}", report.warnings[i]);
     }
-    for &i in &changes.new_findings {
-        print_findings(std::slice::from_ref(&report.findings[i]), root);
-    }
+    print_findings(
+        changes.new_findings.iter().map(|&i| &report.findings[i]),
+        root,
+    );
     let total = report.findings.len() + report.warnings.len();
     let new = changes.new_plain.len() + changes.new_findings.len();
     let files = finding_files(&report.findings).len();
@@ -982,6 +1010,32 @@ mod tests {
         let mut previous = Reported::default();
         previous.compare(before);
         previous.compare(after)
+    }
+
+    #[test]
+    fn findings_render_as_if_each_file_were_read_per_finding() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("p.md"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("q.md"), "alpha\nbeta\n").unwrap();
+        let on = |name: &str, line: usize| Finding {
+            path: dir.join(name),
+            ..finding(dir, line, "m")
+        };
+        let findings = vec![
+            on("p.md", 1),
+            on("p.md", 3),
+            on("q.md", 2),
+            on("missing.md", 1),
+        ];
+        let expected: String = findings
+            .iter()
+            .map(|f| {
+                let source = std::fs::read_to_string(&f.path).ok();
+                diagnostic::render_finding(f, source.as_deref(), dir)
+            })
+            .collect();
+        assert_eq!(render_findings(&findings, dir), expected);
     }
 
     #[test]
