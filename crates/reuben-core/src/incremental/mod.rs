@@ -66,6 +66,16 @@ pub struct Rebuilt {
     pub config: Option<Config>,
     pub result: RenderResult,
     pub stats: RebuildStats,
+    /// Which of the session's rebuilds this is, for [`Incremental::recycle`].
+    generation: u64,
+}
+
+impl Rebuilt {
+    /// Which of the session's rebuilds this is: a number no other rebuild of the session has. Give it to
+    /// [`Incremental::recycle`] with this rebuild's findings.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// Everything kept from the last rebuild.
@@ -143,8 +153,11 @@ pub struct Incremental {
     /// The last successful rebuild's page findings, handed back by [`Incremental::recycle`] for the next rebuild to
     /// splice into. Taken by every rebuild, so a list never outlives the rebuild after the one it came from.
     recycled: Option<Vec<Finding>>,
-    /// Whether the last rebuild left a link cache and [`Incremental::recycle`] has not yet taken its findings.
-    recyclable: bool,
+    /// The generation of the last rebuild, when it left a link cache and [`Incremental::recycle`] has not yet taken
+    /// its findings.
+    recyclable: Option<u64>,
+    /// The generation of the last rebuild started; each rebuild takes the next one.
+    generation: u64,
 }
 
 /// How often the session did work that goes over every page, kept for tests.
@@ -182,7 +195,8 @@ impl Incremental {
             work: Work::default(),
             git: GitCache::default(),
             recycled: None,
-            recyclable: false,
+            recyclable: None,
+            generation: 0,
         }
     }
 
@@ -292,6 +306,9 @@ impl Incremental {
         if cold && result.is_err() {
             self.state = None;
         }
+        if result.is_err() {
+            self.recyclable = None;
+        }
         result
     }
 
@@ -320,19 +337,20 @@ impl Incremental {
         self.scans = ScanCache::new();
         self.git = GitCache::default();
         self.recycled = None;
-        self.recyclable = false;
+        self.recyclable = None;
     }
 
-    /// Hands back the findings of the most recent successful rebuild (its report's `findings`) once the caller is
-    /// done with them, so the next rebuild can splice its changes into them rather than keep a copy of its own, as
-    /// `serve` does after printing each report. Call it at most once per rebuild, with that rebuild's list and no
-    /// other: a list given after a failed rebuild, a second list for one rebuild, or one whose count of page findings
-    /// isn't the rebuild's is dropped, and the next rebuild works out every page's findings, as it does when this is
-    /// never called.
-    pub fn recycle(&mut self, mut findings: Vec<Finding>) {
-        if !std::mem::take(&mut self.recyclable) {
+    /// Hands back the findings of the most recent successful rebuild (its report's `findings`, with
+    /// [`Rebuilt::generation`]) once the caller is done with them, so the next rebuild can splice its changes into
+    /// them rather than keep a copy of its own, as `serve` does after printing each report. Only the latest rebuild's
+    /// list is taken, once: a list of an earlier rebuild or of a failed one, a second list for one rebuild, or one
+    /// whose count of page findings isn't the rebuild's is dropped, and the next rebuild works out every page's
+    /// findings, as it does when this is never called.
+    pub fn recycle(&mut self, generation: u64, mut findings: Vec<Finding>) {
+        if self.recyclable != Some(generation) {
             return;
         }
+        self.recyclable = None;
         let Some(links) = self.state.as_ref().and_then(|s| s.kept.links.as_ref()) else {
             return;
         };
@@ -365,9 +383,11 @@ impl Incremental {
         let reported = &reported;
         // Taken until the rebuild finishes, so a panic part way leaves a session that renders everything next time.
         let mut previous = self.state.take();
-        // A list handed back since the last successful rebuild is that rebuild's; any other was never taken.
+        // A list handed back since the last rebuild is that rebuild's; any other was never taken.
         let recycled = self.recycled.take();
-        self.recyclable = false;
+        self.recyclable = None;
+        self.generation += 1;
+        let generation = self.generation;
         // Before the load reads any file: a file saved after this may have been read either side of the save.
         let started = std::time::SystemTime::now();
         let (looked, reuse) = match previous.as_mut() {
@@ -387,6 +407,7 @@ impl Incremental {
                     config: None,
                     result: Err(pool.with_error(errors).into()),
                     stats: RebuildStats::default(),
+                    generation,
                 };
                 return (rebuilt, Vec::new());
             }
@@ -484,7 +505,7 @@ impl Incremental {
             }
         }
         // Only a render with no errors leaves a link cache, so a failure's findings are never taken.
-        self.recyclable = kept.links.is_some();
+        self.recyclable = kept.links.is_some().then_some(generation);
         let built: HashSet<&Path> = site
             .pages
             .iter()
@@ -590,6 +611,7 @@ impl Incremental {
             config: Some(config),
             result,
             stats,
+            generation,
         };
         (rebuilt, staged)
     }
@@ -1355,8 +1377,9 @@ mod tests {
     /// Rebuilds, then hands a successful report's findings back as `serve` does.
     fn rebuild_and_recycle(session: &mut Incremental, reported: &BTreeSet<PathBuf>) -> Rebuilt {
         let mut rebuilt = session.rebuild(reported);
+        let generation = rebuilt.generation();
         if let Ok((_, report)) = &mut rebuilt.result {
-            session.recycle(std::mem::take(&mut report.findings));
+            session.recycle(generation, std::mem::take(&mut report.findings));
         }
         rebuilt
     }
@@ -1409,21 +1432,19 @@ mod tests {
     /// Makes [`FINDINGS_EDITS`] one at a time, recycling each report's findings or not, and checks every rebuild's
     /// findings against a clean render's. Returns how many pages' findings each rebuild worked out.
     fn findings_after_edits(recycle: bool) -> Vec<usize> {
-        let (tmp, mut session) = broken_links_site();
-        let root = tmp.path();
+        let (_tmp, mut session) = broken_links_site();
         let first = session.rebuild(&BTreeSet::new());
-        if let (true, Ok((_, report))) = (recycle, first.result) {
-            session.recycle(report.findings);
+        if recycle {
+            let (generation, findings) = report_findings(first);
+            session.recycle(generation, findings);
         }
         let mut worked = Vec::new();
         for (rel, text) in FINDINGS_EDITS {
-            write(root, rel, text);
-            let before = session.work.findings_worked;
-            let rebuilt = session.rebuild(&BTreeSet::from([root.join(rel)]));
-            worked.push(session.work.findings_worked - before);
-            assert_same_findings(&rebuilt, root, rel);
-            if let (true, Ok((_, report))) = (recycle, rebuilt.result) {
-                session.recycle(report.findings);
+            let (rebuilt, n) = edit_page(&mut session, rel, text);
+            worked.push(n);
+            if recycle {
+                let (generation, findings) = report_findings(rebuilt);
+                session.recycle(generation, findings);
             }
         }
         worked
@@ -1465,27 +1486,55 @@ mod tests {
         );
     }
 
-    /// Rewrites `content/a.md` and rebuilds, returning the rebuild and how many pages' findings it worked out.
-    fn edit_a(session: &mut Incremental, text: &str) -> (Rebuilt, usize) {
+    /// Rewrites `rel` and rebuilds, checking the findings against a clean render's, and returns the rebuild and how
+    /// many pages' findings it worked out.
+    fn edit_page(session: &mut Incremental, rel: &str, text: &str) -> (Rebuilt, usize) {
         let root = session.root.clone();
-        write(&root, "content/a.md", text);
+        write(&root, rel, text);
         let before = session.work.findings_worked;
-        let rebuilt = session.rebuild(&BTreeSet::from([root.join("content/a.md")]));
+        let rebuilt = session.rebuild(&BTreeSet::from([root.join(rel)]));
         let worked = session.work.findings_worked - before;
-        assert_same_findings(&rebuilt, &root, "content/a.md");
+        assert_same_findings(&rebuilt, &root, rel);
         (rebuilt, worked)
     }
 
-    /// The findings of a rebuild that succeeded.
-    fn report_findings(rebuilt: Rebuilt) -> Vec<Finding> {
-        rebuilt.result.expect("the site builds").1.findings
+    /// [`edit_page`] on `content/a.md`.
+    fn edit_a(session: &mut Incremental, text: &str) -> (Rebuilt, usize) {
+        edit_page(session, "content/a.md", text)
+    }
+
+    /// The generation and findings of a rebuild that succeeded.
+    fn report_findings(rebuilt: Rebuilt) -> (u64, Vec<Finding>) {
+        let generation = rebuilt.generation();
+        (
+            generation,
+            rebuilt.result.expect("the site builds").1.findings,
+        )
+    }
+
+    #[test]
+    fn a_stale_list_of_the_same_length_is_never_spliced() {
+        let (_tmp, mut session) = broken_links_site();
+        let (stale, findings) = report_findings(session.rebuild(&BTreeSet::new()));
+        // The same count of findings, but `a`'s now names another target.
+        let (second, worked) = edit_a(&mut session, "---\ntitle: a\n---\n[gone](/gone-b/)\n");
+        assert_eq!(worked, 4);
+        assert_eq!(report_findings(second).1.len(), findings.len());
+        session.recycle(stale, findings);
+        // `a` is reused, so a splice into the stale list would keep its `/gone-a/` finding.
+        let (_, worked) = edit_page(
+            &mut session,
+            "content/c.md",
+            "---\ntitle: c\n---\n[gone](/gone-c/) C\n",
+        );
+        assert_eq!(worked, 4, "a stale list runs the full path");
     }
 
     #[test]
     fn a_recycled_list_serves_one_rebuild() {
         let (_tmp, mut session) = broken_links_site();
-        let first = report_findings(session.rebuild(&BTreeSet::new()));
-        session.recycle(first);
+        let (generation, first) = report_findings(session.rebuild(&BTreeSet::new()));
+        session.recycle(generation, first);
         let (_, worked) = edit_a(&mut session, "---\ntitle: a\n---\n[gone](/gone-a/) A\n");
         assert_eq!(worked, 1);
         // Not handed back after that rebuild, so this one has nothing to splice into.
@@ -1496,13 +1545,13 @@ mod tests {
     #[test]
     fn a_second_list_for_one_rebuild_is_ignored() {
         let (_tmp, mut session) = broken_links_site();
-        let first = report_findings(session.rebuild(&BTreeSet::new()));
+        let (generation, first) = report_findings(session.rebuild(&BTreeSet::new()));
         let mut wrong = first.clone();
         for f in &mut wrong {
             f.message = "not this rebuild's".into();
         }
-        session.recycle(first);
-        session.recycle(wrong);
+        session.recycle(generation, first);
+        session.recycle(generation, wrong);
         let (_, worked) = edit_a(&mut session, "---\ntitle: a\n---\n[gone](/gone-a/) A\n");
         assert_eq!(
             worked, 1,
@@ -1513,17 +1562,17 @@ mod tests {
     #[test]
     fn a_stale_or_foreign_list_is_never_spliced() {
         let (_tmp, mut session) = broken_links_site();
-        let first = report_findings(session.rebuild(&BTreeSet::new()));
+        let (stale, first) = report_findings(session.rebuild(&BTreeSet::new()));
         // A report from before the last rebuild, with another count of page findings, is dropped.
         let (_, worked) = edit_a(&mut session, "---\ntitle: a\n---\nA\n");
         assert_eq!(worked, 4);
-        session.recycle(first);
+        session.recycle(stale, first);
         let (third, worked) = edit_a(&mut session, "---\ntitle: a\n---\nA again\n");
         assert_eq!(worked, 4, "a stale list runs the full path");
-        // A list of another length is not this session's, and is dropped.
-        let mut foreign = report_findings(third);
+        // A list of another length, even with the right generation, is not this rebuild's, and is dropped.
+        let (generation, mut foreign) = report_findings(third);
         foreign.pop();
-        session.recycle(foreign);
+        session.recycle(generation, foreign);
         let (_, worked) = edit_a(&mut session, "---\ntitle: a\n---\nA, third\n");
         assert_eq!(worked, 4, "a foreign list runs the full path");
     }
@@ -1533,8 +1582,9 @@ mod tests {
         let (_tmp, mut session) = broken_links_site();
         session.rebuild(&BTreeSet::new());
         let (failed, _) = edit_a(&mut session, "---\ntitle: a\n---\n{{ nope() }}\n");
+        let generation = failed.generation();
         let failed = failed.result.expect_err("the page fails").findings;
-        session.recycle(failed);
+        session.recycle(generation, failed);
         let (_, worked) = edit_a(&mut session, "---\ntitle: a\n---\nA, fixed\n");
         assert_eq!(worked, 4, "a failure's findings are never spliced");
     }

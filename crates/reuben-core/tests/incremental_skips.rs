@@ -72,8 +72,9 @@ impl Harness {
             &comparable(&rebuilt.result, &self.root),
             &comparable(&clean, &self.root),
         );
+        let generation = rebuilt.generation();
         if let (true, Ok((_, report))) = (self.recycle, rebuilt.result) {
-            self.session.recycle(report.findings);
+            self.session.recycle(generation, report.findings);
         }
         rebuilt.stats
     }

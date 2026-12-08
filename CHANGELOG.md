@@ -11,7 +11,7 @@ The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2
 
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
 The new `enable` field in 0.6.0 already broke struct literals.
-`Incremental::recycle` takes a successful rebuild's findings back once the caller is done with them, so the next rebuild splices its changes into that list instead of keeping a second copy; a session that never calls it works out every page's findings on each rebuild.
+`Incremental::recycle` takes the latest successful rebuild's findings back, with that rebuild's `Rebuilt::generation`, once the caller is done with them, so the next rebuild splices its changes into that list instead of keeping a second copy; a session that never calls it works out every page's findings on each rebuild.
 
 ## 0.6.0 (2026-12-07)
 

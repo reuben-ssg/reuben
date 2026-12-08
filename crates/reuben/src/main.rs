@@ -620,17 +620,19 @@ fn serve(
         last_error: None,
         pending: false,
     };
+    let rebuilt = session.rebuild(&BTreeSet::new());
+    let generation = rebuilt.generation();
     let Rebuilt {
         config,
         result: first,
         ..
-    } = session.rebuild(&BTreeSet::new());
+    } = rebuilt;
     let mut reported = None;
     let output = match first {
         Ok((output, report)) => {
             print_new_warnings(&mut reported, &report, root);
             // Done with the findings, which the next rebuild splices its changes into.
-            session.recycle(report.findings);
+            session.recycle(generation, report.findings);
             output
         }
         Err(failure) => {
@@ -714,8 +716,11 @@ fn rebuild_and_serve(
     // A panic in a rebuild is a failed rebuild, not the end of the server. The session may be half updated, so it
     // starts over and the next rebuild renders everything.
     let rebuilt = std::panic::catch_unwind(AssertUnwindSafe(|| session.rebuild(changed)));
-    let (config, result, stats) = match rebuilt {
-        Ok(rebuilt) => (rebuilt.config, rebuilt.result, rebuilt.stats),
+    let (config, result, stats, generation) = match rebuilt {
+        Ok(rebuilt) => {
+            let generation = rebuilt.generation();
+            (rebuilt.config, rebuilt.result, rebuilt.stats, generation)
+        }
         Err(panic) => {
             session.reset();
             let message = panic
@@ -724,7 +729,8 @@ fn rebuild_and_serve(
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".into());
             eprintln!("error: rebuild panicked: {message}");
-            (None, Err(Vec::new().into()), Default::default())
+            // A failure, so no generation is ever recycled.
+            (None, Err(Vec::new().into()), Default::default(), 0)
         }
     };
     let synced = watcher.sync(config.as_ref(), env.as_deref());
@@ -735,7 +741,7 @@ fn rebuild_and_serve(
         Ok((output, report)) => {
             server.replace(output);
             print_new_warnings(reported, &report, root);
-            session.recycle(report.findings);
+            session.recycle(generation, report.findings);
             println!(
                 "Rebuilt {} of {} in {} ms",
                 stats.rendered,
