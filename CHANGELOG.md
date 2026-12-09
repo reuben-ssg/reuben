@@ -13,6 +13,13 @@ The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2
 `serve` keeps one copy of the findings between rebuilds instead of two.
 `build`, `check` and `serve` read each source file once when printing its warnings and stream them to stderr.
 
+Measured on the same 4-core Intel i7-6700 running Linux as 0.6.0, with the CPU governor set to `performance`, alternating 0.6.0 and this release.
+`reuben build` on a 5,000-page site, with its warnings sent to a file, takes 1.13 s and 84.6 MB at its peak, against 1.64 s and 84.3 MB for 0.6.0 (medians of five runs).
+The `build` benchmark shows no significant change at any size.
+On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuilds in 151 ms and 157 ms on the `serve_edit` benchmark in two rounds, against 157 ms and 162 ms for 0.6.0, which criterion reports as no significant change.
+`reuben serve` reports a median of 246 ms for that edit, against 238 ms for 0.6.0, within the spread of twelve edits each.
+`reuben serve` on that site holds 199 MB after its first build, against 213 MB for 0.6.0, and 241 MB after four edits, against 382 MB (medians of three runs).
+
 ### Library API
 
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
