@@ -286,7 +286,7 @@ fn check(
     jobs: Option<usize>,
     fail_on_warning: bool,
 ) -> ExitCode {
-    let (_, rendered) = rebuild(root, &env, drafts, jobs);
+    let (_, rendered) = check_render(root, &env, drafts, jobs);
     match rendered {
         Ok((_, report)) => {
             for w in &report.warnings {
@@ -433,18 +433,61 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
-fn print_findings(findings: &[Finding], root: &Path) {
-    for f in findings {
-        let source = std::fs::read_to_string(&f.path).ok();
-        eprint!("{}", diagnostic::render_finding(f, source.as_deref(), root));
+/// The text of the file last read, so consecutive items on one file (reports are sorted by path) read it once.
+#[derive(Default)]
+struct LastSource {
+    path: Option<PathBuf>,
+    text: Option<String>,
+}
+
+impl LastSource {
+    fn get(&mut self, path: &Path) -> Option<&str> {
+        if self.path.as_deref() != Some(path) {
+            self.text = std::fs::read_to_string(path).ok();
+            self.path = Some(path.to_path_buf());
+        }
+        self.text.as_deref()
     }
 }
 
-fn print_errors(errors: &[Error], root: &Path) {
-    for e in errors {
-        let source = std::fs::read_to_string(&e.path).ok();
-        eprint!("{}", diagnostic::render(e, source.as_deref(), root));
+fn write_findings<'a>(
+    out: &mut impl std::io::Write,
+    findings: impl IntoIterator<Item = &'a Finding>,
+    root: &Path,
+) -> std::io::Result<()> {
+    let mut last = LastSource::default();
+    for f in findings {
+        write!(
+            out,
+            "{}",
+            diagnostic::render_finding(f, last.get(&f.path), root)
+        )?;
     }
+    Ok(())
+}
+
+fn write_errors<'a>(
+    out: &mut impl std::io::Write,
+    errors: impl IntoIterator<Item = &'a Error>,
+    root: &Path,
+) -> std::io::Result<()> {
+    let mut last = LastSource::default();
+    for e in errors {
+        write!(out, "{}", diagnostic::render(e, last.get(&e.path), root))?;
+    }
+    Ok(())
+}
+
+/// Streams to stderr through a buffer, so a site with many warnings never holds them all at once.
+/// Stops quietly on the first write error.
+fn print_findings<'a>(findings: impl IntoIterator<Item = &'a Finding>, root: &Path) {
+    let mut out = std::io::BufWriter::new(std::io::stderr().lock());
+    let _ = write_findings(&mut out, findings, root).and_then(|()| std::io::Write::flush(&mut out));
+}
+
+fn print_errors<'a>(errors: impl IntoIterator<Item = &'a Error>, root: &Path) {
+    let mut out = std::io::BufWriter::new(std::io::stderr().lock());
+    let _ = write_errors(&mut out, errors, root).and_then(|()| std::io::Write::flush(&mut out));
 }
 
 /// A failed build: the findings, then the errors, then the warning line, and the error count last.
@@ -466,11 +509,10 @@ fn print_failure_since(failure: &Failure, reported: &Option<Reported>, root: &Pa
         return;
     };
     let new = reported.new_findings(&failure.findings);
-    for &i in &new {
-        print_findings(std::slice::from_ref(&failure.findings[i]), root);
-    }
+    print_findings(new.iter().map(|&i| &failure.findings[i]), root);
     print_errors(&failure.errors, root);
-    if let Some(line) = changes_summary(failure.findings.len(), new.len(), 0) {
+    let files = finding_files(&failure.findings).len();
+    if let Some(line) = changes_summary(failure.findings.len(), files, new.len(), 0) {
         eprintln!("{line}");
     }
     eprintln!("{}", error_summary(&failure.errors));
@@ -478,9 +520,9 @@ fn print_failure_since(failure: &Failure, reported: &Option<Reported>, root: &Pa
 
 type Rendered = Result<(Output, BuildReport), Failure>;
 
-/// One full load and render, as `check` makes it, so the script rules are on unless the site disables them. The config
-/// comes back even when the render fails, so the watches can follow it.
-fn rebuild(
+/// One full load and render for `check`, with the script rules on unless the site disables them. The config comes back
+/// even when the render fails.
+fn check_render(
     root: &Path,
     env: &Option<String>,
     drafts: bool,
@@ -578,15 +620,19 @@ fn serve(
         last_error: None,
         pending: false,
     };
+    let rebuilt = session.rebuild(&BTreeSet::new());
+    let generation = rebuilt.generation();
     let Rebuilt {
         config,
         result: first,
         ..
-    } = session.rebuild(&BTreeSet::new());
+    } = rebuilt;
     let mut reported = None;
     let output = match first {
         Ok((output, report)) => {
             print_new_warnings(&mut reported, &report, root);
+            // Done with the findings, which the next rebuild splices its changes into.
+            session.recycle(generation, report.findings);
             output
         }
         Err(failure) => {
@@ -670,8 +716,11 @@ fn rebuild_and_serve(
     // A panic in a rebuild is a failed rebuild, not the end of the server. The session may be half updated, so it
     // starts over and the next rebuild renders everything.
     let rebuilt = std::panic::catch_unwind(AssertUnwindSafe(|| session.rebuild(changed)));
-    let (config, result, stats) = match rebuilt {
-        Ok(rebuilt) => (rebuilt.config, rebuilt.result, rebuilt.stats),
+    let (config, result, stats, generation) = match rebuilt {
+        Ok(rebuilt) => {
+            let generation = rebuilt.generation();
+            (rebuilt.config, rebuilt.result, rebuilt.stats, generation)
+        }
         Err(panic) => {
             session.reset();
             let message = panic
@@ -680,7 +729,8 @@ fn rebuild_and_serve(
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".into());
             eprintln!("error: rebuild panicked: {message}");
-            (None, Err(Vec::new().into()), Default::default())
+            // A failure, so no generation is ever recycled.
+            (None, Err(Vec::new().into()), Default::default(), 0)
         }
     };
     let synced = watcher.sync(config.as_ref(), env.as_deref());
@@ -691,6 +741,7 @@ fn rebuild_and_serve(
         Ok((output, report)) => {
             server.replace(output);
             print_new_warnings(reported, &report, root);
+            session.recycle(generation, report.findings);
             println!(
                 "Rebuilt {} of {} in {} ms",
                 stats.rendered,
@@ -843,12 +894,16 @@ impl Reported {
 }
 
 /// The line after a rebuild: the total, and what is new or fixed since the last one. Nothing at all when there are
-/// no warnings and none were fixed.
-fn changes_summary(total: usize, new: usize, fixed: usize) -> Option<String> {
+/// no warnings and none were fixed. The file count covers findings only: plain path-less warnings count in the total
+/// but not in "in N files", and the clause is left out when there are no findings.
+fn changes_summary(total: usize, files: usize, new: usize, fixed: usize) -> Option<String> {
     if total == 0 && fixed == 0 {
         return None;
     }
-    let counts = plural(total, "warning", "warnings");
+    let mut counts = plural(total, "warning", "warnings");
+    if files > 0 {
+        counts += &format!(" in {}", plural(files, "file", "files"));
+    }
     Some(match (new, fixed) {
         (0, 0) => counts,
         (n, 0) => format!("{counts} ({n} new)"),
@@ -871,12 +926,14 @@ fn print_new_warnings(reported: &mut Option<Reported>, report: &BuildReport, roo
     for &i in &changes.new_plain {
         eprintln!("warning: {}", report.warnings[i]);
     }
-    for &i in &changes.new_findings {
-        print_findings(std::slice::from_ref(&report.findings[i]), root);
-    }
+    print_findings(
+        changes.new_findings.iter().map(|&i| &report.findings[i]),
+        root,
+    );
     let total = report.findings.len() + report.warnings.len();
     let new = changes.new_plain.len() + changes.new_findings.len();
-    if let Some(line) = changes_summary(total, new, changes.fixed) {
+    let files = finding_files(&report.findings).len();
+    if let Some(line) = changes_summary(total, files, new, changes.fixed) {
         eprintln!("{line}");
     }
 }
@@ -977,6 +1034,73 @@ mod tests {
         let mut previous = Reported::default();
         previous.compare(before);
         previous.compare(after)
+    }
+
+    #[test]
+    fn findings_render_as_if_each_file_were_read_per_finding() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("p.md"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("q.md"), "alpha\nbeta\n").unwrap();
+        let on = |name: &str, line: usize| Finding {
+            path: dir.join(name),
+            ..finding(dir, line, "m")
+        };
+        let findings = vec![
+            on("p.md", 1),
+            on("p.md", 3),
+            on("q.md", 2),
+            on("p.md", 2),
+            on("missing.md", 1),
+        ];
+        let expected: String = findings
+            .iter()
+            .map(|f| {
+                let source = std::fs::read_to_string(&f.path).ok();
+                diagnostic::render_finding(f, source.as_deref(), dir)
+            })
+            .collect();
+        let mut out = Vec::new();
+        write_findings(&mut out, &findings, dir).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
+    #[test]
+    fn errors_render_as_if_each_file_were_read_per_error() {
+        use reuben_core::error::ErrorKind;
+        use reuben_core::script::ScriptError;
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("p.md"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.join("q.md"), "alpha\nbeta\n").unwrap();
+        let on = |name: &str, line: usize| {
+            Error::new(
+                dir.join(name),
+                ErrorKind::Script(ScriptError {
+                    message: "bad".into(),
+                    location: Some(Span { line, column: 1 }),
+                    stack: vec![],
+                    pages: vec![],
+                }),
+            )
+        };
+        let errors = vec![
+            on("p.md", 1),
+            on("p.md", 3),
+            on("q.md", 2),
+            on("p.md", 2),
+            on("missing.md", 1),
+        ];
+        let expected: String = errors
+            .iter()
+            .map(|e| {
+                let source = std::fs::read_to_string(&e.path).ok();
+                diagnostic::render(e, source.as_deref(), dir)
+            })
+            .collect();
+        let mut out = Vec::new();
+        write_errors(&mut out, &errors, dir).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 
     #[test]
@@ -1087,22 +1211,30 @@ mod tests {
 
     #[test]
     fn summary_wording() {
-        assert_eq!(changes_summary(0, 0, 0), None);
-        assert_eq!(changes_summary(2, 0, 0).as_deref(), Some("2 warnings"));
+        assert_eq!(changes_summary(0, 0, 0, 0), None);
+        assert_eq!(changes_summary(2, 0, 0, 0).as_deref(), Some("2 warnings"));
         assert_eq!(
-            changes_summary(1, 1, 0).as_deref(),
-            Some("1 warning (1 new)")
+            changes_summary(2, 0, 1, 0).as_deref(),
+            Some("2 warnings (1 new)")
         );
         assert_eq!(
-            changes_summary(2, 0, 1).as_deref(),
-            Some("2 warnings (1 fixed)")
+            changes_summary(1, 1, 0, 0).as_deref(),
+            Some("1 warning in 1 file")
         );
         assert_eq!(
-            changes_summary(55000, 3, 1).as_deref(),
+            changes_summary(3, 2, 1, 2).as_deref(),
+            Some("3 warnings in 2 files (1 new, 2 fixed)")
+        );
+        assert_eq!(
+            changes_summary(2, 1, 0, 1).as_deref(),
+            Some("2 warnings in 1 file (1 fixed)")
+        );
+        assert_eq!(
+            changes_summary(55000, 0, 3, 1).as_deref(),
             Some("55000 warnings (3 new, 1 fixed)")
         );
         assert_eq!(
-            changes_summary(0, 0, 2).as_deref(),
+            changes_summary(0, 0, 0, 2).as_deref(),
             Some("0 warnings (2 fixed)")
         );
     }

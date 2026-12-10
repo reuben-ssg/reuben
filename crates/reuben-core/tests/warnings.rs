@@ -310,9 +310,46 @@ fn enable_turns_missing_field_on_for_build() {
     assert_eq!(found, missing(&tmp));
 }
 
+/// `enable` is a site setting; a folder or a page may only switch a rule off.
+#[test]
+fn a11y_enable_is_rejected_outside_site_config() {
+    let wanted = "unknown field `enable`, expected `disable`";
+    let load_errors = |files: &[(&str, &str)]| -> String {
+        let tmp = site(files);
+        // A bad `_dir.toml` or page is kept in `load_errors` and the rest still loads.
+        let errors = match Site::load_with(tmp.path(), &lint()) {
+            Ok(site) => site.load_errors,
+            Err(errors) => errors,
+        };
+        assert!(!errors.is_empty(), "the load should fail");
+        errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let folder = load_errors(&[
+        ("layouts/default.html", LAYOUT),
+        (
+            "content/_dir.toml",
+            "[a11y]\nenable = [\"missing-field\"]\n",
+        ),
+        ("content/a.md", &page("A", "", "A")),
+    ]);
+    assert!(folder.contains(wanted), "{folder}");
+    let own = load_errors(&[
+        ("layouts/default.html", LAYOUT),
+        (
+            "content/a.md",
+            &page("A", "a11y:\n  enable: [missing-field]\n", "A"),
+        ),
+    ]);
+    assert!(own.contains(wanted), "{own}");
+}
+
 /// The scan itself running no group is asserted where its counter is reachable, in `incremental`'s unit tests.
 #[test]
-fn disable_beats_check_and_runs_no_scan() {
+fn disable_beats_check_in_findings() {
     let tmp = layout_typo_site("[a11y]\ndisable = [\"missing-field\"]\n");
     assert_eq!(missing(&tmp), vec![]);
     let tmp =

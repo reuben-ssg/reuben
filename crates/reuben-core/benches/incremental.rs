@@ -2,19 +2,19 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use assert_fs::TempDir;
 use criterion::{Criterion, criterion_group, criterion_main};
-use reuben_core::incremental::Incremental;
+use reuben_core::incremental::{Incremental, Rebuilt};
 use reuben_core::site::{LoadOptions, RenderOptions};
 use reuben_core::testsite::{self, Features};
 
 /// Dates `path` a second back, so the session's 20 ms window for a file saved mid-render doesn't count it as
 /// possibly changed again. A time on a whole second reads as one from a file system that keeps whole seconds, whose
-/// window is 2 s, and a fine-grained clock or file system ticks in microseconds, so about one file in a million would land on one; a
-/// microsecond more keeps it off.
+/// window is 2 s, and a fine-grained clock or file system ticks in microseconds, so about one file in a million would
+/// land on one; a microsecond more keeps it off.
 fn settle(path: &Path) {
     let mut time = SystemTime::now() - Duration::from_secs(1);
     if time
@@ -25,6 +25,17 @@ fn settle(path: &Path) {
     }
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(time).unwrap();
+}
+
+/// Rebuilds, then hands the findings back as `serve` does inside the time it prints; without that, each rebuild
+/// works out every page's findings again.
+fn rebuild_and_recycle(session: &mut Incremental, reported: &BTreeSet<PathBuf>) -> Rebuilt {
+    let mut rebuilt = session.rebuild(reported);
+    let generation = rebuilt.generation();
+    if let Ok((_, report)) = &mut rebuilt.result {
+        session.recycle(generation, std::mem::take(&mut report.findings));
+    }
+    rebuilt
 }
 
 fn serve_edit(c: &mut Criterion) {
@@ -45,7 +56,7 @@ fn serve_edit(c: &mut Criterion) {
             jobs: None,
         },
     );
-    let first = session.rebuild(&BTreeSet::new());
+    let first = rebuild_and_recycle(&mut session, &BTreeSet::new());
     assert_eq!(first.stats.rendered, pages);
 
     let edited = tmp.path().join("content/guides/p00000.md");
@@ -69,7 +80,7 @@ fn serve_edit(c: &mut Criterion) {
                 settle(&edited);
                 let reported = BTreeSet::from([edited.clone()]);
                 let start = Instant::now();
-                let rebuilt = session.rebuild(&reported);
+                let rebuilt = rebuild_and_recycle(&mut session, &reported);
                 total += start.elapsed();
                 assert_eq!(rebuilt.stats.rendered, 1);
                 assert_eq!(rebuilt.stats.reused, pages - 1);

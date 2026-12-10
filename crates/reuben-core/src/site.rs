@@ -77,18 +77,23 @@ pub struct Page {
     pub(crate) pre_block: Option<Box<PreBlock>>,
     /// The shared modules the page's blocks and layout call by namespace.
     pub(crate) modules: ModuleSet,
-    /// The page's own front matter has a `modules` list, whose names were resolved against the site's modules.
-    pub(crate) binds_modules: bool,
+    /// The `modules` value of the page's own front matter, if it has one, whose names were resolved against the
+    /// site's modules. Kept so a later load can resolve them again before it takes the page.
+    pub(crate) own_modules: Option<Box<serde_json::Value>>,
 }
 
 /// Pages of an earlier load that a new load may take in place of reading them again: each one's own files (its
-/// source, its sidecar and every `_dir.toml` over it) are as they were, and it binds no modules itself.
+/// source, its sidecar and every `_dir.toml` over it) are as they were. A page whose front matter binds modules is
+/// taken only when its names resolve to the modules they did.
 pub(crate) struct LoadReuse {
     /// [`crate::incremental::snapshot::config_print`] of the earlier load's config; the pages are taken only if
     /// the new config's is the same.
     pub config: u64,
     /// [`LoadOutcome::walk`] of the earlier load; the pages are taken only if `content/` holds the same files.
     pub walk: u64,
+    /// [`LoadOutcome::static_walk`] of the earlier load; its `static/` templates are taken only if `static/` holds
+    /// the same files.
+    pub static_walk: u64,
     /// [`LoadOutcome::dir_sets`] of the earlier load; the pages are taken only if every `_dir.toml` binds the same
     /// modules, which can change without a `_dir.toml` changing when a module file comes or goes.
     pub dir_sets: HashMap<PathBuf, ModuleSet>,
@@ -101,11 +106,17 @@ pub(crate) struct LoadReuse {
 pub(crate) struct LoadOutcome {
     /// A hash of every path the walk of `content/` found.
     pub walk: u64,
+    /// A hash of every path the walk of `static/` found.
+    pub static_walk: u64,
     /// The modules each `_dir.toml` that binds any binds, keyed by the file.
     pub dir_sets: HashMap<PathBuf, ModuleSet>,
     /// Pages taken from the [`LoadReuse`] rather than read again.
     pub reused: usize,
-    /// Pages read from their files under `content/`.
+    /// Pages of the [`LoadReuse`] read again all the same, when it was taken from: each one's names now resolve to
+    /// other modules, or it is under `static/` and that folder's files changed.
+    pub refused: HashSet<PathBuf>,
+    /// Files read under `content/` and `static/`.
+    #[cfg(test)]
     pub read: usize,
 }
 
@@ -257,8 +268,10 @@ pub(crate) struct Done {
 struct Session<'r> {
     reuse: &'r dyn Reuse,
     done: Mutex<Vec<Done>>,
-    /// The last render's `link-target` findings going in, and this render's coming out.
+    /// What the last render's `link-target` check was worked out against going in, and this render's coming out.
     links: Mutex<Option<LinkCache>>,
+    /// The last render's page findings, handed back by the caller, for this render to splice its changes into.
+    findings: Mutex<Option<Vec<Finding>>>,
     /// The last render's output going in, and this render's coming out.
     output: Mutex<Option<KeptOutput>>,
     /// The git state the sitemap's dates come from, kept between rebuilds.
@@ -267,25 +280,46 @@ struct Session<'r> {
     index: Option<Arc<PageIndex>>,
 }
 
-/// The pages' findings of a render that ran the `link-target` check for unbuilt files (one with no errors), with the
-/// output keys and base path that check was worked out against.
+/// What a render that ran the `link-target` check for unbuilt files (one with no errors) worked its pages' findings
+/// out against: the output keys and base path, and the pages.
 ///
 /// A reused page keeps its own findings and links, so while the keys and the base path stay the same, so does its
 /// part of the list: only pages that rendered, and pages with anchors (whose targets may have changed), are worked
-/// out again and spliced in.
+/// out again and spliced in. The list itself is the report's, which the caller hands back (see
+/// [`crate::incremental::Incremental::recycle`]), so no second copy is kept.
 #[derive(Debug, Default)]
 pub(crate) struct LinkCache {
     keys: Vec<PathBuf>,
     base: String,
     /// The source of every page the render merged, in path order.
     sources: Vec<PathBuf>,
-    /// Every finding of those pages, `link-target` and anchor ones included, without the script findings: sorted and
-    /// without repeats, so one run per page, in `sources` order, since findings sort by path first.
-    findings: Vec<Finding>,
+    /// How many findings those pages had, `link-target` and anchor ones included, without the script findings. They
+    /// are sorted and without repeats, so one run per page, in `sources` order, since findings sort by path first;
+    /// a list handed back to splice into must be that list, so it must have this many.
+    pub(crate) len: usize,
     /// How many pages the render that left this cache checked, for tests.
+    #[cfg(test)]
     pub(crate) checked: usize,
     /// How many pages' runs that render worked out, for tests.
+    #[cfg(test)]
     pub(crate) worked: usize,
+}
+
+/// What a render takes from earlier ones, for [`Site::render_reusing_on`].
+pub(crate) struct Reusing<'a> {
+    /// Each page's earlier result, when it has one.
+    pub(crate) reuse: &'a dyn Reuse,
+    /// Earlier scans of the site's code that hasn't changed.
+    pub(crate) scans: &'a ScanCache,
+    /// What the last render kept, whose findings and output entries stand for the pages `reuse` gave.
+    pub(crate) kept: Kept,
+    /// The page findings of the render that left `kept.links`, which the render splices its changes into; without
+    /// them, it works out every page's findings.
+    pub(crate) findings: Option<Vec<Finding>>,
+    /// The git state the sitemap's dates come from, read again only when it may have changed.
+    pub(crate) git: &'a lastmod::GitCache,
+    /// The site's page index, if given; it must be `Site::page_index(opts.drafts)`.
+    pub(crate) index: Option<Arc<PageIndex>>,
 }
 
 /// What a session keeps of one render for the next.
@@ -306,12 +340,18 @@ pub(crate) struct KeptOutput {
     /// Every other key: copied files, stylesheets, the sitemap and `_headers`, which a render works out afresh.
     extras: Vec<PathBuf>,
     /// How many pages' entries the render that kept this wrote, for tests.
+    #[cfg(test)]
     pub(crate) written: usize,
 }
+
+/// A page with its position in `Site::pages`.
+type Positioned<'a> = (usize, &'a Page);
 
 /// One page a render merged: what it found, and what it links to, for the checks that need every page.
 struct Entry<'a> {
     page: &'a Page,
+    /// The page's position in `Site::pages`.
+    index: usize,
     /// The page's own findings and local links, `None` when it failed.
     findings: Option<Arc<Vec<Finding>>>,
     links: Option<Arc<Vec<LocalLink>>>,
@@ -354,6 +394,7 @@ struct Merged<'a> {
     /// The keys of `output` that no page's output path gave.
     extras: Vec<PathBuf>,
     /// Pages whose entries were written into `output`.
+    #[cfg(test)]
     written: usize,
     /// The `keep` globs when hashing is on.
     keep: Option<Vec<glob::Pattern>>,
@@ -371,6 +412,7 @@ impl<'a> Merged<'a> {
             kept: kept.is_some(),
             output: kept.unwrap_or_default(),
             extras: Vec::new(),
+            #[cfg(test)]
             written: 0,
             errors,
             css_jobs: Vec::new(),
@@ -474,12 +516,7 @@ impl Site {
         let mut walk_errors = Vec::new();
         let (walked, listing) = walk(&content, &mut walk_errors);
         if hash_walk {
-            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-            for (path, _) in &walked {
-                hasher.update(path.as_os_str().as_encoded_bytes());
-                hasher.update(&[0]);
-            }
-            outcome.walk = hasher.digest();
+            outcome.walk = walk_print(&walked);
         }
         let (dirs, mut dir_errors) =
             dirs::from_files(&content, walked.iter().map(|(path, _)| path.as_path()));
@@ -491,14 +528,16 @@ impl Site {
         if hash_walk {
             outcome.dir_sets = folders.dir_sets.clone();
         }
-        let mut reusable = reuse
+        let (mut reusable, static_walk) = reuse
             .filter(|r| {
                 r.walk == outcome.walk
                     && r.dir_sets == folders.dir_sets
                     && r.config == crate::incremental::snapshot::config_print(&config)
             })
-            .map(|r| r.pages)
-            .unwrap_or_default();
+            .map_or_else(
+                || (HashMap::new(), None),
+                |r| (r.pages, Some(r.static_walk)),
+            );
         let mut asset_rels = Vec::new();
         let mut failed_markdown = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
@@ -535,13 +574,22 @@ impl Site {
         } else {
             to_load
                 .iter()
-                .map(|(path, rel)| reusable.remove(path).filter(|p| p.rel == *rel))
+                .map(|(path, rel)| {
+                    let page = reusable.remove(path)?;
+                    if page.rel == *rel && folders.binds_as_before(&page) {
+                        Some(page)
+                    } else {
+                        outcome.refused.insert(page.source);
+                        None
+                    }
+                })
                 .collect()
         };
-        // Pages the walk no longer reaches, if any, go with the rest of the earlier load.
-        drop(reusable);
         outcome.reused = taken.iter().flatten().count();
-        outcome.read = to_load.len() - outcome.reused;
+        #[cfg(test)]
+        {
+            outcome.read = to_load.len() - outcome.reused;
+        }
         let load_one = |path: &PathBuf, rel: &PathBuf| {
             #[cfg(test)]
             record_work_thread(path);
@@ -599,14 +647,45 @@ impl Site {
         let mut static_files = Vec::new();
         if static_dir.exists() {
             let (walked, listing) = walk(&static_dir, &mut errors);
+            if hash_walk {
+                outcome.static_walk = walk_print(&walked);
+            }
             let to_load: Vec<(PathBuf, PathBuf)> = walked
                 .into_iter()
                 .filter(|(_, rel)| !is_junk(rel))
                 .collect();
             let folders = Folders::static_dir(registry);
+            // A template's sidecar is found in the walk, so the same walk finds the same one.
+            let same_walk = static_walk == Some(outcome.static_walk);
+            let taken: Vec<Option<Page>> = to_load
+                .iter()
+                .map(|(path, rel)| {
+                    let page = reusable.remove(path)?;
+                    if same_walk
+                        && page.from_static
+                        && page.rel == *rel
+                        && folders.binds_as_before(&page)
+                    {
+                        Some(page)
+                    } else {
+                        outcome.refused.insert(page.source);
+                        None
+                    }
+                })
+                .collect();
+            let reused = taken.iter().flatten().count();
+            outcome.reused += reused;
+            #[cfg(test)]
+            {
+                outcome.read += to_load.len() - reused;
+            }
             let loaded_all: Vec<_> = to_load
                 .par_iter()
-                .map(|(path, rel)| load_template(path, rel, &folders, &listing, config.a11y))
+                .zip(taken)
+                .map(|((path, rel), page)| match page {
+                    Some(page) => Ok(Some(page)),
+                    None => load_template(path, rel, &folders, &listing, config.a11y),
+                })
                 .collect();
             for ((_, rel), loaded) in to_load.into_iter().zip(loaded_all) {
                 match loaded {
@@ -619,6 +698,9 @@ impl Site {
                 }
             }
         }
+
+        // Pages the walks no longer reach, if any, go with the rest of the earlier load.
+        drop(reusable);
 
         let theme_static_files = match config.theme.as_ref() {
             Some(theme) if theme.join("static").exists() => {
@@ -724,42 +806,46 @@ impl Site {
     ) -> (RenderResult, Vec<Done>) {
         let (result, done, _) = self.render_reusing_on(
             opts,
-            reuse,
             &Pool::new(opts.jobs),
-            &ScanCache::new(),
             None,
             Teardown::Drop,
-            Kept::default(),
-            &lastmod::GitCache::default(),
-            None,
+            Reusing {
+                reuse,
+                scans: &ScanCache::new(),
+                kept: Kept::default(),
+                findings: None,
+                git: &lastmod::GitCache::default(),
+                index: None,
+            },
         );
         (result, done)
     }
 
-    /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`, reusing the scans in `scans` of
-    /// the site's code that hasn't changed. With a `stage`, every page but CSS is written there as `Site::build`
+    /// [`Site::render_reusing`] on `pool`, which the caller made for `opts.jobs`, reusing what `reusing` carries from
+    /// earlier renders (see [`Reusing`]). With a `stage`, every page but CSS is written there as `Site::build`
     /// writes it, and each rendered one's `Done` carries the hash of its HTML in place of the text. The render's
-    /// working state goes as `teardown` says. `kept` is what the last render kept, whose findings and output entries
-    /// stand for the pages `reuse` gave; what this render keeps comes back. The sitemap's dates come from the git
-    /// state in `git`, read again only when it may have changed. `index`, if given, must be
-    /// `self.page_index(opts.drafts)`.
-    #[allow(clippy::too_many_arguments)]
+    /// working state goes as `teardown` says. What this render keeps comes back.
     pub(crate) fn render_reusing_on(
         &self,
         opts: &RenderOptions,
-        reuse: &dyn Reuse,
         pool: &Pool,
-        scans: &ScanCache,
         stage: Option<&Path>,
         teardown: Teardown,
-        kept: Kept,
-        git: &lastmod::GitCache,
-        index: Option<Arc<PageIndex>>,
+        reusing: Reusing<'_>,
     ) -> (RenderResult, Vec<Done>, Kept) {
+        let Reusing {
+            reuse,
+            scans,
+            kept,
+            findings,
+            git,
+            index,
+        } = reusing;
         let session = Session {
             reuse,
             done: Mutex::new(Vec::new()),
             links: Mutex::new(kept.links),
+            findings: Mutex::new(findings),
             output: Mutex::new(kept.output),
             git,
             index,
@@ -849,10 +935,14 @@ impl Site {
         session: Option<&Session<'_>>,
         scans: Option<&ScanCache>,
     ) -> Result<(Output, BuildReport), Failure> {
-        let (pages, drafts): (Vec<&Page>, Vec<&Page>) = self
+        // Each page with its position in `self.pages`, which the merge's order comes from.
+        let (indexed, left_out): (Vec<Positioned>, Vec<Positioned>) = self
             .pages
             .iter()
-            .partition(|p| opts.drafts || !p.draft_excluded);
+            .enumerate()
+            .partition(|(_, p)| opts.drafts || !p.draft_excluded);
+        let pages: Vec<&Page> = indexed.iter().map(|&(_, p)| p).collect();
+        let drafts: Vec<&Page> = left_out.iter().map(|&(_, p)| p).collect();
 
         // Everything below adds to one list, sorted once at the end, so no stage hides another's errors.
         let mut errors = self.load_errors.clone();
@@ -1068,8 +1158,12 @@ impl Site {
                 }
             }
 
-            let (css_pages, html_pages): (Vec<&Page>, Vec<&Page>) =
-                pages.iter().partition(|p| is_css(&p.route.file));
+            let (css_at, html_at): (Vec<Positioned>, Vec<Positioned>) = indexed
+                .iter()
+                .copied()
+                .partition(|(_, p)| is_css(&p.route.file));
+            let css_pages: Vec<&Page> = css_at.iter().map(|&(_, p)| p).collect();
+            let html_pages: Vec<&Page> = html_at.iter().map(|&(_, p)| p).collect();
             // Stylesheets get their names only after this step, so naming one from a stylesheet says why it can't.
             let stylesheets = m.css_jobs.iter().map(|(job, _)| job.rel.clone()).chain(
                 css_pages
@@ -1082,7 +1176,7 @@ impl Site {
             }
             let assets = Arc::new(map);
             let rendered = render_all(&css_pages, &assets);
-            self.merge_rendered(&mut m, &css_pages, rendered);
+            self.merge_rendered(&mut m, &css_at, rendered);
 
             let mut map = Arc::unwrap_or_clone(assets);
             let jobs = std::mem::take(&mut m.css_jobs);
@@ -1114,10 +1208,10 @@ impl Site {
             }
 
             let rendered = render_all(&html_pages, &Arc::new(map));
-            self.merge_rendered(&mut m, &html_pages, rendered);
+            self.merge_rendered(&mut m, &html_at, rendered);
         } else {
             let rendered = render_all(&pages, &self.asset_map(opts.drafts));
-            self.merge_rendered(&mut m, &pages, rendered);
+            self.merge_rendered(&mut m, &indexed, rendered);
             for (rel, src) in &statics {
                 if is_partial_css(rel) {
                     continue;
@@ -1156,6 +1250,7 @@ impl Site {
             mut page_ids,
             unscanned,
             mut extras,
+            #[cfg(test)]
             written,
             ..
         } = m;
@@ -1309,18 +1404,23 @@ impl Site {
         // path order. Pages merge in render order, stylesheets first when hashing; the site's own order, which
         // `entries` point into, is the path order already unless a page under `static/` sorts before `content/`.
         let mut order: Vec<usize> = (0..entries.len()).collect();
-        order.sort_unstable_by_key(|&i| std::ptr::from_ref(entries[i].page) as usize);
+        order.sort_unstable_by_key(|&i| entries[i].index);
         if !order.is_sorted_by(|&a, &b| entries[a].page.source <= entries[b].page.source) {
             order.sort_by(|&a, &b| entries[a].page.source.cmp(&entries[b].page.source));
         }
         // A failed build is missing pages, so a link to one would be reported as broken for no fault of the page.
         let check_links = errors.is_empty();
         let base = check::base_path(&self.config.base_url);
+        #[cfg(test)]
         let mut checked = 0;
+        #[cfg_attr(not(test), allow(unused_mut))]
         let mut unbuilt = |e: &Entry| -> Vec<Finding> {
             match &e.links {
                 Some(links) if check_links => {
-                    checked += 1;
+                    #[cfg(test)]
+                    {
+                        checked += 1;
+                    }
                     check::unbuilt_links(
                         &e.page.source,
                         &e.page.route.file,
@@ -1342,8 +1442,14 @@ impl Site {
             run
         };
         // In a session, while the same pages merged and the output keys and base path are the ones the last render
-        // checked against, a page that was reused and asks for no anchor keeps its run; only the others are spliced
-        // in.
+        // checked against, a page that was reused and asks for no anchor keeps its run in the last render's list,
+        // when the caller handed it back; only the others are spliced in.
+        let recycled = session.and_then(|s| {
+            s.findings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        });
         let last = session
             .and_then(|s| {
                 s.links
@@ -1351,8 +1457,10 @@ impl Site {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
             })
-            .filter(|last| {
+            .zip(recycled)
+            .filter(|(last, list)| {
                 check_links
+                    && last.len == list.len()
                     && last.base == base
                     && last.sources.len() == order.len()
                     && last
@@ -1382,10 +1490,14 @@ impl Site {
                 .collect(),
             None => Vec::new(),
         };
-        let (page_findings, sources, keys, worked) = match last {
-            Some(last) if respliced.len() <= SPLICE_LIMIT => {
-                let worked = respliced.len();
-                let mut list = last.findings;
+        #[cfg(test)]
+        let worked;
+        let (page_findings, sources, keys) = match last {
+            Some((last, mut list)) if respliced.len() <= SPLICE_LIMIT => {
+                #[cfg(test)]
+                {
+                    worked = respliced.len();
+                }
                 for i in respliced {
                     let e = &entries[i];
                     let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
@@ -1395,7 +1507,7 @@ impl Site {
                     let len = list[start..].partition_point(|f| f.path == *source);
                     list.splice(start..start + len, fresh);
                 }
-                (list, last.sources, last.keys, worked)
+                (list, last.sources, last.keys)
             }
             _ => {
                 let mut list = Vec::new();
@@ -1414,29 +1526,31 @@ impl Site {
                     ),
                     _ => (Vec::new(), Vec::new()),
                 };
-                (list, sources, keys, order.len())
+                #[cfg(test)]
+                {
+                    worked = order.len();
+                }
+                (list, sources, keys)
             }
         };
         drop(rendered);
         drop(done);
-        let mut findings = match session {
-            Some(session) if check_links => {
-                let findings = page_findings.clone();
-                *session
-                    .links
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LinkCache {
-                    keys,
-                    base,
-                    sources,
-                    findings: page_findings,
-                    checked,
-                    worked,
-                });
-                findings
-            }
-            _ => page_findings,
-        };
+        if let Some(session) = session.filter(|_| check_links) {
+            *session
+                .links
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LinkCache {
+                keys,
+                base,
+                sources,
+                len: page_findings.len(),
+                #[cfg(test)]
+                checked,
+                #[cfg(test)]
+                worked,
+            });
+        }
+        let mut findings = page_findings;
         // The scan reads the site's code, not what rendered, so a failed build still reports its reads.
         let fresh;
         let scans = match scans {
@@ -1470,6 +1584,7 @@ impl Site {
                 },
                 pages,
                 extras,
+                #[cfg(test)]
                 written,
             });
         }
@@ -1489,14 +1604,15 @@ impl Site {
         Ok((output, report))
     }
 
-    /// Adds the rendered `batch` to `m`: HTML pages to the output, stylesheets to the CSS jobs.
+    /// Adds the rendered `batch`, each page with its position in `self.pages`, to `m`: HTML pages to the output,
+    /// stylesheets to the CSS jobs.
     fn merge_rendered<'a>(
         &self,
         m: &mut Merged<'a>,
-        batch: &[&'a Page],
+        batch: &[Positioned<'a>],
         rendered: Vec<(Result<Rendered, Failed>, bool)>,
     ) {
-        for (&page, (result, reused)) in batch.iter().zip(rendered) {
+        for (&(index, page), (result, reused)) in batch.iter().zip(rendered) {
             let is_partial = is_partial_css(&page.route.file);
             m.partial_pages += usize::from(is_partial);
             let result = match result {
@@ -1526,6 +1642,7 @@ impl Site {
                 Ok(done) => {
                     m.entries.push(Entry {
                         page,
+                        index,
                         findings: Some(done.findings),
                         links: Some(done.links),
                         anchors: done.anchors,
@@ -1545,7 +1662,10 @@ impl Site {
                             .files
                             .insert(page.route.file.clone(), OutputFile::Staged);
                     } else if !(reused && m.kept) {
-                        m.written += 1;
+                        #[cfg(test)]
+                        {
+                            m.written += 1;
+                        }
                         m.output
                             .files
                             .insert(page.route.file.clone(), OutputFile::Bytes(done.html.into()));
@@ -1555,6 +1675,7 @@ impl Site {
                     m.errors.append(&mut failed.errors);
                     m.entries.push(Entry {
                         page,
+                        index,
                         findings: None,
                         links: None,
                         anchors: Arc::new(failed.anchors),
@@ -2222,6 +2343,16 @@ impl Listing {
     }
 }
 
+/// A hash of every path of a [`walk`], so a later load can tell whether its walk found the same files.
+fn walk_print(walked: &[(PathBuf, PathBuf)]) -> u64 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    for (path, _) in walked {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.digest()
+}
+
 /// Every file under `dir`, sorted, as (full path, path relative to `dir`), and the listing of what was seen.
 fn walk(dir: &Path, errors: &mut Vec<Error>) -> (Vec<(PathBuf, PathBuf)>, Listing) {
     #[cfg(test)]
@@ -2367,6 +2498,27 @@ impl<'a> Folders<'a> {
         Ok(set)
     }
 
+    /// Whether `page`, as an earlier load gave it, binds the modules it would if it were read again now. Only its own
+    /// `modules` list is resolved again: the caller has checked that its `_dir.toml` files and their bindings are
+    /// as they were. A name resolves by looking for files, so one can resolve to another module, or to none, once a
+    /// module file comes or goes, though no file the page was loaded from changed.
+    fn binds_as_before(&self, page: &Page) -> bool {
+        let Some(own) = page.own_modules.as_deref() else {
+            return true;
+        };
+        let rel_dir = page.rel.parent().unwrap_or(Path::new(""));
+        let layers = self.dirs.map_or_else(Vec::new, |d| d.layers_for(rel_dir));
+        let mut set = ModuleSet::default();
+        for (_, file) in &layers {
+            if let Some(dir_set) = self.dir_sets.get(*file) {
+                set.extend(dir_set);
+            }
+        }
+        let (own_set, errors) = bindings::module_set(&[], Some(own), &page.source, self.registry);
+        set.extend(&own_set);
+        errors.is_empty() && set == page.modules
+    }
+
     /// Compiles every module bound anywhere, each once. Modules already reported failing (`reported`) aren't
     /// reported again.
     fn compile(
@@ -2506,7 +2658,7 @@ fn load_page_from(
         draft_excluded: false,
         pre_block: None,
         modules,
-        binds_modules: own_modules.is_some(),
+        own_modules: own_modules.map(Box::new),
         rules,
     })
 }
@@ -2637,7 +2789,7 @@ mod tests {
             draft_excluded: false,
             pre_block: None,
             modules: ModuleSet::default(),
-            binds_modules: false,
+            own_modules: None,
             rules: RuleSet::all(),
         }
     }
@@ -2834,25 +2986,9 @@ mod tests {
         assert!(!reused.links.is_empty());
     }
 
-    /// Keeps [`check::LEGACY_SORT`] set while it lives, and clears it when dropped, a panic included, so no test can
-    /// leave the rest of the binary on the old path. Only one test sets it.
-    struct LegacySort;
-
-    impl LegacySort {
-        fn on() -> Self {
-            check::LEGACY_SORT.store(true, std::sync::atomic::Ordering::Relaxed);
-            LegacySort
-        }
-    }
-
-    impl Drop for LegacySort {
-        fn drop(&mut self) {
-            check::LEGACY_SORT.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     /// A site whose findings come from every page, from its layout and an include, from links and images a data file
-    /// supplies, from anchors, unbuilt links and a static template, sorted the new way and the old way.
+    /// supplies, from anchors, unbuilt links and a static template, and which the render's sort puts in the same order
+    /// as the old key sort does on the same findings shuffled.
     #[test]
     fn findings_sort_the_same_as_the_key_sort_on_a_whole_site() {
         let mut files: Vec<(String, String)> = vec![
@@ -2896,15 +3032,24 @@ mod tests {
         if let Err(failure) = &new {
             panic!("{:#?}", failure.errors);
         }
-        let old = {
-            let _legacy = LegacySort::on();
-            render_site(tmp.path())
-        };
-        let findings = |r: &Result<(Output, BuildReport), Failure>| match r {
+        let new = match &new {
             Ok((_, report)) => report.findings.clone(),
             Err(failure) => failure.findings.clone(),
         };
-        let (new, old) = (findings(&new), findings(&old));
+        let mut old = new.clone();
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        for i in (1..old.len()).rev() {
+            old.swap(i, next(i + 1));
+        }
+        assert_ne!(old, new);
+        check::legacy_sort(&mut old);
+        old.dedup();
         assert!(new.len() > 150, "{} findings", new.len());
         let rules: HashSet<Rule> = new.iter().map(|f| f.rule).collect();
         assert!(rules.len() >= 5, "{rules:?}");

@@ -717,14 +717,16 @@ fn serve_prints_only_new_warnings_after_a_rebuild() {
     assert_eq!(warning_lines(&added), 1, "stderr: {added}");
     assert!(added.contains("[learn more](/)"), "stderr: {added}");
     assert!(
-        added.lines().any(|l| l == "3 warnings (1 new)"),
+        added.lines().any(|l| l == "3 warnings in 1 file (1 new)"),
         "stderr: {added}"
     );
 
     let removed = edit_and_read(&serve, &tmp, "# T\n\n[click here](/)\n\n[read more](/)\n");
     assert_eq!(warning_lines(&removed), 0, "stderr: {removed}");
     assert!(
-        removed.lines().any(|l| l == "2 warnings (1 fixed)"),
+        removed
+            .lines()
+            .any(|l| l == "2 warnings in 1 file (1 fixed)"),
         "stderr: {removed}"
     );
 
@@ -734,7 +736,10 @@ fn serve_prints_only_new_warnings_after_a_rebuild() {
         "# Other title\n\n[click here](/)\n\n[read more](/)\n",
     );
     assert_eq!(warning_lines(&same), 0, "stderr: {same}");
-    assert!(same.lines().any(|l| l == "2 warnings"), "stderr: {same}");
+    assert!(
+        same.lines().any(|l| l == "2 warnings in 1 file"),
+        "stderr: {same}"
+    );
 }
 
 #[test]
@@ -779,7 +784,7 @@ fn serve_does_not_repeat_warnings_after_a_failed_rebuild() {
     assert!(
         wait_until(Duration::from_secs(5), || serve_stderr(&serve)[before..]
             .lines()
-            .any(|l| l == "2 warnings")),
+            .any(|l| l == "2 warnings in 1 file")),
         "stderr: {}",
         serve_stderr(&serve)
     );

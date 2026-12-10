@@ -44,7 +44,11 @@ fn dates_from(git: Option<&GitState>, sources: &[&Path]) -> HashMap<PathBuf, Dat
 pub(crate) struct GitCache {
     kept: std::sync::Mutex<Option<Kept>>,
     /// How many times the state was read from git, for tests.
+    #[cfg(test)]
     pub(crate) reads: std::sync::atomic::AtomicUsize,
+    /// Makes the next read behave as if `git` failed, for tests.
+    #[cfg(test)]
+    pub(crate) fail_next: std::sync::atomic::AtomicBool,
 }
 
 struct Kept {
@@ -73,6 +77,8 @@ struct Key {
     refs: Vec<Option<Vec<u8>>>,
     /// `packed-refs`, the index and the reftable list in each git folder: size and time.
     stats: Vec<Option<(u64, Option<SystemTime>)>>,
+    /// The files in `refs/replace` of the common git folder, by name: size and time.
+    replace: Vec<(std::ffi::OsString, (u64, Option<SystemTime>))>,
 }
 
 /// Variables that move the repository or its index somewhere a key can't follow.
@@ -95,18 +101,35 @@ impl GitCache {
             .as_ref()
             .is_some_and(|k| !uncached && !k.stale && k.key == before);
         if !fresh {
+            #[cfg(test)]
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let started = SystemTime::now();
             let (state, dirs) = GitState::read_with_dirs(root);
+            #[cfg(test)]
+            let state = if self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                None
+            } else {
+                state
+            };
             let after = key(root, dirs.as_ref());
             let now = SystemTime::now();
-            let racy =
-                after.stats.iter().flatten().any(|(_, modified)| {
-                    crate::incremental::changes::racy(*modified, started, now)
-                });
+            let racy = after
+                .stats
+                .iter()
+                .flatten()
+                .chain(after.replace.iter().map(|(_, s)| s))
+                .any(|(_, modified)| crate::incremental::changes::racy(*modified, started, now));
             *kept = Some(Kept {
-                stale: racy || after != before,
+                // A read that failed in a repository with commits is read again, since nothing in the key says why it
+                // failed. One with no commit yet has nothing to read, and its first commit changes the key.
+                // A repository whose `git log` keeps failing reads git on every rebuild; dates fall back to file times.
+                stale: racy
+                    || after != before
+                    || (dirs.is_some() && state.is_none() && GitState::has_commit(root)),
                 key: after,
                 dirs,
                 state,
@@ -130,6 +153,7 @@ fn key(root: &Path, dirs: Option<&GitDirs>) -> Key {
             head: None,
             refs: Vec::new(),
             stats: Vec::new(),
+            replace: Vec::new(),
         };
     };
     let head = std::fs::read(dirs.git_dir.join("HEAD")).ok();
@@ -150,11 +174,27 @@ fn key(root: &Path, dirs: Option<&GitDirs>) -> Key {
             .ok()
             .map(|m| (m.len(), m.modified().ok()))
     };
+    let replace_dir = dirs.common_dir.join("refs/replace");
+    let mut replace: Vec<_> = std::fs::read_dir(&replace_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((e.file_name(), (m.len(), m.modified().ok())))
+        })
+        .collect();
+    replace.sort();
     Key {
         chain,
         head,
         refs,
+        replace,
         stats: vec![
+            // Replacement objects, grafts and a shallow clone's cut-off all rewrite history as `git log` sees it.
+            stat(dirs.common_dir.join("shallow")),
+            stat(dirs.common_dir.join("info/grafts")),
+            stat(replace_dir),
             stat(dirs.common_dir.join("packed-refs")),
             stat(dirs.git_dir.join("index")),
             // A reftable repository keeps every ref there, and `HEAD` never changes.
@@ -181,6 +221,11 @@ impl GitState {
             Some((top, dirs)) => (Self::read_at(root, top), Some(dirs)),
             None => (None, None),
         }
+    }
+
+    /// Whether `HEAD` names a commit, which a repository just made doesn't have.
+    fn has_commit(root: &Path) -> bool {
+        git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some()
     }
 
     fn read_at(root: &Path, top: PathBuf) -> Option<GitState> {
@@ -762,6 +807,112 @@ mod tests {
         settle();
         assert!(reads("git rm --cached") >= 1);
         assert_eq!(reads("nothing changed"), 0);
+    }
+
+    /// A repository with one commit holding `a.md`, and the cache's first read of it done and settled.
+    fn cached_repo(tmp: &TempDir) -> (super::GitCache, std::path::PathBuf) {
+        let root = tmp.path();
+        let a = root.join("a.md");
+        fs::write(&a, "a").unwrap();
+        run_git(root, &["init", "-q"], None);
+        commit_all(root, "2020-01-02T12:00:00Z");
+        settle_git_files(root);
+        (super::GitCache::default(), a)
+    }
+
+    /// Dates every file in `.git` a minute back, so none is too recent to trust.
+    fn settle_git_files(root: &Path) {
+        let back = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for entry in walkdir::WalkDir::new(root.join(".git"))
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file()
+                && let Ok(f) = fs::File::options().write(true).open(entry.path())
+            {
+                f.set_modified(back).unwrap();
+            }
+        }
+    }
+
+    /// Dates one file a minute back, leaving every other file's size and time alone.
+    fn settle_file(path: &Path) {
+        let back = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(back)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_git_read_is_tried_again() {
+        if !git_available() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = TempDir::new().unwrap();
+        let (cache, a) = cached_repo(&tmp);
+        let root = tmp.path();
+        let sources = [a.as_path()];
+        // The first read learns where the repository is, so the key changes under it and a second one follows.
+        cache.source_dates(root, &sources);
+        cache.source_dates(root, &sources);
+        assert_eq!(cache.reads.load(Relaxed), 2);
+        fs::write(&a, "b").unwrap();
+        commit_all(root, "2021-03-04T12:00:00Z");
+        settle_git_files(root);
+        cache.fail_next.store(true, Relaxed);
+        let failed = cache.source_dates(root, &sources);
+        assert_eq!(failed.get(&a).copied(), mtime_date(&a));
+        let again = cache.source_dates(root, &sources);
+        assert_eq!(cache.reads.load(Relaxed), 4);
+        assert_eq!(again, source_dates(root, &sources));
+        assert_eq!(again.get(&a).copied(), Some(date(2021, 3, 4)));
+    }
+
+    #[test]
+    fn shallow_replace_and_grafts_invalidate_the_git_state() {
+        if !git_available() {
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let tmp = TempDir::new().unwrap();
+        let (cache, a) = cached_repo(&tmp);
+        let root = tmp.path();
+        fs::write(&a, "b").unwrap();
+        commit_all(root, "2021-03-04T12:00:00Z");
+        let first = git_output(root, &["rev-parse", "HEAD~1"]);
+        let second = git_output(root, &["rev-parse", "HEAD"]);
+        settle_git_files(root);
+        let sources = [a.as_path()];
+        // The first read learns where the repository is, so the key changes under it and a second one follows.
+        cache.source_dates(root, &sources);
+        cache.source_dates(root, &sources);
+        assert_eq!(cache.reads.load(Relaxed), 2);
+        cache.source_dates(root, &sources);
+        assert_eq!(cache.reads.load(Relaxed), 2, "nothing changed");
+        let git = root.join(".git");
+        let replace = git.join("refs/replace");
+        fs::create_dir_all(&replace).unwrap();
+        fs::create_dir_all(git.join("info")).unwrap();
+        let files = [
+            (git.join("shallow"), String::new()),
+            (git.join("info/grafts"), String::new()),
+            (replace.join(&first), format!("{second}\n")),
+        ];
+        for (n, (file, text)) in files.iter().enumerate() {
+            fs::write(file, text).unwrap();
+            settle_file(file);
+            cache.source_dates(root, &sources);
+            assert_eq!(cache.reads.load(Relaxed), n + 3, "{}", file.display());
+        }
+        // Changing a replace ref that already exists.
+        fs::write(replace.join(&first), format!("{first}\n")).unwrap();
+        settle_file(&replace.join(&first));
+        cache.source_dates(root, &sources);
+        assert_eq!(cache.reads.load(Relaxed), 6, "changed replace ref");
     }
 
     /// In a reftable repository `HEAD` never changes and there are no loose refs, so a reset or an amend that leaves

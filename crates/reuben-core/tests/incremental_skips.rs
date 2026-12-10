@@ -20,10 +20,16 @@ struct Harness {
     root: PathBuf,
     session: Incremental,
     touched: BTreeSet<PathBuf>,
+    /// Whether each successful report's findings go back to the session, as `serve` hands them back.
+    recycle: bool,
 }
 
 impl Harness {
     fn new(files: &[(&str, &str)]) -> Self {
+        Self::with_recycling(files, true)
+    }
+
+    fn with_recycling(files: &[(&str, &str)], recycle: bool) -> Self {
         let dir = TempDir::new().unwrap();
         let root = dir.path().join("site");
         for (path, text) in files {
@@ -35,6 +41,7 @@ impl Harness {
             root,
             session,
             touched: BTreeSet::new(),
+            recycle,
         };
         h.rebuild();
         h
@@ -65,6 +72,10 @@ impl Harness {
             &comparable(&rebuilt.result, &self.root),
             &comparable(&clean, &self.root),
         );
+        let generation = rebuilt.generation();
+        if let (true, Ok((_, report))) = (self.recycle, rebuilt.result) {
+            self.session.recycle(generation, report.findings);
+        }
         rebuilt.stats
     }
 
@@ -212,6 +223,24 @@ fn a_page_whose_findings_change_while_the_others_stay() {
     h.write("content/a.md", &page("A", "# A\n\n#### Deep\n"));
     assert_eq!(h.rebuild().rendered, 1);
     assert_eq!(h.findings(), before);
+}
+
+#[test]
+fn a_session_that_never_recycles_is_still_correct() {
+    let files = findings_site();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let mut h = Harness::with_recycling(&refs, false);
+    let before = h.findings();
+    h.write(
+        "content/a.md",
+        &page("A", "# A\n\n## Fixed\n\n![](/x.png)\n"),
+    );
+    assert_eq!(h.rebuild().rendered, 1);
+    assert_ne!(h.findings(), before);
+    h.write("content/b.md", &page("B", "# B\n\n[c](/c/)\n"));
+    assert_eq!(h.rebuild().rendered, 1);
+    h.write("content/a.md", &page("A", "# A\n\n#### Deep\n"));
+    assert_eq!(h.rebuild().rendered, 1);
 }
 
 #[test]
@@ -541,4 +570,90 @@ fn missing_field_across_a_reused_load() {
     h.write("content/a.md", &page("A", "# A\n\nNo hero now.\n"));
     h.rebuild();
     assert!(h.findings().contains("hero"), "{}", h.findings());
+}
+
+/// Drafts, which a session without `--drafts` never builds, and `static/` templates, both of which a load takes from
+/// the last one while their own files are unchanged, beside edits to other pages and to themselves.
+#[test]
+fn drafts_and_static_templates_across_reused_loads() {
+    let mut h = harness(&[
+        ("reuben.toml", "title = \"T\"\n".into()),
+        ("layouts/default.html", LAYOUT.into()),
+        ("content/index.md", page("Home", "# Home\n\n[x](/wip/x/)\n")),
+        ("content/a.md", page("A", "# A\n")),
+        (
+            "content/wip/index.md",
+            "---\ntitle: W\ndraft: true\n---\n# W\n".into(),
+        ),
+        ("content/wip/x.md", page("X", "# X\n")),
+        (
+            "content/solo.md",
+            "---\ntitle: S\ndraft: true\n---\n# S\n".into(),
+        ),
+        (
+            "static/feed.xml",
+            "---\ntitle: Feed\n---\n<feed>{{ page.title }}</feed>\n".into(),
+        ),
+        (
+            "static/old.xml",
+            "---\ntitle: Old\ndraft: true\n---\n<old/>\n".into(),
+        ),
+    ]);
+    h.write("content/a.md", &page("A", "# A\n\nEdited.\n"));
+    h.rebuild();
+    h.write("content/wip/x.md", &page("X", "# X\n\nEdited.\n"));
+    h.rebuild();
+    h.write(
+        "static/feed.xml",
+        "---\ntitle: Feed 2\n---\n<feed>{{ page.title }}</feed>\n",
+    );
+    h.rebuild();
+    h.write("content/a.md", &page("A", "# A\n\nAgain.\n"));
+    h.rebuild();
+    // The folder's `index.md` stops being a draft, so its pages join the build and the link resolves, then leave.
+    h.write("content/wip/index.md", &page("W", "# W\n"));
+    h.rebuild();
+    h.write("content/a.md", &page("A", "# A\n\nThird.\n"));
+    h.rebuild();
+    h.write(
+        "content/wip/index.md",
+        "---\ntitle: W\ndraft: true\n---\n# W\n",
+    );
+    h.rebuild();
+    h.write("static/old.xml", "---\ntitle: Old\n---\n<old/>\n");
+    h.rebuild();
+    h.write("static/feed.rhai", "let x = 1;\n");
+    h.rebuild();
+    h.write("content/a.md", &page("A", "# A\n\nFourth.\n"));
+    h.rebuild();
+    h.remove("static/feed.rhai");
+    h.rebuild();
+    h.write("content/a.md", &page("A", "# A\n\nFifth.\n"));
+    h.rebuild();
+}
+
+/// A page's module name resolves to the theme's module until the site gets one of that name, with no file of the
+/// page's changing, and back again when it goes.
+#[test]
+fn a_bound_name_that_resolves_to_another_module() {
+    let mut h = harness(&[
+        ("reuben.toml", "title = \"T\"\ntheme = \"t\"\n".into()),
+        ("layouts/default.html", LAYOUT.into()),
+        ("t/modules/m.rhai", "fn who() { \"theme\" }\n".into()),
+        (
+            "content/own.md",
+            "---\ntitle: Own\nmodules: [\"m\"]\n---\n# Own\n\n{{ m::who() }}\n".into(),
+        ),
+        ("content/a.md", page("A", "# A\n")),
+    ]);
+    h.write("content/a.md", &page("A", "# A\n\nEdited.\n"));
+    h.rebuild();
+    h.write("modules/m.rhai", "fn who() { \"site\" }\n");
+    h.rebuild();
+    h.write("content/a.md", &page("A", "# A\n\nAgain.\n"));
+    h.rebuild();
+    h.remove("modules/m.rhai");
+    h.rebuild();
+    h.write("content/a.md", &page("A", "# A\n\nThird.\n"));
+    h.rebuild();
 }

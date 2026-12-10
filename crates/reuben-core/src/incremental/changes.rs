@@ -46,7 +46,8 @@ impl Look {
 
 /// Every file the graph depends on, as last seen. Size and modification time are compared first, as Git's index and
 /// Cargo do, and the content is hashed only when they differ, when the print is racy, or when the watcher reported
-/// the path.
+/// the path. A file rewritten with the same size and modified time, outside the racy window, is seen as unchanged
+/// until something else changes it, as in `git`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Prints {
     files: HashMap<PathBuf, Print>,
@@ -125,6 +126,17 @@ impl Prints {
     /// have been read before or after the edit, so its print is racy and it counts as changed next time.
     pub fn take(&mut self, path: &Path, since: SystemTime) {
         self.files.insert(path.to_path_buf(), print_of(path, since));
+    }
+
+    /// Copies `from`'s print of `path` here. Whether `from` had one.
+    pub(crate) fn carry(&mut self, from: &Prints, path: &Path) -> bool {
+        match from.files.get(path) {
+            Some(print) => {
+                self.files.insert(path.to_path_buf(), print.clone());
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether `path` has a print.
