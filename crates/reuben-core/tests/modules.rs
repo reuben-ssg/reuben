@@ -1750,3 +1750,65 @@ impl TempDirView {
         }
     }
 }
+
+/// A site whose `content/` links to a sibling folder, with the page at `content/index.md` importing `import`.
+#[cfg(unix)]
+fn linked_content_site(import: &str) -> (TempDir, TempDirView) {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("outside/index.md")
+        .write_str(&format!(
+            "---\ntitle: Home\n---\n{{{{ import \"{import}\" as m; m::f() }}}}\n"
+        ))
+        .unwrap();
+    std::fs::create_dir_all(tmp.path().join("site")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("site/content"))
+        .unwrap();
+    let view = TempDirView(tmp.path().join("site"));
+    (tmp, view)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_inside_the_site_pointing_outside_is_rejected_under_a_linked_content() {
+    let (tmp, site) = linked_content_site("../evil/secret.rhai");
+    let elsewhere = TempDir::new().unwrap();
+    elsewhere
+        .child("secret.rhai")
+        .write_str("fn f() { 999 }")
+        .unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), tmp.path().join("site/evil")).unwrap();
+    let errors = site.render().unwrap_err();
+    assert!(
+        errors[0].to_string().contains("leaves the site"),
+        "{errors:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nested_link_in_the_linked_content_folder_pointing_outside_is_rejected() {
+    let (tmp, site) = linked_content_site("./sub/secret.rhai");
+    let elsewhere = TempDir::new().unwrap();
+    elsewhere
+        .child("secret.rhai")
+        .write_str("fn f() { 999 }")
+        .unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), tmp.path().join("outside/sub")).unwrap();
+    let errors = site.render().unwrap_err();
+    assert!(
+        errors[0].to_string().contains("leaves the site"),
+        "{errors:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leaf_link_to_a_sibling_in_the_linked_content_folder_loads() {
+    let (tmp, site) = linked_content_site("./link.rhai");
+    tmp.child("outside/real.rhai")
+        .write_str("fn f() { 777 }")
+        .unwrap();
+    std::os::unix::fs::symlink("real.rhai", tmp.path().join("outside/link.rhai")).unwrap();
+    let out = site.render().unwrap();
+    assert!(out.contains("777"), "{out}");
+}
