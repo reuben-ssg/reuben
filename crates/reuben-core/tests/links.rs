@@ -643,10 +643,7 @@ fn other_form_link_is_a_warning() {
     let report = build_report(&tmp).unwrap();
     let got = unbuilt_messages(&report);
     assert_eq!(got.len(), 1, "{got:?}");
-    assert!(
-        got[0].contains("/about") && got[0].contains("/about/"),
-        "{got:?}"
-    );
+    assert!(got[0].contains("served at `/about/`"), "{got:?}");
 }
 
 #[test]
@@ -664,4 +661,22 @@ fn no_slash_site_links_resolve() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(got[0].contains("/blog/hello/"), "{got:?}");
     assert!(built(&tmp, "blog/hello.html").contains("Top"));
+}
+
+#[test]
+fn plain_anchors_reach_pages_through_their_html_address() {
+    let tmp = site_of(&[
+        (
+            "content/b.md",
+            &page("[a](/2019/hello#top)\n\n[b](/2019/hello.html#nope)\n\n[c](/2019/hello#nope2)"),
+        ),
+        (
+            "content/2019/hello.md",
+            "---\ntitle: T\naddress: /2019/hello.html\n---\n# Top\n",
+        ),
+    ]);
+    let report = build_report(&tmp).unwrap();
+    let got = link_target_findings(&report);
+    let lines: Vec<usize> = got.iter().map(|g| g.0).collect();
+    assert_eq!(lines, [6, 8], "{got:?}");
 }
