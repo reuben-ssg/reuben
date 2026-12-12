@@ -5,7 +5,8 @@ use std::path::Path;
 use jiff::civil;
 use unicode_normalization::UnicodeNormalization;
 
-/// Lower-cases, strips accents and joins runs of anything but ASCII letters, digits and `-` with one `-`.
+/// Lower-cases, strips accents, replaces each run of anything but ASCII letters, digits and `-` with one `-`,
+/// and trims `-` from both ends. Existing hyphens pass through unchanged.
 pub(crate) fn slugify(s: &str) -> String {
     let mut out = String::new();
     let mut pending_dash = false;
@@ -14,8 +15,8 @@ pub(crate) fn slugify(s: &str) -> String {
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
         .flat_map(char::to_lowercase)
     {
-        if c.is_ascii_alphanumeric() {
-            if pending_dash && !out.is_empty() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            if pending_dash {
                 out.push('-');
             }
             pending_dash = false;
@@ -24,7 +25,7 @@ pub(crate) fn slugify(s: &str) -> String {
             pending_dash = true;
         }
     }
-    out
+    out.trim_matches('-').to_string()
 }
 
 /// Splits a leading `YYYY-MM-DD-` off a file stem when it is a real date followed by more text.
@@ -280,6 +281,27 @@ mod tests {
         assert_eq!(slugify("  --A__b--  "), "a-b");
         assert_eq!(slugify("ﬁve"), "five");
         assert_eq!(slugify("日本"), "");
+    }
+
+    #[test]
+    fn slugify_passes_hyphens_through() {
+        assert_eq!(slugify("a--b"), "a--b");
+        assert_eq!(slugify("a - b"), "a---b");
+    }
+
+    #[test]
+    fn odd_categories_are_dropped_or_absent() {
+        let dir = Path::new("");
+        let mixed = json!(["Web", 3, null, "Rust"]);
+        assert_eq!(
+            expand("/:categories/", &facts(dir, Some(&mixed))),
+            "/web/rust/"
+        );
+        let number = json!(7);
+        assert_eq!(
+            expand("/:categories/:slug/", &facts(dir, Some(&number))),
+            "/hello/"
+        );
     }
 
     #[test]
