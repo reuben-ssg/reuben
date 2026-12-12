@@ -567,6 +567,16 @@ fn assert_len_shadowed(found: &[Finding]) {
 }
 
 #[test]
+fn method_style_len_in_a_module_is_reported() {
+    let tmp = site(&[
+        ("reuben.toml", ""),
+        ("modules/m.rhai", "fn len() { this.len() }\n"),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    assert_len_shadowed(&shadowed(&tmp));
+}
+
+#[test]
 fn build_skips_shadowed_function_by_default() {
     let tmp = shadowing_module_site("");
     assert_eq!(shadowed_in_build(&tmp), vec![]);
