@@ -490,10 +490,10 @@ impl IncludeRegistry {
         &self,
         engine: &Engine,
         name: &str,
-        args: Map,
+        mut args: Map,
         from: Option<&Path>,
     ) -> Result<Arc<Entry>, String> {
-        check_args(engine, name, &args)?;
+        check_args(engine, name, &mut args)?;
         let real = lookup::find(&self.roots, Kind::Include, name, from).map_err(|e| e.0)?;
         record::note_file(&real);
         if !real
@@ -1110,7 +1110,37 @@ fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Fail
 }
 
 /// An error naming the first value in `args`, however deep, that an include can't take.
-fn check_args(engine: &Engine, name: &str, args: &Map) -> Result<(), String> {
+/// An include's own `include` nested in `args` becomes the map it holds, as it was before `include` had a type of
+/// its own.
+fn check_args(engine: &Engine, name: &str, args: &mut Map) -> Result<(), String> {
+    /// `value` with every `include` in it made a map, or `None` when it holds none.
+    /// Only what leads to one is copied, so a shared value such as `site` is never written to.
+    fn plain(value: &Dynamic) -> Option<Dynamic> {
+        if let Some(nested) = value.read_lock::<IncludeArgs>() {
+            return Some(Dynamic::from_map(nested.map().clone()));
+        }
+        if let Some(map) = value.read_lock::<Map>() {
+            let mut changed: Option<Map> = None;
+            for (k, v) in map.iter() {
+                if let Some(v) = plain(v) {
+                    changed
+                        .get_or_insert_with(|| map.clone())
+                        .insert(k.clone(), v);
+                }
+            }
+            return changed.map(Dynamic::from_map);
+        }
+        if let Some(items) = value.read_lock::<rhai::Array>() {
+            let mut changed: Option<rhai::Array> = None;
+            for (i, v) in items.iter().enumerate() {
+                if let Some(v) = plain(v) {
+                    changed.get_or_insert_with(|| items.clone())[i] = v;
+                }
+            }
+            return changed.map(Dynamic::from_array);
+        }
+        None
+    }
     /// The path of the first unsupported value in `value`, found depth first in key order.
     fn first_bad(value: &Dynamic, path: String) -> Option<(String, &'static str)> {
         if let Some(map) = value.read_lock::<Map>() {
@@ -1131,6 +1161,11 @@ fn check_args(engine: &Engine, name: &str, args: &Map) -> Result<(), String> {
             || value.is_string()
             || value.is_char();
         (!plain).then(|| (path, value.type_name()))
+    }
+    for value in args.values_mut() {
+        if let Some(plain) = plain(value) {
+            *value = plain;
+        }
     }
     match args.iter().find_map(|(k, v)| first_bad(v, k.to_string())) {
         None => Ok(()),

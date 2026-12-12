@@ -7,7 +7,7 @@
 A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
 An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
 `include["x"]` is checked as `include.x` is, where it gave `()` for a missing parameter before.
-`include` in an include is no longer a map but a value of type `IncludeArgs`, so `type_of(include)` gives `"IncludeArgs"`; reading a key, `in`, `keys`, `values`, `len`, `is_empty`, `get` and passing it on with `include(name, include)` work as before.
+`include` in an include is no longer a map but a value of type `IncludeArgs`, so `type_of(include)` gives `"IncludeArgs"`; reading a key, `in`, `keys`, `values`, `len`, `is_empty`, `get` and passing it on with `include(name, include)` or inside a map, as in `include(name, #{ all: include })`, work as before.
 Comparing it with `==`, adding to it with `+` or `mixin`, `filter` and `to_json` no longer work on `include`.
 A function given `include`, as in `m::f(include)`, keeps the check, so a read of a parameter the call didn't pass is an error naming the function's file where it gave `()` before; test for an optional one with `"x" in p` or `p.get("x")`.
 

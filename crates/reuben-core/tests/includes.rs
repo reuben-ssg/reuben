@@ -1424,3 +1424,23 @@ fn a_function_given_include_names_itself_when_it_reads_a_missing_parameter() {
     assert!(text.contains("`modules/m.rhai`"), "{text}");
     assert!(!text.contains("include.subtitle"), "{text}");
 }
+
+#[test]
+fn an_include_can_nest_its_parameters_in_a_map() {
+    let tmp = site(&[
+        (
+            "includes/outer.md",
+            "{{ include(\"inner.md\", #{ all: include, list: [include] }) }}\n",
+        ),
+        (
+            "includes/inner.md",
+            "Hi {{ include.all.name }} {{ include.list[0].name }} {{ type_of(include.all) }}\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"outer.md\", #{ name: \"Ada\" }) }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("Hi Ada Ada map"), "{html}");
+}
