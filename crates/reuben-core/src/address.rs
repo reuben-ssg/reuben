@@ -94,6 +94,37 @@ pub(crate) fn civil_date(s: &str) -> Option<civil::Date> {
     ParsedDate::parse(s).map(|d| d.date())
 }
 
+/// A slug names one segment of an address, so it can't be empty, hold a `/`, or be `.` or `..`.
+pub(crate) fn check_slug(slug: &str) -> Result<(), String> {
+    if slug.is_empty() {
+        Err("`slug` can't be empty".to_string())
+    } else if slug.contains('/') {
+        Err(format!("`slug` \"{slug}\" can't contain `/`"))
+    } else if slug == "." || slug == ".." {
+        Err(format!("`slug` can't be `{slug}`"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The checks every address passes, both as written and once its tokens are filled in.
+fn check_address(s: &str) -> Result<(), String> {
+    if let Some(c) = s.chars().find(|c| matches!(c, '?' | '#' | '\\' | '\0')) {
+        return Err(format!(
+            "address `{}` can't contain `{}`",
+            s.escape_default(),
+            c.escape_default()
+        ));
+    }
+    if s.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err(format!("address `{s}` can't contain a `.` or `..` segment"));
+    }
+    if s.rsplit('/').next() == Some(".html") {
+        return Err(format!("address `{s}` names no file before `.html`"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Token {
     Year,
@@ -151,15 +182,7 @@ impl Pattern {
         if !s.starts_with('/') {
             return Err(format!("address `{s}` must start with `/`"));
         }
-        if let Some(c) = s.chars().find(|c| matches!(c, '?' | '#' | '\\' | '\0')) {
-            return Err(format!(
-                "address `{s}` can't contain `{}`",
-                c.escape_default()
-            ));
-        }
-        if s.split('/').any(|seg| seg == "." || seg == "..") {
-            return Err(format!("address `{s}` can't contain a `.` or `..` segment"));
-        }
+        check_address(s)?;
         let mut parts = Vec::new();
         let mut literal = String::new();
         let mut rest = s;
@@ -171,8 +194,8 @@ impl Pattern {
                     .find(|n: char| !n.is_ascii_lowercase())
                     .unwrap_or(after.len());
                 let name = &after[..len];
-                let token =
-                    Token::from_name(name).ok_or_else(|| format!("unknown token `:{name}`"))?;
+                let token = Token::from_name(name)
+                    .ok_or_else(|| format!("address `{s}` has an unknown token `:{name}`"))?;
                 if !literal.is_empty() {
                     parts.push(Part::Literal(std::mem::take(&mut literal)));
                 }
@@ -189,6 +212,8 @@ impl Pattern {
         Ok(Pattern { parts })
     }
 
+    // `expand` reports a missing date itself, so nothing outside the tests asks yet.
+    #[allow(dead_code)]
     pub(crate) fn needs_date(&self) -> bool {
         self.parts
             .iter()
@@ -210,6 +235,8 @@ impl Pattern {
             }
             collapsed.push(c);
         }
+        // A token's value can bring in what the pattern as written couldn't hold.
+        check_address(&collapsed)?;
         Ok(collapsed)
     }
 }
@@ -394,5 +421,30 @@ mod tests {
         f.title = "日本";
         let e = Pattern::parse("/:title/").unwrap().expand(&f).unwrap_err();
         assert!(e.contains("slugifies to nothing"), "{e}");
+    }
+
+    #[test]
+    fn expanded_addresses_are_checked_again() {
+        let dir = Path::new("");
+        let mut f = facts(dir, None);
+        for slug in ["a?b", "a#b", "a\\b", "a\0b", "..", "."] {
+            f.slug = slug;
+            let e = Pattern::parse("/p/:slug/").unwrap().expand(&f).unwrap_err();
+            assert!(e.contains("address"), "{slug}: {e}");
+        }
+        let e = Pattern::parse("/:categories.html")
+            .unwrap()
+            .expand(&f)
+            .unwrap_err();
+        assert!(e.contains(".html"), "{e}");
+        assert!(Pattern::parse("/a/.html").is_err());
+    }
+
+    #[test]
+    fn slugs_must_name_one_segment() {
+        for bad in ["", "a/b", ".", ".."] {
+            assert!(check_slug(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_slug("a b?").is_ok());
     }
 }

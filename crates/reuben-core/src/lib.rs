@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
 pub(crate) mod address;
 pub(crate) mod assets;
 pub mod blocks;

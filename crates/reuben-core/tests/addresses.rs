@@ -1,5 +1,8 @@
+use std::path::Path;
+
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
+use reuben_core::error::{Error, ErrorKind};
 use reuben_core::site::{BuildOptions, Failure, Site};
 
 fn site_of(files: &[(&str, &str)]) -> TempDir {
@@ -49,4 +52,244 @@ fn no_slash_site_writes_html_files() {
         assert!(dist.join(file).is_file(), "{file} missing");
     }
     assert!(!dist.join("blog/hello/index.html").exists());
+}
+
+fn fm(front: &str, body: &str) -> String {
+    format!("---\ntitle: T\n{front}\n---\n{body}\n")
+}
+
+fn dist(tmp: &TempDir) -> std::path::PathBuf {
+    tmp.path().join("dist")
+}
+
+fn assert_files(tmp: &TempDir, files: &[&str]) {
+    for file in files {
+        assert!(dist(tmp).join(file).is_file(), "{file} missing");
+    }
+}
+
+fn read(tmp: &TempDir, file: &str) -> String {
+    std::fs::read_to_string(dist(tmp).join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+}
+
+fn address_errors(errors: &[Error]) -> Vec<&Error> {
+    errors
+        .iter()
+        .filter(|e| matches!(e.kind, ErrorKind::Address(_)))
+        .collect()
+}
+
+fn ends(path: &Path, suffix: &str) -> bool {
+    path.ends_with(suffix)
+}
+
+#[test]
+fn a_page_without_new_fields_keeps_its_0_6_address() {
+    let tmp = site_of(&[
+        ("content/About Us.md", &page("about")),
+        ("content/blog/hello.md", &page("hello")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["About Us/index.html", "blog/hello/index.html"]);
+}
+
+#[test]
+fn slug_replaces_the_last_segment() {
+    let tmp = site_of(&[(
+        "content/blog/hello.md",
+        &fm("slug: greetings", "{{ page.slug }}"),
+    )]);
+    build(&tmp).unwrap();
+    assert!(read(&tmp, "blog/greetings/index.html").contains("greetings"));
+    assert!(!dist(&tmp).join("blog/hello").exists());
+}
+
+#[test]
+fn a_date_prefix_sets_date_and_slug() {
+    let tmp = site_of(&[
+        (
+            "content/blog/2024-05-01-hello.md",
+            &page("{{ page.date }} {{ page.slug }}"),
+        ),
+        (
+            "content/blog/2024-05-02-dated.md",
+            &fm("date: 2023-01-01", "{{ page.date }}"),
+        ),
+    ]);
+    build(&tmp).unwrap();
+    let hello = read(&tmp, "blog/hello/index.html");
+    assert!(hello.contains("2024-05-01 hello"), "{hello}");
+    let dated = read(&tmp, "blog/dated/index.html");
+    assert!(dated.contains("2023-01-01"), "{dated}");
+}
+
+#[test]
+fn a_bad_date_prefix_keeps_the_0_6_address() {
+    let tmp = site_of(&[("content/blog/2024-13-01-x.md", &page("x"))]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["blog/2024-13-01-x/index.html"]);
+}
+
+#[test]
+fn folder_pattern_applies_to_subfolders() {
+    let tmp = site_of(&[
+        (
+            "content/blog/_dir.toml",
+            "address = \"/blog/:year/:month/:slug/\"\n",
+        ),
+        ("content/blog/2024/2024-05-01-hello.md", &page("hello")),
+        ("content/blog/index.md", &page("blog")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["blog/2024/05/hello/index.html", "blog/index.html"]);
+}
+
+#[test]
+fn exact_address_in_front_matter() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("address: /about-us.html", "a")),
+        ("content/b.md", &fm("address: /about", "b")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["about-us.html", "about.html"]);
+    assert!(!dist(&tmp).join("about/index.html").exists());
+}
+
+#[test]
+fn index_honours_its_own_address_only() {
+    let tmp = site_of(&[
+        ("content/_dir.toml", "address = \"/x/:slug/\"\n"),
+        ("content/blog/index.md", &fm("address: /writing/", "w")),
+        ("content/docs/index.md", &page("docs")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["writing/index.html", "docs/index.html"]);
+}
+
+#[test]
+fn unknown_token_in_a_folder_is_one_error_naming_the_folder_file() {
+    let tmp = site_of(&[
+        (
+            "content/blog/_dir.toml",
+            "address = \"/blog/:yaer/:slug/\"\n",
+        ),
+        ("content/blog/a.md", &page("a")),
+        ("content/blog/b.md", &page("b")),
+        ("content/x.md", &page("{{ nope( }}")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let address = address_errors(&errors);
+    assert_eq!(address.len(), 1, "{errors:?}");
+    assert!(ends(&address[0].path, "content/blog/_dir.toml"));
+    assert!(address[0].to_string().contains(":yaer"), "{}", address[0]);
+    assert!(
+        errors.iter().any(|e| ends(&e.path, "content/x.md")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn missing_date_is_an_error_per_page() {
+    let tmp = site_of(&[
+        (
+            "content/blog/_dir.toml",
+            "address = \"/blog/:year/:slug/\"\n",
+        ),
+        ("content/blog/a.md", &page("a")),
+        ("content/blog/b.md", &page("b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let address = address_errors(&errors);
+    assert_eq!(address.len(), 2, "{errors:?}");
+    for (e, file) in address
+        .iter()
+        .zip(["content/blog/a.md", "content/blog/b.md"])
+    {
+        assert!(ends(&e.path, file), "{e}");
+        assert!(e.to_string().contains("_dir.toml"), "{e}");
+    }
+}
+
+#[test]
+fn title_that_slugifies_to_nothing_is_an_error() {
+    let tmp = site_of(&[(
+        "content/a.md",
+        "---\ntitle: 日本\naddress: /:title/\n---\nx\n",
+    )]);
+    let errors = build(&tmp).unwrap_err();
+    let address = address_errors(&errors);
+    assert_eq!(address.len(), 1, "{errors:?}");
+    assert!(ends(&address[0].path, "content/a.md"));
+}
+
+#[test]
+fn templates_keep_their_path_under_a_folder_address() {
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "address = \"/posts/:slug/\"\n"),
+        ("content/blog/feed.xml", "---\ntitle: F\n---\n<feed/>\n"),
+        ("content/blog/list.html", "---\ntitle: L\n---\n<p>l</p>\n"),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["blog/feed.xml", "blog/list/index.html"]);
+
+    let tmp = site_of(&[(
+        "content/own.html",
+        "---\ntitle: O\naddress: /own/\n---\n<p>o</p>\n",
+    )]);
+    let errors = build(&tmp).unwrap_err();
+    let address = address_errors(&errors);
+    assert_eq!(address.len(), 1, "{errors:?}");
+    assert!(ends(&address[0].path, "content/own.html"));
+    assert!(
+        address[0].to_string().contains("Markdown pages only"),
+        "{}",
+        address[0]
+    );
+}
+
+#[test]
+fn slug_with_a_slash_is_an_error() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("slug: a/b", "a")),
+        ("content/b.md", &fm("slug: \"..\"", "b")),
+        ("content/c.md", &fm("slug: \"\"", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let address = address_errors(&errors);
+    assert_eq!(address.len(), 3, "{errors:?}");
+}
+
+#[test]
+fn token_values_cannot_break_out_of_the_address() {
+    let tmp = site_of(&[
+        (
+            "content/a.md",
+            &fm("slug: \"a?b\"\naddress: /p/:slug/", "a"),
+        ),
+        (
+            "content/b.md",
+            &fm("slug: \"b#c\"\naddress: /p/:slug/", "b"),
+        ),
+        ("content/c.md", &fm("address: /:categories.html", "c")),
+        ("content/404.md", &fm("address: /missing/", "m")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let address = address_errors(&errors);
+    assert_eq!(address.len(), 4, "{errors:?}");
+    let e404 = address
+        .iter()
+        .find(|e| ends(&e.path, "content/404.md"))
+        .expect("404 error");
+    assert!(e404.to_string().contains("/404.html"), "{e404}");
+}
+
+#[test]
+fn a_404_ignores_an_inherited_address() {
+    let tmp = site_of(&[
+        ("content/_dir.toml", "address = \"/p/:slug/\"\n"),
+        ("content/404.md", &page("missing")),
+        ("content/a.md", &page("a")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["404.html", "p/a/index.html"]);
 }

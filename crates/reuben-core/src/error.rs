@@ -53,6 +53,9 @@ pub enum ErrorKind {
     Data(String),
     #[error("unknown accessibility rule `{0}`")]
     UnknownRule(String),
+    /// A bad `address` or `slug`, reported on the file that set it or on the page.
+    #[error("{0}")]
+    Address(String),
     #[error("layout `{0}` not found in the site or its theme")]
     LayoutNotFound(String),
     #[error("invalid layout name `{0}`: a layout is a plain file name in `layouts/`")]
@@ -107,6 +110,7 @@ impl Clone for ErrorKind {
             Self::Config(s) => Self::Config(s.clone()),
             Self::Data(s) => Self::Data(s.clone()),
             Self::UnknownRule(s) => Self::UnknownRule(s.clone()),
+            Self::Address(s) => Self::Address(s.clone()),
             Self::LayoutNotFound(s) => Self::LayoutNotFound(s.clone()),
             Self::InvalidLayoutName(s) => Self::InvalidLayoutName(s.clone()),
             Self::PageNotFound(s) => Self::PageNotFound(s.clone()),

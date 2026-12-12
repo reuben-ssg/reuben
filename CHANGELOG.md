@@ -6,8 +6,16 @@
 
 `trailing_slash` in `reuben.toml` (default `true`) picks the form of every page address: `false` serves `/blog/hello` from `blog/hello.html` instead of `/blog/hello/` from `blog/hello/index.html`.
 The home page stays `/` and `404.md` stays `/404.html` either way.
+`address` in front matter or a `_dir.toml` sets a Markdown page's address, either exactly (`/about-us.html`) or as a pattern of tokens (`/blog/:year/:month/:slug/`) that applies to a folder and its subfolders.
+The tokens are `:year`, `:month`, `:day`, `:slug`, `:filename`, `:title` (slugified), `:section`, `:path` and `:categories`; an address ending in `/` is written as `…/index.html`, one ending in `.html` as that file, and any other as `….html`.
+An `index.md` takes only an `address` from its own front matter, and templates and `404.md` keep their paths.
+A bad pattern in a `_dir.toml` is one error naming that file, and a page that can't fill a token, such as a page without a `date` under `:year`, is an error naming the page.
+`slug` in front matter replaces the last segment of a page's address and is what `page.slug` shows.
+A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` to `2024-05-01`, unless front matter sets one, and its slug to `hello`, so it is served at `/blog/hello/`; only a real calendar date at the very start counts.
 
 ### Changed scripting
+
+`slug` and `address` are no longer free-form extra front matter fields (breaking): a site that used `slug` as a field of its own now gets it used as the page's slug, which moves the page, and `address` sets the page's address.
 
 A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
 An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
@@ -18,6 +26,7 @@ A function given `include`, as in `m::f(include)`, keeps the check, so a read of
 
 ### Changed output
 
+A page whose file name starts with a date, such as `blog/2024-05-01-hello.md`, moves from `/blog/2024-05-01-hello/` to `/blog/hello/` (breaking); set `slug: 2024-05-01-hello` to keep its address.
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
 Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.
@@ -72,6 +81,7 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `Rebuilt` gained a private field, so struct literals and exhaustive destructures no longer compile; match it with `..` and read the new `generation()`.
 `layout::render_layout` takes the page's final table of contents, so its includes' headings get ids unique against it, and `page::RenderedBody` gained a `toc` field holding it.
 `script::IncludedHeading` gained a `scope` field, the byte range of the include copy whose `#fragment` links are renamed with the heading.
+`FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
 
 ## 0.6.0 (2026-12-07)
 

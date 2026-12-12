@@ -268,6 +268,8 @@ mod tests {
                 date: None,
                 layout: None,
                 weight: None,
+                slug: None,
+                address: None,
                 extra: serde_json::Map::new(),
             },
             body: body.into(),
@@ -275,6 +277,12 @@ mod tests {
             rel: PathBuf::from(rel),
             sidecar: None,
             route: route_for_page(Path::new(rel), true),
+            slug: Path::new(rel)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            dated_url: None,
             front_matter_sources: Default::default(),
             draft_excluded: false,
             pre_block: None,

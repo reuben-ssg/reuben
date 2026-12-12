@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use reuben_a11y::{LocalLink, Rule, RuleSet};
 
+use crate::address::{Facts, Pattern, check_slug, date_prefix};
 use crate::assets::{self, AssetMap};
 use crate::check::{self, Finding, TreeReport};
 use crate::collections;
@@ -28,7 +29,7 @@ use crate::layout::Layouts;
 use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
 use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, prepare_staging};
 use crate::page::{Failed, PreBlock};
-use crate::route::{Route, route_for_page, route_for_template};
+use crate::route::{Route, route_for_address, route_for_page, route_for_template};
 use crate::scan::{self, ScanCache};
 use crate::script::bindings::{self, ModuleSet};
 use crate::script::helpers::url_for;
@@ -66,6 +67,11 @@ pub struct Page {
     /// The sibling `<stem>.rhai`, if present.
     pub sidecar: Option<PathBuf>,
     pub route: Route,
+    /// What scripts see as `page.slug`: front matter `slug`, else the file name without its date prefix.
+    pub slug: String,
+    /// The URL 0.6 gave a page that a date prefix moved, kept while neither its own `slug` nor an `address` is in
+    /// effect for it.
+    pub dated_url: Option<String>,
     /// The file that set each front matter value, keyed by dotted path.
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
@@ -802,7 +808,7 @@ impl Site {
             (
                 rel.clone(),
                 Target {
-                    url: route_for_page(rel, self.config.trailing_slash).url,
+                    url: default_route(rel, self.config.trailing_slash).url,
                     excluded_draft: false,
                 },
             )
@@ -2712,11 +2718,25 @@ fn load_page_from(
                 });
             }
         };
+    let mut front_matter = front_matter;
+    let mut sources = merged.sources;
+    let Placed {
+        route,
+        slug,
+        dated_url,
+    } = place(
+        kind,
+        path,
+        rel,
+        &mut front_matter,
+        &mut sources,
+        trailing_slash,
+    )
+    .map_err(|errors| LoadFailure {
+        errors,
+        from_defaults: Vec::new(),
+    })?;
     let sidecar = listing.sidecar(path);
-    let route = match kind {
-        PageKind::Markdown => route_for_page(rel, trailing_slash),
-        PageKind::Template { .. } => route_for_template(rel, trailing_slash),
-    };
     Ok(Page {
         kind,
         from_static: dirs.is_none(),
@@ -2727,13 +2747,154 @@ fn load_page_from(
         sidecar,
         front_matter,
         route,
-        front_matter_sources: merged.sources,
+        slug,
+        dated_url,
+        front_matter_sources: sources,
         draft_excluded: false,
         pre_block: None,
         modules,
         own_modules: own_modules.map(Box::new),
         rules,
     })
+}
+
+/// Where a page is written, the slug it shows, and the 0.6 URL of a page its date prefix moved.
+struct Placed {
+    route: Route,
+    slug: String,
+    dated_url: Option<String>,
+}
+
+/// Routes a page by its `address`, `slug` and date prefix. A date prefix fills in a missing `date`, and the page is
+/// recorded as its source. Every problem with the slug or address is returned.
+fn place(
+    kind: PageKind,
+    path: &Path,
+    rel: &Path,
+    fm: &mut FrontMatter,
+    sources: &mut BTreeMap<String, PathBuf>,
+    trailing_slash: bool,
+) -> Result<Placed, Vec<Error>> {
+    let fail = |message: String| Error::new(path, ErrorKind::Address(message));
+    let address_from = fm
+        .address
+        .as_ref()
+        .and_then(|_| sources.get("address"))
+        .cloned();
+    let own_address = address_from.as_deref() == Some(path);
+    let stem = rel
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let is_index = matches!(kind, PageKind::Markdown) && stem == "index";
+    let is_404 = matches!(kind, PageKind::Markdown) && rel == Path::new("404.md");
+
+    if matches!(kind, PageKind::Template { .. }) || is_404 {
+        let mut errors = Vec::new();
+        if own_address {
+            errors.push(fail(if is_404 {
+                "`404.md` is always served at `/404.html`, so it can't set `address`".to_string()
+            } else {
+                "`address` applies to Markdown pages only; a template keeps its path".to_string()
+            }));
+        }
+        if let Some(e) = fm.slug.as_deref().and_then(|s| check_slug(s).err()) {
+            errors.push(fail(e));
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let route = if is_404 {
+            route_for_page(rel, trailing_slash)
+        } else {
+            route_for_template(rel, trailing_slash)
+        };
+        let slug = fm.slug.clone().unwrap_or_else(|| last_segment(&route.url));
+        return Ok(Placed {
+            route,
+            slug,
+            dated_url: None,
+        });
+    }
+
+    let prefix = if is_index { None } else { date_prefix(&stem) };
+    let filename = prefix.map_or(stem.as_str(), |(_, rest)| rest).to_string();
+    if let Some((date, _)) = prefix
+        && fm.date.is_none()
+    {
+        fm.date = Some(date.to_string());
+        sources.insert("date".into(), path.to_path_buf());
+    }
+    let slug = match (&fm.slug, is_index) {
+        (Some(s), _) => s.clone(),
+        (None, true) => rel
+            .parent()
+            .and_then(Path::file_name)
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        (None, false) => filename.clone(),
+    };
+    // The root `index.md` has no folder name to take, which is its 0.6 slug.
+    if (fm.slug.is_some() || !is_index)
+        && let Err(e) = check_slug(&slug)
+    {
+        return Err(vec![fail(e)]);
+    }
+    let address = address_from
+        .as_deref()
+        .filter(|_| !is_index || own_address)
+        .zip(fm.address.as_deref());
+    let route = match address {
+        Some((from, written)) => {
+            let facts = Facts {
+                slug: &slug,
+                filename: &filename,
+                title: &fm.title,
+                date: fm.date.as_deref(),
+                rel_dir: rel.parent().unwrap_or(Path::new("")),
+                categories: fm.extra.get("categories"),
+            };
+            let expanded = Pattern::parse(written).and_then(|p| p.expand(&facts));
+            match expanded {
+                Ok(a) => route_for_address(&a),
+                Err(e) if from == path => return Err(vec![fail(e)]),
+                Err(e) => {
+                    return Err(vec![fail(format!(
+                        "{e} (the address `{written}` is set in {})",
+                        from.display()
+                    ))]);
+                }
+            }
+        }
+        None if slug == stem || is_index => route_for_page(rel, trailing_slash),
+        None => route_for_page(&rel.with_file_name(format!("{slug}.md")), trailing_slash),
+    };
+    let dated_url = (prefix.is_some() && fm.slug.is_none() && address.is_none())
+        .then(|| route_for_page(rel, trailing_slash).url);
+    Ok(Placed {
+        route,
+        slug,
+        dated_url,
+    })
+}
+
+/// A page's 0.6 slug: the last segment of its URL.
+fn last_segment(url: &str) -> String {
+    url.trim_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The route a page that failed to load would have had without `slug` or `address`: by its path, with any date
+/// prefix taken off its file name.
+fn default_route(rel: &Path, trailing_slash: bool) -> Route {
+    let stem = rel.file_stem().map(|s| s.to_string_lossy());
+    match stem.as_deref().and_then(date_prefix) {
+        Some((_, rest)) => {
+            route_for_page(&rel.with_file_name(format!("{rest}.md")), trailing_slash)
+        }
+        None => route_for_page(rel, trailing_slash),
+    }
 }
 
 /// The merged front matter's `a11y` table, which may switch rules off for the page.
@@ -2858,6 +3019,8 @@ mod tests {
             rel: PathBuf::from("side.css"),
             sidecar: sidecar.map(PathBuf::from),
             route: route_for_template(Path::new("side.css"), true),
+            slug: "side.css".into(),
+            dated_url: None,
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
             pre_block: None,
