@@ -174,6 +174,7 @@ impl Entry {
                 .parts
                 .iter()
                 .map(|Part { span, message, .. }| match span {
+                    Some(span) if names_line(message, &self.named, span.line) => message.clone(),
                     Some(span) => format!("in `{}` at line {}: {message}", self.named, span.line),
                     None => format!("in `{}`: {message}", self.named),
                 })
@@ -182,6 +183,12 @@ impl Entry {
             _ => String::new(),
         }
     }
+}
+
+/// Whether `message` starts by naming the include `named` and its line `line` itself, so a prefix saying where would
+/// repeat it.
+fn names_line(message: &str, named: &str, line: usize) -> bool {
+    message.starts_with(&format!("`{named}` line {line} "))
 }
 
 thread_local! {
@@ -411,6 +418,7 @@ impl IncludeRegistry {
                 .parts
                 .iter()
                 .map(|Part { span, message, .. }| match span {
+                    Some(span) if names_line(message, &entry.named, span.line) => message.clone(),
                     Some(span) => format!("line {}: {message}", span.line),
                     None => message.clone(),
                 })
@@ -699,7 +707,7 @@ impl IncludeRegistry {
             return Err((
                 Some(Span { line: 1, column: 1 }),
                 format!(
-                    "`{named}` starts with front matter, which an include can't have; pass values in the `include()` map instead"
+                    "`{named}` starts with front matter, which an include can't have; pass values in the `include()` map instead, or, if the first line is meant as a thematic break, write it as `***`"
                 ),
             )
                 .into());

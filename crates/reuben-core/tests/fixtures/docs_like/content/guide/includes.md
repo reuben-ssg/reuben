@@ -110,7 +110,8 @@ The strings in that block use double quotes, because Rhai's backtick strings don
 The headings in an include join the page's table of contents, so `page.toc` and the "on this page" list show them.
 When a page uses the same include twice, the second copy's heading ids get `-1`, then `-2`, as a page's own repeated headings do, so every anchor stays unique: the second price list above gets `id="price-list-1"`.
 A `#fragment` link in an include points at the heading in its own copy.
-Headings from `markdown()` get ids and join the table of contents the same way, and an include in a layout gets ids that don't clash with the page's.
+Headings from `markdown()` get ids and join the table of contents the same way.
+Headings from an include in a layout get ids that don't clash with the page's, but they don't join `page.toc`.
 
 Blocks, sidecars and collection items see the table of contents from before blocks run, so it doesn't list the headings that includes add.
 Layouts see the full table of contents.

@@ -11,34 +11,22 @@ An include's missing parameter is now reported when the read runs instead of bef
 Comparing it with `==`, adding to it with `+` or `mixin`, `filter` and `to_json` no longer work on `include`.
 A function given `include`, as in `m::f(include)`, keeps the check, so a read of a parameter the call didn't pass is an error naming the function's file where it gave `()` before; test for an optional one with `"x" in p` or `p.get("x")`.
 
-### Fixed
-
-The `shadowed-function` warning now also catches a method-style function that uses `this`, such as `fn len() { this.len() }`, which replaces the built-in `len` for method calls.
-A failing include is no longer reported for pages under a broken `_dir.toml`, whose own errors are already hidden, so the `_dir.toml` error stands alone.
-A sidecar function is now hidden from blocks only when it has the name and number of parameters of one of Reuben's helpers, so `fn escape(text, quote)` is callable from a block while `fn escape(text)` still is not.
-An include that starts with a `---` or `+++` line is now an include with a thematic break unless a matching closing line follows, which makes it front matter.
-Include and module file extensions are now matched without regard to case, so `a.MD` and `b.RHAI` work.
-An include called from a data script now sees `site`, and `site` is no longer lost when modules load.
-A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is.
-`url_for` with a bad source link in an include now gives the include's relative-link message.
-A failed `build`, `check` or `serve` rebuild now prints plain warnings such as the skipped sitemap and counts them in its summary line, as a successful run does.
-Headings from an include in a layout, or in a block inside a heading, now get ids unique on the page instead of repeating the page's.
-Headings from `markdown()` now get ids and join the page's table of contents, as an include's do.
-A `#fragment` link in an include used more than once now points at the heading in its own copy instead of the first copy's.
-An unreadable folder under `modules/` no longer hides the other modules' errors, a `./` module or include works when `content/` is a symlink to a folder elsewhere, from a page or from another module or include under it, an error in a `./` module names its path relative to the site, and `serve` notices a `modules/` or `includes/` folder created while it runs even when the config is broken.
-
 ### Changed output
 
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
 Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.
+Headings from `markdown()` now get ids and join the page's table of contents, as an include's do, so the ids of the page's own repeated headings after them can shift.
+
+### Changed checks
+
+A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is, so a build that passed before can fail.
 
 ### Performance
 
 `serve` now takes drafts, `static/` templates and pages whose front matter binds modules from the last load while their own files are unchanged, instead of reading them again on every rebuild, and a rebuild after a file comes or goes, or the config or a `_dir.toml` changes, looks at each file once instead of twice.
 `serve` keeps one copy of the findings between rebuilds instead of two.
 `build`, `check` and `serve` read each source file once when printing its warnings and stream them to stderr.
-An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
 
 Measured on the same 4-core Intel i7-6700 running Linux as 0.6.0, with the CPU governor set to `performance`, alternating 0.6.0 and this release.
 `reuben build` on a 5,000-page site, with its warnings sent to a file, takes 1.13 s and 84.6 MB at its peak, against 1.64 s and 84.3 MB for 0.6.0 (medians of five runs).
@@ -46,6 +34,25 @@ The `build` benchmark shows no significant change at any size.
 On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuilds in 151 ms and 157 ms on the `serve_edit` benchmark in two rounds, against 157 ms and 162 ms for 0.6.0, which criterion reports as no significant change.
 `reuben serve` reports a median of 246 ms for that edit, against 238 ms for 0.6.0, within the spread of twelve edits each.
 `reuben serve` on that site holds 199 MB after its first build, against 213 MB for 0.6.0, and 241 MB after four edits, against 382 MB (medians of three runs).
+
+An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
+The numbers above were taken before this change, and its own timings are still pending.
+
+### Fixed
+
+The `shadowed-function` warning now also catches a method-style function that uses `this`, such as `fn len() { this.len() }`, which replaces the built-in `len` for method calls.
+A failing include is no longer reported for pages under a broken `_dir.toml`, whose own errors are already hidden, so the `_dir.toml` error stands alone.
+A sidecar function is now hidden from blocks only when it has the name and number of parameters of one of Reuben's helpers, so `fn escape(text, quote)` is callable from a block while `fn escape(text)` still is not.
+An include whose first line is `---` or `+++` now has front matter only when a matching closing line follows; otherwise that line is part of the include's content, where `---` is a thematic break and `+++` is text.
+An include rejected for its front matter now says to write a thematic break at its start as `***`.
+Include and module file extensions are now matched without regard to case, so `a.MD` and `b.RHAI` work.
+An include called from a data script now sees `site`, and `site` is no longer lost when modules load.
+`url_for` with a bad source link in an include now gives the include's relative-link message.
+An error in an include called from a data script, or with more than one failing part, no longer names the same line twice.
+A failed `build`, `check` or `serve` rebuild now prints plain warnings such as the skipped sitemap and counts them in its summary line, as a successful run does.
+Headings from an include in a layout, or in a block inside a heading, now get ids unique on the page instead of repeating the page's.
+A `#fragment` link in an include used more than once now points at the heading in its own copy instead of the first copy's.
+An unreadable folder under `modules/` no longer hides the other modules' errors, a `./` module or include works when `content/` is a symlink to a folder elsewhere, from a page or from another module or include under it, an error in a `./` module names its path relative to the site, and `serve` notices a `modules/` or `includes/` folder created while it runs even when the config is broken.
 
 ### Library API
 

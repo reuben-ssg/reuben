@@ -573,7 +573,27 @@ fn method_style_len_in_a_module_is_reported() {
         ("modules/m.rhai", "fn len() { this.len() }\n"),
         ("content/index.md", &page("Home", "", "Home")),
     ]);
-    assert_len_shadowed(&shadowed(&tmp));
+    let found = shadowed(&tmp);
+    assert_len_shadowed(&found);
+    assert_eq!(
+        found[0].message,
+        "`fn len()` replaces Rhai's built-in `len/1`, so inside it `this.len()` calls itself; rename it or change its number of parameters"
+    );
+}
+
+#[test]
+fn a_method_style_sidecar_escape_replaces_the_helper_for_method_calls() {
+    let tmp = site(&[
+        ("content/index.md", &page("Home", "", "Home")),
+        ("content/index.rhai", "fn escape() { this.escape() }\n"),
+    ]);
+    let messages: Vec<String> = shadowed(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "`fn escape()` replaces Reuben's helper `escape/1`, so inside it `this.escape()` calls itself; rename it or change its number of parameters"
+        ]
+    );
 }
 
 #[test]

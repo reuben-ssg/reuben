@@ -275,6 +275,7 @@ fn include_with_front_matter_is_an_error_saying_so() {
     let text = message(&err);
     assert!(err.path.ends_with("includes/fm.md"), "{err:?}");
     assert!(text.contains("front matter"), "{text}");
+    assert!(text.contains("thematic break, write it as `***`"), "{text}");
 }
 
 #[test]
@@ -388,11 +389,15 @@ fn guarded_read_of_a_missing_parameter_is_fine() {
 #[test]
 fn missing_parameter_on_an_untaken_branch_is_fine() {
     let tmp = site(&[
-        ("includes/opt.md", "{{ if false { include.x } }}ok\n"),
+        // A runtime condition, as Rhai optimizes `if false` away before it runs.
+        (
+            "includes/opt.md",
+            "{{ if include.len() > 5 { include.x } }}untaken-ok\n",
+        ),
         ("content/index.md", &page("{{ include(\"opt.md\") }}\n")),
     ]);
     let html = render(&tmp).unwrap();
-    assert!(html.contains("ok"), "{html}");
+    assert!(html.contains("<p>untaken-ok</p>"), "{html}");
 }
 
 #[test]
@@ -405,7 +410,7 @@ fn a_local_named_include_is_not_checked() {
         ("content/index.md", &page("{{ include(\"local.md\") }}\n")),
     ]);
     let html = render(&tmp).unwrap();
-    assert!(html.contains('1'), "{html}");
+    assert!(html.contains("<p>1</p>"), "{html}");
 }
 
 #[test]
@@ -1443,4 +1448,31 @@ fn an_include_can_nest_its_parameters_in_a_map() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(html.contains("Hi Ada Ada map"), "{html}");
+}
+
+#[test]
+fn a_data_script_include_error_names_its_line_once() {
+    let tmp = site(&[
+        ("includes/t.md", "{{ include.nope }}\n"),
+        ("data/x.rhai", "include(\"t.md\").to_string()\n"),
+        ("content/index.md", &page("x\n")),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    let text: String = errors.iter().map(message).collect();
+    assert_eq!(text.matches("line 1").count(), 1, "{text}");
+    assert!(
+        text.contains("`includes/t.md` line 1 reads `include.nope`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_include_error_with_several_parts_names_each_line_once() {
+    let tmp = site(&[
+        ("includes/t.md", "{{ include.a }}\n\n{{ include.b }}\n"),
+        ("content/index.md", &page("{{ include(\"t.md\") }}\n")),
+    ]);
+    let text = message(&one_error(&tmp));
+    assert_eq!(text.matches("line 1").count(), 1, "{text}");
+    assert_eq!(text.matches("line 3").count(), 1, "{text}");
 }

@@ -346,6 +346,7 @@ pub(crate) fn shadowed_functions(
         // A method call passes its receiver as the first argument, so `fn len() { this.len() }` replaces `len/1`.
         let method_arity = arity + 1;
         let hit = |n: usize| natives.get(&(name.clone(), n)).map(|native| (native, n));
+        let declared = arity;
         let Some((native, arity)) =
             hit(arity).or_else(|| f.uses_this.then(|| hit(method_arity)).flatten())
         else {
@@ -356,8 +357,9 @@ pub(crate) fn shadowed_functions(
         }
         let signature = format!("fn {name}({})", f.params.join(", "));
         let message = match native {
-            // Blocks never get a sidecar function that clashes with a helper, whatever the native one is.
-            _ if f.in_sidecar && helpers::clashes_with_helper(natives, name, arity) => format!(
+            // Blocks never get a sidecar function that clashes with a helper, whatever the native one is; the sidecar
+            // keeps or drops it by its declared parameters, not by the receiver a method call adds.
+            _ if f.in_sidecar && helpers::clashes_with_helper(natives, name, declared) => format!(
                 "`{signature}` in a sidecar is hidden by Reuben's helper `{name}/{arity}`, so blocks and layouts call the helper instead; rename it"
             ),
             _ => {
@@ -365,8 +367,15 @@ pub(crate) fn shadowed_functions(
                     Native::Helper => "Reuben's helper",
                     Native::BuiltIn => "Rhai's built-in",
                 };
+                let call = if arity == declared {
+                    format!("{name}(..)")
+                } else if declared == 0 {
+                    format!("this.{name}()")
+                } else {
+                    format!("this.{name}(..)")
+                };
                 format!(
-                    "`{signature}` replaces {whose} `{name}/{arity}`, so inside it `{name}(..)` calls itself; rename it or change its number of parameters"
+                    "`{signature}` replaces {whose} `{name}/{arity}`, so inside it `{call}` calls itself; rename it or change its number of parameters"
                 )
             }
         };
