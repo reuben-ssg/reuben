@@ -550,7 +550,7 @@ impl Harness {
         let pages = self.markdown();
         let page = rng.pick(&pages).clone();
         let text = self.read(&page);
-        match rng.below(18) {
+        match rng.below(19) {
             0 => {
                 self.write(&page, &format!("{text}\nMore text {n}.\n"));
                 format!("append to {page}")
@@ -670,6 +670,17 @@ impl Harness {
             16 => {
                 self.write(&page, &format!("{text}\n## Heading {n}\n\nText.\n"));
                 format!("add a heading to {page}")
+            }
+            17 => {
+                let new = if text.contains("slug:") {
+                    text.replace(&format!("slug: s{}\n", (n + 2) % 3), "")
+                        .replace(&format!("slug: s{}\n", n % 3), "")
+                        .replace(&format!("slug: s{}\n", (n + 1) % 3), "")
+                } else {
+                    text.replacen("---\n", &format!("---\nslug: s{}\n", n % 3), 1)
+                };
+                self.write(&page, &new);
+                format!("set or clear the slug of {page}")
             }
             _ => {
                 if page.ends_with("index.md") {
@@ -1003,4 +1014,187 @@ fn load_data_outside_the_site_never_blocks_a_rebuild() {
     });
     rx.recv_timeout(std::time::Duration::from_secs(20))
         .expect("a rebuild blocked reading a load_data path outside the site");
+}
+
+// ----- rebuilds that move pages -----
+
+/// The blog with a page that links to `blog/one.md` by source path, so a move shows in its href.
+fn linking_blog() -> Vec<(&'static str, &'static str)> {
+    let mut files = sites::blog();
+    files.push((
+        "content/links.md",
+        "---\ntitle: Links\n---\nSee [one](@/blog/one.md).\n",
+    ));
+    files
+}
+
+impl Harness {
+    /// The output paths of a clean render, `/`-separated.
+    fn outputs(&self) -> Vec<String> {
+        let (_, result) =
+            Site::load_and_render(&self.root, &LoadOptions::default(), &options(self.drafts))
+                .unwrap();
+        let (output, _) = result.unwrap();
+        output
+            .files
+            .keys()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect()
+    }
+
+    fn has_output(&self, path: &str) -> bool {
+        self.outputs().iter().any(|p| p == path)
+    }
+
+    fn output_text(&self, path: &str) -> String {
+        let (_, result) =
+            Site::load_and_render(&self.root, &LoadOptions::default(), &options(self.drafts))
+                .unwrap();
+        let (output, _) = result.unwrap();
+        let file = output
+            .files
+            .iter()
+            .find(|(p, _)| p.to_string_lossy().replace('\\', "/") == path)
+            .unwrap_or_else(|| panic!("no output {path}"))
+            .1;
+        match file {
+            reuben_core::output::OutputFile::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+            other => panic!("{path} is not text: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn editing_a_folder_address_moves_its_pages() {
+    let mut h = Harness::new(&linking_blog());
+    assert!(h.has_output("blog/one/index.html"));
+    assert!(
+        h.output_text("links/index.html")
+            .contains("href=\"/blog/one/\"")
+    );
+
+    h.write("content/blog/_dir.toml", "address = \"/posts/:slug/\"\n");
+    h.rebuild();
+    assert!(h.has_output("posts/one/index.html"));
+    assert!(
+        !h.has_output("blog/one/index.html"),
+        "the previous file stays"
+    );
+    assert!(
+        h.output_text("links/index.html")
+            .contains("href=\"/posts/one/\"")
+    );
+
+    h.write("content/blog/_dir.toml", "address = \"/notes/:slug/\"\n");
+    h.rebuild();
+    assert!(h.has_output("notes/two/index.html"));
+    assert!(!h.has_output("posts/one/index.html"));
+    assert!(
+        h.output_text("links/index.html")
+            .contains("href=\"/notes/one/\"")
+    );
+
+    h.remove("content/blog/_dir.toml");
+    h.rebuild();
+    assert!(h.has_output("blog/one/index.html"));
+    assert!(!h.has_output("notes/one/index.html"));
+    assert!(
+        h.output_text("links/index.html")
+            .contains("href=\"/blog/one/\"")
+    );
+}
+
+#[test]
+fn renaming_a_file_to_a_dated_name_moves_it() {
+    let mut h = Harness::new(&linking_blog());
+    h.rename("content/blog/one.md", "content/blog/2024-05-01-one.md");
+    h.edit(
+        "content/links.md",
+        "@/blog/one.md",
+        "@/blog/2024-05-01-one.md",
+    );
+    // `rebuild` compares the warnings the dated name raises with the clean build's.
+    h.rebuild();
+    assert!(h.has_output("blog/one/index.html"));
+    assert!(!h.has_output("blog/2024-05-01-one/index.html"));
+    assert!(
+        h.output_text("links/index.html")
+            .contains("href=\"/blog/one/\"")
+    );
+
+    h.rename("content/blog/2024-05-01-one.md", "content/blog/one.md");
+    h.edit(
+        "content/links.md",
+        "@/blog/2024-05-01-one.md",
+        "@/blog/one.md",
+    );
+    h.rebuild();
+    assert!(h.has_output("blog/one/index.html"));
+}
+
+#[test]
+fn a_dated_name_warns_the_same_way_in_both_builds() {
+    let mut h = Harness::new(&linking_blog());
+    h.rename("content/blog/one.md", "content/blog/2024-05-01-one.md");
+    h.edit(
+        "content/links.md",
+        "@/blog/one.md",
+        "@/blog/2024-05-01-one.md",
+    );
+    h.rebuild();
+    let (_, result) =
+        Site::load_and_render(&h.root, &LoadOptions::default(), &options(false)).unwrap();
+    let (_, report) = result.unwrap();
+    assert!(
+        !report.warnings.is_empty(),
+        "the dated name should warn: {:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn editing_a_pages_title_moves_it_under_a_title_pattern() {
+    let mut files = linking_blog();
+    files.push(("content/blog/_dir.toml", "address = \"/blog/:title/\"\n"));
+    let mut h = Harness::new(&files);
+    assert!(h.has_output("blog/one/index.html"));
+
+    h.edit("content/blog/one.md", "title: One", "title: First Post");
+    h.rebuild();
+    assert!(h.has_output("blog/first-post/index.html"));
+    assert!(!h.has_output("blog/one/index.html"));
+    assert!(
+        h.output_text("links/index.html")
+            .contains("href=\"/blog/first-post/\"")
+    );
+
+    h.edit("content/blog/one.md", "title: First Post", "title: One");
+    h.rebuild();
+    assert!(h.has_output("blog/one/index.html"));
+    assert!(!h.has_output("blog/first-post/index.html"));
+}
+
+#[test]
+fn toggling_trailing_slash_rebuilds_every_page() {
+    let mut h = Harness::new(&linking_blog());
+    let all = h.pages();
+    h.edit(
+        "reuben.toml",
+        "title = \"Blog\"",
+        "title = \"Blog\"\ntrailing_slash = false",
+    );
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, all, "{stats:?}");
+    assert!(h.has_output("about.html"));
+    assert!(!h.has_output("about/index.html"));
+    assert!(h.output_text("links.html").contains("href=\"/blog/one\""));
+
+    h.edit(
+        "reuben.toml",
+        "trailing_slash = false",
+        "trailing_slash = true",
+    );
+    h.rebuild();
+    assert!(h.has_output("about/index.html"));
+    assert!(!h.has_output("about.html"));
 }

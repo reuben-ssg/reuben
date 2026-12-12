@@ -344,9 +344,10 @@ pub(crate) struct Kept {
 #[derive(Debug)]
 pub(crate) struct KeptOutput {
     output: Output,
-    /// The source of every page whose entry is keyed by its output path (every page in the build but stylesheets),
-    /// in the site's order.
-    pages: Vec<PathBuf>,
+    /// The source and output path of every page whose entry is keyed by its output path (every page in the build
+    /// but stylesheets), in the site's order. A page whose address changed has a new output path, and the entry at
+    /// its previous one must not stay.
+    pages: Vec<(PathBuf, PathBuf)>,
     /// Every other key: copied files, stylesheets, the sitemap and `_headers`, which a render works out afresh.
     extras: Vec<PathBuf>,
     /// How many pages' entries the render that kept this wrote, for tests.
@@ -1129,10 +1130,10 @@ impl Site {
             .filter(|k| {
                 stage.is_none()
                     && k.pages.len() == non_css().count()
-                    && k.pages
-                        .iter()
-                        .zip(non_css())
-                        .all(|(s, p)| s.as_os_str() == p.source.as_os_str())
+                    && k.pages.iter().zip(non_css()).all(|((s, f), p)| {
+                        s.as_os_str() == p.source.as_os_str()
+                            && f.as_os_str() == p.route.file.as_os_str()
+                    })
             });
         let (kept, kept_pages) = match kept {
             Some(KeptOutput {
@@ -1639,7 +1640,7 @@ impl Site {
                 _ => entries
                     .iter()
                     .filter(|e| e.findings.is_some())
-                    .map(|e| e.page.source.clone())
+                    .map(|e| (e.page.source.clone(), e.page.route.file.clone()))
                     .collect(),
             };
             *session
