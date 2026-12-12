@@ -11,10 +11,12 @@ use super::{
 };
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Origin};
+use crate::headings;
 use crate::html::{HtmlOptions, escape_text, render_opts};
 use crate::links::{parse_source_link, relative_links, resolve_tree, source_links};
 use crate::markdown::parse_with;
 use crate::math::render_math;
+use crate::splice::Output;
 
 type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
 
@@ -98,10 +100,11 @@ pub fn register_markdown(
             move |ctx: NativeCallContext, s: &str| -> RhaiResult<Html> {
                 let config = fragment_config(&default);
                 let doc = parse_with(s, 1, config.math);
-                Ok(Html::made_by(
-                    render_markdown_fragment(doc, &config)?,
-                    origin_of(&ctx, &markdown_files),
-                ))
+                let html = render_fragment_with_headings(doc, &mut [], &config)?;
+                Ok(Html {
+                    headings: html.headings,
+                    ..Html::made_by(html.markup, origin_of(&ctx, &markdown_files))
+                })
             },
         );
 }
@@ -109,6 +112,18 @@ pub fn register_markdown(
 /// The `[markdown]` settings a fragment renders with: the page's while one renders, otherwise `default`.
 pub(crate) fn fragment_config(default: &MarkdownConfig) -> MarkdownConfig {
     with_current_link(|ctx| ctx.map_or_else(|| default.clone(), |c| c.markdown.clone()))
+}
+
+/// [`render_markdown_fragment`] with ids for the fragment's headings and those of the includes in `outputs`, which
+/// the page it lands on renames to keep them unique there.
+pub(crate) fn render_fragment_with_headings(
+    mut doc: Document,
+    outputs: &mut [Output],
+    config: &MarkdownConfig,
+) -> Result<Html, String> {
+    let toc = headings::assign_ids_with_includes(&mut doc, outputs, true);
+    let html = render_markdown_fragment(doc, config)?;
+    Ok(headings::unmark(&html, &toc))
 }
 
 /// Renders a parsed fragment of Markdown to HTML with `config`: its math, and its source links resolved against the

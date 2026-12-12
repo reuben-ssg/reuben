@@ -228,6 +228,8 @@ pub struct RenderedBody {
     pub doc: Document,
     pub scope: Scope<'static>,
     pub outputs: Vec<Output>,
+    /// The page's final table of contents, which holds every heading id on it.
+    pub toc: Vec<TocEntry>,
     /// The `#fragment`s of resolved source links, to check once every page has rendered.
     pub anchors: Vec<AnchorRequest>,
 }
@@ -302,11 +304,7 @@ pub fn render_body(
     splice::splice(&mut doc, &outputs, &extracted.map.lines());
     // Ids are assigned first so a heading's slug reads its LaTeX, not the MathML's annotation. Includes are cached
     // across pages, so the ids of their headings are made unique here, per page.
-    let toc = headings::toc_array(&headings::assign_ids_with_includes(
-        &mut doc,
-        &mut outputs,
-        false,
-    ));
+    let toc = headings::assign_ids_with_includes(&mut doc, &mut outputs, false);
     let (link_problems, anchors) = links::resolve_tree(
         &mut doc,
         &page.rel,
@@ -328,7 +326,7 @@ pub fn render_body(
 
     // Constants can't be reassigned, so the layout's `page` is swapped for a copy carrying the final toc.
     if let Some(mut page_map) = scope.get_value::<Map>("page") {
-        page_map.insert("toc".into(), toc.into());
+        page_map.insert("toc".into(), headings::toc_array(&toc).into());
         let _ = scope.remove::<Map>("page");
         scope.push_constant("page", page_map);
     }
@@ -336,6 +334,7 @@ pub fn render_body(
         doc,
         scope,
         outputs,
+        toc,
         anchors,
     })
 }

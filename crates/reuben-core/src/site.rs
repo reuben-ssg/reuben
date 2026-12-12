@@ -1909,12 +1909,13 @@ impl Site {
         scopes: &page::SiteScopes<'_>,
         layouts: &Layouts,
     ) -> Result<(String, Option<TreeReport>, Vec<AnchorRequest>), Failed> {
-        let (body, mut scope, layout_name, tree, anchors) = match page.kind {
+        let (body, mut scope, layout_name, tree, anchors, toc) = match page.kind {
             PageKind::Markdown => {
                 let page::RenderedBody {
                     doc,
                     scope,
                     outputs,
+                    toc,
                     anchors,
                 } = page::render_body(page, &self.engine, &self.config, scopes)?;
                 let name = page
@@ -1929,6 +1930,7 @@ impl Site {
                     name,
                     Some(tree),
                     anchors,
+                    toc,
                 )
             }
             PageKind::Template { escape } => {
@@ -1941,7 +1943,7 @@ impl Site {
                 if name.is_none() {
                     return Ok((text, None, Vec::new()));
                 }
-                (text, scope, name, None, Vec::new())
+                (text, scope, name, None, Vec::new(), Vec::new())
             }
         };
         let failed = |errors| Failed {
@@ -1960,6 +1962,7 @@ impl Site {
                 &self.engine,
                 &mut scope,
                 Html::new(body),
+                &toc,
             )
             .map_err(failed)?,
             (None, PageKind::Markdown) => builtin_page(&PageShell {

@@ -104,13 +104,15 @@ impl Html {
 }
 
 /// A heading an include rendered. `id` is the id it has in the include's markup, at byte range `at` of that markup;
-/// the page it lands on renames it to an id unique on the page.
+/// the page it lands on renames it to an id unique on the page. `scope` is the byte range of the copy of the include
+/// it is in, whose `#id` links are renamed with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncludedHeading {
     pub level: u8,
     pub text: String,
     pub id: String,
     pub at: std::ops::Range<usize>,
+    pub scope: std::ops::Range<usize>,
 }
 
 /// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
@@ -791,6 +793,7 @@ fn write_value(
         out.headings
             .extend(headings.into_iter().map(|h| IncludedHeading {
                 at: h.at.start + start..h.at.end + start,
+                scope: h.scope.start + start..h.scope.end + start,
                 ..h
             }));
         Ok(())

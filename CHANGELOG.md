@@ -17,11 +17,15 @@ An include called from a data script now sees `site`, and `site` is no longer lo
 A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is.
 `url_for` with a bad source link in an include now gives the include's relative-link message.
 A failed `build`, `check` or `serve` rebuild now prints plain warnings such as the skipped sitemap and counts them in its summary line, as a successful run does.
+Headings from an include in a layout, or in a block inside a heading, now get ids unique on the page instead of repeating the page's.
+Headings from `markdown()` now get ids and join the page's table of contents, as an include's do.
+A `#fragment` link in an include used more than once now points at the heading in its own copy instead of the first copy's.
 
 ### Changed output
 
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
+Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.
 
 ### Performance
 
@@ -43,6 +47,8 @@ On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuil
 The new `enable` field in 0.6.0 already broke struct literals.
 `Incremental::recycle` takes the latest successful rebuild's findings back, with that rebuild's `Rebuilt::generation`, once the caller is done with them, so the next rebuild splices its changes into that list instead of keeping a second copy; a session that never calls it works out every page's findings on each rebuild.
 `Rebuilt` gained a private field, so struct literals and exhaustive destructures no longer compile; match it with `..` and read the new `generation()`.
+`layout::render_layout` takes the page's final table of contents, so its includes' headings get ids unique against it, and `page::RenderedBody` gained a `toc` field holding it.
+`script::IncludedHeading` gained a `scope` field, the byte range of the include copy whose `#fragment` links are renamed with the heading.
 
 ## 0.6.0 (2026-12-07)
 

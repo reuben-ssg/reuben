@@ -13,7 +13,7 @@ use std::thread::ThreadId;
 
 use rhai::{AST, Dynamic, Engine, EvalAltResult, Map, NativeCallContext, Position, Scope};
 
-use super::helpers::{fragment_config, render_markdown_fragment};
+use super::helpers::{fragment_config, render_fragment_with_headings};
 use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
@@ -26,7 +26,6 @@ use crate::blocks::{self, Block, BlockKind, Extracted};
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Node, NodeKind, Origin, Span};
 use crate::error::{Error, ErrorKind};
-use crate::headings;
 use crate::incremental::record;
 use crate::links::relative_links;
 use crate::markdown;
@@ -996,13 +995,11 @@ pub(super) fn relative_link_message(url: &str) -> String {
 /// An include's spliced tree rendered, with ids for its headings and those of the includes it holds, which the page
 /// it lands on renames to keep them unique there.
 fn render_with_headings(
-    mut doc: Document,
+    doc: Document,
     outputs: &mut [Output],
     config: &MarkdownConfig,
 ) -> Result<Html, Failure> {
-    let toc = headings::assign_ids_with_includes(&mut doc, outputs, true);
-    let html = render_markdown_fragment(doc, config).map_err(|e| Failure::own((None, e)))?;
-    Ok(headings::unmark(&html, &toc))
+    render_fragment_with_headings(doc, outputs, config).map_err(|e| Failure::own((None, e)))
 }
 
 const LINE_OPEN: char = '\u{E004}';
@@ -1075,6 +1072,7 @@ fn unmark_lines(html: Html, file: &str) -> Html {
             .last()
             .map_or(0, |&(_, bytes)| bytes);
         heading.at = heading.at.start - shift..heading.at.end - shift;
+        heading.scope = 0..markup.len();
     }
     Html {
         markup,

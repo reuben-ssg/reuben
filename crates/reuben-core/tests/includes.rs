@@ -881,7 +881,7 @@ fn included_heading_appears_in_page_toc_in_order() {
 }
 
 #[test]
-fn same_include_twice_suffixes_the_second_copy_with_2_then_3() {
+fn same_include_twice_suffixes_the_second_copy_with_1_then_2() {
     let tmp = site(&[
         ("includes/usage.md", "## Usage\n"),
         (
@@ -894,10 +894,10 @@ fn same_include_twice_suffixes_the_second_copy_with_2_then_3() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(
-        html.contains("[usage:2:Usageusage-2:2:Usageusage-3:2:Usage]"),
+        html.contains("[usage:2:Usageusage-1:2:Usageusage-2:2:Usage]"),
         "{html}"
     );
-    for id in ["usage", "usage-2", "usage-3"] {
+    for id in ["usage", "usage-1", "usage-2"] {
         assert!(
             html.contains(&format!("<h2 id=\"{id}\">Usage</h2>")),
             "{id}: {html}"
@@ -917,8 +917,8 @@ fn included_heading_colliding_with_a_page_heading_gets_a_unique_id() {
         TOC_LAYOUT,
     ]);
     let html = render(&tmp).unwrap();
-    assert!(html.contains("[usage-2:2:Usageusage:2:Usage]"), "{html}");
-    assert!(html.contains("<h2 id=\"usage-2\">Usage</h2>"), "{html}");
+    assert!(html.contains("[usage-1:2:Usageusage:2:Usage]"), "{html}");
+    assert!(html.contains("<h2 id=\"usage-1\">Usage</h2>"), "{html}");
     assert!(html.contains("<h2 id=\"usage\">Usage</h2>"), "{html}");
 }
 
@@ -939,13 +939,13 @@ fn nested_and_script_include_headings_join_the_toc() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(
-        html.contains("[outer:1:Outerusage:2:Usageusage-2:2:Usagenotes:2:Notes]"),
+        html.contains("[outer:1:Outerusage:2:Usageusage-1:2:Usagenotes:2:Notes]"),
         "{html}"
     );
     for tag in [
         "<h1 id=\"outer\">Outer</h1>",
         "<h2 id=\"usage\">Usage</h2>",
-        "<h2 id=\"usage-2\">Usage</h2>",
+        "<h2 id=\"usage-1\">Usage</h2>",
         "<h2 id=\"notes\">Notes</h2>",
     ] {
         assert!(html.contains(tag), "{tag}: {html}");
@@ -984,7 +984,7 @@ fn shared_include_gets_ids_per_page_at_any_job_count() {
     assert!(one[0].contains("<h2 id=\"usage\">Usage</h2>"), "{}", one[0]);
     assert!(one[1].contains("<h2 id=\"usage\">Usage</h2>"), "{}", one[1]);
     assert!(
-        one[1].contains("<h2 id=\"usage-2\">Usage</h2>"),
+        one[1].contains("<h2 id=\"usage-1\">Usage</h2>"),
         "{}",
         one[1]
     );
@@ -1005,11 +1005,82 @@ fn include_in_an_html_block_renames_its_headings_too() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(
-        html.contains("[usage:2:Usageusage-2:2:Usageusage-3:2:Usage]"),
+        html.contains("[usage:2:Usageusage-1:2:Usageusage-2:2:Usage]"),
         "{html}"
     );
+    assert!(html.contains("<h2 id=\"usage-1\">Usage</h2>"), "{html}");
     assert!(html.contains("<h2 id=\"usage-2\">Usage</h2>"), "{html}");
-    assert!(html.contains("<h2 id=\"usage-3\">Usage</h2>"), "{html}");
+}
+
+/// The `id="…"` values in `html`, in order.
+fn ids(html: &str) -> Vec<&str> {
+    html.split("id=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(id, _)| id))
+        .collect()
+}
+
+#[test]
+fn literal_usage_1_heading_and_two_copies_stay_unique() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/index.md",
+            &page("## Usage 1\n\n{{ include(\"usage.md\") }}\n\n{{ include(\"usage.md\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    let ids = ids(&html);
+    assert_eq!(ids.len(), 3, "{html}");
+    assert!(ids.contains(&"usage-1"), "{html}");
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), 3, "{html}");
+}
+
+#[test]
+fn include_in_a_layout_gets_unique_ids() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        ("content/index.md", &page("## Usage\n")),
+        (
+            "layouts/default.html",
+            "{{ content }}<aside>{{ include(\"usage.md\") }}</aside>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert_eq!(ids(&html), ["usage", "usage-1"], "{html}");
+    assert!(
+        html.contains("<aside><h2 id=\"usage-1\">Usage</h2>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn include_inside_a_heading_block_gets_unique_ids() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/index.md",
+            &page("## Usage\n\n## Note {{ include(\"usage.md\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert_eq!(ids(&html), ["usage", "note-usage", "usage-1"], "{html}");
+}
+
+#[test]
+fn fragment_link_in_a_repeated_include_points_at_its_own_copy() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n\n[see](#usage)\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"usage.md\") }}\n\n{{ include(\"usage.md\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert_eq!(html.matches("href=\"#usage\"").count(), 1, "{html}");
+    let second = html.split("<h2 id=\"usage-1\">").nth(1).unwrap_or_default();
+    assert!(second.contains("href=\"#usage-1\""), "{html}");
 }
 
 /// The errors of rendering `tmp` with `jobs` threads, as their text, sorted.
