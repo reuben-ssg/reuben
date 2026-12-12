@@ -1,6 +1,7 @@
 //! `include`, the parameters an include was called with: reading one the call didn't pass is an error when the read
 //! runs, so a guarded read (`"x" in include`) or one on a branch not taken is fine.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, NativeCallContext};
@@ -10,13 +11,16 @@ pub(crate) struct IncludeArgs {
     args: Arc<Map>,
     /// The include's name, for messages.
     include: Arc<str>,
+    /// The site root as given, so a module that reads a missing parameter is named relative to it.
+    site: Arc<Path>,
 }
 
 impl IncludeArgs {
-    pub(crate) fn new(args: Map, include: &str) -> Self {
+    pub(crate) fn new(args: Map, include: &str, site: Arc<Path>) -> Self {
         Self {
             args: Arc::new(args),
             include: include.into(),
+            site,
         }
     }
 
@@ -30,14 +34,28 @@ impl IncludeArgs {
             return Ok(value.clone());
         }
         let pos = ctx.call_position();
-        // The line is the include's own only when the include's code does the read, not a module it passed `include` to.
-        let line = super::current_span(ctx, pos)
-            .map_or_else(String::new, |span| format!(" line {}", span.line));
+        let include = &self.include;
         // A dot-expression error shows its message as it is, where a runtime error's starts "Runtime error: ".
+        let span = super::current_span(ctx, pos);
+        let elsewhere = ctx.call_source().filter(|source| !source.is_empty());
+        if let (None, Some(source)) = (span, elsewhere) {
+            // A function `include` was passed to does the read, so the message names that function's file, which
+            // the position Rhai adds to the message is in.
+            let source = Path::new(source);
+            let shown = source
+                .strip_prefix(&*self.site)
+                .map_or_else(|_| source.display().to_string(), super::include::slashed);
+            return Err(Box::new(EvalAltResult::ErrorDotExpr(
+                format!(
+                    "a function given `include` reads `{key}` in `{shown}`, but the call to `{include}` passes no `{key}`; to leave it empty on purpose, pass `{key}: ()`, or have the function test for it with `\"{key}\" in` or `.get(\"{key}\")`"
+                ),
+                pos,
+            )));
+        }
+        let line = span.map_or_else(String::new, |span| format!(" line {}", span.line));
         Err(Box::new(EvalAltResult::ErrorDotExpr(
             format!(
-                "`{}`{line} reads `include.{key}`, but the call passes no `{key}`; to leave it empty on purpose, pass `{key}: ()`",
-                self.include
+                "`{include}`{line} reads `include.{key}`, but the call passes no `{key}`; to leave it empty on purpose, pass `{key}: ()`"
             ),
             pos,
         )))
@@ -83,7 +101,10 @@ mod tests {
         register(&mut engine);
         let ast = engine.compile(code).unwrap();
         let mut scope = rhai::Scope::new();
-        scope.push_constant("include", IncludeArgs::new(args, "card.md"));
+        scope.push_constant(
+            "include",
+            IncludeArgs::new(args, "card.md", Path::new("site").into()),
+        );
         engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
     }
 

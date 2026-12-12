@@ -1401,3 +1401,26 @@ fn an_error_in_an_include_under_a_symlinked_content_folder_names_it_under_conten
     let real = outside.path().canonicalize().unwrap();
     assert!(!shown.contains(&real.display().to_string()), "{shown}");
 }
+
+#[test]
+fn a_function_given_include_names_itself_when_it_reads_a_missing_parameter() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn get(p) { p.subtitle }"),
+        (
+            "includes/t.md",
+            "{{ import \"m\" as m; m::get(include) }}\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"t.md\", #{ title: \"Hi\" }) }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(
+        text.contains("a function given `include` reads `subtitle`"),
+        "{text}"
+    );
+    assert!(text.contains("`modules/m.rhai`"), "{text}");
+    assert!(!text.contains("include.subtitle"), "{text}");
+}

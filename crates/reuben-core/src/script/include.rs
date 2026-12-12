@@ -266,6 +266,8 @@ pub(crate) struct IncludeRegistry {
     modules: ModuleRegistry,
     /// Each root as given, with its canonical form, so a canonical include path can be named the way the site is.
     real_roots: Vec<(PathBuf, PathBuf)>,
+    /// The site root as given, shared with every render's `include`.
+    site_root: Arc<Path>,
     /// What a render outside a page uses; a page render's link context supplies its own.
     markdown: RwLock<MarkdownConfig>,
     /// `site` and `data` as shared maps, built once, so each render's scope takes a reference-count copy.
@@ -326,6 +328,7 @@ impl IncludeRegistry {
     pub(crate) fn new(roots: Roots, modules: ModuleRegistry) -> Self {
         let real_roots = roots.real_roots();
         Self {
+            site_root: roots.site.as_path().into(),
             roots,
             modules,
             real_roots,
@@ -632,7 +635,7 @@ impl IncludeRegistry {
             .map_err(Failure::own)?;
         let _saved = SavedPosition::save();
         let _in_include = InInclude::enter();
-        let mut scope = self.scope(IncludeArgs::new(args, &entry.named));
+        let mut scope = self.scope(IncludeArgs::new(args, &entry.named, self.site_root.clone()));
         let include = Include {
             engine,
             modules: &self.modules,
@@ -742,7 +745,7 @@ fn shared(map: Map) -> Dynamic {
 }
 
 /// `path`'s components joined with `/`.
-fn slashed(path: &Path) -> String {
+pub(super) fn slashed(path: &Path) -> String {
     path.components()
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
