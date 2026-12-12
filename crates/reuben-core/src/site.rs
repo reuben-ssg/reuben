@@ -1353,6 +1353,20 @@ impl Site {
             }
         }
 
+        // From page data alone, so an incremental rebuild gives the same warnings as a clean one.
+        for p in &pages {
+            if let Some(dated) = &p.dated_url {
+                let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
+                let stem = p.rel.file_stem().unwrap_or_default().to_string_lossy();
+                warnings.push(format!(
+                    "{} moved from `{dated}` to `{}`: set `slug: {stem}` to keep the 0.6 address, \
+                     or redirect from it with `aliases`",
+                    source.to_string_lossy().replace('\\', "/"),
+                    p.route.url,
+                ));
+            }
+        }
+
         if self.config.assets.headers {
             let existing = statics
                 .iter()

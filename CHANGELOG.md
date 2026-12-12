@@ -28,6 +28,7 @@ A function given `include`, as in `m::f(include)`, keeps the check, so a read of
 
 `reuben serve` serves `hello.html` at `/hello` and redirects the other form (`/hello/` to `/hello`, and `/docs` to `/docs/` for `docs/index.html`), and live reload follows pages at either address.
 A page whose file name starts with a date, such as `blog/2024-05-01-hello.md`, moves from `/blog/2024-05-01-hello/` to `/blog/hello/` (breaking); set `slug: 2024-05-01-hello` to keep its address.
+Each such page gets a build warning naming its 0.6 and new address and both fixes, that `slug` or a redirect from the old address with `aliases`; the warning is removed before 1.0.
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
 Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.

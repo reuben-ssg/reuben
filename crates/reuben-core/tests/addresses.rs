@@ -417,3 +417,52 @@ fn a_file_colliding_with_a_folder_is_an_error() {
         assert!(inside.ends_with("index.html"), "{inside:?}");
     }
 }
+
+fn warnings_of(tmp: &TempDir) -> Vec<String> {
+    Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap()
+        .warnings
+}
+
+#[test]
+fn a_moved_dated_page_warns_until_resolved() {
+    let tmp = site_of(&[("content/blog/2024-05-01-hello.md", &page("hi"))]);
+    let warnings = warnings_of(&tmp);
+    assert_eq!(
+        warnings,
+        [
+            "content/blog/2024-05-01-hello.md moved from `/blog/2024-05-01-hello/` to `/blog/hello/`: \
+             set `slug: 2024-05-01-hello` to keep the 0.6 address, or redirect from it with `aliases`"
+        ]
+    );
+
+    let tmp = site_of(&[("content/blog/2024-05-01-hello.md", &fm("slug: hello", "hi"))]);
+    assert!(warnings_of(&tmp).is_empty());
+
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "address = \"/blog/:slug/\"\n"),
+        ("content/blog/2024-05-01-hello.md", &page("hi")),
+    ]);
+    assert!(warnings_of(&tmp).is_empty());
+}
+
+#[test]
+fn excluded_drafts_and_templates_dont_warn() {
+    let tmp = site_of(&[
+        (
+            "content/blog/2024-05-01-draft.md",
+            &fm("draft: true", "draft"),
+        ),
+        (
+            "content/2024-05-01-list.html",
+            "---\ntitle: L\n---\n<p>list</p>\n",
+        ),
+    ]);
+    assert!(warnings_of(&tmp).is_empty());
+}

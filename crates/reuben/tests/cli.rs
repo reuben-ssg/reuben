@@ -521,3 +521,26 @@ fn failed_build_prints_and_counts_plain_warnings() {
     assert_eq!(lines[lines.len() - 1], "Found 1 error in 1 file");
     assert_eq!(lines[lines.len() - 2], "1 warning", "{stderr}");
 }
+
+#[test]
+fn dated_page_warning_is_counted() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("content/blog/2024-05-01-hello.md")
+        .write_str("---\ntitle: A\n---\n# A\n")
+        .unwrap();
+    let out = reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        stderr.contains(
+            "warning: content/blog/2024-05-01-hello.md moved from `/blog/2024-05-01-hello/` to `/blog/hello/`"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().last(), Some("1 warning"), "{stderr}");
+}
