@@ -6,7 +6,7 @@ use rhai::{Array, Dynamic, Engine, EvalAltResult, NativeCallContext};
 
 use super::include::relative_link_message;
 use super::{
-    Html, IncludeFiles, Native, Natives, collection, in_include, record_asset_miss,
+    Html, IncludeFiles, Native, Natives, collection, current_file, in_include, record_asset_miss,
     with_current_link,
 };
 use crate::config::MarkdownConfig;
@@ -159,8 +159,17 @@ pub fn register_url_for(engine: &mut Engine, base_url: &str) {
             return Ok(url_for(&base, path));
         };
         // An include's output is shared by every page that uses it, so it has no page to resolve against.
-        if in_include() && parsed.as_ref().map_or(true, |link| !link.rooted) {
-            return Err(format!("url_for: {}", relative_link_message(path)).into());
+        if in_include() {
+            match &parsed {
+                Err(problem) => {
+                    let file = current_file().map_or_else(String::new, |f| f.display().to_string());
+                    return Err(format!("url_for: {problem} (in the include `{file}`)").into());
+                }
+                Ok(link) if !link.rooted => {
+                    return Err(format!("url_for: {}", relative_link_message(path)).into());
+                }
+                Ok(_) => {}
+            }
         }
         let resolved = with_current_link(|ctx| {
             let ctx = ctx.ok_or_else(|| format!("url_for: `{path}` needs a page being built"))?;

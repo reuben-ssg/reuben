@@ -1232,6 +1232,7 @@ fn url_for_on_a_bad_source_link_in_an_include_names_the_include() {
     ]);
     let err = one_error(&tmp);
     let text = message(&err);
-    assert!(text.contains("an include has no page of its own"), "{text}");
-    assert!(!text.contains("must name a .md file"), "{text}");
+    assert!(text.contains("includes/bad.md"), "{text}");
+    assert!(text.contains("must name a .md file"), "{text}");
+    assert!(!text.contains("relative"), "{text}");
 }
