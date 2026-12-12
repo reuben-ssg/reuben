@@ -153,7 +153,7 @@ thread_local! {
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
     static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The page whose block `eval_block` is running, which an include that fails records as a caller.
-    static CURRENT_PAGE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static CURRENT_PAGE: std::cell::RefCell<Option<std::rc::Rc<Path>>> = const { std::cell::RefCell::new(None) };
     /// Whether the last block `eval_block` ran failed only because an include it called failed.
     static FAILED_ON_INCLUDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many include renders this thread is inside. While it's above zero, `url_for` and `markdown()` refuse
@@ -183,7 +183,7 @@ impl Drop for InInclude {
 }
 
 /// The page being rendered on this thread, if a block of it is running.
-fn current_page() -> Option<PathBuf> {
+fn current_page() -> Option<std::rc::Rc<Path>> {
     CURRENT_PAGE.with(|p| p.borrow().clone())
 }
 
@@ -560,13 +560,13 @@ impl ScriptEngine {
         page: &Path,
         escape: Escape,
     ) -> Result<Output, ScriptError> {
-        struct Restore(Option<PathBuf>);
+        struct Restore(Option<std::rc::Rc<Path>>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 CURRENT_PAGE.with(|p| *p.borrow_mut() = self.0.take());
             }
         }
-        let _page = Restore(CURRENT_PAGE.with(|p| p.borrow_mut().replace(page.to_path_buf())));
+        let _page = Restore(CURRENT_PAGE.with(|p| p.borrow_mut().replace(std::rc::Rc::from(page))));
         FAILED_ON_INCLUDE.with(|f| f.set(false));
         include::forget_raised();
         let file_str = file.display().to_string();

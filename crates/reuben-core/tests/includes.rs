@@ -200,6 +200,39 @@ fn include_sees_site_and_data() {
 }
 
 #[test]
+fn include_cannot_change_site_for_others() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("data/team.toml", "lead = \"Grace\"\n"),
+        ("includes/a.md", "{{ site.title = \"Changed\"; \"\" }}\n"),
+        ("includes/b.md", "{{ site.title }} {{ data.team.lead }}\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"a.md\") }}\n\n{{ include(\"b.md\") }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(text.contains("constant"), "{text}");
+    assert!(err.path.ends_with("includes/a.md"), "{err:?}");
+}
+
+#[test]
+fn include_reads_site_and_data_as_plain_maps() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("data/team.toml", "lead = \"Grace\"\n"),
+        (
+            "includes/b.md",
+            "{{ let s = site; s.title = \"Copy\"; s.title }} {{ site.title }} {{ type_of(site) }} {{ data.team.lead }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"b.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("Copy My Site map Grace"), "{html}");
+}
+
+#[test]
 fn include_gets_no_modules_from_the_page() {
     let tmp = site(&[
         ("modules/price.rhai", "fn format(x) { `$${x}` }\n"),

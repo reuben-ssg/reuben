@@ -268,7 +268,8 @@ pub(crate) struct IncludeRegistry {
     real_roots: Vec<(PathBuf, PathBuf)>,
     /// What a render outside a page uses; a page render's link context supplies its own.
     markdown: RwLock<MarkdownConfig>,
-    site: RwLock<(Map, Map)>,
+    /// `site` and `data` as shared maps, built once, so each render's scope takes a reference-count copy.
+    site: RwLock<(Dynamic, Dynamic)>,
     files: Mutex<HashMap<PathBuf, FileCell>>,
     state: Mutex<State>,
     reads: AtomicUsize,
@@ -332,7 +333,7 @@ impl IncludeRegistry {
             modules,
             real_roots,
             markdown: RwLock::default(),
-            site: RwLock::default(),
+            site: RwLock::new((shared(Map::new()), shared(Map::new()))),
             files: Mutex::default(),
             state: Mutex::default(),
             reads: AtomicUsize::new(0),
@@ -346,14 +347,15 @@ impl IncludeRegistry {
     /// The `site` and `data` every include render sees.
     /// Renders made with the earlier ones are dropped, so none is reused with the wrong values.
     pub(crate) fn set_site_scope(&self, site: Map, data: Map) {
-        *self.site.write().unwrap_or_else(|e| e.into_inner()) = (site, data);
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = (shared(site), shared(data));
         self.lock().entries.clear();
     }
 
     /// Takes `from`'s `site` and `data`, for a registry that replaces it.
     pub(crate) fn copy_site_scope(&self, from: &Self) {
-        let (site, data) = from.site.read().unwrap_or_else(|e| e.into_inner()).clone();
-        self.set_site_scope(site, data);
+        let scope = from.site.read().unwrap_or_else(|e| e.into_inner()).clone();
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = scope;
+        self.lock().entries.clear();
     }
 
     pub(crate) fn set_markdown(&self, config: MarkdownConfig) {
@@ -725,12 +727,17 @@ impl IncludeRegistry {
     /// A fresh scope holding only `include`, `site` and `data`.
     fn scope(&self, args: IncludeArgs) -> Scope<'static> {
         let (site, data) = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut scope = Scope::new();
+        let mut scope = Scope::with_capacity(3);
         scope.push_constant("include", args);
         scope.push_constant("site", site);
         scope.push_constant("data", data);
         scope
     }
+}
+
+/// `map` as a shared, read-only value: cloning it copies a reference, not the map, and code can't assign into it.
+fn shared(map: Map) -> Dynamic {
+    Dynamic::from_map(map).into_read_only().into_shared()
 }
 
 /// `path`'s components joined with `/`.

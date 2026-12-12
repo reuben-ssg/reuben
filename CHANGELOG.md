@@ -32,6 +32,7 @@ Repeated include headings on a page now number from `-1`, as a page's own repeat
 `serve` now takes drafts, `static/` templates and pages whose front matter binds modules from the last load while their own files are unchanged, instead of reading them again on every rebuild, and a rebuild after a file comes or goes, or the config or a `_dir.toml` changes, looks at each file once instead of twice.
 `serve` keeps one copy of the findings between rebuilds instead of two.
 `build`, `check` and `serve` read each source file once when printing its warnings and stream them to stderr.
+An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
 
 Measured on the same 4-core Intel i7-6700 running Linux as 0.6.0, with the CPU governor set to `performance`, alternating 0.6.0 and this release.
 `reuben build` on a 5,000-page site, with its warnings sent to a file, takes 1.13 s and 84.6 MB at its peak, against 1.64 s and 84.3 MB for 0.6.0 (medians of five runs).
