@@ -2838,6 +2838,11 @@ fn place(
     {
         return Err(vec![fail(e)]);
     }
+    if is_index && own_address && rel == Path::new("index.md") {
+        return Err(vec![fail(
+            "the home page is always served at `/`, so it can't set `address`".to_string(),
+        )]);
+    }
     let address = address_from
         .as_deref()
         .filter(|_| !is_index || own_address)
@@ -2865,7 +2870,7 @@ fn place(
             }
         }
         None if slug == stem || is_index => route_for_page(rel, trailing_slash),
-        None => route_for_page(&rel.with_file_name(format!("{slug}.md")), trailing_slash),
+        None => route_with_slug(rel, &slug, trailing_slash),
     };
     let dated_url = (prefix.is_some() && fm.slug.is_none() && address.is_none())
         .then(|| route_for_page(rel, trailing_slash).url);
@@ -2890,10 +2895,34 @@ fn last_segment(url: &str) -> String {
 fn default_route(rel: &Path, trailing_slash: bool) -> Route {
     let stem = rel.file_stem().map(|s| s.to_string_lossy());
     match stem.as_deref().and_then(date_prefix) {
-        Some((_, rest)) => {
-            route_for_page(&rel.with_file_name(format!("{rest}.md")), trailing_slash)
-        }
+        Some((_, rest)) => route_with_slug(rel, rest, trailing_slash),
         None => route_for_page(rel, trailing_slash),
+    }
+}
+
+/// The path-based route of an ordinary page at `rel` with its last segment replaced by `slug`. Only a real `index.md`
+/// or top-level `404.md` gets those pages' addresses, so a slug of `index` or `404` is an ordinary segment.
+fn route_with_slug(rel: &Path, slug: &str, trailing_slash: bool) -> Route {
+    let mut parts: Vec<String> = rel
+        .parent()
+        .unwrap_or(Path::new(""))
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.push(slug.to_string());
+    let mut file: PathBuf = parts.iter().collect();
+    if trailing_slash {
+        file.push("index.html");
+        Route {
+            url: format!("/{}/", parts.join("/")),
+            file,
+        }
+    } else {
+        file.set_file_name(format!("{slug}.html"));
+        Route {
+            url: format!("/{}", parts.join("/")),
+            file,
+        }
     }
 }
 

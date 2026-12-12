@@ -293,3 +293,77 @@ fn a_404_ignores_an_inherited_address() {
     build(&tmp).unwrap();
     assert_files(&tmp, &["404.html", "p/a/index.html"]);
 }
+
+#[test]
+fn slug_index_is_an_ordinary_segment() {
+    let tmp = site_of(&[
+        ("content/blog/hello.md", &fm("slug: index", "h")),
+        ("content/hello.md", &fm("slug: index", "top")),
+        ("content/index.md", &page("home")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["blog/index/index.html", "index/index.html"]);
+    assert!(read(&tmp, "index.html").contains("home"));
+
+    let tmp = site_of(&[
+        ("reuben.toml", "title = \"S\"\ntrailing_slash = false\n"),
+        ("content/blog/hello.md", &fm("slug: index", "h")),
+        ("content/blog/index.md", &page("blog")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["blog/index.html", "blog.html"]);
+    assert!(read(&tmp, "blog/index.html").contains("h"));
+    assert!(read(&tmp, "blog.html").contains("blog"));
+}
+
+#[test]
+fn a_dated_index_file_is_an_ordinary_page() {
+    let tmp = site_of(&[
+        ("content/blog/2024-05-01-index.md", &page("dated")),
+        ("content/blog/index.md", &page("landing")),
+    ]);
+    build(&tmp).unwrap();
+    assert!(read(&tmp, "blog/index/index.html").contains("dated"));
+    assert!(read(&tmp, "blog/index.html").contains("landing"));
+}
+
+#[test]
+fn slug_404_is_not_the_404_page() {
+    let tmp = site_of(&[
+        ("content/x.md", &fm("slug: \"404\"", "x")),
+        ("content/blog/2024-05-01-404.md", &page("dated")),
+        ("content/2024-05-02-404.md", &page("top dated")),
+    ]);
+    // The two top-level pages share `/404/`, so this build fails on the collision alone.
+    let errors = build(&tmp).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .all(|e| matches!(e.kind, ErrorKind::OutputCollision { .. })),
+        "{errors:?}"
+    );
+    let tmp = site_of(&[
+        ("content/x.md", &fm("slug: \"404\"", "x")),
+        ("content/blog/2024-05-01-404.md", &page("dated")),
+    ]);
+    build(&tmp).unwrap();
+    assert_files(&tmp, &["404/index.html", "blog/404/index.html"]);
+    assert!(!dist(&tmp).join("404.html").exists());
+}
+
+#[test]
+fn the_home_page_cant_move() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("address: /home/", "home")),
+        ("content/blog/index.md", &fm("address: /writing/", "w")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let address = address_errors(&errors);
+    assert_eq!(address.len(), 1, "{errors:?}");
+    assert!(ends(&address[0].path, "content/index.md"));
+    assert!(
+        address[0].to_string().contains("always served at `/`"),
+        "{}",
+        address[0]
+    );
+}
