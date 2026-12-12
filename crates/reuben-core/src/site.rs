@@ -1244,7 +1244,20 @@ impl Site {
             }
         }
         // Pages whose blocks failed only on an include added no error of their own; each include is reported here.
-        m.errors.extend(self.engine.take_include_failures());
+        // A page in a broken folder is dropped, so it isn't a caller either.
+        let broken: HashSet<&Path> = if self.broken_dirs.is_empty() {
+            HashSet::new()
+        } else {
+            self.pages
+                .iter()
+                .filter(|p| self.in_broken_dir(p))
+                .map(|p| p.source.as_path())
+                .collect()
+        };
+        m.errors.extend(
+            self.engine
+                .take_include_failures(&|caller| broken.contains(caller)),
+        );
         // So did blocks that failed only on a module that failed to compile during the render.
         m.errors.extend(self.engine.take_module_failures());
         let Merged {

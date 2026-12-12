@@ -1339,3 +1339,34 @@ fn url_for_on_a_bad_source_link_in_an_include_names_the_include() {
     assert!(text.contains("must name a .md file"), "{text}");
     assert!(!text.contains("relative"), "{text}");
 }
+
+#[test]
+fn links_in_code_autolinks_and_reference_definitions_are_not_flagged() {
+    let tmp = site(&[
+        ("content/guide/x.md", "---\ntitle: X\n---\nx\n"),
+        (
+            "includes/mixed.md",
+            "Code `[a](b.md)` here.\n\n```\n[a](b.md)\n```\n\n<https://e.x>\n\nSee [r].\n\n[r]: @/guide/x.md\n",
+        ),
+        ("content/index.md", &page("{{ include(\"mixed.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("href=\"/guide/x/\""), "{html}");
+    assert!(html.contains("href=\"https://e.x\""), "{html}");
+}
+
+#[test]
+fn script_include_returning_an_array_with_headings_joins_the_toc() {
+    let tmp = site(&[
+        ("includes/parts/two.rhai", "[\"## A\\n\\n\", \"## B\\n\"]\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"parts/two.rhai\") }}\n"),
+        ),
+        TOC_LAYOUT,
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("[a:2:Ab:2:B]"), "{html}");
+    assert!(html.contains("<h2 id=\"a\">A</h2>"), "{html}");
+    assert!(html.contains("<h2 id=\"b\">B</h2>"), "{html}");
+}

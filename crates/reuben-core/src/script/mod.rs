@@ -433,8 +433,9 @@ impl ScriptEngine {
 
     /// One error for each include that failed in the renders since the last call, naming the pages that called it.
     /// Includes render afresh after this.
-    pub(crate) fn take_include_failures(&self) -> Vec<Error> {
-        self.includes.take_failures()
+    /// A caller for which `ignored` is true isn't counted.
+    pub(crate) fn take_include_failures(&self, ignored: &dyn Fn(&Path) -> bool) -> Vec<Error> {
+        self.includes.take_failures(ignored)
     }
 
     /// One error for each `./` module that failed to compile in the renders since the last call, in path order.

@@ -379,20 +379,21 @@ impl IncludeRegistry {
 
     /// One error for each include render that failed since the last call, in path order, naming the first page
     /// that called it (the least by path) and how many did.
+    /// A caller for which `ignored` is true isn't counted, and an include only such callers reached adds no error.
     /// The renders are dropped, so a later render of the site starts afresh.
-    pub(crate) fn take_failures(&self) -> Vec<Error> {
+    pub(crate) fn take_failures(&self, ignored: &dyn Fn(&Path) -> bool) -> Vec<Error> {
         let entries = std::mem::take(&mut self.lock().entries);
         let mut entries: Vec<(Key, Arc<Entry>)> = entries.into_iter().collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
             .into_iter()
-            .filter_map(|(_, entry)| self.failure_error(&entry))
+            .filter_map(|(_, entry)| self.failure_error(&entry, ignored))
             .collect()
     }
 
     /// The error for `entry`, if it failed for reasons of its own and a page called it.
     /// A failure no page reached was reported to its caller as that caller's own error.
-    fn failure_error(&self, entry: &Entry) -> Option<Error> {
+    fn failure_error(&self, entry: &Entry, ignored: &dyn Fn(&Path) -> bool) -> Option<Error> {
         let Some(Err(failure)) = entry.rendered.get() else {
             return None;
         };
@@ -401,6 +402,7 @@ impl IncludeRegistry {
         }
         let (first_part, rest) = failure.parts.split_first()?;
         let callers = lock(&entry.callers);
+        let callers: Vec<&PathBuf> = callers.iter().filter(|c| !ignored(c)).collect();
         let first = self.site_relative(callers.first()?);
         let mut message = if rest.is_empty() {
             first_part.message.clone()
@@ -1274,7 +1276,7 @@ mod tests {
             text.starts_with("caught: in `includes/bad.md` at line 1:") && text.contains("nope"),
             "{text}"
         );
-        let failures = engine.take_include_failures();
+        let failures = engine.take_include_failures(&|_| false);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].path.ends_with("includes/bad.md"));
     }
@@ -1305,7 +1307,7 @@ mod tests {
                 });
             }
         });
-        let failures = engine.take_include_failures();
+        let failures = engine.take_include_failures(&|_| false);
         assert_eq!(failures.len(), 1, "{failures:?}");
         let text = failures[0].kind.to_string();
         assert!(text.contains("a.md → b.md → a.md"), "{text}");
@@ -1360,7 +1362,7 @@ mod tests {
         }
         assert!(matches!(results[1], (_, Err(_), true)), "{:?}", results[1]);
         // `j.md` failed only on `m`, which failed to compile, so `m` is reported in its place.
-        assert!(engine.take_include_failures().is_empty());
+        assert!(engine.take_include_failures(&|_| false).is_empty());
         let failures = engine.take_module_failures();
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].path, dir.path().join("content/m.rhai"));
