@@ -387,6 +387,7 @@ impl ScriptEngine {
         self.engine.set_module_resolver(self.modules.clone());
         let includes = include::IncludeRegistry::new(roots.clone(), self.modules.clone());
         includes.set_markdown(self.includes.markdown());
+        includes.copy_site_scope(&self.includes);
         self.includes = Arc::new(includes);
         include::register(&mut self.engine, self.includes.clone());
         let mut errors = leftover_includes(roots);

@@ -159,7 +159,7 @@ pub fn register_url_for(engine: &mut Engine, base_url: &str) {
             return Ok(url_for(&base, path));
         };
         // An include's output is shared by every page that uses it, so it has no page to resolve against.
-        if in_include() && parsed.as_ref().is_ok_and(|link| !link.rooted) {
+        if in_include() && parsed.as_ref().map_or(true, |link| !link.rooted) {
             return Err(format!("url_for: {}", relative_link_message(path)).into());
         }
         let resolved = with_current_link(|ctx| {

@@ -351,6 +351,12 @@ impl IncludeRegistry {
         self.lock().entries.clear();
     }
 
+    /// Takes `from`'s `site` and `data`, for a registry that replaces it.
+    pub(crate) fn copy_site_scope(&self, from: &Self) {
+        let (site, data) = from.site.read().unwrap_or_else(|e| e.into_inner()).clone();
+        self.set_site_scope(site, data);
+    }
+
     pub(crate) fn set_markdown(&self, config: MarkdownConfig) {
         *self.markdown.write().unwrap_or_else(|e| e.into_inner()) = config;
     }
@@ -485,10 +491,11 @@ impl IncludeRegistry {
         check_args(engine, name, &args)?;
         let real = lookup::find(&self.roots, Kind::Include, name, from).map_err(|e| e.0)?;
         record::note_file(&real);
-        if !matches!(
-            real.extension().and_then(|e| e.to_str()),
-            Some("md" | "rhai")
-        ) {
+        if !real
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("rhai"))
+        {
             return Err(format!(
                 "`{}` isn't an include: an include is a `.md` or `.rhai` file",
                 self.named(&real)
@@ -676,15 +683,14 @@ impl IncludeRegistry {
             ast.set_source(file);
             Ok(ast)
         };
-        if real.extension().is_some_and(|e| e == "rhai") {
+        if real
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+        {
             let ast = compile(&source, &file_span)?;
             return Ok(Parsed::Script { ast, code: source });
         }
-        let first = source
-            .lines()
-            .next()
-            .map(|l| l.trim_start_matches('\u{feff}'));
-        if matches!(first, Some("---" | "+++")) {
+        if crate::frontmatter::has_front_matter(&source) {
             return Err((
                 Some(Span { line: 1, column: 1 }),
                 format!(

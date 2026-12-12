@@ -1657,3 +1657,19 @@ fn only_constants_the_sidecar_adds_are_captured() {
     let html = render(&tmp).unwrap();
     assert!(html.contains("5 1"), "{html}");
 }
+
+#[test]
+fn site_scope_survives_loading_modules() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("modules/price.rhai", "fn f() { 1 }\n"),
+        ("includes/t.md", "{{ site.title }}\n"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ include(\"t.md\") }}\n",
+        ),
+        ("layouts/default.html", "{{ content }}"),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("My Site"), "{html}");
+}

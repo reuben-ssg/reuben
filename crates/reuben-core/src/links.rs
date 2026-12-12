@@ -338,13 +338,33 @@ pub(crate) fn is_relative_link(url: &str) -> bool {
         || has_scheme(url))
 }
 
-/// Each Markdown link and image in `doc` whose destination is relative, with its position.
+/// Each Markdown link and image in `doc`, and each `href` and `src` in its raw HTML, whose destination is relative,
+/// with its position.
 pub(crate) fn relative_links(doc: &Document) -> Vec<(Span, String)> {
+    fn html(html: &str, fills: &[Fill], span: Span, out: &mut Vec<(Span, String)>) {
+        for range in attr_values(html, is_relative_link) {
+            if fills
+                .iter()
+                .any(|f| f.range.start < range.end && range.start < f.range.end)
+            {
+                continue;
+            }
+            let at = html_location(html, fills, span, range.start);
+            out.push((at, html[range].to_string()));
+        }
+    }
     fn collect(node: &Node, out: &mut Vec<(Span, String)>) {
-        if let NodeKind::Link { url, .. } | NodeKind::Image { url, .. } = &node.kind
-            && is_relative_link(url)
-        {
-            out.push((node.span, url.clone()));
+        match &node.kind {
+            NodeKind::Link { url, .. } | NodeKind::Image { url, .. } if is_relative_link(url) => {
+                out.push((node.span, url.clone()));
+            }
+            NodeKind::HtmlBlock(text) | NodeKind::HtmlInline(text) => {
+                html(text, &[], node.span, out);
+            }
+            NodeKind::FilledHtmlBlock { html: text, fills } => {
+                html(text, fills, node.span, out);
+            }
+            _ => {}
         }
         for child in &node.children {
             collect(child, out);
@@ -494,8 +514,13 @@ fn html_location(html: &str, fills: &[Fill], span: Span, at: usize) -> Span {
 }
 
 /// The byte range of each `href` or `src` attribute value in `html` that starts with `@/`.
-/// Only text inside a start tag counts, so prose that quotes an attribute is left alone.
 fn source_attr_values(html: &str) -> Vec<Range<usize>> {
+    attr_values(html, |value| value.starts_with("@/"))
+}
+
+/// The byte range of each `href` or `src` attribute value in `html` that `keep` accepts.
+/// Only text inside a start tag counts, so prose that quotes an attribute is left alone.
+fn attr_values(html: &str, keep: fn(&str) -> bool) -> Vec<Range<usize>> {
     let bytes = html.as_bytes();
     let end = bytes.len();
     let blank = |b: u8| b.is_ascii_whitespace();
@@ -552,7 +577,7 @@ fn source_attr_values(html: &str) -> Vec<Range<usize>> {
                 }
             };
             if (name.eq_ignore_ascii_case("href") || name.eq_ignore_ascii_case("src"))
-                && html[value.clone()].starts_with("@/")
+                && keep(&html[value.clone()])
             {
                 found.push(value);
             }

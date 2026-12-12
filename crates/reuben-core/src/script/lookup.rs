@@ -43,7 +43,9 @@ impl Kind {
     /// A module name may leave off `.rhai`; an include name is always the whole file name.
     fn file_name(self, name: &str) -> String {
         match self {
-            Kind::Module if !name.ends_with(".rhai") => format!("{name}.rhai"),
+            Kind::Module if !name.to_ascii_lowercase().ends_with(".rhai") => {
+                format!("{name}.rhai")
+            }
             _ => name.to_string(),
         }
     }
@@ -217,7 +219,11 @@ pub(crate) fn list_rhai(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_file() && path.extension().is_some_and(|e| e == "rhai") {
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+        {
             files.push(path);
         }
     }
@@ -234,7 +240,11 @@ pub(crate) fn list_rhai_tree(dir: &Path) -> io::Result<Vec<PathBuf>> {
             let rel = rel.join(entry.file_name());
             if entry.file_type()?.is_dir() {
                 walk(&path, &rel, out)?;
-            } else if path.is_file() && path.extension().is_some_and(|e| e == "rhai") {
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+            {
                 out.push(rel);
             }
         }

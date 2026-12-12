@@ -511,6 +511,8 @@ impl Site {
         engine.module_registry().seal_load_failures();
         let site_scope = page::site_map(&config).map_err(|e| vec![e])?;
 
+        // A data script's includes see `site` but not `data`, which they are still building.
+        engine.set_site_scope(site_scope.clone(), rhai::Map::new());
         let (site_data, mut data_errors) = data::load(root, &engine, &site_scope);
         errors.append(&mut data_errors);
         engine.set_site_scope(site_scope.clone(), site_data.value.clone());

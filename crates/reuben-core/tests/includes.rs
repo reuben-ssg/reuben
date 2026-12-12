@@ -1167,3 +1167,71 @@ fn failing_existing_module_import_in_an_include_is_reported_once() {
     assert!(err.path.ends_with("includes/parts/bad.rhai"), "{err:?}");
     assert_eq!(err.location().unwrap().line, 1, "{err:?}");
 }
+
+#[test]
+fn include_starting_with_a_thematic_break_renders_it() {
+    let tmp = site(&[
+        ("includes/rule.md", "---\n\nText\n"),
+        ("content/index.md", &page("{{ include(\"rule.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<hr"), "{html}");
+    assert!(html.contains("Text"), "{html}");
+}
+
+#[test]
+fn include_extensions_ignore_case() {
+    let tmp = site(&[
+        ("includes/a.MD", "From A\n"),
+        ("includes/parts/b.RHAI", "\"From B\"\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"a.MD\") }}\n\n{{ include(\"parts/b.RHAI\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("From A") && html.contains("From B"), "{html}");
+}
+
+#[test]
+fn include_from_a_data_script_sees_site() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("includes/t.md", "{{ site.title }}\n"),
+        ("data/x.rhai", "include(\"t.md\").to_string()\n"),
+        ("layouts/default.html", "{{ data.x }}{{ content }}"),
+        ("content/index.md", &page("x\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("My Site"), "{html}");
+}
+
+#[test]
+fn raw_html_relative_link_in_an_include_is_an_error() {
+    let tmp = site(&[
+        (
+            "includes/raw.md",
+            "<a href=\"other.md\">x</a> <img src=\"pic.png\">\n",
+        ),
+        ("content/index.md", &page("{{ include(\"raw.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert_eq!(text.matches("is relative").count(), 2, "{text}");
+    assert!(
+        text.contains("`other.md`") && text.contains("`pic.png`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn url_for_on_a_bad_source_link_in_an_include_names_the_include() {
+    let tmp = site(&[
+        ("includes/bad.md", "{{ url_for(\"@/x.txt\") }}\n"),
+        ("content/index.md", &page("{{ include(\"bad.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(text.contains("an include has no page of its own"), "{text}");
+    assert!(!text.contains("must name a .md file"), "{text}");
+}

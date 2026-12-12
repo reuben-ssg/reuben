@@ -54,6 +54,7 @@ An include doesn't see the page that calls it, so pass what it needs:
 ```
 
 Because an include sees only its parameters, `site` and `data`, Reuben renders it once for each different set of parameters, however many pages call it.
+An include called from a data script sees `site` but not `data`, which that script is still building.
 
 ## Leave a parameter empty
 

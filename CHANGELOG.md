@@ -11,6 +11,11 @@ An include's missing parameter is now reported when the read runs instead of bef
 ### Fixed
 
 A sidecar function is now hidden from blocks only when it has the name and number of parameters of one of Reuben's helpers, so `fn escape(text, quote)` is callable from a block while `fn escape(text)` still is not.
+An include that starts with a `---` or `+++` line is now an include with a thematic break unless a matching closing line follows, which makes it front matter.
+Include and module file extensions are now matched without regard to case, so `a.MD` and `b.RHAI` work.
+An include called from a data script now sees `site`, and `site` is no longer lost when modules load.
+A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is.
+`url_for` with a bad source link in an include now gives the include's relative-link message.
 A failed `build`, `check` or `serve` rebuild now prints plain warnings such as the skipped sitemap and counts them in its summary line, as a successful run does.
 
 ### Changed output
