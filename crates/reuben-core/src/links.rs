@@ -195,9 +195,10 @@ impl PageIndex {
                 .map(|(rel, t)| (t.url.clone(), rel.clone()))
                 .collect()
         });
-        let target = by_url.get(path).or_else(|| {
-            let slashed = format!("{path}/");
-            by_url.get(slashed.as_str())
+        let target = by_url.get(path).or_else(|| match path.strip_suffix('/') {
+            Some(bare) if !bare.is_empty() => by_url.get(bare),
+            Some(_) => None,
+            None => by_url.get(format!("{path}/").as_str()),
         })?;
         Some((target.clone(), fragment))
     }

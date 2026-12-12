@@ -100,3 +100,22 @@ fn sitemap_has_lastmod() {
     assert!(urls > 0);
     assert_eq!(xml.matches("<lastmod>").count(), urls, "{xml}");
 }
+
+#[test]
+fn sitemap_uses_each_pages_form() {
+    let (tmp, _) = build(
+        "sitemap = true\nbase_url = \"https://e.x/\"\ntrailing_slash = false\n",
+        &[
+            ("content/blog/hello.md", &page("H", "")),
+            ("content/x.md", &page("X", "address: /x/\n")),
+        ],
+    );
+    let xml = fs::read_to_string(tmp.path().join("dist/sitemap.xml")).unwrap();
+    let locs: Vec<&str> = xml
+        .split("<loc>")
+        .skip(1)
+        .map(|s| s.split("</loc>").next().unwrap())
+        .collect();
+    assert!(locs.contains(&"https://e.x/blog/hello"), "{locs:?}");
+    assert!(locs.contains(&"https://e.x/x/"), "{locs:?}");
+}

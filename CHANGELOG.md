@@ -37,6 +37,8 @@ Headings from `markdown()` now get ids and join the page's table of contents, as
 A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is, so a build that passed before can fail.
 An output collision is now one error per output file naming every page or static file that writes it, where it was one error per extra source naming only the first.
 A page written to a file while another output is written inside a folder of the same name, such as `/x.html` beside `/x.html/`, is now an error.
+A plain link using the other form of a page, such as `/about` for a page served at `/about/`, is now a `link-target` warning; it used to pass silently.
+Link checks also resolve pages written as `.html` files under `trailing_slash = false`.
 
 ### Performance
 
@@ -84,6 +86,7 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `Rebuilt` gained a private field, so struct literals and exhaustive destructures no longer compile; match it with `..` and read the new `generation()`.
 `layout::render_layout` takes the page's final table of contents, so its includes' headings get ids unique against it, and `page::RenderedBody` gained a `toc` field holding it.
 `script::IncludedHeading` gained a `scope` field, the byte range of the include copy whose `#fragment` links are renamed with the heading.
+`reuben_a11y::LinkKeys::Candidates` is a struct variant with `exact` and `other` key lists in place of a tuple of keys (breaking).
 `FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
 
 ## 0.6.0 (2026-12-07)
