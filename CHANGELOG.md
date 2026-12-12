@@ -36,7 +36,9 @@ On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuil
 `reuben serve` on that site holds 199 MB after its first build, against 213 MB for 0.6.0, and 241 MB after four edits, against 382 MB (medians of three runs).
 
 An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
-The numbers above were taken before this change, and its own timings are still pending.
+Against the commit before the include fixes, on the same machine and governor, alternating the two: `reuben build` on a 5,000-page site takes 0.97 s and 86.7 MB at its peak, against 0.95 s and 86.3 MB (medians of five runs).
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages, and `reuben serve` uses 199 MB after its first build of the 10,000-page site either way.
+The machine was busier than usual during this run, so differences under about 5% are within its noise.
 
 ### Fixed
 
