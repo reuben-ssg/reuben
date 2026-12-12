@@ -880,3 +880,18 @@ fn render_failure_carries_plain_warnings() {
     };
     assert_eq!(warnings.len(), 1, "{warnings:?}");
 }
+
+#[test]
+fn a_sidecar_escape_with_two_params_is_callable_from_blocks() {
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page("Home", "", "[{{ escape(\"a\", \"-\") }}]"),
+        ),
+        (
+            "content/index.rhai",
+            "fn escape(text, quote) { text + quote }\n",
+        ),
+    ]);
+    assert!(index_html(&tmp).contains("[a-]"), "{}", index_html(&tmp));
+}

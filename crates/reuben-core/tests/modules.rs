@@ -1511,23 +1511,16 @@ fn a_sidecar_frame_inside_a_layout_names_the_sidecar() {
 }
 
 #[test]
-fn a_sidecar_function_with_a_helper_name_is_never_callable() {
+fn a_sidecar_function_with_a_helper_name_and_arity_is_never_callable() {
     let tmp = site(&[
-        ("content/index.rhai", "fn escape(a, b) { a + b }\n"),
+        ("content/index.rhai", "fn escape(a) { \"mine\" }\n"),
         (
             "content/index.md",
-            "---\ntitle: T\n---\n{{ escape(\"a\", \"b\") }}\n",
+            "---\ntitle: T\n---\n[{{ escape(\"x\") }}]\n",
         ),
     ]);
-    let errors = render(&tmp).unwrap_err();
-    assert_eq!(errors.len(), 1, "{errors:#?}");
-    let ErrorKind::Script(e) = &errors[0].kind else {
-        panic!("{errors:#?}");
-    };
-    assert!(
-        e.message.starts_with("Function not found: escape"),
-        "{errors:#?}"
-    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("[x]"), "{html}");
 }
 
 fn sidecar_site(sidecar: &str, page: &str, layout: &str) -> TempDir {

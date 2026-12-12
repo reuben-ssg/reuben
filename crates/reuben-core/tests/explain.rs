@@ -605,3 +605,16 @@ fn explain_lists_functions_of_a_module_that_fails_to_compile() {
     entry(&ex, "price::format/1");
     assert!(!ex.errors.is_empty(), "{:?}", ex.errors);
 }
+
+#[test]
+fn a_sidecar_function_with_a_helper_name_but_other_arity_is_listed() {
+    let tmp = site(&[
+        ("content/a.md", "---\ntitle: A\n---\nA\n"),
+        (
+            "content/a.rhai",
+            "fn escape(text, quote) { text + quote }\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "a.md");
+    assert_eq!(entry(&ex, "escape/2").value, "(text, quote)");
+}

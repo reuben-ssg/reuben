@@ -332,8 +332,8 @@ pub(crate) fn shadowed_functions(
         }
         let signature = format!("fn {name}({})", f.params.join(", "));
         let message = match native {
-            // Blocks never get a sidecar function with a helper's name, whatever the native one is.
-            _ if f.in_sidecar && helpers::NAMES.contains(&name.as_str()) => format!(
+            // Blocks never get a sidecar function that clashes with a helper, whatever the native one is.
+            _ if f.in_sidecar && helpers::clashes_with_helper(natives, name, arity) => format!(
                 "`{signature}` in a sidecar is hidden by Reuben's helper `{name}/{arity}`, so blocks and layouts call the helper instead; rename it"
             ),
             _ => {
@@ -983,8 +983,7 @@ mod tests {
             (("escape", 1), Native::Helper),
             (("include", 1), Native::Helper),
             (("len", 1), Native::BuiltIn),
-            // The engine classes `sort_by/2` as a helper; a built-in here shows the sidecar message doesn't rely on it.
-            (("sort_by", 2), Native::BuiltIn),
+            (("sort_by", 2), Native::Helper),
         ]
         .into_iter()
         .map(|((n, a), k)| ((n.to_string(), a), k))
@@ -1030,7 +1029,7 @@ mod tests {
     fn a_sidecar_function_named_after_a_helper_is_hidden_from_blocks() {
         let fns = [
             script_fn("escape", &["text"], true),
-            // Rhai has a `sort_by/2` too, but blocks never get a sidecar function named after a helper.
+            // Rhai has a `sort_by/2` too, but blocks never get a sidecar function that clashes with a helper.
             script_fn("sort_by", &["items", "key"], true),
             // Blocks do get a sidecar's `include` and `len`: Reuben hides only its own helpers.
             script_fn("include", &["name"], true),
@@ -1045,6 +1044,12 @@ mod tests {
                 "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters",
             ]
         );
+    }
+
+    #[test]
+    fn a_sidecar_function_with_a_helper_name_but_other_arity_is_not_hidden() {
+        let fns = [script_fn("escape", &["text", "quote"], true)];
+        assert!(shadowed_functions(&fns, &natives(), all_on).is_empty());
     }
 
     #[test]

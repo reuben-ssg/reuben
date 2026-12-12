@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use rhai::{Array, Dynamic, Engine, EvalAltResult, NativeCallContext};
 
 use super::include::relative_link_message;
-use super::{Html, IncludeFiles, collection, in_include, record_asset_miss, with_current_link};
+use super::{
+    Html, IncludeFiles, Native, Natives, collection, in_include, record_asset_miss,
+    with_current_link,
+};
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Origin};
 use crate::html::{HtmlOptions, escape_text, render_opts};
@@ -23,6 +26,12 @@ fn origin_of(ctx: &NativeCallContext, files: &IncludeFiles) -> Option<Origin> {
         file: PathBuf::from(source),
         line: ctx.call_position().line().unwrap_or(0),
     })
+}
+
+/// Whether a sidecar function of this name and number of parameters would stand in for one of Reuben's helpers, which
+/// blocks must keep. A different number of parameters is a function of its own.
+pub(crate) fn clashes_with_helper(natives: &Natives, name: &str, arity: usize) -> bool {
+    NAMES.contains(&name) && natives.get(&(name.to_string(), arity)) == Some(&Native::Helper)
 }
 
 /// The helper functions `register` and `register_url_for` add, for `reuben explain`.
