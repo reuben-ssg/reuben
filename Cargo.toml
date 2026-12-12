@@ -37,6 +37,7 @@ elsa = "1.11"
 tiny_http = "0.12"
 notify = "8"
 jiff = "0.2"
+unicode-normalization = "0.1"
 insta = "1.49"
 criterion = { version = "0.8", default-features = false }
 assert_cmd = "2.2"
