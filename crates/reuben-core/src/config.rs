@@ -17,6 +17,8 @@ pub struct Config {
     pub params: toml::Table,
     pub collections: BTreeMap<String, CollectionConfig>,
     pub sitemap: bool,
+    /// Whether pages are served at `/a/b/` (`true`) or `/a/b` (`false`).
+    pub trailing_slash: bool,
     pub css: CssConfig,
     pub markdown: MarkdownConfig,
     pub assets: AssetsConfig,
@@ -124,6 +126,7 @@ struct Raw {
     #[serde(default)]
     collections: BTreeMap<String, CollectionConfig>,
     sitemap: Option<bool>,
+    trailing_slash: Option<bool>,
     #[serde(default)]
     css: CssConfig,
     #[serde(default)]
@@ -187,7 +190,15 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
     }
 
     let raw: Raw = serde_json::from_value(Value::Object(layered.value.clone())).map_err(|e| {
-        let blamed = blame(&layered, &e.to_string()).unwrap_or_else(|| path.clone());
+        let mistyped = layered
+            .value
+            .get("trailing_slash")
+            .is_some_and(|v| !v.is_boolean())
+            .then(|| layered.sources.get("trailing_slash").cloned())
+            .flatten();
+        let blamed = blame(&layered, &e.to_string())
+            .or(mistyped)
+            .unwrap_or_else(|| path.clone());
         Error::new(blamed, ErrorKind::Config(e.to_string()))
     })?;
     let theme = raw.theme.map(|t| root.join(t));
@@ -256,6 +267,7 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
         params: raw.params,
         collections: raw.collections,
         sitemap: raw.sitemap.unwrap_or(false),
+        trailing_slash: raw.trailing_slash.unwrap_or(true),
         css: raw.css,
         markdown: raw.markdown,
         assets: raw.assets,
@@ -519,6 +531,23 @@ mod tests {
         assert!(!load(tmp.path(), None).unwrap().sitemap);
         write(&tmp, "reuben.toml", "sitemap = true\n");
         assert!(load(tmp.path(), None).unwrap().sitemap);
+    }
+
+    #[test]
+    fn trailing_slash_defaults_on() {
+        let tmp = TempDir::new().unwrap();
+        assert!(load(tmp.path(), None).unwrap().trailing_slash);
+        write(&tmp, "reuben.toml", "trailing_slash = false\n");
+        assert!(!load(tmp.path(), None).unwrap().trailing_slash);
+    }
+
+    #[test]
+    fn mistyped_trailing_slash_blames_the_env_file() {
+        let tmp = TempDir::new().unwrap();
+        write(&tmp, "reuben.toml", "title = \"A\"\n");
+        write(&tmp, "reuben.prod.toml", "trailing_slash = \"no\"\n");
+        let err = load(tmp.path(), Some("prod")).unwrap_err();
+        assert!(err.path.ends_with("reuben.prod.toml"), "{err}");
     }
 
     #[test]

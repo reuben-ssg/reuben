@@ -600,9 +600,25 @@ impl Site {
             record_work_thread(path);
             if path.extension().is_some_and(|e| e == "md") {
                 let kind = PageKind::Markdown;
-                load_page(path, rel, &folders, &listing, kind, config.a11y).map(Some)
+                load_page(
+                    path,
+                    rel,
+                    &folders,
+                    &listing,
+                    kind,
+                    config.a11y,
+                    config.trailing_slash,
+                )
+                .map(Some)
             } else {
-                load_template(path, rel, &folders, &listing, config.a11y)
+                load_template(
+                    path,
+                    rel,
+                    &folders,
+                    &listing,
+                    config.a11y,
+                    config.trailing_slash,
+                )
             }
         };
         // Loaded in parallel; zipping the results back with the walk list keeps walk order.
@@ -689,7 +705,14 @@ impl Site {
                 .zip(taken)
                 .map(|((path, rel), page)| match page {
                     Some(page) => Ok(Some(page)),
-                    None => load_template(path, rel, &folders, &listing, config.a11y),
+                    None => load_template(
+                        path,
+                        rel,
+                        &folders,
+                        &listing,
+                        config.a11y,
+                        config.trailing_slash,
+                    ),
                 })
                 .collect();
             for ((_, rel), loaded) in to_load.into_iter().zip(loaded_all) {
@@ -779,7 +802,7 @@ impl Site {
             (
                 rel.clone(),
                 Target {
-                    url: route_for_page(rel).url,
+                    url: route_for_page(rel, self.config.trailing_slash).url,
                     excluded_draft: false,
                 },
             )
@@ -2581,6 +2604,7 @@ fn load_template(
     folders: &Folders,
     listing: &Listing,
     rules: RuleSet,
+    trailing_slash: bool,
 ) -> Result<Option<Page>, LoadFailure> {
     let io = |e: std::io::Error| Error::new(path, e);
     // Most static files are binary, so read just enough to rule them out before loading the rest.
@@ -2601,7 +2625,17 @@ fn load_template(
     let kind = PageKind::Template {
         escape: template::escape_for(rel),
     };
-    load_page_from(path, rel, bytes, folders, listing, kind, rules).map(Some)
+    load_page_from(
+        path,
+        rel,
+        bytes,
+        folders,
+        listing,
+        kind,
+        rules,
+        trailing_slash,
+    )
+    .map(Some)
 }
 
 fn load_page(
@@ -2611,13 +2645,24 @@ fn load_page(
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
+    trailing_slash: bool,
 ) -> Result<Page, LoadFailure> {
     let bytes = fs::read(path).map_err(|e| Error::new(path, e))?;
-    load_page_from(path, rel, bytes, folders, listing, kind, rules)
+    load_page_from(
+        path,
+        rel,
+        bytes,
+        folders,
+        listing,
+        kind,
+        rules,
+        trailing_slash,
+    )
 }
 
 /// `rules` are the rules the config leaves on; the page's merged `a11y.disable` switches more off.
 /// `listing` is the walk that found `path`, for finding its sidecar.
+#[allow(clippy::too_many_arguments)]
 fn load_page_from(
     path: &Path,
     rel: &Path,
@@ -2626,6 +2671,7 @@ fn load_page_from(
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
+    trailing_slash: bool,
 ) -> Result<Page, LoadFailure> {
     let src = String::from_utf8(bytes).map_err(|_| Error::new(path, ErrorKind::NotUtf8))?;
     let mut raw = frontmatter::parse_raw(&src).map_err(|e| Error::new(path, e))?;
@@ -2668,8 +2714,8 @@ fn load_page_from(
         };
     let sidecar = listing.sidecar(path);
     let route = match kind {
-        PageKind::Markdown => route_for_page(rel),
-        PageKind::Template { .. } => route_for_template(rel),
+        PageKind::Markdown => route_for_page(rel, trailing_slash),
+        PageKind::Template { .. } => route_for_template(rel, trailing_slash),
     };
     Ok(Page {
         kind,
@@ -2811,7 +2857,7 @@ mod tests {
             body_line: 1,
             rel: PathBuf::from("side.css"),
             sidecar: sidecar.map(PathBuf::from),
-            route: route_for_template(Path::new("side.css")),
+            route: route_for_template(Path::new("side.css"), true),
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
             pre_block: None,

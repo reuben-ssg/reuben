@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+`trailing_slash` in `reuben.toml` (default `true`) picks the form of every page address: `false` serves `/blog/hello` from `blog/hello.html` instead of `/blog/hello/` from `blog/hello/index.html`.
+The home page stays `/` and `404.md` stays `/404.html` either way.
+
 ### Changed scripting
 
 A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
@@ -58,6 +63,8 @@ An unreadable folder under `modules/` no longer hides the other modules' errors,
 
 ### Library API
 
+`route::route_for_page` and `route::route_for_template` take a `trailing_slash` argument, and `route::route_for_address` routes an address.
+`Config` gained a `trailing_slash` field, so struct literals no longer compile.
 `site::Failure` gained a `warnings` field with the plain warnings of the failed run, so struct literals and exhaustive destructures no longer compile; match it with `..`.
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
 The new `enable` field in 0.6.0 already broke struct literals.
