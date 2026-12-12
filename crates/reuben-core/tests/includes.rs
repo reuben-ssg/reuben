@@ -1370,3 +1370,34 @@ fn script_include_returning_an_array_with_headings_joins_the_toc() {
     assert!(html.contains("<h2 id=\"a\">A</h2>"), "{html}");
     assert!(html.contains("<h2 id=\"b\">B</h2>"), "{html}");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_include_under_a_symlinked_content_folder_includes_its_sibling() {
+    let outside = site(&[
+        ("index.md", &page("{{ include(\"./_p.md\") }}")),
+        ("_p.md", "P {{ include(\"./_q.md\") }}"),
+        ("_q.md", "sibling-q"),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let out = render(&tmp).unwrap();
+    assert!(out.contains("sibling-q"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_error_in_an_include_under_a_symlinked_content_folder_names_it_under_content() {
+    let outside = site(&[
+        ("index.md", &page("{{ include(\"./_p.md\") }}")),
+        ("_p.md", "P {{ include(\"./_q.md\") }}"),
+        ("_q.md", "{{ include.missing }}"),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let err = one_error(&tmp);
+    let shown = format!("{} {}", err.path.display(), message(&err));
+    assert!(shown.contains("content/_q.md"), "{shown}");
+    let real = outside.path().canonicalize().unwrap();
+    assert!(!shown.contains(&real.display().to_string()), "{shown}");
+}

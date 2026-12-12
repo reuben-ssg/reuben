@@ -324,10 +324,7 @@ impl Drop for Cleanup<'_> {
 
 impl IncludeRegistry {
     pub(crate) fn new(roots: Roots, modules: ModuleRegistry) -> Self {
-        let real_roots = std::iter::once(&roots.site)
-            .chain(roots.theme.as_ref())
-            .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
-            .collect();
+        let real_roots = roots.real_roots();
         Self {
             roots,
             modules,
@@ -456,24 +453,26 @@ impl IncludeRegistry {
 
     /// `real` relative to the site or theme root, with `/` separators, for messages.
     fn named(&self, real: &Path) -> String {
-        let rest = self
-            .real_roots
-            .iter()
-            .find_map(|(_, root)| real.strip_prefix(root).ok());
-        rest.map_or_else(|| real.display().to_string(), slashed)
+        let content = self.roots.site.join("content");
+        let rest = self.real_roots.iter().find_map(|(given, root)| {
+            let rest = real.strip_prefix(root).ok()?;
+            Some(if *given == content {
+                Path::new("content").join(rest)
+            } else {
+                rest.to_path_buf()
+            })
+        });
+        rest.map_or_else(|| real.display().to_string(), |rest| slashed(&rest))
     }
 
-    /// `real` relative to the `includes/` folder that holds it, or else to the site, for a loop's chain.
+    /// `real` relative to the `includes/` folder that holds it, or else named as `named` does, for a loop's chain.
     fn short(&self, real: &Path) -> String {
-        let includes = self
-            .real_roots
+        let content = self.roots.site.join("content");
+        self.real_roots
             .iter()
-            .map(|(_, root)| root.join("includes"));
-        let site = self.real_roots.first().map(|(_, root)| root.clone());
-        let rest = includes
-            .chain(site)
-            .find_map(|base| real.strip_prefix(base).ok().map(Path::to_path_buf));
-        rest.map_or_else(|| real.display().to_string(), |rest| slashed(&rest))
+            .filter(|(given, _)| *given != content)
+            .find_map(|(_, root)| real.strip_prefix(root.join("includes")).ok())
+            .map_or_else(|| self.named(real), slashed)
     }
 
     /// `path`, a page's source, relative to the site root as given.

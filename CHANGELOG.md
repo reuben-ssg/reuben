@@ -23,7 +23,7 @@ A failed `build`, `check` or `serve` rebuild now prints plain warnings such as t
 Headings from an include in a layout, or in a block inside a heading, now get ids unique on the page instead of repeating the page's.
 Headings from `markdown()` now get ids and join the page's table of contents, as an include's do.
 A `#fragment` link in an include used more than once now points at the heading in its own copy instead of the first copy's.
-An unreadable folder under `modules/` no longer hides the other modules' errors, a `./` module works when `content/` is a symlink to a folder elsewhere, an error in a `./` module names its path relative to the site, and `serve` notices a `modules/` or `includes/` folder created while it runs even when the config is broken.
+An unreadable folder under `modules/` no longer hides the other modules' errors, a `./` module or include works when `content/` is a symlink to a folder elsewhere, from a page or from another module or include under it, an error in a `./` module names its path relative to the site, and `serve` notices a `modules/` or `includes/` folder created while it runs even when the config is broken.
 
 ### Changed output
 

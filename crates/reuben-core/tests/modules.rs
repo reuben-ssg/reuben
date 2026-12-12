@@ -1802,3 +1802,25 @@ fn a_leaf_link_to_a_sibling_in_the_linked_content_folder_loads() {
     let out = site.render().unwrap();
     assert!(out.contains("777"), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_module_under_a_symlinked_content_folder_imports_its_sibling() {
+    let outside = TempDir::new().unwrap();
+    outside
+        .child("a.rhai")
+        .write_str("import \"./b.rhai\" as b;\nfn f() { b::g() }")
+        .unwrap();
+    outside
+        .child("b.rhai")
+        .write_str("fn g() { \"sibling-b\" }")
+        .unwrap();
+    outside
+        .child("index.md")
+        .write_str("---\ntitle: Home\n---\n{{ import \"./a.rhai\" as a; a::f() }}\n")
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let out = render(&tmp).unwrap();
+    assert!(out.contains("sibling-b"), "{out}");
+}

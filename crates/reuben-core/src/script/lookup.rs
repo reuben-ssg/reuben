@@ -58,6 +58,22 @@ pub(crate) struct Roots {
     pub theme: Option<PathBuf>,
 }
 
+impl Roots {
+    /// Each root as given, with its canonical form: the site, the theme, and last `content/` when it's a symlink, so
+    /// a file reached through the link is named under `content/` rather than where the link leads.
+    pub(crate) fn real_roots(&self) -> Vec<(PathBuf, PathBuf)> {
+        let content = self.site.join("content");
+        let linked_content = std::fs::symlink_metadata(&content)
+            .is_ok_and(|m| m.file_type().is_symlink())
+            .then_some(content);
+        std::iter::once(&self.site)
+            .chain(self.theme.as_ref())
+            .chain(linked_content.as_ref())
+            .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LookupError(pub String);
 

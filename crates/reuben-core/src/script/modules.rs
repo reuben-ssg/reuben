@@ -244,10 +244,7 @@ impl Drop for Cleanup<'_> {
 
 impl ModuleRegistry {
     pub(crate) fn new(roots: Roots, files: IncludeFiles) -> Self {
-        let real_roots = std::iter::once(&roots.site)
-            .chain(roots.theme.as_ref())
-            .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
-            .collect();
+        let real_roots = roots.real_roots();
         Self(Arc::new(Inner {
             roots,
             real_roots,
@@ -645,7 +642,7 @@ impl ModuleRegistry {
                 })
                 .collect::<Vec<_>>()
                 .join("/"),
-            None => path.display().to_string(),
+            None => self.site_relative(&self.shown(path)),
         }
     }
 }
