@@ -117,7 +117,7 @@ impl Site {
                     {
                         errors.extend(e.errors);
                     }
-                    errors.extend(self.engine.take_include_failures());
+                    errors.extend(self.engine.take_include_failures(&|_| false));
                 }
                 Err(e) => errors.extend(e),
             }
@@ -309,10 +309,11 @@ impl Site {
             out.push(entry(name.to_string(), &value, source));
         }
         if let Some(text) = texts.get(file) {
-            // A sidecar fn named like a built-in helper stays with the sidecar's own code, so no block can call it.
-            let callable = locate::fn_decls(text)
-                .into_iter()
-                .filter(|decl| !helpers::NAMES.contains(&decl.name.as_str()));
+            // A sidecar fn that clashes with a built-in helper stays with the sidecar's own code, so no block can call it.
+            let natives = self.engine.natives();
+            let callable = locate::fn_decls(text).into_iter().filter(|decl| {
+                !helpers::clashes_with_helper(natives, &decl.name, decl.params.len())
+            });
             for decl in callable {
                 out.push(Entry {
                     name: format!("{}/{}", decl.name, decl.params.len()),

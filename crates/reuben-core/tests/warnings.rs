@@ -567,6 +567,36 @@ fn assert_len_shadowed(found: &[Finding]) {
 }
 
 #[test]
+fn method_style_len_in_a_module_is_reported() {
+    let tmp = site(&[
+        ("reuben.toml", ""),
+        ("modules/m.rhai", "fn len() { this.len() }\n"),
+        ("content/index.md", &page("Home", "", "Home")),
+    ]);
+    let found = shadowed(&tmp);
+    assert_len_shadowed(&found);
+    assert_eq!(
+        found[0].message,
+        "`fn len()` replaces Rhai's built-in `len/1`, so inside it `this.len()` calls itself; rename it or change its number of parameters"
+    );
+}
+
+#[test]
+fn a_method_style_sidecar_escape_replaces_the_helper_for_method_calls() {
+    let tmp = site(&[
+        ("content/index.md", &page("Home", "", "Home")),
+        ("content/index.rhai", "fn escape() { this.escape() }\n"),
+    ]);
+    let messages: Vec<String> = shadowed(&tmp).into_iter().map(|f| f.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "`fn escape()` replaces Reuben's helper `escape/1`, so inside it `this.escape()` calls itself; rename it or change its number of parameters"
+        ]
+    );
+}
+
+#[test]
 fn build_skips_shadowed_function_by_default() {
     let tmp = shadowing_module_site("");
     assert_eq!(shadowed_in_build(&tmp), vec![]);
@@ -863,4 +893,35 @@ fn contains_on_a_data_value_does_not_hide_a_typo() {
         messages,
         ["no map in `data.release` has a key named `beta`"]
     );
+}
+
+#[test]
+fn render_failure_carries_plain_warnings() {
+    let tmp = site(&[
+        ("reuben.toml", "sitemap = true\n"),
+        ("content/a.md", &page("A", "", "{{ nope( }}")),
+    ]);
+    let site = Site::load_with(tmp.path(), &lint()).unwrap();
+    let Err(Failure { warnings, .. }) = site.render(&RenderOptions {
+        drafts: false,
+        jobs: None,
+    }) else {
+        panic!("the render should fail");
+    };
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[test]
+fn a_sidecar_escape_with_two_params_is_callable_from_blocks() {
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page("Home", "", "[{{ escape(\"a\", \"-\") }}]"),
+        ),
+        (
+            "content/index.rhai",
+            "fn escape(text, quote) { text + quote }\n",
+        ),
+    ]);
+    assert!(index_html(&tmp).contains("[a-]"), "{}", index_html(&tmp));
 }

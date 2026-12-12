@@ -96,10 +96,11 @@ impl ScriptEngine {
         carried: &str,
         path: &Path,
     ) -> Result<Option<rhai::AST>, ScriptError> {
-        if !ast
-            .iter_functions()
-            .any(|f| f.access != rhai::FnAccess::Private && !helpers::NAMES.contains(&f.name))
-        {
+        let natives = self.natives();
+        if !ast.iter_functions().any(|f| {
+            f.access != rhai::FnAccess::Private
+                && !helpers::clashes_with_helper(natives, f.name, f.params.len())
+        }) {
             return Ok(None);
         }
         let mut consts = rhai::Scope::new();
@@ -127,7 +128,9 @@ impl ScriptEngine {
         let mut fns = rhai::AST::new_from_module(module);
         // A sidecar function never replaces a built-in helper: Rhai prefers a script function to a native one of the
         // same name, so those stay with the sidecar's own code.
-        fns.retain_functions(|_, _, name, _| !helpers::NAMES.contains(&name));
+        fns.retain_functions(|_, _, name, arity| {
+            !helpers::clashes_with_helper(natives, name, arity)
+        });
         Ok(fns.has_functions().then_some(fns))
     }
 }

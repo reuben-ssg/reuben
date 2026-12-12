@@ -183,3 +183,22 @@ fn layout_toc_includes_include_headings() {
     assert!(html.contains("[intro:1usage:2]"), "{html}");
     assert!(html.contains("<h2 id=\"usage\">Usage</h2>"), "{html}");
 }
+
+#[test]
+fn markdown_helper_headings_get_ids_and_join_the_toc() {
+    let html = build(
+        &[
+            (
+                "content/index.md",
+                "---\ntitle: T\n---\n# Top\n\n{{ markdown(\"## Hi\") }}\n\n## Top\n",
+            ),
+            (
+                "layouts/default.html",
+                "[{{ page.toc.map(|e| e.id + \":\" + e.level) }}]{{ content }}",
+            ),
+        ],
+        "index.html",
+    );
+    assert!(html.contains("[top:1hi:2top-1:2]"), "{html}");
+    assert!(html.contains("<h2 id=\"hi\">Hi</h2>"), "{html}");
+}

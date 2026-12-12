@@ -82,6 +82,17 @@ pub fn parse(src: &str) -> Result<Parsed<'_>, FrontMatterError> {
     })
 }
 
+/// Whether `src` opens with a `---` or `+++` line and has a matching closing line, so it is front matter rather than a
+/// thematic break.
+pub(crate) fn has_front_matter(src: &str) -> bool {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut lines = LineIter { src, pos: 0 };
+    let Some((first @ ("---" | "+++"), _)) = lines.next() else {
+        return false;
+    };
+    lines.any(|(line, _)| line == first)
+}
+
 pub fn parse_raw(src: &str) -> Result<RawParsed<'_>, FrontMatterError> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut lines = LineIter { src, pos: 0 };

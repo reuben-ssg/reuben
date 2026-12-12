@@ -498,3 +498,26 @@ fn build_succeeds_when_the_cache_cannot_be_written() {
             "warning: can't write the cache in",
         ));
 }
+
+#[test]
+fn failed_build_prints_and_counts_plain_warnings() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("sitemap = true\n")
+        .unwrap();
+    tmp.child("content/a.md")
+        .write_str("---\ntitle: A\n---\n{{ nope( }}\n")
+        .unwrap();
+    let out = reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(stderr.contains("warning: sitemap.xml skipped"), "{stderr}");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines[lines.len() - 1], "Found 1 error in 1 file");
+    assert_eq!(lines[lines.len() - 2], "1 warning", "{stderr}");
+}

@@ -55,7 +55,6 @@ fn message(err: &Error) -> String {
 #[test]
 fn script_include_returns_its_last_expression() {
     let tmp = site(&[
-        // A `.rhai` file directly in `includes/` is reported as a leftover module, so these live elsewhere.
         (
             "includes/parts/greet.rhai",
             "let name = include.name;\n\"Hello, **\" + name + \"**\"\n",
@@ -108,12 +107,29 @@ fn include_without_a_map_gets_an_empty_map() {
     let tmp = site(&[
         (
             "includes/plain.md",
-            "{{ type_of(include) }} with {{ include.len() }} keys\n",
+            "{{ include.len() }} keys, {{ include.is_empty() }}\n",
         ),
         ("content/index.md", &page("{{ include(\"plain.md\") }}\n")),
     ]);
     let html = render(&tmp).unwrap();
-    assert!(html.contains("map with 0 keys"), "{html}");
+    assert!(html.contains("0 keys, true"), "{html}");
+}
+
+#[test]
+fn an_include_can_pass_its_parameters_on() {
+    let tmp = site(&[
+        (
+            "includes/outer.md",
+            "{{ include(\"inner.md\", include) }}\n",
+        ),
+        ("includes/inner.md", "Hi {{ include.name }}\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"outer.md\", #{ name: \"Ada\" }) }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("Hi Ada"), "{html}");
 }
 
 #[test]
@@ -183,6 +199,39 @@ fn include_sees_site_and_data() {
 }
 
 #[test]
+fn include_cannot_change_site_for_others() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("data/team.toml", "lead = \"Grace\"\n"),
+        ("includes/a.md", "{{ site.title = \"Changed\"; \"\" }}\n"),
+        ("includes/b.md", "{{ site.title }} {{ data.team.lead }}\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"a.md\") }}\n\n{{ include(\"b.md\") }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(text.contains("constant"), "{text}");
+    assert!(err.path.ends_with("includes/a.md"), "{err:?}");
+}
+
+#[test]
+fn include_reads_site_and_data_as_plain_maps() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("data/team.toml", "lead = \"Grace\"\n"),
+        (
+            "includes/b.md",
+            "{{ let s = site; s.title = \"Copy\"; s.title }} {{ site.title }} {{ type_of(site) }} {{ data.team.lead }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"b.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("Copy My Site map Grace"), "{html}");
+}
+
+#[test]
 fn include_gets_no_modules_from_the_page() {
     let tmp = site(&[
         ("modules/price.rhai", "fn format(x) { `$${x}` }\n"),
@@ -226,6 +275,7 @@ fn include_with_front_matter_is_an_error_saying_so() {
     let text = message(&err);
     assert!(err.path.ends_with("includes/fm.md"), "{err:?}");
     assert!(text.contains("front matter"), "{text}");
+    assert!(text.contains("thematic break, write it as `***`"), "{text}");
 }
 
 #[test]
@@ -319,6 +369,82 @@ fn chained_reads_check_the_first_key() {
     let text = message(&err);
     assert!(
         text.contains("`include.extra`") && text.contains("line 3"),
+        "{text}"
+    );
+}
+
+#[test]
+fn guarded_read_of_a_missing_parameter_is_fine() {
+    let tmp = site(&[
+        (
+            "includes/opt.md",
+            "{{ if \"x\" in include { include.x } else { \"none\" } }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"opt.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("none"), "{html}");
+}
+
+#[test]
+fn missing_parameter_on_an_untaken_branch_is_fine() {
+    let tmp = site(&[
+        // A runtime condition, as Rhai optimizes `if false` away before it runs.
+        (
+            "includes/opt.md",
+            "{{ if include.len() > 5 { include.x } }}untaken-ok\n",
+        ),
+        ("content/index.md", &page("{{ include(\"opt.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<p>untaken-ok</p>"), "{html}");
+}
+
+#[test]
+fn a_local_named_include_is_not_checked() {
+    let tmp = site(&[
+        (
+            "includes/local.md",
+            "{{ let include = #{a: 1}; include.a }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"local.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<p>1</p>"), "{html}");
+}
+
+#[test]
+fn missing_head_of_an_index_chain_is_reported() {
+    let tmp = site(&[
+        ("includes/tags.md", "{{ include.tags[0] }}\n"),
+        ("content/index.md", &page("{{ include(\"tags.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/tags.md"), "{err:?}");
+    assert_eq!(err.location().unwrap().line, 1, "{err:?}");
+    // At the read's `.`.
+    assert_eq!(err.location().unwrap().column, 11, "{err:?}");
+    let text = message(&err);
+    assert!(text.contains("`tags`") && text.contains("line 1"), "{text}");
+}
+
+#[test]
+fn missing_parameter_in_a_rhai_include_is_reported() {
+    let tmp = site(&[
+        (
+            "includes/parts/greet.rhai",
+            "let who = \"Hello\";\n`${who}, ${include.name}`\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"parts/greet.rhai\") }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/parts/greet.rhai"), "{err:?}");
+    let text = message(&err);
+    assert!(
+        text.contains("`name`") && text.contains("includes/parts/greet.rhai"),
         "{text}"
     );
 }
@@ -792,7 +918,7 @@ fn included_heading_appears_in_page_toc_in_order() {
 }
 
 #[test]
-fn same_include_twice_suffixes_the_second_copy_with_2_then_3() {
+fn same_include_twice_suffixes_the_second_copy_with_1_then_2() {
     let tmp = site(&[
         ("includes/usage.md", "## Usage\n"),
         (
@@ -805,10 +931,10 @@ fn same_include_twice_suffixes_the_second_copy_with_2_then_3() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(
-        html.contains("[usage:2:Usageusage-2:2:Usageusage-3:2:Usage]"),
+        html.contains("[usage:2:Usageusage-1:2:Usageusage-2:2:Usage]"),
         "{html}"
     );
-    for id in ["usage", "usage-2", "usage-3"] {
+    for id in ["usage", "usage-1", "usage-2"] {
         assert!(
             html.contains(&format!("<h2 id=\"{id}\">Usage</h2>")),
             "{id}: {html}"
@@ -828,8 +954,8 @@ fn included_heading_colliding_with_a_page_heading_gets_a_unique_id() {
         TOC_LAYOUT,
     ]);
     let html = render(&tmp).unwrap();
-    assert!(html.contains("[usage-2:2:Usageusage:2:Usage]"), "{html}");
-    assert!(html.contains("<h2 id=\"usage-2\">Usage</h2>"), "{html}");
+    assert!(html.contains("[usage-1:2:Usageusage:2:Usage]"), "{html}");
+    assert!(html.contains("<h2 id=\"usage-1\">Usage</h2>"), "{html}");
     assert!(html.contains("<h2 id=\"usage\">Usage</h2>"), "{html}");
 }
 
@@ -850,13 +976,13 @@ fn nested_and_script_include_headings_join_the_toc() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(
-        html.contains("[outer:1:Outerusage:2:Usageusage-2:2:Usagenotes:2:Notes]"),
+        html.contains("[outer:1:Outerusage:2:Usageusage-1:2:Usagenotes:2:Notes]"),
         "{html}"
     );
     for tag in [
         "<h1 id=\"outer\">Outer</h1>",
         "<h2 id=\"usage\">Usage</h2>",
-        "<h2 id=\"usage-2\">Usage</h2>",
+        "<h2 id=\"usage-1\">Usage</h2>",
         "<h2 id=\"notes\">Notes</h2>",
     ] {
         assert!(html.contains(tag), "{tag}: {html}");
@@ -895,7 +1021,7 @@ fn shared_include_gets_ids_per_page_at_any_job_count() {
     assert!(one[0].contains("<h2 id=\"usage\">Usage</h2>"), "{}", one[0]);
     assert!(one[1].contains("<h2 id=\"usage\">Usage</h2>"), "{}", one[1]);
     assert!(
-        one[1].contains("<h2 id=\"usage-2\">Usage</h2>"),
+        one[1].contains("<h2 id=\"usage-1\">Usage</h2>"),
         "{}",
         one[1]
     );
@@ -916,11 +1042,82 @@ fn include_in_an_html_block_renames_its_headings_too() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(
-        html.contains("[usage:2:Usageusage-2:2:Usageusage-3:2:Usage]"),
+        html.contains("[usage:2:Usageusage-1:2:Usageusage-2:2:Usage]"),
         "{html}"
     );
+    assert!(html.contains("<h2 id=\"usage-1\">Usage</h2>"), "{html}");
     assert!(html.contains("<h2 id=\"usage-2\">Usage</h2>"), "{html}");
-    assert!(html.contains("<h2 id=\"usage-3\">Usage</h2>"), "{html}");
+}
+
+/// The `id="…"` values in `html`, in order.
+fn ids(html: &str) -> Vec<&str> {
+    html.split("id=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('"').map(|(id, _)| id))
+        .collect()
+}
+
+#[test]
+fn literal_usage_1_heading_and_two_copies_stay_unique() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/index.md",
+            &page("## Usage 1\n\n{{ include(\"usage.md\") }}\n\n{{ include(\"usage.md\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    let ids = ids(&html);
+    assert_eq!(ids.len(), 3, "{html}");
+    assert!(ids.contains(&"usage-1"), "{html}");
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), 3, "{html}");
+}
+
+#[test]
+fn include_in_a_layout_gets_unique_ids() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        ("content/index.md", &page("## Usage\n")),
+        (
+            "layouts/default.html",
+            "{{ content }}<aside>{{ include(\"usage.md\") }}</aside>",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert_eq!(ids(&html), ["usage", "usage-1"], "{html}");
+    assert!(
+        html.contains("<aside><h2 id=\"usage-1\">Usage</h2>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn include_inside_a_heading_block_gets_unique_ids() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n"),
+        (
+            "content/index.md",
+            &page("## Usage\n\n## Note {{ include(\"usage.md\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert_eq!(ids(&html), ["usage", "note-usage", "usage-1"], "{html}");
+}
+
+#[test]
+fn fragment_link_in_a_repeated_include_points_at_its_own_copy() {
+    let tmp = site(&[
+        ("includes/usage.md", "## Usage\n\n[see](#usage)\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"usage.md\") }}\n\n{{ include(\"usage.md\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert_eq!(html.matches("href=\"#usage\"").count(), 1, "{html}");
+    let second = html.split("<h2 id=\"usage-1\">").nth(1).unwrap_or_default();
+    assert!(second.contains("href=\"#usage-1\""), "{html}");
 }
 
 /// The errors of rendering `tmp` with `jobs` threads, as their text, sorted.
@@ -1061,4 +1258,221 @@ fn a_failed_include_block_still_carries_its_imports() {
     ]);
     let err = one_error(&tmp);
     assert!(message(&err).contains("boom"), "{err:?}");
+}
+
+// Later blocks re-run the carried import, but the registry reports the module's error once.
+#[test]
+fn failing_existing_module_import_in_an_include_is_reported_once() {
+    let tmp = site(&[
+        ("includes/parts/bad.rhai", "fn f( {\n"),
+        (
+            "includes/a.md",
+            "{{ import \"./parts/bad.rhai\" as b; }}\n\none {{ 1 }}\n\ntwo {{ 2 }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"a.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/parts/bad.rhai"), "{err:?}");
+    assert_eq!(err.location().unwrap().line, 1, "{err:?}");
+}
+
+#[test]
+fn include_starting_with_a_thematic_break_renders_it() {
+    let tmp = site(&[
+        ("includes/rule.md", "---\n\nText\n"),
+        ("content/index.md", &page("{{ include(\"rule.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<hr"), "{html}");
+    assert!(html.contains("Text"), "{html}");
+}
+
+#[test]
+fn include_extensions_ignore_case() {
+    let tmp = site(&[
+        ("includes/a.MD", "From A\n"),
+        ("includes/parts/b.RHAI", "\"From B\"\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"a.MD\") }}\n\n{{ include(\"parts/b.RHAI\") }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("From A") && html.contains("From B"), "{html}");
+}
+
+#[test]
+fn include_from_a_data_script_sees_site() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("includes/t.md", "{{ site.title }}\n"),
+        ("data/x.rhai", "include(\"t.md\").to_string()\n"),
+        ("layouts/default.html", "{{ data.x }}{{ content }}"),
+        ("content/index.md", &page("x\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("My Site"), "{html}");
+}
+
+#[test]
+fn raw_html_relative_link_in_an_include_is_an_error() {
+    let tmp = site(&[
+        (
+            "includes/raw.md",
+            "<a href=\"other.md\">x</a> <img src=\"pic.png\">\n",
+        ),
+        ("content/index.md", &page("{{ include(\"raw.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert_eq!(text.matches("is relative").count(), 2, "{text}");
+    assert!(
+        text.contains("`other.md`") && text.contains("`pic.png`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn url_for_on_a_bad_source_link_in_an_include_names_the_include() {
+    let tmp = site(&[
+        ("includes/bad.md", "{{ url_for(\"@/x.txt\") }}\n"),
+        ("content/index.md", &page("{{ include(\"bad.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(text.contains("includes/bad.md"), "{text}");
+    assert!(text.contains("must name a .md file"), "{text}");
+    assert!(!text.contains("relative"), "{text}");
+}
+
+#[test]
+fn links_in_code_autolinks_and_reference_definitions_are_not_flagged() {
+    let tmp = site(&[
+        ("content/guide/x.md", "---\ntitle: X\n---\nx\n"),
+        (
+            "includes/mixed.md",
+            "Code `[a](b.md)` here.\n\n```\n[a](b.md)\n```\n\n<https://e.x>\n\nSee [r].\n\n[r]: @/guide/x.md\n",
+        ),
+        ("content/index.md", &page("{{ include(\"mixed.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("href=\"/guide/x/\""), "{html}");
+    assert!(html.contains("href=\"https://e.x\""), "{html}");
+}
+
+#[test]
+fn script_include_returning_an_array_with_headings_joins_the_toc() {
+    let tmp = site(&[
+        ("includes/parts/two.rhai", "[\"## A\\n\\n\", \"## B\\n\"]\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"parts/two.rhai\") }}\n"),
+        ),
+        TOC_LAYOUT,
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("[a:2:Ab:2:B]"), "{html}");
+    assert!(html.contains("<h2 id=\"a\">A</h2>"), "{html}");
+    assert!(html.contains("<h2 id=\"b\">B</h2>"), "{html}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_include_under_a_symlinked_content_folder_includes_its_sibling() {
+    let outside = site(&[
+        ("index.md", &page("{{ include(\"./_p.md\") }}")),
+        ("_p.md", "P {{ include(\"./_q.md\") }}"),
+        ("_q.md", "sibling-q"),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let out = render(&tmp).unwrap();
+    assert!(out.contains("sibling-q"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_error_in_an_include_under_a_symlinked_content_folder_names_it_under_content() {
+    let outside = site(&[
+        ("index.md", &page("{{ include(\"./_p.md\") }}")),
+        ("_p.md", "P {{ include(\"./_q.md\") }}"),
+        ("_q.md", "{{ include.missing }}"),
+    ]);
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let err = one_error(&tmp);
+    let shown = format!("{} {}", err.path.display(), message(&err));
+    assert!(shown.contains("content/_q.md"), "{shown}");
+    let real = outside.path().canonicalize().unwrap();
+    assert!(!shown.contains(&real.display().to_string()), "{shown}");
+}
+
+#[test]
+fn a_function_given_include_names_itself_when_it_reads_a_missing_parameter() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn get(p) { p.subtitle }"),
+        (
+            "includes/t.md",
+            "{{ import \"m\" as m; m::get(include) }}\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"t.md\", #{ title: \"Hi\" }) }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    let text = message(&err);
+    assert!(
+        text.contains("a function given `include` reads `subtitle`"),
+        "{text}"
+    );
+    assert!(text.contains("`modules/m.rhai`"), "{text}");
+    assert!(!text.contains("include.subtitle"), "{text}");
+}
+
+#[test]
+fn an_include_can_nest_its_parameters_in_a_map() {
+    let tmp = site(&[
+        (
+            "includes/outer.md",
+            "{{ include(\"inner.md\", #{ all: include, list: [include] }) }}\n",
+        ),
+        (
+            "includes/inner.md",
+            "Hi {{ include.all.name }} {{ include.list[0].name }} {{ type_of(include.all) }}\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"outer.md\", #{ name: \"Ada\" }) }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("Hi Ada Ada map"), "{html}");
+}
+
+#[test]
+fn a_data_script_include_error_names_its_line_once() {
+    let tmp = site(&[
+        ("includes/t.md", "{{ include.nope }}\n"),
+        ("data/x.rhai", "include(\"t.md\").to_string()\n"),
+        ("content/index.md", &page("x\n")),
+    ]);
+    let errors = render(&tmp).unwrap_err();
+    let text: String = errors.iter().map(message).collect();
+    assert_eq!(text.matches("line 1").count(), 1, "{text}");
+    assert!(
+        text.contains("`includes/t.md` line 1 reads `include.nope`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_include_error_with_several_parts_names_each_line_once() {
+    let tmp = site(&[
+        ("includes/t.md", "{{ include.a }}\n\n{{ include.b }}\n"),
+        ("content/index.md", &page("{{ include(\"t.md\") }}\n")),
+    ]);
+    let text = message(&one_error(&tmp));
+    assert_eq!(text.matches("line 1").count(), 1, "{text}");
+    assert_eq!(text.matches("line 3").count(), 1, "{text}");
 }

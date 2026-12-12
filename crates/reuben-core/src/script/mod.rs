@@ -7,6 +7,7 @@ pub(crate) mod helpers;
 mod hints;
 mod imports;
 pub(crate) mod include;
+mod include_args;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
@@ -16,7 +17,7 @@ pub use error::{Frame, ScriptError};
 use error::{file_span, in_file, parse_message, runtime_error, script_message};
 pub(crate) use imports::{IMPORTS_VAR, MODULES_VAR, push_modules};
 use imports::{carried_imports, carry_imports, imports_for, own_imports};
-pub(crate) use lookup::{Roots, list_rhai, list_rhai_tree};
+pub(crate) use lookup::{Roots, list_rhai_tree};
 pub(crate) use sidecar::SIDECAR_FNS_VAR;
 use sidecar::SidecarFns;
 
@@ -103,13 +104,15 @@ impl Html {
 }
 
 /// A heading an include rendered. `id` is the id it has in the include's markup, at byte range `at` of that markup;
-/// the page it lands on renames it to an id unique on the page.
+/// the page it lands on renames it to an id unique on the page. `scope` is the byte range of the copy of the include
+/// it is in, whose `#id` links are renamed with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncludedHeading {
     pub level: u8,
     pub text: String,
     pub id: String,
     pub at: std::ops::Range<usize>,
+    pub scope: std::ops::Range<usize>,
 }
 
 /// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
@@ -150,7 +153,7 @@ thread_local! {
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
     static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The page whose block `eval_block` is running, which an include that fails records as a caller.
-    static CURRENT_PAGE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static CURRENT_PAGE: std::cell::RefCell<Option<std::rc::Rc<Path>>> = const { std::cell::RefCell::new(None) };
     /// Whether the last block `eval_block` ran failed only because an include it called failed.
     static FAILED_ON_INCLUDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many include renders this thread is inside. While it's above zero, `url_for` and `markdown()` refuse
@@ -180,7 +183,7 @@ impl Drop for InInclude {
 }
 
 /// The page being rendered on this thread, if a block of it is running.
-fn current_page() -> Option<PathBuf> {
+fn current_page() -> Option<std::rc::Rc<Path>> {
     CURRENT_PAGE.with(|p| p.borrow().clone())
 }
 
@@ -230,6 +233,17 @@ impl Drop for SavedPosition {
     fn drop(&mut self) {
         set_position(&self.file, self.start, self.prefix);
     }
+}
+
+/// `pos` in the file being evaluated, when it's that file's code that `ctx` is called from.
+fn current_span(ctx: &rhai::NativeCallContext, pos: rhai::Position) -> Option<Span> {
+    let here = CURRENT_FILE.with(|f| ctx.call_source().unwrap_or("") == f.borrow().as_str());
+    if !here {
+        return None;
+    }
+    let start = CURRENT_START.with(std::cell::Cell::get);
+    let prefix = CURRENT_PREFIX.with(std::cell::Cell::get);
+    in_file(start, prefix, pos)
 }
 
 /// An `asset()` call that named no file, with the file and position of the call.
@@ -354,6 +368,7 @@ impl ScriptEngine {
             .register_fn("to_string", |h: &mut Html| h.markup.clone());
         collection::register(&mut engine);
         FailedData::register(&mut engine);
+        include_args::register(&mut engine);
         helpers::register(&mut engine, site_root, &include_files);
         // Every function is registered by now: later calls only register these names again.
         let natives = natives(&engine);
@@ -368,25 +383,27 @@ impl ScriptEngine {
 
     /// Looks modules and includes up in `roots` from now on, and compiles every `*.rhai` file under the site's and the theme's
     /// `modules/` so a broken one is reported at load, before any page runs.
-    /// A `.rhai` file left in `includes/` is an error too.
     pub(crate) fn load_modules(&mut self, roots: &Roots) -> Result<(), Vec<Error>> {
         self.modules = modules::ModuleRegistry::new(roots.clone(), self.include_files.clone());
         self.engine.set_module_resolver(self.modules.clone());
         let includes = include::IncludeRegistry::new(roots.clone(), self.modules.clone());
         includes.set_markdown(self.includes.markdown());
+        includes.copy_site_scope(&self.includes);
         self.includes = Arc::new(includes);
         include::register(&mut self.engine, self.includes.clone());
-        let mut errors = leftover_includes(roots);
+        let mut errors = Vec::new();
         let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())
             .map(|root| root.join("modules"))
             .collect();
         let mut names = std::collections::BTreeSet::new();
         for dir in &dirs {
-            match list_rhai_tree(dir) {
-                Ok(files) => names.extend(files),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => errors.push(Error::new(dir, e)),
+            let (files, failed) = list_rhai_tree(dir);
+            names.extend(files);
+            for e in failed {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(Error::new(dir, e));
+                }
             }
         }
         for rel in names {
@@ -416,8 +433,9 @@ impl ScriptEngine {
 
     /// One error for each include that failed in the renders since the last call, naming the pages that called it.
     /// Includes render afresh after this.
-    pub(crate) fn take_include_failures(&self) -> Vec<Error> {
-        self.includes.take_failures()
+    /// A caller for which `ignored` is true isn't counted.
+    pub(crate) fn take_include_failures(&self, ignored: &dyn Fn(&Path) -> bool) -> Vec<Error> {
+        self.includes.take_failures(ignored)
     }
 
     /// One error for each `./` module that failed to compile in the renders since the last call, in path order.
@@ -544,13 +562,13 @@ impl ScriptEngine {
         page: &Path,
         escape: Escape,
     ) -> Result<Output, ScriptError> {
-        struct Restore(Option<PathBuf>);
+        struct Restore(Option<std::rc::Rc<Path>>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 CURRENT_PAGE.with(|p| *p.borrow_mut() = self.0.take());
             }
         }
-        let _page = Restore(CURRENT_PAGE.with(|p| p.borrow_mut().replace(page.to_path_buf())));
+        let _page = Restore(CURRENT_PAGE.with(|p| p.borrow_mut().replace(std::rc::Rc::from(page))));
         FAILED_ON_INCLUDE.with(|f| f.set(false));
         include::forget_raised();
         let file_str = file.display().to_string();
@@ -702,31 +720,6 @@ fn native_key(info: rhai::FuncInfo) -> Option<(String, usize)> {
     callable.then(|| (meta.name.to_string(), meta.num_params))
 }
 
-/// An error for each `.rhai` file directly in the site's or the theme's `includes/`, which holds only includes now.
-fn leftover_includes(roots: &Roots) -> Vec<Error> {
-    let mut errors = Vec::new();
-    for root in std::iter::once(&roots.site).chain(roots.theme.as_ref()) {
-        let dir = root.join("includes");
-        let mut files = match list_rhai(&dir) {
-            Ok(files) => files,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                errors.push(Error::new(dir, e));
-                continue;
-            }
-        };
-        files.sort();
-        for file in files {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let message = format!(
-                "`includes/{name}` is a module now: move it to `modules/{name}`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
-            );
-            errors.push(Error::new(&file, script_message(message)));
-        }
-    }
-    errors
-}
-
 /// Applies the output rules: strings are escaped unless `escape` is `None`, `Html` is raw, arrays concatenate,
 /// maps are an error.
 pub fn to_output(value: rhai::Dynamic, escape: Escape) -> Result<Output, String> {
@@ -777,6 +770,7 @@ fn write_value(
         out.headings
             .extend(headings.into_iter().map(|h| IncludedHeading {
                 at: h.at.start + start..h.at.end + start,
+                scope: h.scope.start + start..h.scope.end + start,
                 ..h
             }));
         Ok(())
@@ -974,27 +968,6 @@ mod tests {
         assert_eq!(frame.function, "fail");
         assert!(frame.file.ends_with("fail.rhai"));
         assert_eq!(frame.line, 3);
-    }
-
-    #[test]
-    fn leftover_include_rhai_in_the_theme_is_an_error() {
-        use assert_fs::prelude::*;
-        let dir = assert_fs::TempDir::new().unwrap();
-        dir.child("t/includes/notes.rhai").touch().unwrap();
-        dir.child("t/includes/notes.md").touch().unwrap();
-        let mut engine = ScriptEngine::new(dir.path());
-        let errs = engine
-            .load_modules(&Roots {
-                site: dir.path().to_path_buf(),
-                theme: Some(dir.path().join("t")),
-            })
-            .unwrap_err();
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert_eq!(errs[0].path, dir.path().join("t/includes/notes.rhai"));
-        assert_eq!(
-            errs[0].kind.to_string(),
-            "`includes/notes.rhai` is a module now: move it to `modules/notes.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
-        );
     }
 
     #[test]

@@ -11,11 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::ThreadId;
 
-use rhai::{
-    AST, ASTNode, Dynamic, Engine, EvalAltResult, Expr, Map, NativeCallContext, Position, Scope,
-};
+use rhai::{AST, Dynamic, Engine, EvalAltResult, Map, NativeCallContext, Position, Scope};
 
-use super::helpers::{fragment_config, render_markdown_fragment};
+use super::helpers::{fragment_config, render_fragment_with_headings};
+use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
@@ -27,7 +26,6 @@ use crate::blocks::{self, Block, BlockKind, Extracted};
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Node, NodeKind, Origin, Span};
 use crate::error::{Error, ErrorKind};
-use crate::headings;
 use crate::incremental::record;
 use crate::links::relative_links;
 use crate::markdown;
@@ -176,6 +174,7 @@ impl Entry {
                 .parts
                 .iter()
                 .map(|Part { span, message, .. }| match span {
+                    Some(span) if names_line(message, &self.named, span.line) => message.clone(),
                     Some(span) => format!("in `{}` at line {}: {message}", self.named, span.line),
                     None => format!("in `{}`: {message}", self.named),
                 })
@@ -184,6 +183,12 @@ impl Entry {
             _ => String::new(),
         }
     }
+}
+
+/// Whether `message` starts by naming the include `named` and its line `line` itself, so a prefix saying where would
+/// repeat it.
+fn names_line(message: &str, named: &str, line: usize) -> bool {
+    message.starts_with(&format!("`{named}` line {line} "))
 }
 
 thread_local! {
@@ -268,9 +273,12 @@ pub(crate) struct IncludeRegistry {
     modules: ModuleRegistry,
     /// Each root as given, with its canonical form, so a canonical include path can be named the way the site is.
     real_roots: Vec<(PathBuf, PathBuf)>,
+    /// The site root as given, shared with every render's `include`.
+    site_root: Arc<Path>,
     /// What a render outside a page uses; a page render's link context supplies its own.
     markdown: RwLock<MarkdownConfig>,
-    site: RwLock<(Map, Map)>,
+    /// `site` and `data` as shared maps, built once, so each render's scope takes a reference-count copy.
+    site: RwLock<(Dynamic, Dynamic)>,
     files: Mutex<HashMap<PathBuf, FileCell>>,
     state: Mutex<State>,
     reads: AtomicUsize,
@@ -325,16 +333,14 @@ impl Drop for Cleanup<'_> {
 
 impl IncludeRegistry {
     pub(crate) fn new(roots: Roots, modules: ModuleRegistry) -> Self {
-        let real_roots = std::iter::once(&roots.site)
-            .chain(roots.theme.as_ref())
-            .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
-            .collect();
+        let real_roots = roots.real_roots();
         Self {
+            site_root: roots.site.as_path().into(),
             roots,
             modules,
             real_roots,
             markdown: RwLock::default(),
-            site: RwLock::default(),
+            site: RwLock::new((shared(Map::new()), shared(Map::new()))),
             files: Mutex::default(),
             state: Mutex::default(),
             reads: AtomicUsize::new(0),
@@ -348,7 +354,14 @@ impl IncludeRegistry {
     /// The `site` and `data` every include render sees.
     /// Renders made with the earlier ones are dropped, so none is reused with the wrong values.
     pub(crate) fn set_site_scope(&self, site: Map, data: Map) {
-        *self.site.write().unwrap_or_else(|e| e.into_inner()) = (site, data);
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = (shared(site), shared(data));
+        self.lock().entries.clear();
+    }
+
+    /// Takes `from`'s `site` and `data`, for a registry that replaces it.
+    pub(crate) fn copy_site_scope(&self, from: &Self) {
+        let scope = from.site.read().unwrap_or_else(|e| e.into_inner()).clone();
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = scope;
         self.lock().entries.clear();
     }
 
@@ -373,20 +386,21 @@ impl IncludeRegistry {
 
     /// One error for each include render that failed since the last call, in path order, naming the first page
     /// that called it (the least by path) and how many did.
+    /// A caller for which `ignored` is true isn't counted, and an include only such callers reached adds no error.
     /// The renders are dropped, so a later render of the site starts afresh.
-    pub(crate) fn take_failures(&self) -> Vec<Error> {
+    pub(crate) fn take_failures(&self, ignored: &dyn Fn(&Path) -> bool) -> Vec<Error> {
         let entries = std::mem::take(&mut self.lock().entries);
         let mut entries: Vec<(Key, Arc<Entry>)> = entries.into_iter().collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
             .into_iter()
-            .filter_map(|(_, entry)| self.failure_error(&entry))
+            .filter_map(|(_, entry)| self.failure_error(&entry, ignored))
             .collect()
     }
 
     /// The error for `entry`, if it failed for reasons of its own and a page called it.
     /// A failure no page reached was reported to its caller as that caller's own error.
-    fn failure_error(&self, entry: &Entry) -> Option<Error> {
+    fn failure_error(&self, entry: &Entry, ignored: &dyn Fn(&Path) -> bool) -> Option<Error> {
         let Some(Err(failure)) = entry.rendered.get() else {
             return None;
         };
@@ -395,6 +409,7 @@ impl IncludeRegistry {
         }
         let (first_part, rest) = failure.parts.split_first()?;
         let callers = lock(&entry.callers);
+        let callers: Vec<&PathBuf> = callers.iter().filter(|c| !ignored(c)).collect();
         let first = self.site_relative(callers.first()?);
         let mut message = if rest.is_empty() {
             first_part.message.clone()
@@ -403,6 +418,7 @@ impl IncludeRegistry {
                 .parts
                 .iter()
                 .map(|Part { span, message, .. }| match span {
+                    Some(span) if names_line(message, &entry.named, span.line) => message.clone(),
                     Some(span) => format!("line {}: {message}", span.line),
                     None => message.clone(),
                 })
@@ -448,24 +464,26 @@ impl IncludeRegistry {
 
     /// `real` relative to the site or theme root, with `/` separators, for messages.
     fn named(&self, real: &Path) -> String {
-        let rest = self
-            .real_roots
-            .iter()
-            .find_map(|(_, root)| real.strip_prefix(root).ok());
-        rest.map_or_else(|| real.display().to_string(), slashed)
+        let content = self.roots.site.join("content");
+        let rest = self.real_roots.iter().find_map(|(given, root)| {
+            let rest = real.strip_prefix(root).ok()?;
+            Some(if *given == content {
+                Path::new("content").join(rest)
+            } else {
+                rest.to_path_buf()
+            })
+        });
+        rest.map_or_else(|| real.display().to_string(), |rest| slashed(&rest))
     }
 
-    /// `real` relative to the `includes/` folder that holds it, or else to the site, for a loop's chain.
+    /// `real` relative to the `includes/` folder that holds it, or else named as `named` does, for a loop's chain.
     fn short(&self, real: &Path) -> String {
-        let includes = self
-            .real_roots
+        let content = self.roots.site.join("content");
+        self.real_roots
             .iter()
-            .map(|(_, root)| root.join("includes"));
-        let site = self.real_roots.first().map(|(_, root)| root.clone());
-        let rest = includes
-            .chain(site)
-            .find_map(|base| real.strip_prefix(base).ok().map(Path::to_path_buf));
-        rest.map_or_else(|| real.display().to_string(), |rest| slashed(&rest))
+            .filter(|(given, _)| *given != content)
+            .find_map(|(_, root)| real.strip_prefix(root.join("includes")).ok())
+            .map_or_else(|| self.named(real), slashed)
     }
 
     /// `path`, a page's source, relative to the site root as given.
@@ -480,16 +498,17 @@ impl IncludeRegistry {
         &self,
         engine: &Engine,
         name: &str,
-        args: Map,
+        mut args: Map,
         from: Option<&Path>,
     ) -> Result<Arc<Entry>, String> {
-        check_args(engine, name, &args)?;
+        check_args(engine, name, &mut args)?;
         let real = lookup::find(&self.roots, Kind::Include, name, from).map_err(|e| e.0)?;
         record::note_file(&real);
-        if !matches!(
-            real.extension().and_then(|e| e.to_str()),
-            Some("md" | "rhai")
-        ) {
+        if !real
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("rhai"))
+        {
             return Err(format!(
                 "`{}` isn't an include: an include is a `.md` or `.rhai` file",
                 self.named(&real)
@@ -624,13 +643,12 @@ impl IncludeRegistry {
             .map_err(Failure::own)?;
         let _saved = SavedPosition::save();
         let _in_include = InInclude::enter();
-        let mut scope = self.scope(args.clone());
+        let mut scope = self.scope(IncludeArgs::new(args, &entry.named, self.site_root.clone()));
         let include = Include {
             engine,
             modules: &self.modules,
             named: &entry.named,
             file: &file,
-            args: &args,
         };
         match &*parsed {
             Parsed::Markdown {
@@ -678,19 +696,18 @@ impl IncludeRegistry {
             ast.set_source(file);
             Ok(ast)
         };
-        if real.extension().is_some_and(|e| e == "rhai") {
+        if real
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+        {
             let ast = compile(&source, &file_span)?;
             return Ok(Parsed::Script { ast, code: source });
         }
-        let first = source
-            .lines()
-            .next()
-            .map(|l| l.trim_start_matches('\u{feff}'));
-        if matches!(first, Some("---" | "+++")) {
+        if crate::frontmatter::has_front_matter(&source) {
             return Err((
                 Some(Span { line: 1, column: 1 }),
                 format!(
-                    "`{named}` starts with front matter, which an include can't have; pass values in the `include()` map instead"
+                    "`{named}` starts with front matter, which an include can't have; pass values in the `include()` map instead, or, if the first line is meant as a thematic break, write it as `***`"
                 ),
             )
                 .into());
@@ -720,9 +737,9 @@ impl IncludeRegistry {
     }
 
     /// A fresh scope holding only `include`, `site` and `data`.
-    fn scope(&self, args: Map) -> Scope<'static> {
+    fn scope(&self, args: IncludeArgs) -> Scope<'static> {
         let (site, data) = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut scope = Scope::new();
+        let mut scope = Scope::with_capacity(3);
         scope.push_constant("include", args);
         scope.push_constant("site", site);
         scope.push_constant("data", data);
@@ -730,8 +747,13 @@ impl IncludeRegistry {
     }
 }
 
+/// `map` as a shared, read-only value: cloning it copies a reference, not the map, and code can't assign into it.
+fn shared(map: Map) -> Dynamic {
+    Dynamic::from_map(map).into_read_only().into_shared()
+}
+
 /// `path`'s components joined with `/`.
-fn slashed(path: &Path) -> String {
+pub(super) fn slashed(path: &Path) -> String {
     path.components()
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
@@ -802,7 +824,6 @@ struct Include<'a> {
     named: &'a str,
     /// The file as the site names it, which is the source its code runs under.
     file: &'a str,
-    args: &'a Map,
 }
 
 impl Include<'_> {
@@ -847,7 +868,6 @@ impl Include<'_> {
             .map_err(|part| Failure::own(part.clone()))?;
         set_position(self.file, block.span, *prefix);
         let at = |pos: Position| in_file(block.span, *prefix, pos);
-        self.check_reads(ast, at)?;
         let result = match block.kind {
             BlockKind::Setup => self.engine.run_ast_with_scope(scope, ast).map(|()| None),
             BlockKind::Output => self
@@ -916,7 +936,6 @@ impl Include<'_> {
     ) -> Result<Html, Failure> {
         let start = Span { line: 1, column: 1 };
         set_position(self.file, start, 0);
-        self.check_reads(ast, file_span)?;
         let value = self
             .engine
             .eval_ast_with_scope::<Dynamic>(scope, ast)
@@ -971,24 +990,6 @@ impl Include<'_> {
     fn check_links(&self, doc: &Document, lines: bool) -> Result<(), Failure> {
         link_failure(doc, lines).into_result()
     }
-
-    /// A problem for the first `include.<key>` in `ast` whose key the call didn't pass, before any of it runs.
-    fn check_reads(&self, ast: &AST, at: impl Fn(Position) -> Option<Span>) -> Result<(), Failure> {
-        match missing_read(ast, self.args) {
-            None => Ok(()),
-            Some((key, pos)) => {
-                let span = at(pos);
-                Err(Failure::own((
-                    span,
-                    format!(
-                        "`{}`{} reads `include.{key}`, but the call passes no `{key}`; to leave it empty on purpose, pass `{key}: ()`",
-                        self.named,
-                        span.map_or_else(String::new, |s| format!(" line {}", s.line)),
-                    ),
-                )))
-            }
-        }
-    }
 }
 
 /// A problem for every relative link in `doc`, at its line when `lines` is set.
@@ -1013,13 +1014,11 @@ pub(super) fn relative_link_message(url: &str) -> String {
 /// An include's spliced tree rendered, with ids for its headings and those of the includes it holds, which the page
 /// it lands on renames to keep them unique there.
 fn render_with_headings(
-    mut doc: Document,
+    doc: Document,
     outputs: &mut [Output],
     config: &MarkdownConfig,
 ) -> Result<Html, Failure> {
-    let toc = headings::assign_ids_with_includes(&mut doc, outputs, true);
-    let html = render_markdown_fragment(doc, config).map_err(|e| Failure::own((None, e)))?;
-    Ok(headings::unmark(&html, &toc))
+    render_fragment_with_headings(doc, outputs, config).map_err(|e| Failure::own((None, e)))
 }
 
 const LINE_OPEN: char = '\u{E004}';
@@ -1092,6 +1091,7 @@ fn unmark_lines(html: Html, file: &str) -> Html {
             .last()
             .map_or(0, |&(_, bytes)| bytes);
         heading.at = heading.at.start - shift..heading.at.end - shift;
+        heading.scope = 0..markup.len();
     }
     Html {
         markup,
@@ -1116,37 +1116,39 @@ fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Fail
         stack: err.stack,
     })
 }
-/// The first property read of the `include` variable in `ast` that `args` has no key for, with its position.
-fn missing_read(ast: &rhai::AST, args: &Map) -> Option<(String, Position)> {
-    let mut found = None;
-    ast.walk(&mut |path: &[ASTNode]| {
-        let Some(ASTNode::Expr(Expr::Dot(dot, _, _))) = path.last() else {
-            return true;
-        };
-        let Expr::Variable(var, _, _) = &dot.lhs else {
-            return true;
-        };
-        if var.1 != "include" || !var.2.is_empty() {
-            return true;
-        }
-        // In `include.a.b` or `include.a[0]` the read of `a` heads a nested chain.
-        let head = match &dot.rhs {
-            Expr::Dot(next, ..) | Expr::Index(next, ..) => &next.lhs,
-            other => other,
-        };
-        if let Expr::Property(prop, pos) = head
-            && !args.contains_key(prop.2.as_str())
-        {
-            found = Some((prop.2.to_string(), *pos));
-            return false;
-        }
-        true
-    });
-    found
-}
 
 /// An error naming the first value in `args`, however deep, that an include can't take.
-fn check_args(engine: &Engine, name: &str, args: &Map) -> Result<(), String> {
+/// An include's own `include` nested in `args` becomes the map it holds, as it was before `include` had a type of
+/// its own.
+fn check_args(engine: &Engine, name: &str, args: &mut Map) -> Result<(), String> {
+    /// `value` with every `include` in it made a map, or `None` when it holds none.
+    /// Only what leads to one is copied, so a shared value such as `site` is never written to.
+    fn plain(value: &Dynamic) -> Option<Dynamic> {
+        if let Some(nested) = value.read_lock::<IncludeArgs>() {
+            return Some(Dynamic::from_map(nested.map().clone()));
+        }
+        if let Some(map) = value.read_lock::<Map>() {
+            let mut changed: Option<Map> = None;
+            for (k, v) in map.iter() {
+                if let Some(v) = plain(v) {
+                    changed
+                        .get_or_insert_with(|| map.clone())
+                        .insert(k.clone(), v);
+                }
+            }
+            return changed.map(Dynamic::from_map);
+        }
+        if let Some(items) = value.read_lock::<rhai::Array>() {
+            let mut changed: Option<rhai::Array> = None;
+            for (i, v) in items.iter().enumerate() {
+                if let Some(v) = plain(v) {
+                    changed.get_or_insert_with(|| items.clone())[i] = v;
+                }
+            }
+            return changed.map(Dynamic::from_array);
+        }
+        None
+    }
     /// The path of the first unsupported value in `value`, found depth first in key order.
     fn first_bad(value: &Dynamic, path: String) -> Option<(String, &'static str)> {
         if let Some(map) = value.read_lock::<Map>() {
@@ -1168,6 +1170,11 @@ fn check_args(engine: &Engine, name: &str, args: &Map) -> Result<(), String> {
             || value.is_char();
         (!plain).then(|| (path, value.type_name()))
     }
+    for value in args.values_mut() {
+        if let Some(plain) = plain(value) {
+            *value = plain;
+        }
+    }
     match args.iter().find_map(|(k, v)| first_bad(v, k.to_string())) {
         None => Ok(()),
         Some((path, type_name)) => Err(format!(
@@ -1177,9 +1184,10 @@ fn check_args(engine: &Engine, name: &str, args: &Map) -> Result<(), String> {
     }
 }
 
-/// Adds `include(name)` and `include(name, map)`, which render through `registry`.
+/// Adds `include(name)`, `include(name, map)` and `include(name, include)`, which render through `registry`.
 pub(crate) fn register(engine: &mut Engine, registry: Arc<IncludeRegistry>) {
     let one = registry.clone();
+    let two = registry.clone();
     engine
         .register_fn(
             "include",
@@ -1193,7 +1201,17 @@ pub(crate) fn register(engine: &mut Engine, registry: Arc<IncludeRegistry>) {
                   name: &str,
                   args: Map|
                   -> Result<Html, Box<rhai::EvalAltResult>> {
-                call(&registry, &ctx, name, args)
+                call(&two, &ctx, name, args)
+            },
+        )
+        // An include passing its own parameters on.
+        .register_fn(
+            "include",
+            move |ctx: NativeCallContext,
+                  name: &str,
+                  args: IncludeArgs|
+                  -> Result<Html, Box<rhai::EvalAltResult>> {
+                call(&registry, &ctx, name, args.map().clone())
             },
         );
 }
@@ -1303,7 +1321,7 @@ mod tests {
             text.starts_with("caught: in `includes/bad.md` at line 1:") && text.contains("nope"),
             "{text}"
         );
-        let failures = engine.take_include_failures();
+        let failures = engine.take_include_failures(&|_| false);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].path.ends_with("includes/bad.md"));
     }
@@ -1334,7 +1352,7 @@ mod tests {
                 });
             }
         });
-        let failures = engine.take_include_failures();
+        let failures = engine.take_include_failures(&|_| false);
         assert_eq!(failures.len(), 1, "{failures:?}");
         let text = failures[0].kind.to_string();
         assert!(text.contains("a.md → b.md → a.md"), "{text}");
@@ -1389,7 +1407,7 @@ mod tests {
         }
         assert!(matches!(results[1], (_, Err(_), true)), "{:?}", results[1]);
         // `j.md` failed only on `m`, which failed to compile, so `m` is reported in its place.
-        assert!(engine.take_include_failures().is_empty());
+        assert!(engine.take_include_failures(&|_| false).is_empty());
         let failures = engine.take_module_failures();
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].path, dir.path().join("content/m.rhai"));

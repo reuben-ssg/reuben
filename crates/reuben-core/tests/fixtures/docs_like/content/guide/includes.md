@@ -54,6 +54,7 @@ An include doesn't see the page that calls it, so pass what it needs:
 ```
 
 Because an include sees only its parameters, `site` and `data`, Reuben renders it once for each different set of parameters, however many pages call it.
+An include called from a data script sees `site` but not `data`, which that script is still building.
 
 ## Leave a parameter empty
 
@@ -65,6 +66,7 @@ To leave one empty on purpose, pass Rhai's empty value, `()`:
 ```
 
 The include supplies a fallback with Rhai's `??` operator, as in `include.caption ?? "Prices"`, or tests the value with `if include.caption != () { … }`.
+An include can also take a parameter the call may leave out: test for it with `"caption" in include` before reading it.
 
 ## Use a module in an include
 
@@ -106,11 +108,17 @@ The strings in that block use double quotes, because Rhai's backtick strings don
 ## Headings
 
 The headings in an include join the page's table of contents, so `page.toc` and the "on this page" list show them.
-When a page uses the same include twice, the second copy's heading ids get `-2`, then `-3`, so every anchor stays unique: the second price list above gets `id="price-list-2"`.
+When a page uses the same include twice, the second copy's heading ids get `-1`, then `-2`, as a page's own repeated headings do, so every anchor stays unique: the second price list above gets `id="price-list-1"`.
+A `#fragment` link in an include points at the heading in its own copy.
+Headings from `markdown()` get ids and join the table of contents the same way.
+Headings from an include in a layout get ids that don't clash with the page's, but they don't join `page.toc`.
+
+Blocks, sidecars and collection items see the table of contents from before blocks run, so it doesn't list the headings that includes add.
+Layouts see the full table of contents.
 
 ## Script includes
 
-A `.rhai` include in a subfolder of `includes/`, such as `includes/scripts/table.rhai`, builds its content in Rhai.
+A `.rhai` include in `includes/`, such as `includes/table.rhai` or `includes/scripts/table.rhai`, builds its content in Rhai.
 Its last expression is the content, as Markdown:
 
 ```rhai
@@ -151,14 +159,15 @@ An include in the site's `includes/` replaces the theme's include at the same pa
 
 Reuben reports every include error in one build, each once, with the page that called it.
 
-A missing parameter names the include, the key, and the calling page:
+A missing parameter is reported when the include reads it, so a read on a branch that doesn't run is fine.
+The error names the include, the key, and the calling page:
 
 ```text
 error: `includes/callout.md` line 3 reads `include.text`, but the call passes no `text`; to leave it empty on purpose, pass `text: ()` (called from `content/about.md`)
-  --> includes/callout.md:3:21
+  --> includes/callout.md:3:20
   |
 3 | {{ markdown(include.text) }}
-  |                     ^
+  |                    ^
 ```
 
 A relative link names the link and the forms to use instead:

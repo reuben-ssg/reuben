@@ -46,6 +46,8 @@ pub(crate) struct ScriptFn {
     pub params: Vec<String>,
     /// Defined in a page's sidecar.
     pub in_sidecar: bool,
+    /// The body refers to `this`, so it can be called as a method, which counts the receiver as a parameter.
+    pub uses_this: bool,
 }
 
 /// One group to scan.
@@ -291,10 +293,27 @@ fn script_fns(
                 name: def.name.to_string(),
                 params: def.params.iter().map(ToString::to_string).collect(),
                 in_sidecar,
+                uses_this: refers_to_this(ast, &def.name, def.params.len()),
             });
         }
     }
     fns
+}
+
+/// Whether the function `name` with `arity` parameters in `ast` refers to `this`.
+fn refers_to_this(ast: &rhai::AST, name: &str, arity: usize) -> bool {
+    // Rhai gives no direct access to a function's body, so walk an AST holding only this function.
+    let mut only = ast.clone_functions_only();
+    only.retain_functions(|_, _, n, a| n == name && a == arity);
+    let mut found = false;
+    only.walk(&mut |path: &[rhai::ASTNode]| {
+        found |= matches!(
+            path.last(),
+            Some(rhai::ASTNode::Expr(rhai::Expr::ThisPtr(_)))
+        );
+        !found
+    });
+    found
 }
 
 /// Where `pos`, in a piece of code starting at `start`, is in the piece's file.
@@ -324,7 +343,13 @@ pub(crate) fn shadowed_functions(
     let mut findings = Vec::new();
     for f in fns {
         let (name, arity) = (&f.name, f.params.len());
-        let Some(native) = natives.get(&(name.clone(), arity)) else {
+        // A method call passes its receiver as the first argument, so `fn len() { this.len() }` replaces `len/1`.
+        let method_arity = arity + 1;
+        let hit = |n: usize| natives.get(&(name.clone(), n)).map(|native| (native, n));
+        let declared = arity;
+        let Some((native, arity)) =
+            hit(arity).or_else(|| f.uses_this.then(|| hit(method_arity)).flatten())
+        else {
             continue;
         };
         if !rule_on(&f.file) {
@@ -332,8 +357,9 @@ pub(crate) fn shadowed_functions(
         }
         let signature = format!("fn {name}({})", f.params.join(", "));
         let message = match native {
-            // Blocks never get a sidecar function with a helper's name, whatever the native one is.
-            _ if f.in_sidecar && helpers::NAMES.contains(&name.as_str()) => format!(
+            // Blocks never get a sidecar function that clashes with a helper, whatever the native one is; the sidecar
+            // keeps or drops it by its declared parameters, not by the receiver a method call adds.
+            _ if f.in_sidecar && helpers::clashes_with_helper(natives, name, declared) => format!(
                 "`{signature}` in a sidecar is hidden by Reuben's helper `{name}/{arity}`, so blocks and layouts call the helper instead; rename it"
             ),
             _ => {
@@ -341,8 +367,15 @@ pub(crate) fn shadowed_functions(
                     Native::Helper => "Reuben's helper",
                     Native::BuiltIn => "Rhai's built-in",
                 };
+                let call = if arity == declared {
+                    format!("{name}(..)")
+                } else if declared == 0 {
+                    format!("this.{name}()")
+                } else {
+                    format!("this.{name}(..)")
+                };
                 format!(
-                    "`{signature}` replaces {whose} `{name}/{arity}`, so inside it `{name}(..)` calls itself; rename it or change its number of parameters"
+                    "`{signature}` replaces {whose} `{name}/{arity}`, so inside it `{call}` calls itself; rename it or change its number of parameters"
                 )
             }
         };
@@ -975,6 +1008,7 @@ mod tests {
             name: name.to_string(),
             params: params.iter().map(|s| s.to_string()).collect(),
             in_sidecar,
+            uses_this: false,
         }
     }
 
@@ -983,8 +1017,7 @@ mod tests {
             (("escape", 1), Native::Helper),
             (("include", 1), Native::Helper),
             (("len", 1), Native::BuiltIn),
-            // The engine classes `sort_by/2` as a helper; a built-in here shows the sidecar message doesn't rely on it.
-            (("sort_by", 2), Native::BuiltIn),
+            (("sort_by", 2), Native::Helper),
         ]
         .into_iter()
         .map(|((n, a), k)| ((n.to_string(), a), k))
@@ -1003,6 +1036,21 @@ mod tests {
         assert_eq!(f.rule, Rule::ShadowedFunction);
         assert_eq!(f.path, PathBuf::from("content/p.md"));
         assert_eq!(f.location, Some(Span { line: 2, column: 4 }));
+    }
+
+    #[test]
+    fn a_method_style_function_shadowing_a_native_warns() {
+        let f = ScriptFn {
+            uses_this: true,
+            ..script_fn("len", &[], false)
+        };
+        assert_eq!(shadowed_functions(&[f], &natives(), all_on).len(), 1);
+    }
+
+    #[test]
+    fn a_zero_arity_function_without_this_checks_only_its_arity() {
+        let fns = [script_fn("len", &[], false)];
+        assert!(shadowed_functions(&fns, &natives(), all_on).is_empty());
     }
 
     #[test]
@@ -1030,7 +1078,7 @@ mod tests {
     fn a_sidecar_function_named_after_a_helper_is_hidden_from_blocks() {
         let fns = [
             script_fn("escape", &["text"], true),
-            // Rhai has a `sort_by/2` too, but blocks never get a sidecar function named after a helper.
+            // Rhai has a `sort_by/2` too, but blocks never get a sidecar function that clashes with a helper.
             script_fn("sort_by", &["items", "key"], true),
             // Blocks do get a sidecar's `include` and `len`: Reuben hides only its own helpers.
             script_fn("include", &["name"], true),
@@ -1045,6 +1093,12 @@ mod tests {
                 "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters",
             ]
         );
+    }
+
+    #[test]
+    fn a_sidecar_function_with_a_helper_name_but_other_arity_is_not_hidden() {
+        let fns = [script_fn("escape", &["text", "quote"], true)];
+        assert!(shadowed_functions(&fns, &natives(), all_on).is_empty());
     }
 
     #[test]

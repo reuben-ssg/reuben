@@ -5,13 +5,18 @@ use std::path::{Path, PathBuf};
 use rhai::{Array, Dynamic, Engine, EvalAltResult, NativeCallContext};
 
 use super::include::relative_link_message;
-use super::{Html, IncludeFiles, collection, in_include, record_asset_miss, with_current_link};
+use super::{
+    Html, IncludeFiles, Native, Natives, collection, current_file, in_include, record_asset_miss,
+    with_current_link,
+};
 use crate::config::MarkdownConfig;
 use crate::doc::{Document, Origin};
+use crate::headings;
 use crate::html::{HtmlOptions, escape_text, render_opts};
 use crate::links::{parse_source_link, relative_links, resolve_tree, source_links};
 use crate::markdown::parse_with;
 use crate::math::render_math;
+use crate::splice::Output;
 
 type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
 
@@ -23,6 +28,12 @@ fn origin_of(ctx: &NativeCallContext, files: &IncludeFiles) -> Option<Origin> {
         file: PathBuf::from(source),
         line: ctx.call_position().line().unwrap_or(0),
     })
+}
+
+/// Whether a sidecar function of this name and number of parameters would stand in for one of Reuben's helpers, which
+/// blocks must keep. A different number of parameters is a function of its own.
+pub(crate) fn clashes_with_helper(natives: &Natives, name: &str, arity: usize) -> bool {
+    NAMES.contains(&name) && natives.get(&(name.to_string(), arity)) == Some(&Native::Helper)
 }
 
 /// The helper functions `register` and `register_url_for` add, for `reuben explain`.
@@ -89,10 +100,11 @@ pub fn register_markdown(
             move |ctx: NativeCallContext, s: &str| -> RhaiResult<Html> {
                 let config = fragment_config(&default);
                 let doc = parse_with(s, 1, config.math);
-                Ok(Html::made_by(
-                    render_markdown_fragment(doc, &config)?,
-                    origin_of(&ctx, &markdown_files),
-                ))
+                let html = render_fragment_with_headings(doc, &mut [], &config)?;
+                Ok(Html {
+                    headings: html.headings,
+                    ..Html::made_by(html.markup, origin_of(&ctx, &markdown_files))
+                })
             },
         );
 }
@@ -100,6 +112,18 @@ pub fn register_markdown(
 /// The `[markdown]` settings a fragment renders with: the page's while one renders, otherwise `default`.
 pub(crate) fn fragment_config(default: &MarkdownConfig) -> MarkdownConfig {
     with_current_link(|ctx| ctx.map_or_else(|| default.clone(), |c| c.markdown.clone()))
+}
+
+/// [`render_markdown_fragment`] with ids for the fragment's headings and those of the includes in `outputs`, which
+/// the page it lands on renames to keep them unique there.
+pub(crate) fn render_fragment_with_headings(
+    mut doc: Document,
+    outputs: &mut [Output],
+    config: &MarkdownConfig,
+) -> Result<Html, String> {
+    let toc = headings::assign_ids_with_includes(&mut doc, outputs, true);
+    let html = render_markdown_fragment(doc, config)?;
+    Ok(headings::unmark(&html, &toc))
 }
 
 /// Renders a parsed fragment of Markdown to HTML with `config`: its math, and its source links resolved against the
@@ -150,8 +174,17 @@ pub fn register_url_for(engine: &mut Engine, base_url: &str) {
             return Ok(url_for(&base, path));
         };
         // An include's output is shared by every page that uses it, so it has no page to resolve against.
-        if in_include() && parsed.as_ref().is_ok_and(|link| !link.rooted) {
-            return Err(format!("url_for: {}", relative_link_message(path)).into());
+        if in_include() {
+            match &parsed {
+                Err(problem) => {
+                    let file = current_file().map_or_else(String::new, |f| f.display().to_string());
+                    return Err(format!("url_for: {problem} (in the include `{file}`)").into());
+                }
+                Ok(link) if !link.rooted => {
+                    return Err(format!("url_for: {}", relative_link_message(path)).into());
+                }
+                Ok(_) => {}
+            }
         }
         let resolved = with_current_link(|ctx| {
             let ctx = ctx.ok_or_else(|| format!("url_for: `{path}` needs a page being built"))?;

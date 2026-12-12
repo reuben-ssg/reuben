@@ -66,12 +66,39 @@ impl Ids {
 }
 
 /// The ids headings from includes take on a page, around the ids the page's own headings took first.
-/// A taken id gets `-2`, then `-3`, so the second copy of an include on a page reads as the second.
+/// A taken id gets `-1`, then `-2`, as a page's own duplicates do.
 pub(crate) struct IdClaims(Ids);
 
 impl IdClaims {
+    /// Claims around `taken`, the ids already on the page.
+    pub(crate) fn around<'a>(taken: impl IntoIterator<Item = &'a str>) -> Self {
+        Self(Ids {
+            used: taken.into_iter().map(str::to_string).collect(),
+            next: HashMap::new(),
+        })
+    }
+
     pub(crate) fn claim(&mut self, base: &str) -> String {
-        self.0.claim_from(base, 2)
+        self.0.claim(base)
+    }
+}
+
+/// Renames the headings includes wrote into `outputs`, in order, to ids not in `taken`, leaving the toc as it is.
+/// A layout's includes use this, as the layout already has the page's final toc.
+pub(crate) fn rename_include_headings<'a>(
+    taken: impl IntoIterator<Item = &'a str>,
+    outputs: &mut [Output],
+) {
+    let mut claims = IdClaims::around(taken);
+    for output in outputs {
+        if let Output::Html(markup) = output
+            && !markup.headings.is_empty()
+        {
+            markup.rename_headings(|heading| {
+                let id = claims.claim(&heading.id);
+                (id.clone(), id)
+            });
+        }
     }
 }
 
@@ -121,7 +148,7 @@ fn marker(n: usize) -> String {
 }
 
 /// `html` rendered from a tree [`assign_ids_with_includes`] marked, with each marker swapped for its heading's id
-/// from `toc`, as an include's output.
+/// from `toc`, as an include's output. Its ids are unique within it, so the whole of it is each heading's scope.
 pub(crate) fn unmark(html: &str, toc: &[TocEntry]) -> Html {
     let mut markup = String::with_capacity(html.len());
     let mut headings = Vec::new();
@@ -145,10 +172,14 @@ pub(crate) fn unmark(html: &str, toc: &[TocEntry]) -> Html {
             text: entry.text.clone(),
             id: entry.id.clone(),
             at,
+            scope: 0..0,
         });
         rest = tail;
     }
     markup.push_str(rest);
+    for heading in &mut headings {
+        heading.scope = 0..markup.len();
+    }
     Html {
         markup,
         origins: Vec::new(),
@@ -176,8 +207,6 @@ impl Join<'_> {
                     }
                     self.toc.push(entry);
                 }
-                // An include inside a heading is left out, as the walk that gave the page's ids doesn't look in it.
-                return;
             }
             NodeKind::Generated { html, block, .. } => {
                 if let Some(markup) = self.rename(*block) {
@@ -224,7 +253,9 @@ impl Join<'_> {
                 id: id.clone(),
                 text: heading.text.clone(),
             });
-            if mark { marker(n) } else { id }
+            // Links carry the real id even when marking, as only a heading's id is a place in the toc.
+            let at_heading = if mark { marker(n) } else { id.clone() };
+            (at_heading, id)
         });
         Some(markup)
     }

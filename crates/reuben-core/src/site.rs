@@ -202,11 +202,13 @@ pub struct BuildReport {
 }
 
 /// A failed render or build: every error found, plus the accessibility findings of the pages that did render and
-/// the script findings of the site's code. Derefs to the errors, since they are what made it fail.
+/// the script findings of the site's code, and the plain warnings. Derefs to the errors, since they are what made it
+/// fail.
 #[derive(Debug)]
 pub struct Failure {
     pub errors: Vec<Error>,
     pub findings: Vec<Finding>,
+    pub warnings: Vec<String>,
 }
 
 impl std::ops::Deref for Failure {
@@ -222,6 +224,7 @@ impl From<Vec<Error>> for Failure {
         Self {
             errors,
             findings: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -508,6 +511,8 @@ impl Site {
         engine.module_registry().seal_load_failures();
         let site_scope = page::site_map(&config).map_err(|e| vec![e])?;
 
+        // A data script's includes see `site` but not `data`, which they are still building.
+        engine.set_site_scope(site_scope.clone(), rhai::Map::new());
         let (site_data, mut data_errors) = data::load(root, &engine, &site_scope);
         errors.append(&mut data_errors);
         engine.set_site_scope(site_scope.clone(), site_data.value.clone());
@@ -1239,7 +1244,20 @@ impl Site {
             }
         }
         // Pages whose blocks failed only on an include added no error of their own; each include is reported here.
-        m.errors.extend(self.engine.take_include_failures());
+        // A page in a broken folder is dropped, so it isn't a caller either.
+        let broken: HashSet<&Path> = if self.broken_dirs.is_empty() {
+            HashSet::new()
+        } else {
+            self.pages
+                .iter()
+                .filter(|p| self.in_broken_dir(p))
+                .map(|p| p.source.as_path())
+                .collect()
+        };
+        m.errors.extend(
+            self.engine
+                .take_include_failures(&|caller| broken.contains(caller)),
+        );
         // So did blocks that failed only on a module that failed to compile during the render.
         m.errors.extend(self.engine.take_module_failures());
         let Merged {
@@ -1592,7 +1610,11 @@ impl Site {
 
         if !errors.is_empty() {
             Error::sort(&mut errors);
-            return Err(Failure { errors, findings });
+            return Err(Failure {
+                errors,
+                findings,
+                warnings,
+            });
         }
         let report = BuildReport {
             pages_written: pages.len() - partial_pages,
@@ -1716,6 +1738,7 @@ impl Site {
                 return Err(Failure {
                     errors: vec![e],
                     findings: report.findings,
+                    warnings: report.warnings,
                 });
             }
             (Err(mut failure), staging) => {
@@ -1735,6 +1758,7 @@ impl Site {
         let left = left.map_err(|errors| Failure {
             errors,
             findings: report.findings.clone(),
+            warnings: report.warnings.clone(),
         })?;
         // The new output is in place, so leftovers of the old one are only warnings; the next build retries them.
         let mut report = report;
@@ -1898,12 +1922,13 @@ impl Site {
         scopes: &page::SiteScopes<'_>,
         layouts: &Layouts,
     ) -> Result<(String, Option<TreeReport>, Vec<AnchorRequest>), Failed> {
-        let (body, mut scope, layout_name, tree, anchors) = match page.kind {
+        let (body, mut scope, layout_name, tree, anchors, toc) = match page.kind {
             PageKind::Markdown => {
                 let page::RenderedBody {
                     doc,
                     scope,
                     outputs,
+                    toc,
                     anchors,
                 } = page::render_body(page, &self.engine, &self.config, scopes)?;
                 let name = page
@@ -1918,6 +1943,7 @@ impl Site {
                     name,
                     Some(tree),
                     anchors,
+                    toc,
                 )
             }
             PageKind::Template { escape } => {
@@ -1930,7 +1956,7 @@ impl Site {
                 if name.is_none() {
                     return Ok((text, None, Vec::new()));
                 }
-                (text, scope, name, None, Vec::new())
+                (text, scope, name, None, Vec::new(), Vec::new())
             }
         };
         let failed = |errors| Failed {
@@ -1949,6 +1975,7 @@ impl Site {
                 &self.engine,
                 &mut scope,
                 Html::new(body),
+                &toc,
             )
             .map_err(failed)?,
             (None, PageKind::Markdown) => builtin_page(&PageShell {

@@ -1,5 +1,7 @@
 //! Replaces block placeholders in a parsed document with each block's output.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use crate::doc::{Document, Fill, Node, NodeKind, Origin};
@@ -41,24 +43,60 @@ impl From<String> for Markup {
 }
 
 impl Markup {
-    /// Gives each heading, in order, the id `rename` returns for it, moving the origins and later headings to match.
-    pub(crate) fn rename_headings(&mut self, mut rename: impl FnMut(&IncludedHeading) -> String) {
+    /// Gives each heading, in order, the text `rename` returns first for its id, and points each `href="#id"` in the
+    /// heading's scope at the id `rename` returns second, moving the origins and headings to match.
+    pub(crate) fn rename_headings(
+        &mut self,
+        mut rename: impl FnMut(&IncludedHeading) -> (String, String),
+    ) {
+        // What replaces each range of `self.html`, with the heading it is the id of, if any.
+        let mut edits: Vec<(Range<usize>, String, Option<usize>)> =
+            Vec::with_capacity(self.headings.len());
+        let mut links: HashMap<&str, Vec<(&Range<usize>, String)>> = HashMap::new();
+        for (i, heading) in self.headings.iter().enumerate() {
+            let (at_heading, link) = rename(heading);
+            edits.push((heading.at.clone(), at_heading, Some(i)));
+            if link != heading.id {
+                links
+                    .entry(heading.id.as_str())
+                    .or_default()
+                    .push((&heading.scope, link));
+            }
+        }
+        if !links.is_empty() {
+            const HREF: &str = "href=\"#";
+            for (start, _) in self.html.match_indices(HREF) {
+                let from = start + HREF.len();
+                let Some(len) = self.html[from..].find('"') else {
+                    continue;
+                };
+                let to = links
+                    .get(&self.html[from..from + len])
+                    .and_then(|copies| copies.iter().find(|(scope, _)| scope.contains(&start)));
+                if let Some((_, to)) = to {
+                    edits.push((from..from + len, to.clone(), None));
+                }
+            }
+            edits.sort_by_key(|(range, ..)| range.start);
+        }
         let mut html = String::with_capacity(self.html.len());
         let mut last = 0;
-        // Each heading's old end, with the bytes added and removed up to it.
-        let mut moves = Vec::with_capacity(self.headings.len());
+        // Each edit's previous end, with the bytes added and removed up to it.
+        let mut moves = Vec::with_capacity(edits.len());
         let (mut added, mut removed) = (0, 0);
-        for heading in &mut self.headings {
-            let id = rename(heading);
-            html.push_str(&self.html[last..heading.at.start]);
+        for (range, text, heading) in edits {
+            html.push_str(&self.html[last..range.start]);
             let start = html.len();
-            html.push_str(&id);
-            last = heading.at.end;
-            added += id.len();
-            removed += heading.at.len();
-            moves.push((heading.at.end, added, removed));
-            heading.at = start..html.len();
-            heading.id = id;
+            html.push_str(&text);
+            last = range.end;
+            added += text.len();
+            removed += range.len();
+            moves.push((range.end, added, removed));
+            if let Some(i) = heading {
+                let heading = &mut self.headings[i];
+                heading.at = start..html.len();
+                heading.id = text;
+            }
         }
         html.push_str(&self.html[last..]);
         let moved = |p: usize| {
@@ -70,6 +108,9 @@ impl Markup {
         };
         for (range, _) in &mut self.origins {
             *range = moved(range.start)..moved(range.end);
+        }
+        for heading in &mut self.headings {
+            heading.scope = moved(heading.scope.start)..moved(heading.scope.end);
         }
         self.html = html;
     }
@@ -488,11 +529,12 @@ mod tests {
 
     #[test]
     fn renaming_headings_moves_origins_and_later_headings() {
-        let heading = |id: &str, at| IncludedHeading {
+        let heading = |id: &str, at, scope| IncludedHeading {
             level: 2,
             text: "U".into(),
             id: id.into(),
             at,
+            scope,
         };
         let origin = Origin {
             file: "modules/m.rhai".into(),
@@ -501,13 +543,14 @@ mod tests {
         let html = "<h2 id=\"u\">U</h2><b>x</b><h2 id=\"u\">U</h2>".to_string();
         let mut m = Markup {
             origins: vec![(17..25, origin.clone())],
-            headings: vec![heading("u", 8..9), heading("u", 33..34)],
+            headings: vec![heading("u", 8..9, 0..17), heading("u", 33..34, 25..42)],
             html,
         };
         let mut n = 0;
         m.rename_headings(|h| {
             n += 1;
-            format!("{}-{n}0", h.id)
+            let id = format!("{}-{n}0", h.id);
+            (id.clone(), id)
         });
         assert_eq!(
             m.html,
@@ -517,9 +560,51 @@ mod tests {
         assert_eq!(&m.html[m.origins[0].0.clone()], "<b>x</b>");
         assert_eq!(
             m.headings,
-            [heading("u-10", 8..12), heading("u-20", 36..40)]
+            [
+                heading("u-10", 8..12, 0..20),
+                heading("u-20", 36..40, 28..48)
+            ]
         );
         assert!(m.headings.iter().all(|h| m.html[h.at.clone()] == h.id));
+    }
+
+    #[test]
+    fn renaming_headings_points_each_copys_links_at_its_own_heading() {
+        let copy = "<h2 id=\"u\">U</h2><a href=\"#u\">u</a><a href=\"#v\">v</a>";
+        let html = format!("{copy}{copy}");
+        let len = copy.len();
+        let heading = |at: std::ops::Range<usize>, scope| IncludedHeading {
+            level: 2,
+            text: "U".into(),
+            id: "u".into(),
+            at,
+            scope,
+        };
+        let mut m = Markup {
+            origins: Vec::new(),
+            headings: vec![
+                heading(8..9, 0..len),
+                heading(len + 8..len + 9, len..2 * len),
+            ],
+            html,
+        };
+        let mut n = 0;
+        // The heading's own slot takes a stand-in, as a marker would be; links take the real id.
+        m.rename_headings(|_| {
+            n += 1;
+            (format!("m{n}"), format!("u-{n}"))
+        });
+        assert_eq!(
+            m.html,
+            "<h2 id=\"m1\">U</h2><a href=\"#u-1\">u</a><a href=\"#v\">v</a>\
+             <h2 id=\"m2\">U</h2><a href=\"#u-2\">u</a><a href=\"#v\">v</a>"
+        );
+        assert!(m.headings.iter().all(|h| m.html[h.at.clone()] == h.id));
+        let second = &m.html[m.headings[1].scope.clone()];
+        assert!(
+            second.starts_with("<h2 id=\"m2\">") && second.ends_with("v</a>"),
+            "{second}"
+        );
     }
 
     #[test]

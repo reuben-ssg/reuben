@@ -2,10 +2,25 @@
 
 ## Unreleased
 
+### Changed scripting
+
+A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
+An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
+`include["x"]` is checked as `include.x` is, where it gave `()` for a missing parameter before.
+`include` in an include is no longer a map but a value of type `IncludeArgs`, so `type_of(include)` gives `"IncludeArgs"`; reading a key, `in`, `keys`, `values`, `len`, `is_empty`, `get` and passing it on with `include(name, include)` or inside a map, as in `include(name, #{ all: include })`, work as before.
+Comparing it with `==`, adding to it with `+` or `mixin`, `filter` and `to_json` no longer work on `include`.
+A function given `include`, as in `m::f(include)`, keeps the check, so a read of a parameter the call didn't pass is an error naming the function's file where it gave `()` before; test for an optional one with `"x" in p` or `p.get("x")`.
+
 ### Changed output
 
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
+Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.
+Headings from `markdown()` now get ids and join the page's table of contents, as an include's do, so the ids of the page's own repeated headings after them can shift.
+
+### Changed checks
+
+A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is, so a build that passed before can fail.
 
 ### Performance
 
@@ -20,12 +35,36 @@ On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuil
 `reuben serve` reports a median of 246 ms for that edit, against 238 ms for 0.6.0, within the spread of twelve edits each.
 `reuben serve` on that site holds 199 MB after its first build, against 213 MB for 0.6.0, and 241 MB after four edits, against 382 MB (medians of three runs).
 
+An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
+Against the commit before the include fixes, on the same machine and governor, alternating the two: `reuben build` on a 5,000-page site takes 0.97 s and 86.7 MB at its peak, against 0.95 s and 86.3 MB (medians of five runs).
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages, and `reuben serve` uses 199 MB after its first build of the 10,000-page site either way.
+The machine was busier than usual during this run, so differences under about 5% are within its noise.
+
+### Fixed
+
+The `shadowed-function` warning now also catches a method-style function that uses `this`, such as `fn len() { this.len() }`, which replaces the built-in `len` for method calls.
+A failing include is no longer reported for pages under a broken `_dir.toml`, whose own errors are already hidden, so the `_dir.toml` error stands alone.
+A sidecar function is now hidden from blocks only when it has the name and number of parameters of one of Reuben's helpers, so `fn escape(text, quote)` is callable from a block while `fn escape(text)` still is not.
+An include whose first line is `---` or `+++` now has front matter only when a matching closing line follows; otherwise that line is part of the include's content, where `---` is a thematic break and `+++` is text.
+An include rejected for its front matter now says to write a thematic break at its start as `***`.
+Include and module file extensions are now matched without regard to case, so `a.MD` and `b.RHAI` work.
+An include called from a data script now sees `site`, and `site` is no longer lost when modules load.
+`url_for` with a bad source link in an include now gives the include's relative-link message.
+An error in an include called from a data script, or with more than one failing part, no longer names the same line twice.
+A failed `build`, `check` or `serve` rebuild now prints plain warnings such as the skipped sitemap and counts them in its summary line, as a successful run does.
+Headings from an include in a layout, or in a block inside a heading, now get ids unique on the page instead of repeating the page's.
+A `#fragment` link in an include used more than once now points at the heading in its own copy instead of the first copy's.
+An unreadable folder under `modules/` no longer hides the other modules' errors, a `./` module or include works when `content/` is a symlink to a folder elsewhere, from a page or from another module or include under it, an error in a `./` module names its path relative to the site, and `serve` notices a `modules/` or `includes/` folder created while it runs even when the config is broken.
+
 ### Library API
 
+`site::Failure` gained a `warnings` field with the plain warnings of the failed run, so struct literals and exhaustive destructures no longer compile; match it with `..`.
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
 The new `enable` field in 0.6.0 already broke struct literals.
 `Incremental::recycle` takes the latest successful rebuild's findings back, with that rebuild's `Rebuilt::generation`, once the caller is done with them, so the next rebuild splices its changes into that list instead of keeping a second copy; a session that never calls it works out every page's findings on each rebuild.
 `Rebuilt` gained a private field, so struct literals and exhaustive destructures no longer compile; match it with `..` and read the new `generation()`.
+`layout::render_layout` takes the page's final table of contents, so its includes' headings get ids unique against it, and `page::RenderedBody` gained a `toc` field holding it.
+`script::IncludedHeading` gained a `scope` field, the byte range of the include copy whose `#fragment` links are renamed with the heading.
 
 ## 0.6.0 (2026-12-07)
 

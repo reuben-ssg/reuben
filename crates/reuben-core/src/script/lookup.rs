@@ -43,7 +43,9 @@ impl Kind {
     /// A module name may leave off `.rhai`; an include name is always the whole file name.
     fn file_name(self, name: &str) -> String {
         match self {
-            Kind::Module if !name.ends_with(".rhai") => format!("{name}.rhai"),
+            Kind::Module if !name.to_ascii_lowercase().ends_with(".rhai") => {
+                format!("{name}.rhai")
+            }
             _ => name.to_string(),
         }
     }
@@ -54,6 +56,22 @@ impl Kind {
 pub(crate) struct Roots {
     pub site: PathBuf,
     pub theme: Option<PathBuf>,
+}
+
+impl Roots {
+    /// Each root as given, with its canonical form: the site, the theme, and last `content/` when it's a symlink, so
+    /// a file reached through the link is named under `content/` rather than where the link leads.
+    pub(crate) fn real_roots(&self) -> Vec<(PathBuf, PathBuf)> {
+        let content = self.site.join("content");
+        let linked_content = std::fs::symlink_metadata(&content)
+            .is_ok_and(|m| m.file_type().is_symlink())
+            .then_some(content);
+        std::iter::once(&self.site)
+            .chain(self.theme.as_ref())
+            .chain(linked_content.as_ref())
+            .filter_map(|given| Some((given.clone(), given.canonicalize().ok()?)))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,13 +162,6 @@ fn find_relative(
         roots.site.join(from)
     };
     let base = from.parent().unwrap_or(&from);
-    let base = base.canonicalize().unwrap_or_else(|_| {
-        let base = normalize(base);
-        match base.strip_prefix(normalize(&roots.site)) {
-            Ok(rest) => root.join(rest),
-            Err(_) => base,
-        }
-    });
     let leaves = || {
         let site = if normalize(&roots.site).as_os_str().is_empty() {
             "the site folder".to_string()
@@ -162,14 +173,18 @@ fn find_relative(
             kind.a_noun()
         ))
     };
-    let path = normalize(&base.join(kind.file_name(name)));
-    if !path.starts_with(&root) {
+    // The name means what it says on the page's path as written, so `../` is the same wherever a link points.
+    let Some(written) = within_site_as_written(&roots.site, &root, base, &kind.file_name(name))
+    else {
         return Err(leaves());
-    }
+    };
+    let path = written;
     // Noted whether or not it exists: a script that caught the miss renders differently once the file appears.
     crate::incremental::record::note_file(&path);
     if !path.is_file() {
-        if normalize(&base.join(name)).is_dir() {
+        let is_dir =
+            within_site_as_written(&roots.site, &root, base, name).is_some_and(|p| p.is_dir());
+        if is_dir {
             return Err(is_a_folder(kind, name));
         }
         return Err(LookupError(format!(
@@ -177,12 +192,35 @@ fn find_relative(
             path.display()
         )));
     }
-    // A symlink inside the site may still point outside it.
+    // A symlink may still lead out: the real file has to be in the site, or in the folder `content/` links to.
     let real = canonical(&path)?;
-    if !real.starts_with(&root) {
+    let linked_content = std::fs::symlink_metadata(root.join("content"))
+        .is_ok_and(|m| m.file_type().is_symlink())
+        .then(|| root.join("content").canonicalize().ok())
+        .flatten();
+    if !real.starts_with(&root) && !linked_content.is_some_and(|c| real.starts_with(c)) {
         return Err(leaves());
     }
     Ok(real)
+}
+
+/// `name` from the folder `dir` (which starts with the site folder as given), under the canonical site folder `root`
+/// and without touching the file system, or `None` when it climbs above the site as written.
+fn within_site_as_written(site: &Path, root: &Path, dir: &Path, name: &str) -> Option<PathBuf> {
+    let rest = dir.join(name);
+    let rest = rest.strip_prefix(site).ok()?;
+    let mut depth = 0i32;
+    for component in rest.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    Some(root.join(normalize(rest)))
 }
 
 fn is_a_folder(kind: Kind, name: &str) -> LookupError {
@@ -212,38 +250,54 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// The `.rhai` files directly in `dir`, in no particular order.
-pub(crate) fn list_rhai(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file() && path.extension().is_some_and(|e| e == "rhai") {
-            files.push(path);
-        }
-    }
-    Ok(files)
-}
-
 /// The `.rhai` files anywhere under `dir`, relative to it, in sorted order.
 /// Symlinked folders aren't followed, so a link back up the tree can't loop.
-pub(crate) fn list_rhai_tree(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
+/// An unreadable folder or entry is reported and the rest is still listed.
+/// A `dir` that doesn't exist gives one `NotFound` error.
+pub(crate) fn list_rhai_tree(dir: &Path) -> (Vec<PathBuf>, Vec<io::Error>) {
+    fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<io::Error>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                // The top folder is named by the caller; a folder inside it has to name itself.
+                errors.push(if rel.as_os_str().is_empty() {
+                    e
+                } else {
+                    io::Error::new(e.kind(), format!("{}: {e}", dir.display()))
+                });
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
             let path = entry.path();
             let rel = rel.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                walk(&path, &rel, out)?;
-            } else if path.is_file() && path.extension().is_some_and(|e| e == "rhai") {
-                out.push(rel);
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => walk(&path, &rel, out, errors),
+                Ok(_) => {
+                    if path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+                    {
+                        out.push(rel);
+                    }
+                }
+                Err(e) => errors.push(e),
             }
         }
-        Ok(())
     }
     let mut files = Vec::new();
-    walk(dir, Path::new(""), &mut files)?;
+    let mut errors = Vec::new();
+    walk(dir, Path::new(""), &mut files, &mut errors);
     files.sort();
-    Ok(files)
+    (files, errors)
 }
 
 #[cfg(test)]
@@ -487,23 +541,14 @@ mod tests {
     }
 
     #[test]
-    fn list_rhai_lists_only_rhai_files() {
-        let (dir, roots) = site();
-        dir.child("site/modules/a.rhai").touch().unwrap();
-        dir.child("site/modules/b.md").touch().unwrap();
-        dir.child("site/modules/sub/c.rhai").touch().unwrap();
-        let files = list_rhai(&roots.site.join("modules")).unwrap();
-        assert_eq!(files, [roots.site.join("modules/a.rhai")]);
-    }
-
-    #[test]
     fn list_rhai_tree_lists_nested_rhai_files_sorted() {
         let (dir, roots) = site();
         dir.child("site/modules/b.rhai").touch().unwrap();
         dir.child("site/modules/a.md").touch().unwrap();
         dir.child("site/modules/sub/c.rhai").touch().unwrap();
         dir.child("site/modules/a.rhai").touch().unwrap();
-        let files = list_rhai_tree(&roots.site.join("modules")).unwrap();
+        let (files, errors) = list_rhai_tree(&roots.site.join("modules"));
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             files,
             [
@@ -512,5 +557,38 @@ mod tests {
                 Path::new("sub").join("c.rhai")
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_rhai_tree_reports_an_unreadable_folder_and_lists_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, roots) = site();
+        dir.child("site/modules/a.rhai").touch().unwrap();
+        dir.child("site/modules/locked/x.rhai").touch().unwrap();
+        dir.child("site/modules/open/b.rhai").touch().unwrap();
+        let locked = roots.site.join("modules/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let (files, errors) = list_rhai_tree(&roots.site.join("modules"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as root: chmod 000 doesn't block it
+        }
+        assert_eq!(
+            files,
+            [PathBuf::from("a.rhai"), Path::new("open").join("b.rhai")]
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].to_string().contains("locked"), "{errors:?}");
+    }
+
+    #[test]
+    fn list_rhai_tree_of_a_missing_folder_is_one_not_found() {
+        let (_dir, roots) = site();
+        let (files, errors) = list_rhai_tree(&roots.site.join("nope"));
+        assert!(files.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind(), io::ErrorKind::NotFound);
     }
 }

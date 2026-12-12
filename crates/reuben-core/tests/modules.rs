@@ -39,26 +39,16 @@ fn script_line(err: &Error) -> Option<usize> {
 }
 
 #[test]
-fn leftover_include_rhai_files_each_report_one_error() {
+fn top_level_script_include_works() {
     let tmp = site(&[
-        ("includes/a.rhai", "fn a() { 1 }"),
-        ("includes/b.rhai", "fn b() { 2 }"),
-        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+        ("includes/table.rhai", "\"T\""),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ include(\"table.rhai\") }}\n",
+        ),
     ]);
-    let site = Site::load(tmp.path()).unwrap();
-    let messages: Vec<String> = site
-        .load_errors
-        .iter()
-        .map(|e| e.kind.to_string())
-        .collect();
-    assert_eq!(
-        messages,
-        [
-            "`includes/a.rhai` is a module now: move it to `modules/a.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`",
-            "`includes/b.rhai` is a module now: move it to `modules/b.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`",
-        ]
-    );
-    assert!(site.load_errors[0].path.ends_with("includes/a.rhai"));
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<p>T</p>"), "{html}");
 }
 
 #[test]
@@ -1511,23 +1501,16 @@ fn a_sidecar_frame_inside_a_layout_names_the_sidecar() {
 }
 
 #[test]
-fn a_sidecar_function_with_a_helper_name_is_never_callable() {
+fn a_sidecar_function_with_a_helper_name_and_arity_is_never_callable() {
     let tmp = site(&[
-        ("content/index.rhai", "fn escape(a, b) { a + b }\n"),
+        ("content/index.rhai", "fn escape(a) { \"mine\" }\n"),
         (
             "content/index.md",
-            "---\ntitle: T\n---\n{{ escape(\"a\", \"b\") }}\n",
+            "---\ntitle: T\n---\n[{{ escape(\"x\") }}]\n",
         ),
     ]);
-    let errors = render(&tmp).unwrap_err();
-    assert_eq!(errors.len(), 1, "{errors:#?}");
-    let ErrorKind::Script(e) = &errors[0].kind else {
-        panic!("{errors:#?}");
-    };
-    assert!(
-        e.message.starts_with("Function not found: escape"),
-        "{errors:#?}"
-    );
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("[x]"), "{html}");
 }
 
 fn sidecar_site(sidecar: &str, page: &str, layout: &str) -> TempDir {
@@ -1663,4 +1646,181 @@ fn only_constants_the_sidecar_adds_are_captured() {
     ]);
     let html = render(&tmp).unwrap();
     assert!(html.contains("5 1"), "{html}");
+}
+
+#[test]
+fn site_scope_survives_loading_modules() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"My Site\"\n"),
+        ("modules/price.rhai", "fn f() { 1 }\n"),
+        ("includes/t.md", "{{ site.title }}\n"),
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ include(\"t.md\") }}\n",
+        ),
+        ("layouts/default.html", "{{ content }}"),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("My Site"), "{html}");
+}
+
+#[test]
+fn error_in_a_lazily_compiled_relative_module_shows_a_site_relative_path() {
+    let tmp = site(&[
+        ("content/shop/bad.rhai", "fn f( {"),
+        (
+            "modules/a.rhai",
+            "import \"../content/shop/bad.rhai\" as b;\nfn g() { 1 }",
+        ),
+        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let messages = site
+        .load_errors
+        .iter()
+        .map(|e| e.kind.to_string())
+        .collect::<String>();
+    let abs = tmp.path().display().to_string();
+    assert!(messages.contains("content/shop/bad.rhai"), "{messages}");
+    assert!(!messages.contains(&abs), "{messages}");
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_module_under_a_symlinked_content_folder_loads() {
+    let outside = TempDir::new().unwrap();
+    outside.child("m.rhai").write_str("fn f() { 42 }").unwrap();
+    outside
+        .child("index.md")
+        .write_str("---\ntitle: Home\n---\n{{ import \"./m.rhai\" as m; m::f() }}\n")
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let out = render(&tmp).unwrap();
+    assert!(out.contains("42"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn dotdot_under_a_symlinked_content_folder_means_the_site_folder() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("m.rhai").write_str("fn f() { 222 }").unwrap();
+    tmp.child("site/m.rhai")
+        .write_str("fn f() { 111 }")
+        .unwrap();
+    tmp.child("outside/index.md")
+        .write_str("---\ntitle: Home\n---\n{{ import \"../m.rhai\" as m; m::f() }}\n")
+        .unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("site/content"))
+        .unwrap();
+    let site = TempDirView(tmp.path().join("site"));
+    let out = site.render().unwrap();
+    assert!(out.contains("111") && !out.contains("222"), "{out}");
+}
+
+#[cfg(unix)]
+struct TempDirView(std::path::PathBuf);
+
+#[cfg(unix)]
+impl TempDirView {
+    fn render(&self) -> Result<String, Vec<Error>> {
+        let site = Site::load(&self.0)?;
+        if !site.load_errors.is_empty() {
+            return Err(site.load_errors);
+        }
+        let (output, _) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .map_err(|f| f.errors)?;
+        match output.files.get(Path::new("index.html")) {
+            Some(OutputFile::Bytes(b)) => Ok(String::from_utf8(b.to_vec()).unwrap()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// A site whose `content/` links to a sibling folder, with the page at `content/index.md` importing `import`.
+#[cfg(unix)]
+fn linked_content_site(import: &str) -> (TempDir, TempDirView) {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("outside/index.md")
+        .write_str(&format!(
+            "---\ntitle: Home\n---\n{{{{ import \"{import}\" as m; m::f() }}}}\n"
+        ))
+        .unwrap();
+    std::fs::create_dir_all(tmp.path().join("site")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("site/content"))
+        .unwrap();
+    let view = TempDirView(tmp.path().join("site"));
+    (tmp, view)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_inside_the_site_pointing_outside_is_rejected_under_a_linked_content() {
+    let (tmp, site) = linked_content_site("../evil/secret.rhai");
+    let elsewhere = TempDir::new().unwrap();
+    elsewhere
+        .child("secret.rhai")
+        .write_str("fn f() { 999 }")
+        .unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), tmp.path().join("site/evil")).unwrap();
+    let errors = site.render().unwrap_err();
+    assert!(
+        errors[0].to_string().contains("leaves the site"),
+        "{errors:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nested_link_in_the_linked_content_folder_pointing_outside_is_rejected() {
+    let (tmp, site) = linked_content_site("./sub/secret.rhai");
+    let elsewhere = TempDir::new().unwrap();
+    elsewhere
+        .child("secret.rhai")
+        .write_str("fn f() { 999 }")
+        .unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), tmp.path().join("outside/sub")).unwrap();
+    let errors = site.render().unwrap_err();
+    assert!(
+        errors[0].to_string().contains("leaves the site"),
+        "{errors:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leaf_link_to_a_sibling_in_the_linked_content_folder_loads() {
+    let (tmp, site) = linked_content_site("./link.rhai");
+    tmp.child("outside/real.rhai")
+        .write_str("fn f() { 777 }")
+        .unwrap();
+    std::os::unix::fs::symlink("real.rhai", tmp.path().join("outside/link.rhai")).unwrap();
+    let out = site.render().unwrap();
+    assert!(out.contains("777"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_module_under_a_symlinked_content_folder_imports_its_sibling() {
+    let outside = TempDir::new().unwrap();
+    outside
+        .child("a.rhai")
+        .write_str("import \"./b.rhai\" as b;\nfn f() { b::g() }")
+        .unwrap();
+    outside
+        .child("b.rhai")
+        .write_str("fn g() { \"sibling-b\" }")
+        .unwrap();
+    outside
+        .child("index.md")
+        .write_str("---\ntitle: Home\n---\n{{ import \"./a.rhai\" as a; a::f() }}\n")
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let out = render(&tmp).unwrap();
+    assert!(out.contains("sibling-b"), "{out}");
 }

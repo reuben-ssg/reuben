@@ -287,3 +287,18 @@ fn broken_module_is_reported_with_every_other_error() {
     }
     assert!(!tmp.path().join("dist").exists());
 }
+
+#[test]
+fn pages_under_a_broken_dir_toml_add_no_include_errors_or_callers() {
+    let tmp = site_of(&[
+        ("content/g/_dir.toml", "layout = [\n"),
+        ("includes/bad.md", "{{ nope( }}\n"),
+        (
+            "content/g/one.md",
+            "---\ntitle: One\n---\n{{ include(\"bad.md\") }}\n",
+        ),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].path.ends_with("g/_dir.toml"), "{errors:?}");
+}

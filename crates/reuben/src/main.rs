@@ -311,9 +311,15 @@ fn check(
             }
         }
         Err(failure) => {
+            for w in &failure.warnings {
+                eprintln!("warning: {w}");
+            }
             print_findings(&failure.findings, root);
             print_errors(&failure.errors, root);
-            eprintln!("{}", check_summary(&failure.errors, &failure.findings, 0));
+            eprintln!(
+                "{}",
+                check_summary(&failure.errors, &failure.findings, failure.warnings.len())
+            );
             ExitCode::FAILURE
         }
     }
@@ -492,9 +498,12 @@ fn print_errors<'a>(errors: impl IntoIterator<Item = &'a Error>, root: &Path) {
 
 /// A failed build: the findings, then the errors, then the warning line, and the error count last.
 fn print_failure(failure: &Failure, root: &Path) {
+    for w in &failure.warnings {
+        eprintln!("warning: {w}");
+    }
     print_findings(&failure.findings, root);
     print_errors(&failure.errors, root);
-    if let Some(line) = warning_summary(&failure.findings, 0) {
+    if let Some(line) = warning_summary(&failure.findings, failure.warnings.len()) {
         eprintln!("{line}");
     }
     eprintln!("{}", error_summary(&failure.errors));
@@ -509,10 +518,15 @@ fn print_failure_since(failure: &Failure, reported: &Option<Reported>, root: &Pa
         return;
     };
     let new = reported.new_findings(&failure.findings);
+    let new_plain = reported.new_plain(&failure.warnings);
+    for &i in &new_plain {
+        eprintln!("warning: {}", failure.warnings[i]);
+    }
     print_findings(new.iter().map(|&i| &failure.findings[i]), root);
     print_errors(&failure.errors, root);
     let files = finding_files(&failure.findings).len();
-    if let Some(line) = changes_summary(failure.findings.len(), files, new.len(), 0) {
+    let total = failure.findings.len() + failure.warnings.len();
+    if let Some(line) = changes_summary(total, files, new.len() + new_plain.len(), 0) {
         eprintln!("{line}");
     }
     eprintln!("{}", error_summary(&failure.errors));
@@ -848,6 +862,22 @@ impl Reported {
         let mut new = Vec::new();
         for (i, f) in findings.iter().enumerate() {
             let id = finding_identity(f);
+            let n = seen.entry(id).or_insert(0);
+            *n += 1;
+            if *n > self.counts.get(&id).copied().unwrap_or(0) {
+                new.push(i);
+            }
+        }
+        new
+    }
+
+    /// The positions of the plain `warnings` that go beyond the last successful report's count of their identity,
+    /// leaving the baseline as it is.
+    fn new_plain(&self, warnings: &[String]) -> Vec<usize> {
+        let mut seen: Counts = Counts::default();
+        let mut new = Vec::new();
+        for (i, w) in warnings.iter().enumerate() {
+            let id = plain_identity(w);
             let n = seen.entry(id).or_insert(0);
             *n += 1;
             if *n > self.counts.get(&id).copied().unwrap_or(0) {
