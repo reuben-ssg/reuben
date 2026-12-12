@@ -164,33 +164,34 @@ fn find_relative(
             kind.a_noun()
         ))
     };
-    let path = normalize(&base.join(kind.file_name(name)));
-    // A folder inside the site may be a symlink to somewhere else (`content/`, say), which puts the canonical path
-    // outside the root: the name is judged on the path as written, under the site folder as given.
-    let in_site_as_written = from.parent().is_some_and(|dir| {
-        let Ok(rest) = dir
-            .join(kind.file_name(name))
-            .strip_prefix(&roots.site)
-            .map(Path::to_path_buf)
-        else {
-            return false;
-        };
-        let mut depth = 0i32;
-        for component in rest.components() {
-            match component {
-                Component::Normal(_) => depth += 1,
-                Component::ParentDir => depth -= 1,
-                _ => {}
-            }
-            if depth < 0 {
-                return false;
-            }
-        }
-        true
-    });
+    let mut path = normalize(&base.join(kind.file_name(name)));
     let in_root = path.starts_with(&root);
-    if !in_root && !in_site_as_written {
-        return Err(leaves());
+    if !in_root {
+        // A folder inside the site may be a symlink to somewhere else (`content/`, say), which puts the canonical
+        // path outside the root. The name then means what it says on the page's path as written, under the site folder.
+        let written = from.parent().and_then(|dir| {
+            let rest = dir
+                .join(kind.file_name(name))
+                .strip_prefix(&roots.site)
+                .ok()?
+                .to_path_buf();
+            let mut depth = 0i32;
+            for component in rest.components() {
+                match component {
+                    Component::Normal(_) => depth += 1,
+                    Component::ParentDir => depth -= 1,
+                    _ => {}
+                }
+                if depth < 0 {
+                    return None;
+                }
+            }
+            Some(root.join(normalize(&rest)))
+        });
+        let Some(written) = written else {
+            return Err(leaves());
+        };
+        path = written;
     }
     // Noted whether or not it exists: a script that caught the miss renders differently once the file appears.
     crate::incremental::record::note_file(&path);
@@ -206,8 +207,15 @@ fn find_relative(
     // A symlink inside the site may still point outside it.
     // Outside the root only through a linked folder, so the file itself must not be redirected anywhere else.
     let real = canonical(&path)?;
-    if !real.starts_with(&root) && (in_root || real != path) {
-        return Err(leaves());
+    if !real.starts_with(&root) {
+        let in_linked_folder = path
+            .parent()
+            .zip(path.file_name())
+            .and_then(|(dir, file)| Some(dir.canonicalize().ok()?.join(file)))
+            .is_some_and(|expected| expected == real);
+        if in_root || !in_linked_folder {
+            return Err(leaves());
+        }
     }
     Ok(real)
 }

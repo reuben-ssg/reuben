@@ -611,6 +611,25 @@ mod tests {
     }
 
     #[test]
+    fn sync_with_a_broken_config_watches_a_site_folder_created_since() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("content").create_dir_all().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = config::load(&root, None).unwrap();
+        let (mut watcher, _events) = Watcher::new(&root).unwrap();
+        watcher.sync(Some(&cfg), None);
+        tmp.child("modules").create_dir_all().unwrap();
+        assert!(
+            !watcher.sync(None, None).changed,
+            "no create event seen yet"
+        );
+        watcher.state.lock().unwrap().new_dir = true;
+        let synced = watcher.sync(None, None);
+        assert!(synced.changed, "new modules folder");
+        assert!(watcher.watched.contains_key(&root.join("modules")));
+    }
+
+    #[test]
     fn sync_reports_whether_the_watches_changed() {
         let tmp = TempDir::new().unwrap();
         tmp.child("content").create_dir_all().unwrap();

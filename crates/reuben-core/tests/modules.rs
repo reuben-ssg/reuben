@@ -1709,3 +1709,44 @@ fn relative_module_under_a_symlinked_content_folder_loads() {
     let out = render(&tmp).unwrap();
     assert!(out.contains("42"), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn dotdot_under_a_symlinked_content_folder_means_the_site_folder() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("m.rhai").write_str("fn f() { 222 }").unwrap();
+    tmp.child("site/m.rhai")
+        .write_str("fn f() { 111 }")
+        .unwrap();
+    tmp.child("outside/index.md")
+        .write_str("---\ntitle: Home\n---\n{{ import \"../m.rhai\" as m; m::f() }}\n")
+        .unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("site/content"))
+        .unwrap();
+    let site = TempDirView(tmp.path().join("site"));
+    let out = site.render().unwrap();
+    assert!(out.contains("111") && !out.contains("222"), "{out}");
+}
+
+#[cfg(unix)]
+struct TempDirView(std::path::PathBuf);
+
+#[cfg(unix)]
+impl TempDirView {
+    fn render(&self) -> Result<String, Vec<Error>> {
+        let site = Site::load(&self.0)?;
+        if !site.load_errors.is_empty() {
+            return Err(site.load_errors);
+        }
+        let (output, _) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .map_err(|f| f.errors)?;
+        match output.files.get(Path::new("index.html")) {
+            Some(OutputFile::Bytes(b)) => Ok(String::from_utf8(b.to_vec()).unwrap()),
+            other => panic!("{other:?}"),
+        }
+    }
+}
