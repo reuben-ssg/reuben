@@ -300,6 +300,7 @@ impl Incremental {
                     .map_err(|errors| Failure {
                         errors,
                         findings: report.findings.clone(),
+                        warnings: report.warnings.clone(),
                     });
                 let built = left.map(|(left, swapped)| {
                     let hashes: HashMap<PathBuf, u64> =
@@ -319,6 +320,7 @@ impl Incremental {
             (Ok((_, report)), Err(e)) => Err(Failure {
                 errors: vec![e],
                 findings: report.findings,
+                warnings: report.warnings,
             }),
             (Err(mut failure), staging) => {
                 match staging {

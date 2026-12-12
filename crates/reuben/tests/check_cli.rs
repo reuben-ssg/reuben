@@ -248,3 +248,16 @@ fn cli_shows_in_function_frames() {
     );
     assert!(!stderr.contains("in include"), "{stderr}");
 }
+
+#[test]
+fn failed_check_counts_plain_warnings() {
+    let tmp = site(&[
+        ("reuben.toml", "sitemap = true\n"),
+        ("content/a.md", "---\ntitle: A\n---\n{{ nope( }}\n"),
+    ]);
+    let out = check(&tmp).code(1).get_output().clone();
+    assert_eq!(
+        last_line(&out.stderr),
+        "Found 1 error and 1 warning in 1 file"
+    );
+}

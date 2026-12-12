@@ -202,11 +202,13 @@ pub struct BuildReport {
 }
 
 /// A failed render or build: every error found, plus the accessibility findings of the pages that did render and
-/// the script findings of the site's code. Derefs to the errors, since they are what made it fail.
+/// the script findings of the site's code, and the plain warnings. Derefs to the errors, since they are what made it
+/// fail.
 #[derive(Debug)]
 pub struct Failure {
     pub errors: Vec<Error>,
     pub findings: Vec<Finding>,
+    pub warnings: Vec<String>,
 }
 
 impl std::ops::Deref for Failure {
@@ -222,6 +224,7 @@ impl From<Vec<Error>> for Failure {
         Self {
             errors,
             findings: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -1592,7 +1595,11 @@ impl Site {
 
         if !errors.is_empty() {
             Error::sort(&mut errors);
-            return Err(Failure { errors, findings });
+            return Err(Failure {
+                errors,
+                findings,
+                warnings,
+            });
         }
         let report = BuildReport {
             pages_written: pages.len() - partial_pages,
@@ -1716,6 +1723,7 @@ impl Site {
                 return Err(Failure {
                     errors: vec![e],
                     findings: report.findings,
+                    warnings: report.warnings,
                 });
             }
             (Err(mut failure), staging) => {
@@ -1735,6 +1743,7 @@ impl Site {
         let left = left.map_err(|errors| Failure {
             errors,
             findings: report.findings.clone(),
+            warnings: report.warnings.clone(),
         })?;
         // The new output is in place, so leftovers of the old one are only warnings; the next build retries them.
         let mut report = report;

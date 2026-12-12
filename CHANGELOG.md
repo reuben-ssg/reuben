@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+A failed `build`, `check` or `serve` rebuild now prints plain warnings such as the skipped sitemap and counts them in its summary line, as a successful run does.
+
 ### Changed output
 
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
@@ -22,6 +26,7 @@ On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuil
 
 ### Library API
 
+`site::Failure` gained a `warnings` field with the plain warnings of the failed run, so struct literals and exhaustive destructures no longer compile; match it with `..`.
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
 The new `enable` field in 0.6.0 already broke struct literals.
 `Incremental::recycle` takes the latest successful rebuild's findings back, with that rebuild's `Rebuilt::generation`, once the caller is done with them, so the next rebuild splices its changes into that list instead of keeping a second copy; a session that never calls it works out every page's findings on each rebuild.

@@ -864,3 +864,19 @@ fn contains_on_a_data_value_does_not_hide_a_typo() {
         ["no map in `data.release` has a key named `beta`"]
     );
 }
+
+#[test]
+fn render_failure_carries_plain_warnings() {
+    let tmp = site(&[
+        ("reuben.toml", "sitemap = true\n"),
+        ("content/a.md", &page("A", "", "{{ nope( }}")),
+    ]);
+    let site = Site::load_with(tmp.path(), &lint()).unwrap();
+    let Err(Failure { warnings, .. }) = site.render(&RenderOptions {
+        drafts: false,
+        jobs: None,
+    }) else {
+        panic!("the render should fail");
+    };
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
