@@ -100,6 +100,11 @@ pub(crate) fn check_slug(slug: &str) -> Result<(), String> {
         Err("`slug` can't be empty".to_string())
     } else if slug.contains('/') {
         Err(format!("`slug` \"{slug}\" can't contain `/`"))
+    } else if let Some(c) = slug.chars().find(|c| matches!(c, '?' | '#' | '\\' | '\0')) {
+        Err(format!(
+            "`slug` \"{slug}\" can't contain `{}`",
+            c.escape_default()
+        ))
     } else if slug == "." || slug == ".." {
         Err(format!("`slug` can't be `{slug}`"))
     } else {
@@ -442,9 +447,9 @@ mod tests {
 
     #[test]
     fn slugs_must_name_one_segment() {
-        for bad in ["", "a/b", ".", ".."] {
+        for bad in ["", "a/b", ".", "..", "a\\b", "a?b", "a#b", "a\0b"] {
             assert!(check_slug(bad).is_err(), "{bad:?}");
         }
-        assert!(check_slug("a b?").is_ok());
+        assert!(check_slug("a b").is_ok());
     }
 }

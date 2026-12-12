@@ -106,6 +106,14 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
             ));
         }
     };
+    if value.contains_key("slug") {
+        return Err(Error::new(
+            path,
+            ErrorKind::Address(
+                "`slug` names one page, so it can't be set in `_dir.toml`".to_string(),
+            ),
+        ));
+    }
     // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
     match value.get("address") {
         None => {}

@@ -68,16 +68,25 @@ pub enum ErrorKind {
     UnsplicedPlaceholder,
     #[error("file is not valid UTF-8")]
     NotUtf8,
-    #[error("builds to {}, which {} also build to", file.display(), list_paths(others))]
+    #[error("builds to {}, which {} also {}", file.display(), list_paths(others), if others.len() == 1 { "builds to" } else { "build to" })]
     OutputCollision { others: Vec<PathBuf>, file: PathBuf },
-    #[error("builds to the file {}, but {} is written inside a folder of that name", file.display(), inside.display())]
-    OutputFolderCollision { file: PathBuf, inside: PathBuf },
+    #[error("builds to the file {}, but {} inside a folder of that name", file.display(), inside_phrase(inside))]
+    OutputFolderCollision { file: PathBuf, inside: Vec<PathBuf> },
     #[error("builds to {}, but `__reuben/` is reserved for the dev server", .0.display())]
     ReservedOutputPath(PathBuf),
     #[error(
         "output directory isn't empty and wasn't created by Reuben (no matching `.<name>.reuben-output` file beside it), so it won't be cleared: delete the folder, or pass a different `--out`"
     )]
     UnsafeOutputDir,
+}
+
+fn inside_phrase(sources: &[PathBuf]) -> String {
+    let names: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+    match names.as_slice() {
+        [one] => format!("{one} writes"),
+        [rest @ .., last] => format!("{} and {last} write", rest.join(", ")),
+        [] => String::new(),
+    }
 }
 
 fn list_paths(paths: &[PathBuf]) -> String {

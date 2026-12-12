@@ -10,12 +10,15 @@ The home page stays `/` and `404.md` stays `/404.html` either way.
 The tokens are `:year`, `:month`, `:day`, `:slug`, `:filename`, `:title` (slugified), `:section`, `:path` and `:categories`; an address ending in `/` is written as `…/index.html`, one ending in `.html` as that file, and any other as `….html`.
 An `index.md` takes only an `address` from its own front matter, and templates and `404.md` keep their paths.
 A bad pattern in a `_dir.toml` is one error naming that file, and a page that can't fill a token, such as a page without a `date` under `:year`, is an error naming the page.
-`slug` in front matter replaces the last segment of a page's address and is what `page.slug` shows.
+`slug` in front matter replaces the last segment of a page's address and is what `page.slug` shows; it is front matter only, so `slug` in a `_dir.toml` is an error.
+A `slug` or `address` can't hold `\`, `?` or `#`, and no folder or file name in the resulting path can hold `\` or `:`.
 A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` to `2024-05-01`, unless front matter sets one, and its slug to `hello`, so it is served at `/blog/hello/`; only a real calendar date at the very start counts.
 
 ### Changed scripting
 
 `slug` and `address` are no longer free-form extra front matter fields (breaking): a site that used `slug` as a field of its own now gets it used as the page's slug, which moves the page, and `address` sets the page's address.
+A site that kept something else in `address`, a street address say, now gets an error on every such page (breaking); rename the field.
+Scripts can no longer read it as `page.address`, so read it under its new name.
 
 A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
 An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
@@ -79,7 +82,7 @@ An unreadable folder under `modules/` no longer hides the other modules' errors,
 ### Library API
 
 `route::route_for_page` and `route::route_for_template` take a `trailing_slash` argument, and `route::route_for_address` routes an address.
-`ErrorKind::OutputCollision` has `others: Vec<PathBuf>` in place of `other: PathBuf` (breaking), and the new `ErrorKind::OutputFolderCollision` reports a file that shares a name with a folder.
+`ErrorKind::OutputCollision` has `others: Vec<PathBuf>` in place of `other: PathBuf` (breaking), and the new `ErrorKind::OutputFolderCollision { file: PathBuf, inside: Vec<PathBuf> }` reports a file that shares a name with a folder, naming the sources that write inside that folder.
 `Config` gained a `trailing_slash` field, so struct literals no longer compile.
 `site::Failure` gained a `warnings` field with the plain warnings of the failed run, so struct literals and exhaustive destructures no longer compile; match it with `..`.
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.

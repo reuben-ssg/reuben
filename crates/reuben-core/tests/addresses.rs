@@ -414,7 +414,7 @@ fn a_file_colliding_with_a_folder_is_an_error() {
         };
         assert!(path.ends_with("content/b.md"), "{path:?}");
         assert_eq!(file, Path::new("x.html"));
-        assert!(inside.ends_with("index.html"), "{inside:?}");
+        assert!(inside[0].ends_with("content/a.md"), "{inside:?}");
     }
 }
 
@@ -465,4 +465,152 @@ fn excluded_drafts_and_templates_dont_warn() {
         ),
     ]);
     assert!(warnings_of(&tmp).is_empty());
+}
+
+#[test]
+fn a_file_colliding_with_a_folder_names_the_page_inside() {
+    let tmp = site_of(&[
+        ("static/x.html", "<p>static</p>"),
+        ("content/a.md", &fm("address: /x.html/", "a")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::OutputFolderCollision { file, inside },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one OutputFolderCollision, got {errors:?}");
+    };
+    assert!(path.ends_with("static/x.html"), "{path:?}");
+    assert_eq!(file, Path::new("x.html"));
+    assert_eq!(inside.len(), 1, "{inside:?}");
+    assert!(inside[0].ends_with("content/a.md"), "{inside:?}");
+    let message = errors[0].kind.to_string();
+    assert!(
+        message.contains("builds to the file x.html, but ")
+            && message.contains("content/a.md writes inside a folder of that name"),
+        "{message}"
+    );
+}
+
+#[test]
+fn two_pages_inside_one_clashing_folder_are_one_error() {
+    let tmp = site_of(&[
+        ("static/x.html", "<p>static</p>"),
+        ("content/a.md", &fm("address: /x.html/a/", "a")),
+        ("content/b.md", &fm("address: /x.html/b/", "b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            kind: ErrorKind::OutputFolderCollision { inside, .. },
+            ..
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one OutputFolderCollision, got {errors:?}");
+    };
+    assert_eq!(inside.len(), 2, "{inside:?}");
+    let message = errors[0].kind.to_string();
+    assert!(
+        message.contains("content/a.md and ")
+            && message.ends_with("content/b.md write inside a folder of that name"),
+        "{message}"
+    );
+}
+
+#[test]
+fn output_collision_messages_agree_in_number() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("address: /same/", "a")),
+        ("content/b.md", &fm("address: /same/", "b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let message = errors[0].kind.to_string();
+    assert!(
+        message.ends_with("content/b.md also builds to"),
+        "{message}"
+    );
+
+    let tmp = site_of(&[
+        ("content/a.md", &fm("address: /same/", "a")),
+        ("content/b.md", &fm("address: /same/", "b")),
+        ("content/c.md", &fm("address: /same/", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let message = errors[0].kind.to_string();
+    assert!(
+        message.contains("content/b.md, ") && message.ends_with("content/c.md also build to"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_path_that_leaves_the_output_folder_is_an_address_error() {
+    for (name, front) in [
+        ("backslash", "slug: 'a\\b'"),
+        ("drive", "slug: 'c:x'"),
+        ("address drive", "address: /c:x/"),
+        ("query", "slug: 'a?b'"),
+        ("hash", "slug: 'a#b'"),
+    ] {
+        let tmp = site_of(&[("content/p.md", &fm(front, "p"))]);
+        let errors = build(&tmp).unwrap_err();
+        assert_eq!(errors.len(), 1, "{name}: {errors:?}");
+        assert!(
+            matches!(errors[0].kind, ErrorKind::Address(_)),
+            "{name}: {errors:?}"
+        );
+        assert!(errors[0].path.ends_with("content/p.md"), "{name}");
+        assert!(!dist(&tmp).join("p").exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_token_that_fills_in_a_drive_prefix_is_an_address_error() {
+    let tmp = site_of(&[
+        ("content/_dir.toml", "address = \"/:filename/\"\n"),
+        ("content/c:x.md", &page("p")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        matches!(errors[0].kind, ErrorKind::Address(_)),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn slug_in_a_dir_file_is_one_error() {
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "slug = \"x\"\n"),
+        ("content/blog/a.md", &page("a")),
+        ("content/blog/b.md", &page("b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].path.ends_with("blog/_dir.toml"), "{errors:?}");
+    assert!(
+        errors[0]
+            .kind
+            .to_string()
+            .contains("`slug` names one page, so it can't be set in `_dir.toml`"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn the_upgrade_warning_names_the_0_6_address_without_trailing_slash() {
+    let tmp = site_of(&[
+        ("reuben.toml", "title = \"S\"\ntrailing_slash = false\n"),
+        ("content/blog/2024-05-01-hello.md", &page("hi")),
+    ]);
+    let warnings = warnings_of(&tmp);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("moved from `/blog/2024-05-01-hello/` to `/blog/hello`"),
+        "{warnings:?}"
+    );
 }

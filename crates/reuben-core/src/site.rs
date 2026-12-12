@@ -4,7 +4,7 @@ use std::collections::hash_map;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rayon::prelude::*;
 use walkdir::WalkDir;
@@ -2164,26 +2164,31 @@ impl Site {
         }
 
         // A file can't share a name with a folder holding another output.
-        let mut clashes = Vec::new();
-        for (key, &(inside, _)) in &seen {
+        let mut clashes: HashMap<&str, (&Path, &Path, BTreeSet<&Path>)> = HashMap::new();
+        for (key, &(_, inside)) in &seen {
             for ancestor in Path::new(key.as_ref()).ancestors().skip(1) {
                 let Some(name) = ancestor.to_str().filter(|n| !n.is_empty()) else {
                     continue;
                 };
-                if let Some(&(file, source)) = seen.get(name) {
-                    clashes.push((source, file, inside));
+                if let Some((owned, &(file, source))) = seen.get_key_value(name) {
+                    clashes
+                        .entry(owned.as_ref())
+                        .or_insert_with(|| (source, file, BTreeSet::new()))
+                        .2
+                        .insert(inside);
                     colliding.insert(name.to_owned());
                     colliding.insert(key.to_string());
                 }
             }
         }
+        let mut clashes: Vec<_> = clashes.into_values().collect();
         clashes.sort();
         errors.extend(clashes.into_iter().map(|(source, file, inside)| {
             Error::new(
                 source,
                 ErrorKind::OutputFolderCollision {
                     file: file.to_path_buf(),
-                    inside: inside.to_path_buf(),
+                    inside: inside.into_iter().map(Path::to_path_buf).collect(),
                 },
             )
         }));
@@ -2938,8 +2943,24 @@ fn place(
         None if slug == stem || is_index => route_for_page(rel, trailing_slash),
         None => route_with_slug(rel, &slug, trailing_slash),
     };
+    // A page with neither keeps its 0.6 path unchecked.
+    let moved = address.is_some() || fm.slug.is_some();
+    if moved
+        && let Some(bad) = route.file.components().find_map(|c| match c {
+            Component::Normal(s) => {
+                let s = s.to_string_lossy();
+                s.contains(['\\', ':']).then(|| s.into_owned())
+            }
+            other => Some(other.as_os_str().to_string_lossy().into_owned()),
+        })
+    {
+        return Err(vec![fail(format!(
+            "the address builds to `{}`, and `{bad}` isn't a plain folder or file name (no `\\` or `:`)",
+            route.file.display()
+        ))]);
+    }
     let dated_url = (prefix.is_some() && fm.slug.is_none() && address.is_none())
-        .then(|| route_for_page(rel, trailing_slash).url);
+        .then(|| route_for_page(rel, true).url);
     Ok(Placed {
         route,
         slug,
