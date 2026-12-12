@@ -7,6 +7,7 @@ pub(crate) mod helpers;
 mod hints;
 mod imports;
 pub(crate) mod include;
+mod include_args;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
@@ -232,6 +233,17 @@ impl Drop for SavedPosition {
     }
 }
 
+/// `pos` in the file being evaluated, when it's that file's code that `ctx` is called from.
+fn current_span(ctx: &rhai::NativeCallContext, pos: rhai::Position) -> Option<Span> {
+    let here = CURRENT_FILE.with(|f| ctx.call_source().unwrap_or("") == f.borrow().as_str());
+    if !here {
+        return None;
+    }
+    let start = CURRENT_START.with(std::cell::Cell::get);
+    let prefix = CURRENT_PREFIX.with(std::cell::Cell::get);
+    in_file(start, prefix, pos)
+}
+
 /// An `asset()` call that named no file, with the file and position of the call.
 #[derive(Debug, PartialEq, Eq)]
 pub struct RecordedMiss {
@@ -354,6 +366,7 @@ impl ScriptEngine {
             .register_fn("to_string", |h: &mut Html| h.markup.clone());
         collection::register(&mut engine);
         FailedData::register(&mut engine);
+        include_args::register(&mut engine);
         helpers::register(&mut engine, site_root, &include_files);
         // Every function is registered by now: later calls only register these names again.
         let natives = natives(&engine);

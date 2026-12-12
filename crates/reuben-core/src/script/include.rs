@@ -11,11 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::thread::ThreadId;
 
-use rhai::{
-    AST, ASTNode, Dynamic, Engine, EvalAltResult, Expr, Map, NativeCallContext, Position, Scope,
-};
+use rhai::{AST, Dynamic, Engine, EvalAltResult, Map, NativeCallContext, Position, Scope};
 
 use super::helpers::{fragment_config, render_markdown_fragment};
+use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
@@ -624,13 +623,12 @@ impl IncludeRegistry {
             .map_err(Failure::own)?;
         let _saved = SavedPosition::save();
         let _in_include = InInclude::enter();
-        let mut scope = self.scope(args.clone());
+        let mut scope = self.scope(IncludeArgs::new(args, &entry.named));
         let include = Include {
             engine,
             modules: &self.modules,
             named: &entry.named,
             file: &file,
-            args: &args,
         };
         match &*parsed {
             Parsed::Markdown {
@@ -720,7 +718,7 @@ impl IncludeRegistry {
     }
 
     /// A fresh scope holding only `include`, `site` and `data`.
-    fn scope(&self, args: Map) -> Scope<'static> {
+    fn scope(&self, args: IncludeArgs) -> Scope<'static> {
         let (site, data) = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut scope = Scope::new();
         scope.push_constant("include", args);
@@ -802,7 +800,6 @@ struct Include<'a> {
     named: &'a str,
     /// The file as the site names it, which is the source its code runs under.
     file: &'a str,
-    args: &'a Map,
 }
 
 impl Include<'_> {
@@ -847,7 +844,6 @@ impl Include<'_> {
             .map_err(|part| Failure::own(part.clone()))?;
         set_position(self.file, block.span, *prefix);
         let at = |pos: Position| in_file(block.span, *prefix, pos);
-        self.check_reads(ast, at)?;
         let result = match block.kind {
             BlockKind::Setup => self.engine.run_ast_with_scope(scope, ast).map(|()| None),
             BlockKind::Output => self
@@ -916,7 +912,6 @@ impl Include<'_> {
     ) -> Result<Html, Failure> {
         let start = Span { line: 1, column: 1 };
         set_position(self.file, start, 0);
-        self.check_reads(ast, file_span)?;
         let value = self
             .engine
             .eval_ast_with_scope::<Dynamic>(scope, ast)
@@ -970,24 +965,6 @@ impl Include<'_> {
     /// to.
     fn check_links(&self, doc: &Document, lines: bool) -> Result<(), Failure> {
         link_failure(doc, lines).into_result()
-    }
-
-    /// A problem for the first `include.<key>` in `ast` whose key the call didn't pass, before any of it runs.
-    fn check_reads(&self, ast: &AST, at: impl Fn(Position) -> Option<Span>) -> Result<(), Failure> {
-        match missing_read(ast, self.args) {
-            None => Ok(()),
-            Some((key, pos)) => {
-                let span = at(pos);
-                Err(Failure::own((
-                    span,
-                    format!(
-                        "`{}`{} reads `include.{key}`, but the call passes no `{key}`; to leave it empty on purpose, pass `{key}: ()`",
-                        self.named,
-                        span.map_or_else(String::new, |s| format!(" line {}", s.line)),
-                    ),
-                )))
-            }
-        }
     }
 }
 
@@ -1116,34 +1093,6 @@ fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Fail
         stack: err.stack,
     })
 }
-/// The first property read of the `include` variable in `ast` that `args` has no key for, with its position.
-fn missing_read(ast: &rhai::AST, args: &Map) -> Option<(String, Position)> {
-    let mut found = None;
-    ast.walk(&mut |path: &[ASTNode]| {
-        let Some(ASTNode::Expr(Expr::Dot(dot, _, _))) = path.last() else {
-            return true;
-        };
-        let Expr::Variable(var, _, _) = &dot.lhs else {
-            return true;
-        };
-        if var.1 != "include" || !var.2.is_empty() {
-            return true;
-        }
-        // In `include.a.b` or `include.a[0]` the read of `a` heads a nested chain.
-        let head = match &dot.rhs {
-            Expr::Dot(next, ..) | Expr::Index(next, ..) => &next.lhs,
-            other => other,
-        };
-        if let Expr::Property(prop, pos) = head
-            && !args.contains_key(prop.2.as_str())
-        {
-            found = Some((prop.2.to_string(), *pos));
-            return false;
-        }
-        true
-    });
-    found
-}
 
 /// An error naming the first value in `args`, however deep, that an include can't take.
 fn check_args(engine: &Engine, name: &str, args: &Map) -> Result<(), String> {
@@ -1177,9 +1126,10 @@ fn check_args(engine: &Engine, name: &str, args: &Map) -> Result<(), String> {
     }
 }
 
-/// Adds `include(name)` and `include(name, map)`, which render through `registry`.
+/// Adds `include(name)`, `include(name, map)` and `include(name, include)`, which render through `registry`.
 pub(crate) fn register(engine: &mut Engine, registry: Arc<IncludeRegistry>) {
     let one = registry.clone();
+    let two = registry.clone();
     engine
         .register_fn(
             "include",
@@ -1193,7 +1143,17 @@ pub(crate) fn register(engine: &mut Engine, registry: Arc<IncludeRegistry>) {
                   name: &str,
                   args: Map|
                   -> Result<Html, Box<rhai::EvalAltResult>> {
-                call(&registry, &ctx, name, args)
+                call(&two, &ctx, name, args)
+            },
+        )
+        // An include passing its own parameters on.
+        .register_fn(
+            "include",
+            move |ctx: NativeCallContext,
+                  name: &str,
+                  args: IncludeArgs|
+                  -> Result<Html, Box<rhai::EvalAltResult>> {
+                call(&registry, &ctx, name, args.map().clone())
             },
         );
 }

@@ -108,12 +108,29 @@ fn include_without_a_map_gets_an_empty_map() {
     let tmp = site(&[
         (
             "includes/plain.md",
-            "{{ type_of(include) }} with {{ include.len() }} keys\n",
+            "{{ include.len() }} keys, {{ include.is_empty() }}\n",
         ),
         ("content/index.md", &page("{{ include(\"plain.md\") }}\n")),
     ]);
     let html = render(&tmp).unwrap();
-    assert!(html.contains("map with 0 keys"), "{html}");
+    assert!(html.contains("0 keys, true"), "{html}");
+}
+
+#[test]
+fn an_include_can_pass_its_parameters_on() {
+    let tmp = site(&[
+        (
+            "includes/outer.md",
+            "{{ include(\"inner.md\", include) }}\n",
+        ),
+        ("includes/inner.md", "Hi {{ include.name }}\n"),
+        (
+            "content/index.md",
+            &page("{{ include(\"outer.md\", #{ name: \"Ada\" }) }}\n"),
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("Hi Ada"), "{html}");
 }
 
 #[test]
@@ -319,6 +336,78 @@ fn chained_reads_check_the_first_key() {
     let text = message(&err);
     assert!(
         text.contains("`include.extra`") && text.contains("line 3"),
+        "{text}"
+    );
+}
+
+#[test]
+fn guarded_read_of_a_missing_parameter_is_fine() {
+    let tmp = site(&[
+        (
+            "includes/opt.md",
+            "{{ if \"x\" in include { include.x } else { \"none\" } }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"opt.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("none"), "{html}");
+}
+
+#[test]
+fn missing_parameter_on_an_untaken_branch_is_fine() {
+    let tmp = site(&[
+        ("includes/opt.md", "{{ if false { include.x } }}ok\n"),
+        ("content/index.md", &page("{{ include(\"opt.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("ok"), "{html}");
+}
+
+#[test]
+fn a_local_named_include_is_not_checked() {
+    let tmp = site(&[
+        (
+            "includes/local.md",
+            "{{ let include = #{a: 1}; include.a }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"local.md\") }}\n")),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains('1'), "{html}");
+}
+
+#[test]
+fn missing_head_of_an_index_chain_is_reported() {
+    let tmp = site(&[
+        ("includes/tags.md", "{{ include.tags[0] }}\n"),
+        ("content/index.md", &page("{{ include(\"tags.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/tags.md"), "{err:?}");
+    assert_eq!(err.location().unwrap().line, 1, "{err:?}");
+    // At the read's `.`.
+    assert_eq!(err.location().unwrap().column, 11, "{err:?}");
+    let text = message(&err);
+    assert!(text.contains("`tags`") && text.contains("line 1"), "{text}");
+}
+
+#[test]
+fn missing_parameter_in_a_rhai_include_is_reported() {
+    let tmp = site(&[
+        (
+            "includes/parts/greet.rhai",
+            "let who = \"Hello\";\n`${who}, ${include.name}`\n",
+        ),
+        (
+            "content/index.md",
+            &page("{{ include(\"parts/greet.rhai\") }}\n"),
+        ),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/parts/greet.rhai"), "{err:?}");
+    let text = message(&err);
+    assert!(
+        text.contains("`name`") && text.contains("includes/parts/greet.rhai"),
         "{text}"
     );
 }

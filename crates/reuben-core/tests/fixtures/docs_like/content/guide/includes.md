@@ -65,6 +65,7 @@ To leave one empty on purpose, pass Rhai's empty value, `()`:
 ```
 
 The include supplies a fallback with Rhai's `??` operator, as in `include.caption ?? "Prices"`, or tests the value with `if include.caption != () { … }`.
+An include can also take a parameter the call may leave out: test for it with `"caption" in include` before reading it.
 
 ## Use a module in an include
 
@@ -151,14 +152,15 @@ An include in the site's `includes/` replaces the theme's include at the same pa
 
 Reuben reports every include error in one build, each once, with the page that called it.
 
-A missing parameter names the include, the key, and the calling page:
+A missing parameter is reported when the include reads it, so a read on a branch that doesn't run is fine.
+The error names the include, the key, and the calling page:
 
 ```text
 error: `includes/callout.md` line 3 reads `include.text`, but the call passes no `text`; to leave it empty on purpose, pass `text: ()` (called from `content/about.md`)
-  --> includes/callout.md:3:21
+  --> includes/callout.md:3:20
   |
 3 | {{ markdown(include.text) }}
-  |                     ^
+  |                    ^
 ```
 
 A relative link names the link and the forms to use instead:
