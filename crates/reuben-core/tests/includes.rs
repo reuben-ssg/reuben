@@ -1151,3 +1151,19 @@ fn a_failed_include_block_still_carries_its_imports() {
     let err = one_error(&tmp);
     assert!(message(&err).contains("boom"), "{err:?}");
 }
+
+// Later blocks re-run the carried import, but the registry reports the module's error once.
+#[test]
+fn failing_existing_module_import_in_an_include_is_reported_once() {
+    let tmp = site(&[
+        ("includes/parts/bad.rhai", "fn f( {\n"),
+        (
+            "includes/a.md",
+            "{{ import \"./parts/bad.rhai\" as b; }}\n\none {{ 1 }}\n\ntwo {{ 2 }}\n",
+        ),
+        ("content/index.md", &page("{{ include(\"a.md\") }}\n")),
+    ]);
+    let err = one_error(&tmp);
+    assert!(err.path.ends_with("includes/parts/bad.rhai"), "{err:?}");
+    assert_eq!(err.location().unwrap().line, 1, "{err:?}");
+}
