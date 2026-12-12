@@ -367,3 +367,53 @@ fn the_home_page_cant_move() {
         address[0]
     );
 }
+
+#[test]
+fn three_pages_on_one_address_are_one_error_naming_all() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("address: /same/", "a")),
+        ("content/b.md", &fm("address: /same/", "b")),
+        ("content/c.md", &fm("address: /same/", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::OutputCollision { others, file },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one OutputCollision, got {errors:?}");
+    };
+    assert!(path.ends_with("content/a.md"), "{path:?}");
+    assert!(others[0].ends_with("content/b.md"), "{others:?}");
+    assert!(others[1].ends_with("content/c.md"), "{others:?}");
+    assert_eq!(others.len(), 2);
+    assert_eq!(file, Path::new("same/index.html"));
+}
+
+#[test]
+fn a_file_colliding_with_a_folder_is_an_error() {
+    for folder_spelling in ["/x.html/", "/X.html/"] {
+        let tmp = site_of(&[
+            (
+                "content/a.md",
+                &fm(&format!("address: {folder_spelling}"), "a"),
+            ),
+            ("content/b.md", &fm("address: /x.html", "b")),
+        ]);
+        let errors = build(&tmp).unwrap_err();
+        let [
+            Error {
+                path,
+                kind: ErrorKind::OutputFolderCollision { file, inside },
+            },
+        ] = errors.as_slice()
+        else {
+            panic!("expected one OutputFolderCollision, got {errors:?}");
+        };
+        assert!(path.ends_with("content/b.md"), "{path:?}");
+        assert_eq!(file, Path::new("x.html"));
+        assert!(inside.ends_with("index.html"), "{inside:?}");
+    }
+}

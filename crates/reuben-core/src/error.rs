@@ -68,14 +68,21 @@ pub enum ErrorKind {
     UnsplicedPlaceholder,
     #[error("file is not valid UTF-8")]
     NotUtf8,
-    #[error("builds to {} too, which {} already builds to", file.display(), other.display())]
-    OutputCollision { other: PathBuf, file: PathBuf },
+    #[error("builds to {}, which {} also build to", file.display(), list_paths(others))]
+    OutputCollision { others: Vec<PathBuf>, file: PathBuf },
+    #[error("builds to the file {}, but {} is written inside a folder of that name", file.display(), inside.display())]
+    OutputFolderCollision { file: PathBuf, inside: PathBuf },
     #[error("builds to {}, but `__reuben/` is reserved for the dev server", .0.display())]
     ReservedOutputPath(PathBuf),
     #[error(
         "output directory isn't empty and wasn't created by Reuben (no matching `.<name>.reuben-output` file beside it), so it won't be cleared: delete the folder, or pass a different `--out`"
     )]
     UnsafeOutputDir,
+}
+
+fn list_paths(paths: &[PathBuf]) -> String {
+    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+    names.join(", ")
 }
 
 /// `std::io::Error` isn't `Clone`, so an I/O error is rebuilt from its kind and message.
@@ -116,9 +123,13 @@ impl Clone for ErrorKind {
             Self::PageNotFound(s) => Self::PageNotFound(s.clone()),
             Self::UnsplicedPlaceholder => Self::UnsplicedPlaceholder,
             Self::NotUtf8 => Self::NotUtf8,
-            Self::OutputCollision { other, file } => Self::OutputCollision {
-                other: other.clone(),
+            Self::OutputCollision { others, file } => Self::OutputCollision {
+                others: others.clone(),
                 file: file.clone(),
+            },
+            Self::OutputFolderCollision { file, inside } => Self::OutputFolderCollision {
+                file: file.clone(),
+                inside: inside.clone(),
             },
             Self::ReservedOutputPath(p) => Self::ReservedOutputPath(p.clone()),
             Self::UnsafeOutputDir => Self::UnsafeOutputDir,

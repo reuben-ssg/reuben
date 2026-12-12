@@ -35,6 +35,8 @@ Headings from `markdown()` now get ids and join the page's table of contents, as
 ### Changed checks
 
 A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is, so a build that passed before can fail.
+An output collision is now one error per output file naming every page or static file that writes it, where it was one error per extra source naming only the first.
+A page written to a file while another output is written inside a folder of the same name, such as `/x.html` beside `/x.html/`, is now an error.
 
 ### Performance
 
@@ -73,6 +75,7 @@ An unreadable folder under `modules/` no longer hides the other modules' errors,
 ### Library API
 
 `route::route_for_page` and `route::route_for_template` take a `trailing_slash` argument, and `route::route_for_address` routes an address.
+`ErrorKind::OutputCollision` has `others: Vec<PathBuf>` in place of `other: PathBuf` (breaking), and the new `ErrorKind::OutputFolderCollision` reports a file that shares a name with a folder.
 `Config` gained a `trailing_slash` field, so struct literals no longer compile.
 `site::Failure` gained a `warnings` field with the plain warnings of the failed run, so struct literals and exhaustive destructures no longer compile; match it with `..`.
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.

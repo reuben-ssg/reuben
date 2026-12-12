@@ -1,5 +1,6 @@
 //! Loading a site from disk and building it.
 
+use std::collections::hash_map;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
@@ -1029,6 +1030,11 @@ impl Site {
             };
             let bytes = html.as_deref().unwrap_or(&done.html).as_bytes();
             if let Err(e) = stage.write(&page.route.file, bytes) {
+                // A file that shares a name with a folder can't be written; the collision error already says so.
+                if ids_now(page) {
+                    done.html = Arc::default();
+                    return Ok((done, None));
+                }
                 return Err(Failed {
                     errors: vec![e],
                     anchors: Arc::unwrap_or_clone(done.anchors),
@@ -2087,8 +2093,9 @@ impl Site {
 
         // Keyed case-insensitively: on macOS and Windows `Notes/` and `notes/` are the same directory, and a site
         // that relies on the difference can't be deployed portably anyway.
-        let mut seen: HashMap<Cow<'_, str>, &Path> =
+        let mut seen: HashMap<Cow<'_, str>, (&Path, &Path)> =
             HashMap::with_capacity(pages.len() + statics.len());
+        let mut repeats: HashMap<Cow<'_, str>, Vec<(&Path, &Path)>> = HashMap::new();
         let mut errors = Vec::new();
         let mut colliding = HashSet::new();
         for (file, source) in sources {
@@ -2108,19 +2115,63 @@ impl Site {
                 }
                 text => Cow::Owned(text.to_lowercase()),
             };
-            if let Some(other) = seen.get(&key) {
-                errors.push(Error::new(
-                    source,
-                    ErrorKind::OutputCollision {
-                        other: other.to_path_buf(),
-                        file: file.to_path_buf(),
-                    },
-                ));
-                colliding.insert(key.into_owned());
-            } else {
-                seen.insert(key, source);
+            match seen.entry(key) {
+                hash_map::Entry::Occupied(first) => {
+                    repeats
+                        .entry(first.key().clone())
+                        .or_default()
+                        .push((file, source));
+                }
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert((file, source));
+                }
             }
         }
+
+        // One error per output file, on the first source in path order and naming the rest.
+        let mut collisions: Vec<Vec<(&Path, &Path)>> = Vec::with_capacity(repeats.len());
+        for (key, mut group) in repeats {
+            group.push(seen[&key]);
+            group.sort_by_key(|&(_, source)| source);
+            colliding.insert(key.into_owned());
+            collisions.push(group);
+        }
+        collisions.sort_by_key(|group| group[0].1);
+        for group in collisions {
+            let (file, source) = group[0];
+            errors.push(Error::new(
+                source,
+                ErrorKind::OutputCollision {
+                    others: group[1..].iter().map(|&(_, s)| s.to_path_buf()).collect(),
+                    file: file.to_path_buf(),
+                },
+            ));
+        }
+
+        // A file can't share a name with a folder holding another output.
+        let mut clashes = Vec::new();
+        for (key, &(inside, _)) in &seen {
+            for ancestor in Path::new(key.as_ref()).ancestors().skip(1) {
+                let Some(name) = ancestor.to_str().filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                if let Some(&(file, source)) = seen.get(name) {
+                    clashes.push((source, file, inside));
+                    colliding.insert(name.to_owned());
+                    colliding.insert(key.to_string());
+                }
+            }
+        }
+        clashes.sort();
+        errors.extend(clashes.into_iter().map(|(source, file, inside)| {
+            Error::new(
+                source,
+                ErrorKind::OutputFolderCollision {
+                    file: file.to_path_buf(),
+                    inside: inside.to_path_buf(),
+                },
+            )
+        }));
         (errors, colliding)
     }
 }
