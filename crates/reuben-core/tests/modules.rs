@@ -1673,3 +1673,39 @@ fn site_scope_survives_loading_modules() {
     let html = render(&tmp).unwrap();
     assert!(html.contains("My Site"), "{html}");
 }
+
+#[test]
+fn error_in_a_lazily_compiled_relative_module_shows_a_site_relative_path() {
+    let tmp = site(&[
+        ("content/shop/bad.rhai", "fn f( {"),
+        (
+            "modules/a.rhai",
+            "import \"../content/shop/bad.rhai\" as b;\nfn g() { 1 }",
+        ),
+        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let messages = site
+        .load_errors
+        .iter()
+        .map(|e| e.kind.to_string())
+        .collect::<String>();
+    let abs = tmp.path().display().to_string();
+    assert!(messages.contains("content/shop/bad.rhai"), "{messages}");
+    assert!(!messages.contains(&abs), "{messages}");
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_module_under_a_symlinked_content_folder_loads() {
+    let outside = TempDir::new().unwrap();
+    outside.child("m.rhai").write_str("fn f() { 42 }").unwrap();
+    outside
+        .child("index.md")
+        .write_str("---\ntitle: Home\n---\n{{ import \"./m.rhai\" as m; m::f() }}\n")
+        .unwrap();
+    let tmp = TempDir::new().unwrap();
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join("content")).unwrap();
+    let out = render(&tmp).unwrap();
+    assert!(out.contains("42"), "{out}");
+}

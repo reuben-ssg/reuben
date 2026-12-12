@@ -165,7 +165,31 @@ fn find_relative(
         ))
     };
     let path = normalize(&base.join(kind.file_name(name)));
-    if !path.starts_with(&root) {
+    // A folder inside the site may be a symlink to somewhere else (`content/`, say), which puts the canonical path
+    // outside the root: the name is judged on the path as written, under the site folder as given.
+    let in_site_as_written = from.parent().is_some_and(|dir| {
+        let Ok(rest) = dir
+            .join(kind.file_name(name))
+            .strip_prefix(&roots.site)
+            .map(Path::to_path_buf)
+        else {
+            return false;
+        };
+        let mut depth = 0i32;
+        for component in rest.components() {
+            match component {
+                Component::Normal(_) => depth += 1,
+                Component::ParentDir => depth -= 1,
+                _ => {}
+            }
+            if depth < 0 {
+                return false;
+            }
+        }
+        true
+    });
+    let in_root = path.starts_with(&root);
+    if !in_root && !in_site_as_written {
         return Err(leaves());
     }
     // Noted whether or not it exists: a script that caught the miss renders differently once the file appears.
@@ -180,8 +204,9 @@ fn find_relative(
         )));
     }
     // A symlink inside the site may still point outside it.
+    // Outside the root only through a linked folder, so the file itself must not be redirected anywhere else.
     let real = canonical(&path)?;
-    if !real.starts_with(&root) {
+    if !real.starts_with(&root) && (in_root || real != path) {
         return Err(leaves());
     }
     Ok(real)
@@ -232,28 +257,52 @@ pub(crate) fn list_rhai(dir: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// The `.rhai` files anywhere under `dir`, relative to it, in sorted order.
 /// Symlinked folders aren't followed, so a link back up the tree can't loop.
-pub(crate) fn list_rhai_tree(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
+/// An unreadable folder or entry is reported and the rest is still listed.
+/// A `dir` that doesn't exist gives one `NotFound` error.
+pub(crate) fn list_rhai_tree(dir: &Path) -> (Vec<PathBuf>, Vec<io::Error>) {
+    fn walk(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<io::Error>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                // The top folder is named by the caller; a folder inside it has to name itself.
+                errors.push(if rel.as_os_str().is_empty() {
+                    e
+                } else {
+                    io::Error::new(e.kind(), format!("{}: {e}", dir.display()))
+                });
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
             let path = entry.path();
             let rel = rel.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
-                walk(&path, &rel, out)?;
-            } else if path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
-            {
-                out.push(rel);
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => walk(&path, &rel, out, errors),
+                Ok(_) => {
+                    if path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+                    {
+                        out.push(rel);
+                    }
+                }
+                Err(e) => errors.push(e),
             }
         }
-        Ok(())
     }
     let mut files = Vec::new();
-    walk(dir, Path::new(""), &mut files)?;
+    let mut errors = Vec::new();
+    walk(dir, Path::new(""), &mut files, &mut errors);
     files.sort();
-    Ok(files)
+    (files, errors)
 }
 
 #[cfg(test)]
@@ -513,7 +562,8 @@ mod tests {
         dir.child("site/modules/a.md").touch().unwrap();
         dir.child("site/modules/sub/c.rhai").touch().unwrap();
         dir.child("site/modules/a.rhai").touch().unwrap();
-        let files = list_rhai_tree(&roots.site.join("modules")).unwrap();
+        let (files, errors) = list_rhai_tree(&roots.site.join("modules"));
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             files,
             [
@@ -522,5 +572,38 @@ mod tests {
                 Path::new("sub").join("c.rhai")
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_rhai_tree_reports_an_unreadable_folder_and_lists_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, roots) = site();
+        dir.child("site/modules/a.rhai").touch().unwrap();
+        dir.child("site/modules/locked/x.rhai").touch().unwrap();
+        dir.child("site/modules/open/b.rhai").touch().unwrap();
+        let locked = roots.site.join("modules/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&locked).is_ok();
+        let (files, errors) = list_rhai_tree(&roots.site.join("modules"));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as root: chmod 000 doesn't block it
+        }
+        assert_eq!(
+            files,
+            [PathBuf::from("a.rhai"), Path::new("open").join("b.rhai")]
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].to_string().contains("locked"), "{errors:?}");
+    }
+
+    #[test]
+    fn list_rhai_tree_of_a_missing_folder_is_one_not_found() {
+        let (_dir, roots) = site();
+        let (files, errors) = list_rhai_tree(&roots.site.join("nope"));
+        assert!(files.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind(), io::ErrorKind::NotFound);
     }
 }

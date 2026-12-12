@@ -682,7 +682,7 @@ impl rhai::ModuleResolver for ModuleRegistry {
                 note_reached_failed();
                 record::note_failed();
             }
-            in_module(e.to_string())
+            in_module(format!("{}: {}", self.site_relative(&e.path), e.kind))
         })
     }
 }

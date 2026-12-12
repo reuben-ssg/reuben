@@ -37,6 +37,14 @@ pub fn watch_paths(root: &Path, config: &Config) -> Vec<PathBuf> {
     paths.into_iter().filter(|p| p.exists()).collect()
 }
 
+/// Whether `path` is one of the `WATCHED_DIRS` directly under `root`.
+pub(crate) fn is_new_watched_dir(root: &Path, path: &Path) -> bool {
+    path.parent() == Some(root)
+        && path
+            .file_name()
+            .is_some_and(|n| WATCHED_DIRS.iter().any(|d| n == *d))
+}
+
 fn is_env_config(name: &str) -> bool {
     name.strip_prefix("reuben.")
         .is_some_and(|rest| rest.len() > ".toml".len() && rest.ends_with(".toml"))
@@ -182,6 +190,8 @@ struct State {
     watched: HashSet<PathBuf>,
     /// Watched paths that were deleted or replaced; the OS may have dropped their watch.
     dirty: HashSet<PathBuf>,
+    /// A site folder was created since the last sync.
+    new_dir: bool,
 }
 
 impl State {
@@ -212,6 +222,14 @@ impl State {
             event.kind,
             EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         );
+        if matches!(event.kind, EventKind::Create(_))
+            && event
+                .paths
+                .iter()
+                .any(|p| is_new_watched_dir(&self.root, p))
+        {
+            self.new_dir = true;
+        }
         if replaced {
             for p in &event.paths {
                 if self.watched.contains(p) {
@@ -275,11 +293,22 @@ impl Watcher {
     /// Brings the OS watches in line with the site. `config` is `None` when the config failed to load, in
     /// which case the previous set stays and only the `include` globs are re-read.
     pub fn sync(&mut self, config: Option<&Config>, env: Option<&str>) -> Synced {
+        let (dirty, new_dir) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (mem::take(&mut state.dirty), mem::take(&mut state.new_dir))
+        };
         if let Some(config) = config {
             self.config_paths = watch_paths(&self.root, config);
+        } else if new_dir {
+            // A broken config keeps the previous paths, but a site folder created meanwhile still needs watching.
+            for dir in WATCHED_DIRS {
+                let path = self.root.join(dir);
+                if path.exists() && !self.config_paths.contains(&path) {
+                    self.config_paths.push(path);
+                }
+            }
         }
         let mut changed = false;
-        let dirty = mem::take(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()).dirty);
         for path in dirty {
             if self.watched.remove(&path).is_some() {
                 let _ = self.inner.unwatch(&path);
@@ -569,6 +598,16 @@ mod tests {
         );
         drop(signals);
         sender.join().unwrap();
+    }
+
+    #[test]
+    fn new_watched_dir_is_recognised() {
+        let root = Path::new("/site");
+        assert!(is_new_watched_dir(root, &root.join("modules")));
+        assert!(is_new_watched_dir(root, &root.join("includes")));
+        assert!(!is_new_watched_dir(root, &root.join("other")));
+        assert!(!is_new_watched_dir(root, &root.join("content/x")));
+        assert!(!is_new_watched_dir(root, &root.join("content/modules")));
     }
 
     #[test]

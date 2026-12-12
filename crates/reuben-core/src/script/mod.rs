@@ -399,10 +399,12 @@ impl ScriptEngine {
             .collect();
         let mut names = std::collections::BTreeSet::new();
         for dir in &dirs {
-            match list_rhai_tree(dir) {
-                Ok(files) => names.extend(files),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => errors.push(Error::new(dir, e)),
+            let (files, failed) = list_rhai_tree(dir);
+            names.extend(files);
+            for e in failed {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(Error::new(dir, e));
+                }
             }
         }
         for rel in names {

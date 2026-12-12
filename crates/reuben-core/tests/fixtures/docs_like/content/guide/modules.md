@@ -125,6 +125,7 @@ modules = ["price", "./discounts.rhai"]
 
 That binds `content/shop/discounts.rhai` as `discounts::`.
 A path can't leave the site's folder.
+A theme outside the site's folder can't name its own modules with `./` or `../`, because they would leave the site; give them bare names in the theme's `modules/` instead.
 
 ## Use one module from another
 
