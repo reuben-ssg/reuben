@@ -233,11 +233,7 @@ error: Variable not found: CURRENCY (line 8, position 8); a module function can'
 A module that doesn't compile skips only the pages that use it, and every other page still builds, so the build reports their errors in the same run.
 
 Before 0.4.0, these files lived in `includes/` and every function was global.
-A `.rhai` file left directly in `includes/` is an error that says where to move it:
-
-```text
-error: includes/note.rhai: `includes/note.rhai` is a module now: move it to `modules/note.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`
-```
+A `.rhai` file in `includes/` is now a script include, not a module, so it no longer defines functions for pages to call.
 
 To upgrade, move each `includes/x.rhai` to `modules/x.rhai`, list `x` in `content/_dir.toml`, and change each call `f()` to `x::f()`.
 

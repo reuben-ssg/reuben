@@ -117,7 +117,7 @@ Layouts see the full table of contents.
 
 ## Script includes
 
-A `.rhai` include in a subfolder of `includes/`, such as `includes/scripts/table.rhai`, builds its content in Rhai.
+A `.rhai` include in `includes/`, such as `includes/table.rhai` or `includes/scripts/table.rhai`, builds its content in Rhai.
 Its last expression is the content, as Markdown:
 
 ```rhai

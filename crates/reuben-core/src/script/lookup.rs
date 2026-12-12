@@ -234,22 +234,6 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// The `.rhai` files directly in `dir`, in no particular order.
-pub(crate) fn list_rhai(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
-        {
-            files.push(path);
-        }
-    }
-    Ok(files)
-}
-
 /// The `.rhai` files anywhere under `dir`, relative to it, in sorted order.
 /// Symlinked folders aren't followed, so a link back up the tree can't loop.
 /// An unreadable folder or entry is reported and the rest is still listed.
@@ -538,16 +522,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.0.contains("inside the site folder"), "{}", err.0);
-    }
-
-    #[test]
-    fn list_rhai_lists_only_rhai_files() {
-        let (dir, roots) = site();
-        dir.child("site/modules/a.rhai").touch().unwrap();
-        dir.child("site/modules/b.md").touch().unwrap();
-        dir.child("site/modules/sub/c.rhai").touch().unwrap();
-        let files = list_rhai(&roots.site.join("modules")).unwrap();
-        assert_eq!(files, [roots.site.join("modules/a.rhai")]);
     }
 
     #[test]

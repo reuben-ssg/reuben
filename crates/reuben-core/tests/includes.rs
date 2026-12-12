@@ -55,7 +55,6 @@ fn message(err: &Error) -> String {
 #[test]
 fn script_include_returns_its_last_expression() {
     let tmp = site(&[
-        // A `.rhai` file directly in `includes/` is reported as a leftover module, so these live elsewhere.
         (
             "includes/parts/greet.rhai",
             "let name = include.name;\n\"Hello, **\" + name + \"**\"\n",

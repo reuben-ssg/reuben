@@ -17,7 +17,7 @@ pub use error::{Frame, ScriptError};
 use error::{file_span, in_file, parse_message, runtime_error, script_message};
 pub(crate) use imports::{IMPORTS_VAR, MODULES_VAR, push_modules};
 use imports::{carried_imports, carry_imports, imports_for, own_imports};
-pub(crate) use lookup::{Roots, list_rhai, list_rhai_tree};
+pub(crate) use lookup::{Roots, list_rhai_tree};
 pub(crate) use sidecar::SIDECAR_FNS_VAR;
 use sidecar::SidecarFns;
 
@@ -383,7 +383,6 @@ impl ScriptEngine {
 
     /// Looks modules and includes up in `roots` from now on, and compiles every `*.rhai` file under the site's and the theme's
     /// `modules/` so a broken one is reported at load, before any page runs.
-    /// A `.rhai` file left in `includes/` is an error too.
     pub(crate) fn load_modules(&mut self, roots: &Roots) -> Result<(), Vec<Error>> {
         self.modules = modules::ModuleRegistry::new(roots.clone(), self.include_files.clone());
         self.engine.set_module_resolver(self.modules.clone());
@@ -392,7 +391,7 @@ impl ScriptEngine {
         includes.copy_site_scope(&self.includes);
         self.includes = Arc::new(includes);
         include::register(&mut self.engine, self.includes.clone());
-        let mut errors = leftover_includes(roots);
+        let mut errors = Vec::new();
         let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())
             .map(|root| root.join("modules"))
@@ -720,31 +719,6 @@ fn native_key(info: rhai::FuncInfo) -> Option<(String, usize)> {
     callable.then(|| (meta.name.to_string(), meta.num_params))
 }
 
-/// An error for each `.rhai` file directly in the site's or the theme's `includes/`, which holds only includes now.
-fn leftover_includes(roots: &Roots) -> Vec<Error> {
-    let mut errors = Vec::new();
-    for root in std::iter::once(&roots.site).chain(roots.theme.as_ref()) {
-        let dir = root.join("includes");
-        let mut files = match list_rhai(&dir) {
-            Ok(files) => files,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                errors.push(Error::new(dir, e));
-                continue;
-            }
-        };
-        files.sort();
-        for file in files {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            let message = format!(
-                "`includes/{name}` is a module now: move it to `modules/{name}`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
-            );
-            errors.push(Error::new(&file, script_message(message)));
-        }
-    }
-    errors
-}
-
 /// Applies the output rules: strings are escaped unless `escape` is `None`, `Html` is raw, arrays concatenate,
 /// maps are an error.
 pub fn to_output(value: rhai::Dynamic, escape: Escape) -> Result<Output, String> {
@@ -993,27 +967,6 @@ mod tests {
         assert_eq!(frame.function, "fail");
         assert!(frame.file.ends_with("fail.rhai"));
         assert_eq!(frame.line, 3);
-    }
-
-    #[test]
-    fn leftover_include_rhai_in_the_theme_is_an_error() {
-        use assert_fs::prelude::*;
-        let dir = assert_fs::TempDir::new().unwrap();
-        dir.child("t/includes/notes.rhai").touch().unwrap();
-        dir.child("t/includes/notes.md").touch().unwrap();
-        let mut engine = ScriptEngine::new(dir.path());
-        let errs = engine
-            .load_modules(&Roots {
-                site: dir.path().to_path_buf(),
-                theme: Some(dir.path().join("t")),
-            })
-            .unwrap_err();
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert_eq!(errs[0].path, dir.path().join("t/includes/notes.rhai"));
-        assert_eq!(
-            errs[0].kind.to_string(),
-            "`includes/notes.rhai` is a module now: move it to `modules/notes.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`"
-        );
     }
 
     #[test]

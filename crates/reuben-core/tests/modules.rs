@@ -39,26 +39,16 @@ fn script_line(err: &Error) -> Option<usize> {
 }
 
 #[test]
-fn leftover_include_rhai_files_each_report_one_error() {
+fn top_level_script_include_works() {
     let tmp = site(&[
-        ("includes/a.rhai", "fn a() { 1 }"),
-        ("includes/b.rhai", "fn b() { 2 }"),
-        ("content/index.md", "---\ntitle: Home\n---\nHi\n"),
+        ("includes/table.rhai", "\"T\""),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ include(\"table.rhai\") }}\n",
+        ),
     ]);
-    let site = Site::load(tmp.path()).unwrap();
-    let messages: Vec<String> = site
-        .load_errors
-        .iter()
-        .map(|e| e.kind.to_string())
-        .collect();
-    assert_eq!(
-        messages,
-        [
-            "`includes/a.rhai` is a module now: move it to `modules/a.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`",
-            "`includes/b.rhai` is a module now: move it to `modules/b.rhai`; a script include goes in a subfolder, like `includes/scripts/table.rhai`",
-        ]
-    );
-    assert!(site.load_errors[0].path.ends_with("includes/a.rhai"));
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("<p>T</p>"), "{html}");
 }
 
 #[test]

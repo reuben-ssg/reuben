@@ -4,6 +4,7 @@
 
 ### Changed scripting
 
+A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
 An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
 `include["x"]` is checked as `include.x` is, where it gave `()` for a missing parameter before.
 `include` in an include is no longer a map but a value of type `IncludeArgs`, so `type_of(include)` gives `"IncludeArgs"`; reading a key, `in`, `keys`, `values`, `len`, `is_empty`, `get` and passing it on with `include(name, include)` work as before.
