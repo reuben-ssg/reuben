@@ -685,3 +685,31 @@ fn a_templated_redirects_file_cant_take_rules() {
     ]);
     build(&tmp).unwrap();
 }
+
+#[test]
+fn undated_page_under_prev_address_warns() {
+    let dir_toml = (
+        "content/blog/_dir.toml",
+        "prev_address = \"/:year/:slug/\"\n",
+    );
+    let tmp = site_of(&[dir_toml, ("content/blog/x.md", &page("x"))]);
+    let report = build_report(&tmp);
+    let warned: Vec<&String> = report
+        .warnings
+        .iter()
+        .filter(|w| w.contains("prev_address"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{:?}", report.warnings);
+    let w = warned[0];
+    assert!(w.starts_with("content/blog/x.md "), "{w}");
+    assert!(w.contains("`/:year/:slug/`"), "{w}");
+    assert!(w.contains("content/blog/_dir.toml"), "{w}");
+    assert!(w.contains("date"), "{w}");
+    assert!(w.contains("aliases"), "{w}");
+
+    let tmp = site_of(&[
+        dir_toml,
+        ("content/blog/x.md", &fm("aliases: [\"/x-before/\"]", "x")),
+    ]);
+    assert!(build_report(&tmp).warnings.is_empty());
+}

@@ -261,3 +261,21 @@ fn failed_check_counts_plain_warnings() {
         "Found 1 error and 1 warning in 1 file"
     );
 }
+
+#[test]
+fn prev_address_warning_is_listed() {
+    let tmp = site(&[
+        (
+            "content/blog/_dir.toml",
+            "prev_address = \"/:year/:slug/\"\n",
+        ),
+        ("content/blog/x.md", "---\ntitle: X\n---\nx\n"),
+    ]);
+    let out = check(&tmp).success().get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("warning: content/blog/x.md gets no redirect from `prev_address`"),
+        "{stderr}"
+    );
+    assert_eq!(last_line(&out.stderr), "Found 1 warning");
+}

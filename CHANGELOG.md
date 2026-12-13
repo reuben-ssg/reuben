@@ -16,7 +16,8 @@ A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` t
 `aliases` in a page's front matter lists the previous addresses that redirect to it, such as `["/2019/hello.html", "/posts/hello/"]`; each is one exact site-relative address with no `:token`, and Markdown pages and `.html` templates can set them, but a `_dir.toml` can't.
 `prev_address` sets a pattern, in the same syntax as `address`, for the address each Markdown page had before, in a `_dir.toml` or a page's own front matter.
 Set beside `address`, as in `address = "/:year/:month/:slug/"` with `prev_address = "/:year/:month/:day/:slug.html"`, it moves a folder to new addresses in one step, keeping each page reachable from its previous one.
-A previous address that is the page's own is skipped, and a page that `prev_address` can't give an address, such as one without a `date` under `:year`, is noted rather than an error.
+A previous address that is the page's own is skipped silently.
+A page that `prev_address` can't give an address, such as one without a `date` under `:year`, gets no redirect and a warning in every build naming the page, the pattern and why, until it is given an `aliases` entry of its own.
 A from-address that is a built page or static file, or that two pages claim, is an error naming both, whether it is an alias or comes from `prev_address`.
 Each redirect is written two ways, under a new `[redirects]` table whose `rules` and `pages` are both on by default.
 With `rules`, a `<from> <to> 301` rule per redirect goes into `_redirects`, sorted by from-address, after the site's own `static/_redirects`, which is kept byte for byte so its rules win.
@@ -43,7 +44,8 @@ A function given `include`, as in `m::f(include)`, keeps the check, so a read of
 
 `reuben serve` serves `hello.html` at `/hello` and redirects the other form (`/hello/` to `/hello`, and `/docs` to `/docs/` for `docs/index.html`), and live reload follows pages at either address.
 A page whose file name starts with a date, such as `blog/2024-05-01-hello.md`, moves from `/blog/2024-05-01-hello/` to `/blog/hello/` (breaking); set `slug: 2024-05-01-hello` to keep its address.
-Each such page gets a build warning naming its 0.6 and new address and both fixes, that `slug` or a redirect from the previous address with `aliases`; the warning is removed before 1.0.
+Each such page gets a build warning naming its 0.6 and new address and both fixes, that `slug` or a redirect from the previous address with `aliases` or `prev_address`; the warning is removed before 1.0.
+A redirect from the 0.6 address, by an alias or a `prev_address` such as `/blog/:year-:month-:day-:slug/`, resolves the warning as `slug` does.
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
 Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.

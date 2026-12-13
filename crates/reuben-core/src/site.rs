@@ -1394,18 +1394,42 @@ impl Site {
             }
         }
 
-        // From page data alone, so an incremental rebuild gives the same warnings as a clean one.
+        // From page data and the redirect set alone, so an incremental rebuild gives the same warnings as a clean one.
+        let name = |p: &Page| {
+            let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
+            source.to_string_lossy().replace('\\', "/")
+        };
         for p in &pages {
-            if let Some(dated) = p.dated_url() {
-                let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
-                let stem = p.rel.file_stem().unwrap_or_default().to_string_lossy();
+            let why = p
+                .redirects
+                .as_deref()
+                .and_then(|r| r.prev_unknown.as_deref());
+            if let Some(why) = why {
                 warnings.push(format!(
-                    "{} moved from `{dated}` to `{}`: set `slug: {stem}` to keep the 0.6 address, \
-                     or redirect from it with `aliases`",
-                    source.to_string_lossy().replace('\\', "/"),
-                    p.route.url,
+                    "{} gets no redirect from {why}; give it an `aliases` entry if it had a previous address",
+                    name(p),
                 ));
             }
+        }
+        // A redirect from a dated page's 0.6 address resolves its warning; the files are gathered only when some
+        // page is dated.
+        let mut redirected: Option<HashSet<Cow<'_, str>>> = None;
+        for p in &pages {
+            let Some(dated) = p.dated_url() else {
+                continue;
+            };
+            let redirected = redirected
+                .get_or_insert_with(|| redirects.iter().map(|r| output_key(&r.file)).collect());
+            if redirected.contains(&output_key(&route_for_address(&dated).file)) {
+                continue;
+            }
+            let stem = p.rel.file_stem().unwrap_or_default().to_string_lossy();
+            warnings.push(format!(
+                "{} moved from `{dated}` to `{}`: set `slug: {stem}` to keep the 0.6 address, \
+                 or redirect from it with `aliases` or `prev_address`",
+                name(p),
+                p.route.url,
+            ));
         }
 
         if self.config.assets.headers {
@@ -3204,12 +3228,16 @@ fn place(
                 Ok((_, file)) if same_file(&file, &route.file) => (None, None),
                 Ok((a, _)) => (Some(a.into_boxed_str()), None),
                 Err(e) => {
+                    // Named from the site root, as the warning it becomes names the page: `prev_address` is only
+                    // honoured on Markdown pages, which sit at `<root>/content/<rel>`.
                     let set_in = if own_prev {
                         String::new()
                     } else {
-                        format!(", set in {},", from.display())
+                        let root = path.ancestors().nth(rel.components().count() + 1);
+                        let from = root.and_then(|r| from.strip_prefix(r).ok()).unwrap_or(from);
+                        format!(" (set in {})", from.to_string_lossy().replace('\\', "/"))
                     };
-                    let why = format!("`prev_address` `{written}`{set_in} gives no address: {e}");
+                    let why = format!("`prev_address` `{written}`{set_in}: {e}");
                     (None, Some(why.into_boxed_str()))
                 }
             }
