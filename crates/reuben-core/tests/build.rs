@@ -68,9 +68,14 @@ fn collision(errors: &[Error]) -> Vec<String> {
         [
             Error {
                 path,
-                kind: ErrorKind::OutputCollision { other, .. },
+                kind: ErrorKind::OutputCollision { others, .. },
             },
-        ] => names(&[path, other]),
+        ] => names(
+            &std::iter::once(path)
+                .chain(others)
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+        ),
         other => panic!("expected one OutputCollision, got {other:?}"),
     }
 }

@@ -216,22 +216,8 @@ fn format_date(date: &str, fmt: &str) -> RhaiResult<String> {
         format!("format_date: can't read \"{date}\" as an RFC 3339 timestamp, datetime or date")
             .into()
     };
-    if let Ok(ts) = date.parse::<jiff::Timestamp>() {
-        // Format in the offset the author wrote so the shown date is the written one; `Z` is UTC.
-        let offset = jiff::fmt::temporal::Pieces::parse(date)
-            .ok()
-            .and_then(|p| p.to_numeric_offset())
-            .unwrap_or(jiff::tz::Offset::UTC);
-        return jiff::fmt::strtime::format(fmt, &ts.to_zoned(jiff::tz::TimeZone::fixed(offset)))
-            .map_err(fail);
-    }
-    if let Ok(dt) = date.parse::<jiff::civil::DateTime>() {
-        return jiff::fmt::strtime::format(fmt, dt).map_err(fail);
-    }
-    if let Ok(d) = date.parse::<jiff::civil::Date>() {
-        return jiff::fmt::strtime::format(fmt, d).map_err(fail);
-    }
-    Err(bad())
+    let parsed = crate::address::ParsedDate::parse(date).ok_or_else(bad)?;
+    parsed.format(fmt).map_err(fail)
 }
 
 fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {

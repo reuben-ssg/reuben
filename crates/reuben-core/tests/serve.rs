@@ -279,3 +279,24 @@ fn serve_rebuild_sees_an_edited_include() {
     let html = home();
     assert!(html.contains("second") && !html.contains("first"), "{html}");
 }
+
+#[test]
+fn no_slash_page_redirects_the_slash_form_keeping_the_query() {
+    let server = DevServer::start(
+        "127.0.0.1:0",
+        output(&[("blog/hello.html", "<p>hi</p>"), ("evil.html", "x")]),
+        LiveReload::On,
+    )
+    .unwrap();
+    let addr = server.local_addr();
+    let (status, head, _) = get(addr, "GET", "/blog/hello/?q=1");
+    assert_eq!(status, 301);
+    assert!(head.contains("location: /blog/hello?q=1\r\n"), "{head}");
+    assert_eq!(get(addr, "GET", "/blog/hello").0, 200);
+
+    let (_, head, _) = get(addr, "GET", "//evil.html/");
+    assert!(!head.contains("location: //"), "{head}");
+    let (status, head, _) = get(addr, "GET", "//blog/hello/");
+    assert_eq!(status, 301);
+    assert!(head.contains("location: /blog/hello\r\n"), "{head}");
+}

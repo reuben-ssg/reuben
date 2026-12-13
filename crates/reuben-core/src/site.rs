@@ -1,9 +1,10 @@
 //! Loading a site from disk and building it.
 
+use std::collections::hash_map;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use rayon::prelude::*;
 use walkdir::WalkDir;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use reuben_a11y::{LocalLink, Rule, RuleSet};
 
+use crate::address::{Facts, Pattern, check_slug, date_prefix};
 use crate::assets::{self, AssetMap};
 use crate::check::{self, Finding, TreeReport};
 use crate::collections;
@@ -28,7 +30,7 @@ use crate::layout::Layouts;
 use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
 use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, prepare_staging};
 use crate::page::{Failed, PreBlock};
-use crate::route::{Route, route_for_page, route_for_template};
+use crate::route::{Route, route_for_address, route_for_page, route_for_template};
 use crate::scan::{self, ScanCache};
 use crate::script::bindings::{self, ModuleSet};
 use crate::script::helpers::url_for;
@@ -66,6 +68,11 @@ pub struct Page {
     /// The sibling `<stem>.rhai`, if present.
     pub sidecar: Option<PathBuf>,
     pub route: Route,
+    /// What scripts see as `page.slug`: front matter `slug`, else the file name without its date prefix.
+    pub slug: String,
+    /// A date prefix moved the page from the URL 0.6 gave it, [`Page::dated_url`], and neither its own `slug` nor an
+    /// `address` is in effect for it. A flag rather than the URL, as every page carries it and few are moved.
+    pub dated: bool,
     /// The file that set each front matter value, keyed by dotted path.
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
@@ -135,6 +142,11 @@ impl Page {
             Some(kept) => Cow::Borrowed(&kept.code_ranges),
             None => Cow::Owned(page::code_ranges(&self.body, math)),
         }
+    }
+
+    /// The URL 0.6 gave a page that its date prefix moved, if [`Page::dated`].
+    pub fn dated_url(&self) -> Option<String> {
+        self.dated.then(|| route_for_page(&self.rel, true).url)
     }
 }
 
@@ -337,9 +349,10 @@ pub(crate) struct Kept {
 #[derive(Debug)]
 pub(crate) struct KeptOutput {
     output: Output,
-    /// The source of every page whose entry is keyed by its output path (every page in the build but stylesheets),
-    /// in the site's order.
-    pages: Vec<PathBuf>,
+    /// The source and output path of every page whose entry is keyed by its output path (every page in the build
+    /// but stylesheets), in the site's order. A page whose address changed has a new output path, and the entry at
+    /// its previous one must not stay.
+    pages: Vec<(PathBuf, PathBuf)>,
     /// Every other key: copied files, stylesheets, the sitemap and `_headers`, which a render works out afresh.
     extras: Vec<PathBuf>,
     /// How many pages' entries the render that kept this wrote, for tests.
@@ -600,9 +613,25 @@ impl Site {
             record_work_thread(path);
             if path.extension().is_some_and(|e| e == "md") {
                 let kind = PageKind::Markdown;
-                load_page(path, rel, &folders, &listing, kind, config.a11y).map(Some)
+                load_page(
+                    path,
+                    rel,
+                    &folders,
+                    &listing,
+                    kind,
+                    config.a11y,
+                    config.trailing_slash,
+                )
+                .map(Some)
             } else {
-                load_template(path, rel, &folders, &listing, config.a11y)
+                load_template(
+                    path,
+                    rel,
+                    &folders,
+                    &listing,
+                    config.a11y,
+                    config.trailing_slash,
+                )
             }
         };
         // Loaded in parallel; zipping the results back with the walk list keeps walk order.
@@ -621,6 +650,14 @@ impl Site {
                 })
                 .collect()
         };
+        // Sized up front: growing the list would copy every page moved into it so far, each time it grows. Rounded up
+        // to the power of two that growing would have reached: glibc places a block by size, and an exact one, a few
+        // megabytes on a large site, left `serve` holding about 20 MB more after four edits.
+        let loaded_pages = loaded_all
+            .iter()
+            .filter(|l| matches!(l, Ok(Some(_))))
+            .count();
+        pages.reserve(loaded_pages.next_power_of_two());
         for ((path, rel), loaded) in to_load.into_iter().zip(loaded_all) {
             let is_markdown = path.extension().is_some_and(|e| e == "md");
             match loaded {
@@ -689,7 +726,14 @@ impl Site {
                 .zip(taken)
                 .map(|((path, rel), page)| match page {
                     Some(page) => Ok(Some(page)),
-                    None => load_template(path, rel, &folders, &listing, config.a11y),
+                    None => load_template(
+                        path,
+                        rel,
+                        &folders,
+                        &listing,
+                        config.a11y,
+                        config.trailing_slash,
+                    ),
                 })
                 .collect();
             for ((_, rel), loaded) in to_load.into_iter().zip(loaded_all) {
@@ -779,7 +823,7 @@ impl Site {
             (
                 rel.clone(),
                 Target {
-                    url: route_for_page(rel).url,
+                    url: default_route(rel, self.config.trailing_slash).url,
                     excluded_draft: false,
                 },
             )
@@ -1000,6 +1044,11 @@ impl Site {
             };
             let bytes = html.as_deref().unwrap_or(&done.html).as_bytes();
             if let Err(e) = stage.write(&page.route.file, bytes) {
+                // A file that shares a name with a folder can't be written; the collision error already says so.
+                if ids_now(page) {
+                    done.html = Arc::default();
+                    return Ok((done, None));
+                }
                 return Err(Failed {
                     errors: vec![e],
                     anchors: Arc::unwrap_or_clone(done.anchors),
@@ -1094,10 +1143,10 @@ impl Site {
             .filter(|k| {
                 stage.is_none()
                     && k.pages.len() == non_css().count()
-                    && k.pages
-                        .iter()
-                        .zip(non_css())
-                        .all(|(s, p)| s.as_os_str() == p.source.as_os_str())
+                    && k.pages.iter().zip(non_css()).all(|((s, f), p)| {
+                        s.as_os_str() == p.source.as_os_str()
+                            && f.as_os_str() == p.route.file.as_os_str()
+                    })
             });
         let (kept, kept_pages) = match kept {
             Some(KeptOutput {
@@ -1315,6 +1364,20 @@ impl Site {
                 warnings.push(
                     "sitemap.xml skipped: base_url must be absolute (http:// or https://)".into(),
                 );
+            }
+        }
+
+        // From page data alone, so an incremental rebuild gives the same warnings as a clean one.
+        for p in &pages {
+            if let Some(dated) = p.dated_url() {
+                let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
+                let stem = p.rel.file_stem().unwrap_or_default().to_string_lossy();
+                warnings.push(format!(
+                    "{} moved from `{dated}` to `{}`: set `slug: {stem}` to keep the 0.6 address, \
+                     or redirect from it with `aliases`",
+                    source.to_string_lossy().replace('\\', "/"),
+                    p.route.url,
+                ));
             }
         }
 
@@ -1590,7 +1653,7 @@ impl Site {
                 _ => entries
                     .iter()
                     .filter(|e| e.findings.is_some())
-                    .map(|e| e.page.source.clone())
+                    .map(|e| (e.page.source.clone(), e.page.route.file.clone()))
                     .collect(),
             };
             *session
@@ -2058,8 +2121,12 @@ impl Site {
 
         // Keyed case-insensitively: on macOS and Windows `Notes/` and `notes/` are the same directory, and a site
         // that relies on the difference can't be deployed portably anyway.
-        let mut seen: HashMap<Cow<'_, str>, &Path> =
+        let mut seen: HashMap<Cow<'_, str>, (&Path, &Path)> =
             HashMap::with_capacity(pages.len() + statics.len());
+        let mut repeats: HashMap<Cow<'_, str>, Vec<(&Path, &Path)>> = HashMap::new();
+        // Each key with its first source, in the sources' order, which follows the pages in memory more closely than
+        // the map's order does.
+        let mut firsts: Vec<(Cow<'_, str>, &Path)> = Vec::with_capacity(seen.capacity());
         let mut errors = Vec::new();
         let mut colliding = HashSet::new();
         for (file, source) in sources {
@@ -2079,19 +2146,73 @@ impl Site {
                 }
                 text => Cow::Owned(text.to_lowercase()),
             };
-            if let Some(other) = seen.get(&key) {
-                errors.push(Error::new(
-                    source,
-                    ErrorKind::OutputCollision {
-                        other: other.to_path_buf(),
-                        file: file.to_path_buf(),
-                    },
-                ));
-                colliding.insert(key.into_owned());
-            } else {
-                seen.insert(key, source);
+            match seen.entry(key) {
+                hash_map::Entry::Occupied(first) => {
+                    repeats
+                        .entry(first.key().clone())
+                        .or_default()
+                        .push((file, source));
+                }
+                hash_map::Entry::Vacant(slot) => {
+                    firsts.push((slot.key().clone(), source));
+                    slot.insert((file, source));
+                }
             }
         }
+
+        // One error per output file, on the first source in path order and naming the rest.
+        let mut collisions: Vec<Vec<(&Path, &Path)>> = Vec::with_capacity(repeats.len());
+        for (key, mut group) in repeats {
+            group.push(seen[&key]);
+            group.sort_by_key(|&(_, source)| source);
+            colliding.insert(key.into_owned());
+            collisions.push(group);
+        }
+        collisions.sort_by_key(|group| group[0].1);
+        for group in collisions {
+            let (file, source) = group[0];
+            errors.push(Error::new(
+                source,
+                ErrorKind::OutputCollision {
+                    others: group[1..].iter().map(|&(_, s)| s.to_path_buf()).collect(),
+                    file: file.to_path_buf(),
+                },
+            ));
+        }
+
+        // A file can't share a name with a folder holding another output.
+        let mut clashes: HashMap<&str, (&Path, &Path, BTreeSet<&Path>)> = HashMap::new();
+        for &(ref key, inside) in &firsts {
+            // Each folder above the key, as the text before one of its separators: slicing the key is cheaper than
+            // `Path::ancestors`, which parses the path again for every step.
+            let folders = key
+                .char_indices()
+                .filter(|&(_, c)| std::path::is_separator(c))
+                .map(|(i, _)| &key[..i])
+                .filter(|name| !name.is_empty());
+            for name in folders {
+                if let Some((owned, &(file, source))) = seen.get_key_value(name) {
+                    clashes
+                        .entry(owned.as_ref())
+                        .or_insert_with(|| (source, file, BTreeSet::new()))
+                        .2
+                        .insert(inside);
+                    colliding.insert(name.to_owned());
+                    colliding.insert(key.to_string());
+                }
+            }
+        }
+        let mut clashes: Vec<_> = clashes.into_values().collect();
+        clashes.sort();
+        errors.extend(clashes.into_iter().map(|(source, file, inside)| {
+            Error::new(
+                source,
+                ErrorKind::OutputFolderCollision {
+                    file: file.to_path_buf(),
+                    inside: inside.into_iter().map(Path::to_path_buf).collect(),
+                },
+            )
+        }));
         (errors, colliding)
     }
 }
@@ -2581,6 +2702,7 @@ fn load_template(
     folders: &Folders,
     listing: &Listing,
     rules: RuleSet,
+    trailing_slash: bool,
 ) -> Result<Option<Page>, LoadFailure> {
     let io = |e: std::io::Error| Error::new(path, e);
     // Most static files are binary, so read just enough to rule them out before loading the rest.
@@ -2601,7 +2723,17 @@ fn load_template(
     let kind = PageKind::Template {
         escape: template::escape_for(rel),
     };
-    load_page_from(path, rel, bytes, folders, listing, kind, rules).map(Some)
+    load_page_from(
+        path,
+        rel,
+        bytes,
+        folders,
+        listing,
+        kind,
+        rules,
+        trailing_slash,
+    )
+    .map(Some)
 }
 
 fn load_page(
@@ -2611,13 +2743,24 @@ fn load_page(
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
+    trailing_slash: bool,
 ) -> Result<Page, LoadFailure> {
     let bytes = fs::read(path).map_err(|e| Error::new(path, e))?;
-    load_page_from(path, rel, bytes, folders, listing, kind, rules)
+    load_page_from(
+        path,
+        rel,
+        bytes,
+        folders,
+        listing,
+        kind,
+        rules,
+        trailing_slash,
+    )
 }
 
 /// `rules` are the rules the config leaves on; the page's merged `a11y.disable` switches more off.
 /// `listing` is the walk that found `path`, for finding its sidecar.
+#[allow(clippy::too_many_arguments)]
 fn load_page_from(
     path: &Path,
     rel: &Path,
@@ -2626,6 +2769,7 @@ fn load_page_from(
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
+    trailing_slash: bool,
 ) -> Result<Page, LoadFailure> {
     let src = String::from_utf8(bytes).map_err(|_| Error::new(path, ErrorKind::NotUtf8))?;
     let mut raw = frontmatter::parse_raw(&src).map_err(|e| Error::new(path, e))?;
@@ -2666,11 +2810,21 @@ fn load_page_from(
                 });
             }
         };
+    let mut front_matter = front_matter;
+    let mut sources = merged.sources;
+    let Placed { route, slug, dated } = place(
+        kind,
+        path,
+        rel,
+        &mut front_matter,
+        &mut sources,
+        trailing_slash,
+    )
+    .map_err(|errors| LoadFailure {
+        errors,
+        from_defaults: Vec::new(),
+    })?;
     let sidecar = listing.sidecar(path);
-    let route = match kind {
-        PageKind::Markdown => route_for_page(rel),
-        PageKind::Template { .. } => route_for_template(rel),
-    };
     Ok(Page {
         kind,
         from_static: dirs.is_none(),
@@ -2681,13 +2835,197 @@ fn load_page_from(
         sidecar,
         front_matter,
         route,
-        front_matter_sources: merged.sources,
+        slug,
+        dated,
+        front_matter_sources: sources,
         draft_excluded: false,
         pre_block: None,
         modules,
         own_modules: own_modules.map(Box::new),
         rules,
     })
+}
+
+/// Where a page is written, the slug it shows, and whether its date prefix moved it from its 0.6 URL.
+struct Placed {
+    route: Route,
+    slug: String,
+    dated: bool,
+}
+
+/// Routes a page by its `address`, `slug` and date prefix. A date prefix fills in a missing `date`, and the page is
+/// recorded as its source. Every problem with the slug or address is returned.
+fn place(
+    kind: PageKind,
+    path: &Path,
+    rel: &Path,
+    fm: &mut FrontMatter,
+    sources: &mut BTreeMap<String, PathBuf>,
+    trailing_slash: bool,
+) -> Result<Placed, Vec<Error>> {
+    let fail = |message: String| Error::new(path, ErrorKind::Address(message));
+    let address_from = fm
+        .address
+        .as_ref()
+        .and_then(|_| sources.get("address"))
+        .cloned();
+    let own_address = address_from.as_deref() == Some(path);
+    let stem = rel
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let is_index = matches!(kind, PageKind::Markdown) && stem == "index";
+    let is_404 = matches!(kind, PageKind::Markdown) && rel == Path::new("404.md");
+
+    if matches!(kind, PageKind::Template { .. }) || is_404 {
+        let mut errors = Vec::new();
+        if own_address {
+            errors.push(fail(if is_404 {
+                "`404.md` is always served at `/404.html`, so it can't set `address`".to_string()
+            } else {
+                "`address` applies to Markdown pages only; a template keeps its path".to_string()
+            }));
+        }
+        if let Some(e) = fm.slug.as_deref().and_then(|s| check_slug(s).err()) {
+            errors.push(fail(e));
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let route = if is_404 {
+            route_for_page(rel, trailing_slash)
+        } else {
+            route_for_template(rel, trailing_slash)
+        };
+        let slug = fm
+            .slug
+            .as_deref()
+            .map_or_else(|| last_segment(&route.url), str::to_string);
+        return Ok(Placed {
+            route,
+            slug,
+            dated: false,
+        });
+    }
+
+    let prefix = if is_index { None } else { date_prefix(&stem) };
+    let filename = prefix.map_or(stem.as_str(), |(_, rest)| rest).to_string();
+    if let Some((date, _)) = prefix
+        && fm.date.is_none()
+    {
+        fm.date = Some(date.to_string());
+        sources.insert("date".into(), path.to_path_buf());
+    }
+    let slug = match (&fm.slug, is_index) {
+        (Some(s), _) => s.to_string(),
+        (None, true) => rel
+            .parent()
+            .and_then(Path::file_name)
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+        (None, false) => filename.clone(),
+    };
+    // The root `index.md` has no folder name to take, which is its 0.6 slug.
+    if (fm.slug.is_some() || !is_index)
+        && let Err(e) = check_slug(&slug)
+    {
+        return Err(vec![fail(e)]);
+    }
+    if is_index && own_address && rel == Path::new("index.md") {
+        return Err(vec![fail(
+            "the home page is always served at `/`, so it can't set `address`".to_string(),
+        )]);
+    }
+    let address = address_from
+        .as_deref()
+        .filter(|_| !is_index || own_address)
+        .zip(fm.address.as_deref());
+    let route = match address {
+        Some((from, written)) => {
+            let facts = Facts {
+                slug: &slug,
+                filename: &filename,
+                title: &fm.title,
+                date: fm.date.as_deref(),
+                rel_dir: rel.parent().unwrap_or(Path::new("")),
+                categories: fm.extra.get("categories"),
+            };
+            let expanded = Pattern::parse(written).and_then(|p| p.expand(&facts));
+            match expanded {
+                Ok(a) => route_for_address(&a),
+                Err(e) if from == path => return Err(vec![fail(e)]),
+                Err(e) => {
+                    return Err(vec![fail(format!(
+                        "{e} (the address `{written}` is set in {})",
+                        from.display()
+                    ))]);
+                }
+            }
+        }
+        None if slug == stem || is_index => route_for_page(rel, trailing_slash),
+        None => route_with_slug(rel, &slug, trailing_slash),
+    };
+    // A page with neither keeps its 0.6 path unchecked.
+    let moved = address.is_some() || fm.slug.is_some();
+    if moved
+        && let Some(bad) = route.file.components().find_map(|c| match c {
+            Component::Normal(s) => {
+                let s = s.to_string_lossy();
+                s.contains(['\\', ':']).then(|| s.into_owned())
+            }
+            other => Some(other.as_os_str().to_string_lossy().into_owned()),
+        })
+    {
+        return Err(vec![fail(format!(
+            "the address builds to `{}`, and `{bad}` isn't a plain folder or file name (no `\\` or `:`)",
+            route.file.display()
+        ))]);
+    }
+    let dated = prefix.is_some() && fm.slug.is_none() && address.is_none();
+    Ok(Placed { route, slug, dated })
+}
+
+/// A page's 0.6 slug: the last segment of its URL.
+fn last_segment(url: &str) -> String {
+    url.trim_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The route a page that failed to load would have had without `slug` or `address`: by its path, with any date
+/// prefix taken off its file name.
+fn default_route(rel: &Path, trailing_slash: bool) -> Route {
+    let stem = rel.file_stem().map(|s| s.to_string_lossy());
+    match stem.as_deref().and_then(date_prefix) {
+        Some((_, rest)) => route_with_slug(rel, rest, trailing_slash),
+        None => route_for_page(rel, trailing_slash),
+    }
+}
+
+/// The path-based route of an ordinary page at `rel` with its last segment replaced by `slug`. Only a real `index.md`
+/// or top-level `404.md` gets those pages' addresses, so a slug of `index` or `404` is an ordinary segment.
+fn route_with_slug(rel: &Path, slug: &str, trailing_slash: bool) -> Route {
+    let mut parts: Vec<String> = rel
+        .parent()
+        .unwrap_or(Path::new(""))
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.push(slug.to_string());
+    let mut file: PathBuf = parts.iter().collect();
+    if trailing_slash {
+        file.push("index.html");
+        Route {
+            url: format!("/{}/", parts.join("/")),
+            file,
+        }
+    } else {
+        file.set_file_name(format!("{slug}.html"));
+        Route {
+            url: format!("/{}", parts.join("/")),
+            file,
+        }
+    }
 }
 
 /// The merged front matter's `a11y` table, which may switch rules off for the page.
@@ -2811,7 +3149,9 @@ mod tests {
             body_line: 1,
             rel: PathBuf::from("side.css"),
             sidecar: sidecar.map(PathBuf::from),
-            route: route_for_template(Path::new("side.css")),
+            route: route_for_template(Path::new("side.css"), true),
+            slug: "side.css".into(),
+            dated: false,
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
             pre_block: None,

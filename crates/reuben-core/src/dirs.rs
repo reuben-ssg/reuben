@@ -106,6 +106,28 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
             ));
         }
     };
+    if value.contains_key("slug") {
+        return Err(Error::new(
+            path,
+            ErrorKind::Address(
+                "`slug` names one page, so it can't be set in `_dir.toml`".to_string(),
+            ),
+        ));
+    }
+    // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
+    match value.get("address") {
+        None => {}
+        Some(Value::String(s)) => {
+            crate::address::Pattern::parse(s)
+                .map_err(|e| Error::new(path, ErrorKind::Address(e)))?;
+        }
+        Some(_) => {
+            return Err(Error::new(
+                path,
+                ErrorKind::Address("`address` must be a string".to_string()),
+            ));
+        }
+    }
     Ok(FolderFile {
         value,
         source: path.to_path_buf(),
@@ -231,6 +253,21 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors[0].path.ends_with("a/_dir.toml"));
         assert!(errors[1].path.ends_with("b/_dir.toml"));
+    }
+
+    #[test]
+    fn bad_address_breaks_its_folder() {
+        let tmp = site(&[
+            ("a/_dir.toml", "address = \"/a/:nope/\"\n"),
+            ("b/_dir.toml", "address = 3\n"),
+            ("c/_dir.toml", "address = \"/c/:slug/\"\n"),
+        ]);
+        let (dirs, errors) = load(tmp.path());
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].to_string().contains(":nope"), "{}", errors[0]);
+        assert!(dirs.folder_broken(Path::new("a")));
+        assert!(dirs.folder_broken(Path::new("b")));
+        assert!(!dirs.folder_broken(Path::new("c")));
     }
 
     #[test]

@@ -6,9 +6,14 @@ pub enum LinkKeys {
     /// Not a link into this site: empty, a fragment, protocol-relative, or a
     /// URL with a scheme.
     External,
-    /// Output keys, any one of which existing means the link works. Empty when
-    /// the link points outside the site's base path.
-    Candidates(Vec<String>),
+    /// Output keys for the link. Any `exact` key existing means the link works
+    /// as written; an `other` key existing means it names the page's other
+    /// form (`/a` for a page served at `/a/`, or the reverse). Both are empty
+    /// when the link points outside the site's base path.
+    Candidates {
+        exact: Vec<String>,
+        other: Vec<String>,
+    },
 }
 
 /// `page_url` is the page's site-relative URL (`/blog/x/`), `base_path` the
@@ -41,13 +46,26 @@ pub fn link_keys(page_url: &str, base_path: &str, href: &str) -> LinkKeys {
         resolved.strip_prefix(base.as_str())
     };
     let Some(rest) = rest else {
-        return LinkKeys::Candidates(Vec::new());
+        return LinkKeys::Candidates {
+            exact: Vec::new(),
+            other: Vec::new(),
+        };
     };
 
     if rest.is_empty() || rest.ends_with('/') {
-        LinkKeys::Candidates(vec![format!("{rest}index.html")])
+        let other = match rest.strip_suffix('/') {
+            Some(bare) if !bare.is_empty() => vec![format!("{bare}.html")],
+            _ => Vec::new(),
+        };
+        LinkKeys::Candidates {
+            exact: vec![format!("{rest}index.html")],
+            other,
+        }
     } else {
-        LinkKeys::Candidates(vec![rest.to_string(), format!("{rest}/index.html")])
+        LinkKeys::Candidates {
+            exact: vec![rest.to_string(), format!("{rest}.html")],
+            other: vec![format!("{rest}/index.html")],
+        }
     }
 }
 
@@ -118,11 +136,37 @@ fn percent_decode(s: &str) -> String {
 mod tests {
     use super::*;
 
-    fn keys(page: &str, base: &str, href: &str) -> Vec<String> {
+    fn both(page: &str, base: &str, href: &str) -> (Vec<String>, Vec<String>) {
         match link_keys(page, base, href) {
-            LinkKeys::Candidates(keys) => keys,
+            LinkKeys::Candidates { exact, other } => (exact, other),
             LinkKeys::External => panic!("{href} was external"),
         }
+    }
+
+    fn keys(page: &str, base: &str, href: &str) -> Vec<String> {
+        both(page, base, href).0
+    }
+
+    #[test]
+    fn keys_for_both_forms() {
+        let want = |exact: &[&str], other: &[&str]| {
+            (
+                exact.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                other.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            both("/", "/", "/blog/hello"),
+            want(
+                &["blog/hello", "blog/hello.html"],
+                &["blog/hello/index.html"]
+            )
+        );
+        assert_eq!(
+            both("/", "/", "/blog/hello/"),
+            want(&["blog/hello/index.html"], &["blog/hello.html"])
+        );
+        assert_eq!(both("/", "/", "/"), want(&["index.html"], &[]));
     }
 
     #[test]
@@ -144,7 +188,7 @@ mod tests {
         assert_eq!(keys("/blog/x/", "/", "/about/"), ["about/index.html"]);
         assert_eq!(
             keys("/", "/", "/resume.pdf"),
-            ["resume.pdf", "resume.pdf/index.html"]
+            ["resume.pdf", "resume.pdf.html"]
         );
         assert_eq!(keys("/", "/", "/"), ["index.html"]);
     }
@@ -154,7 +198,7 @@ mod tests {
         assert_eq!(keys("/blog/x/", "/", "../y/"), ["blog/y/index.html"]);
         assert_eq!(
             keys("/blog/x/", "/", "img.png?v=2#a"),
-            ["blog/x/img.png", "blog/x/img.png/index.html"]
+            ["blog/x/img.png", "blog/x/img.png.html"]
         );
     }
 

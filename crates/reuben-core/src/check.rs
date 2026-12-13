@@ -254,24 +254,47 @@ pub fn unbuilt_links(
     let full_url = format!("{}{page_url}", base_path.trim_end_matches('/'));
     links
         .iter()
-        .filter(
-            |link| match reuben_a11y::link_keys(&full_url, base_path, &link.href) {
-                reuben_a11y::LinkKeys::External => false,
-                reuben_a11y::LinkKeys::Candidates(keys) => !keys.iter().any(|k| built_exists(k)),
-            },
-        )
-        .map(|link| Finding {
-            path: source.to_path_buf(),
-            location: None,
-            rule: Rule::LinkTarget,
-            message: match link.kind {
-                LinkKind::Anchor => format!("links to `{}`, which isn't built", link.href),
-                LinkKind::Resource => format!("references `{}`, which isn't built", link.href),
-            },
-            include: None,
-            built: Some((built.to_path_buf(), link.line)),
+        .filter_map(|link| {
+            let reuben_a11y::LinkKeys::Candidates { exact, other } =
+                reuben_a11y::link_keys(&full_url, base_path, &link.href)
+            else {
+                return None;
+            };
+            if exact.iter().any(|k| built_exists(k)) {
+                return None;
+            }
+            let message = if other.iter().any(|k| built_exists(k)) {
+                other_form_message(&link.href)
+            } else {
+                match link.kind {
+                    LinkKind::Anchor => format!("links to `{}`, which isn't built", link.href),
+                    LinkKind::Resource => format!("references `{}`, which isn't built", link.href),
+                }
+            };
+            Some(Finding {
+                path: source.to_path_buf(),
+                location: None,
+                rule: Rule::LinkTarget,
+                message,
+                include: None,
+                built: Some((built.to_path_buf(), link.line)),
+            })
         })
         .collect()
+}
+
+/// The message for a link to the form of a page's address that the site doesn't serve.
+fn other_form_message(href: &str) -> String {
+    let (path, rest) = href
+        .find(['?', '#'])
+        .map_or((href, ""), |i| href.split_at(i));
+    let (written, served) = match path.strip_suffix('/') {
+        Some(bare) => (path.to_string(), bare.to_string()),
+        None => (path.to_string(), format!("{path}/")),
+    };
+    format!(
+        "links to `{written}{rest}`, but the page is served at `{served}{rest}`; use the form the site serves"
+    )
 }
 
 /// Walks the final body tree and turns what the tree pass looks at into items. HTML that Reuben didn't parse

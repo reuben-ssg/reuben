@@ -13,6 +13,11 @@ pub struct FrontMatter {
     pub date: Option<String>,
     pub layout: Option<String>,
     pub weight: Option<i64>,
+    /// The last segment of the page's address in place of its file name. Boxed, like `address`, as every page carries
+    /// it and a load moves its pages more than once.
+    pub slug: Option<Box<str>>,
+    /// The page's address, or a pattern of `:token`s that gives it.
+    pub address: Option<Box<str>>,
     /// Every field Reuben doesn't recognize, passed through to templates untouched.
     pub extra: Map<String, Value>,
 }
@@ -27,6 +32,8 @@ struct RawFrontMatter {
     date: Option<String>,
     layout: Option<String>,
     weight: Option<i64>,
+    slug: Option<String>,
+    address: Option<String>,
     /// Binds the page's modules, so it is kept out of `extra`. The site reads it before typing the front matter.
     #[serde(default, rename = "modules")]
     _modules: Option<serde::de::IgnoredAny>,
@@ -178,6 +185,8 @@ pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, FrontMatterE
         date: raw.date,
         layout: raw.layout,
         weight: raw.weight,
+        slug: raw.slug.map(String::into_boxed_str),
+        address: raw.address.map(String::into_boxed_str),
         extra: raw.extra,
     })
 }
@@ -279,6 +288,14 @@ mod raw_tests {
     fn modules_is_reserved() {
         let p = parse("---\ntitle: Hi\nmodules: [price]\n---\n").unwrap();
         assert!(!p.front_matter.extra.contains_key("modules"));
+    }
+
+    #[test]
+    fn slug_and_address_are_recognised() {
+        let p = parse("---\ntitle: Hi\nslug: s\naddress: /a/\n---\n").unwrap();
+        assert_eq!(p.front_matter.slug.as_deref(), Some("s"));
+        assert_eq!(p.front_matter.address.as_deref(), Some("/a/"));
+        assert!(p.front_matter.extra.is_empty());
     }
 
     #[test]

@@ -73,14 +73,7 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
         .collect::<Vec<_>>()
         .join("/");
     map.insert("path".into(), path.into());
-    let slug = page
-        .route
-        .url
-        .trim_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("");
-    map.insert("slug".into(), slug.to_string().into());
+    map.insert("slug".into(), page.slug.clone().into());
     map.insert(
         "collection".into(),
         collections::public_name(&page.rel, config).into(),

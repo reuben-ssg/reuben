@@ -2,7 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+`trailing_slash` in `reuben.toml` (default `true`) picks the form of every page address: `false` serves `/blog/hello` from `blog/hello.html` instead of `/blog/hello/` from `blog/hello/index.html`.
+The home page stays `/` and `404.md` stays `/404.html` either way.
+`address` in front matter or a `_dir.toml` sets a Markdown page's address, either exactly (`/about-us.html`) or as a pattern of tokens (`/blog/:year/:month/:slug/`) that applies to a folder and its subfolders.
+The tokens are `:year`, `:month`, `:day`, `:slug`, `:filename`, `:title` (slugified: accents dropped, `ß` to `ss` and similar, runs of other characters to one `-`), `:section`, `:path` and `:categories`; an address ending in `/` is written as `…/index.html`, one ending in `.html` as that file, and any other as `….html`.
+An `index.md` takes only an `address` from its own front matter, and templates and `404.md` keep their paths.
+A bad pattern in a `_dir.toml` is one error naming that file, and a page that can't fill a token, such as a page without a `date` under `:year`, is an error naming the page.
+`slug` in front matter replaces the last segment of a page's address and is what `page.slug` shows; it is front matter only, so `slug` in a `_dir.toml` is an error.
+A `slug` or `address` can't hold `\`, `?` or `#`, and no folder or file name in the resulting path can hold `\` or `:`.
+A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` to `2024-05-01`, unless front matter sets one, and its slug to `hello`, so it is served at `/blog/hello/`; only a real calendar date at the very start counts.
+
 ### Changed scripting
+
+`slug` and `address` are no longer free-form extra front matter fields (breaking): a site that used `slug` as a field of its own now gets it used as the page's slug, which moves the page, and `address` sets the page's address.
+A site that kept something else in `address`, a street address say, now gets an error on every such page (breaking); rename the field.
+Scripts can no longer read it as `page.address`, so read it under its new name.
 
 A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
 An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
@@ -13,6 +29,9 @@ A function given `include`, as in `m::f(include)`, keeps the check, so a read of
 
 ### Changed output
 
+`reuben serve` serves `hello.html` at `/hello` and redirects the other form (`/hello/` to `/hello`, and `/docs` to `/docs/` for `docs/index.html`), and live reload follows pages at either address.
+A page whose file name starts with a date, such as `blog/2024-05-01-hello.md`, moves from `/blog/2024-05-01-hello/` to `/blog/hello/` (breaking); set `slug: 2024-05-01-hello` to keep its address.
+Each such page gets a build warning naming its 0.6 and new address and both fixes, that `slug` or a redirect from the previous address with `aliases`; the warning is removed before 1.0.
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
 Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.
@@ -21,12 +40,17 @@ Headings from `markdown()` now get ids and join the page's table of contents, as
 ### Changed checks
 
 A relative `href` or `src` in raw HTML in an include is now reported as an error, as a relative Markdown link is, so a build that passed before can fail.
+An output collision is now one error per output file naming every page or static file that writes it, where it was one error per extra source naming only the first.
+A page written to a file while another output is written inside a folder of the same name, such as `/x.html` beside `/x.html/`, is now an error.
+A plain link using the other form of a page, such as `/about` for a page served at `/about/`, is now a `link-target` warning; it used to pass silently.
+Link checks also resolve pages written as `.html` files under `trailing_slash = false`.
 
 ### Performance
 
 `serve` now takes drafts, `static/` templates and pages whose front matter binds modules from the last load while their own files are unchanged, instead of reading them again on every rebuild, and a rebuild after a file comes or goes, or the config or a `_dir.toml` changes, looks at each file once instead of twice.
 `serve` keeps one copy of the findings between rebuilds instead of two.
 `build`, `check` and `serve` read each source file once when printing its warnings and stream them to stderr.
+A load sizes its page list up front instead of growing it, which copied the pages already in it each time; on a 10,000-page site the load's page-list step takes about 2.5 ms less on every `serve` rebuild.
 
 Measured on the same 4-core Intel i7-6700 running Linux as 0.6.0, with the CPU governor set to `performance`, alternating 0.6.0 and this release.
 `reuben build` on a 5,000-page site, with its warnings sent to a file, takes 1.13 s and 84.6 MB at its peak, against 1.64 s and 84.3 MB for 0.6.0 (medians of five runs).
@@ -38,6 +62,11 @@ On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuil
 An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
 Against the commit before the include fixes, on the same machine and governor, alternating the two: `reuben build` on a 5,000-page site takes 0.97 s and 86.7 MB at its peak, against 0.95 s and 86.3 MB (medians of five runs).
 Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages, and `reuben serve` uses 199 MB after its first build of the 10,000-page site either way.
+
+Page addresses, measured the same way against the commit before them, for a site that uses none of their features: `reuben build` on a 5,000-page site takes 0.96 s and 87.4 MB at its peak, against 0.98 s and 86.8 MB (medians of five runs).
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
+`reuben serve` on the 10,000-page site reports medians of 203 ms to 207 ms for a one-page edit across runs, against 201 ms to 205 ms, within the spread of the edits; it holds 247 MB after four edits, as the commit before does, and 201 MB after its first build, against 199 MB.
+The same 5,000-page site with `trailing_slash = false` builds in the same time and peaks 2.4 MB higher, for the warnings its slash-form links now get.
 The machine was busier than usual during this run, so differences under about 5% are within its noise.
 
 ### Fixed
@@ -58,6 +87,9 @@ An unreadable folder under `modules/` no longer hides the other modules' errors,
 
 ### Library API
 
+`route::route_for_page` and `route::route_for_template` take a `trailing_slash` argument, and `route::route_for_address` routes an address.
+`ErrorKind::OutputCollision` has `others: Vec<PathBuf>` in place of `other: PathBuf` (breaking), and the new `ErrorKind::OutputFolderCollision { file: PathBuf, inside: Vec<PathBuf> }` reports a file that shares a name with a folder, naming the sources that write inside that folder.
+`Config` gained a `trailing_slash` field, so struct literals no longer compile.
 `site::Failure` gained a `warnings` field with the plain warnings of the failed run, so struct literals and exhaustive destructures no longer compile; match it with `..`.
 `A11yConfig` is `#[non_exhaustive]`, so build it with `Default` and set its fields.
 The new `enable` field in 0.6.0 already broke struct literals.
@@ -65,6 +97,8 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `Rebuilt` gained a private field, so struct literals and exhaustive destructures no longer compile; match it with `..` and read the new `generation()`.
 `layout::render_layout` takes the page's final table of contents, so its includes' headings get ids unique against it, and `page::RenderedBody` gained a `toc` field holding it.
 `script::IncludedHeading` gained a `scope` field, the byte range of the include copy whose `#fragment` links are renamed with the heading.
+`reuben_a11y::LinkKeys::Candidates` is a struct variant with `exact` and `other` key lists in place of a tuple of keys (breaking).
+`FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
 
 ## 0.6.0 (2026-12-07)
 

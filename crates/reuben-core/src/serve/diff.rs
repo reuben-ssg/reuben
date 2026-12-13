@@ -130,19 +130,24 @@ fn hash_file(src: &Path) -> Option<u64> {
     }
 }
 
-/// The URL a browser shows for an output key: `index.html` is `/`, `a/index.html` is `/a/`, anything else is `/` and
-/// the key. Not percent-encoded.
+/// The URL a browser shows for an output key: a trailing `index.html`, then `.html`, then a trailing `/` are dropped
+/// (the root stays `/`), so `a/index.html` and `a.html` are both `/a`; anything else is `/` and the key.
+/// Not percent-encoded. The live script's `norm` applies the same rule.
 pub fn url_of(key: &Path) -> String {
     let parts: Vec<String> = key
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    let path = parts.join("/");
-    if parts.last().is_some_and(|n| n == "index.html") {
-        let dir = &path[..path.len() - "index.html".len()];
-        return format!("/{dir}");
+    let path = format!("/{}", parts.join("/"));
+    let path = match path.strip_suffix("/index.html") {
+        Some(dir) => format!("{dir}/"),
+        None => path,
+    };
+    let path = path.strip_suffix(".html").unwrap_or(&path);
+    match path.strip_suffix('/') {
+        Some(rest) if !rest.is_empty() => rest.to_string(),
+        _ => path.to_string(),
     }
-    format!("/{path}")
 }
 
 fn extension_is(key: &Path, wanted: &[&str]) -> bool {
@@ -228,9 +233,17 @@ mod tests {
     #[test]
     fn urls_are_decoded_paths() {
         assert_eq!(url_of(Path::new("index.html")), "/");
-        assert_eq!(url_of(Path::new("a/index.html")), "/a/");
-        assert_eq!(url_of(Path::new("404.html")), "/404.html");
+        assert_eq!(url_of(Path::new("a/index.html")), "/a");
         assert_eq!(url_of(Path::new("my dir/é.css")), "/my dir/é.css");
+    }
+
+    #[test]
+    fn url_of_matches_both_forms() {
+        assert_eq!(url_of(Path::new("blog/hello.html")), "/blog/hello");
+        assert_eq!(url_of(Path::new("blog/hello/index.html")), "/blog/hello");
+        assert_eq!(url_of(Path::new("index.html")), "/");
+        assert_eq!(url_of(Path::new("2019/a.html")), "/2019/a");
+        assert_eq!(url_of(Path::new("404.html")), "/404");
     }
 
     #[test]
@@ -263,15 +276,15 @@ mod tests {
             OutputFile::Bytes(b"0".as_slice().into()),
         );
         let got = diff(&old, &new);
-        assert_eq!(got.pages, ["/0/", "/c/"]);
-        assert_eq!(got.removed, ["/a/"]);
+        assert_eq!(got.pages, ["/0", "/c"]);
+        assert_eq!(got.removed, ["/a"]);
     }
 
     #[test]
     fn a_new_page_is_a_changed_page() {
         let old = output(&[("index.html", "x")]);
         let new = output(&[("index.html", "x"), ("b/index.html", "b")]);
-        assert_eq!(diff(&old, &new).pages, ["/b/"]);
+        assert_eq!(diff(&old, &new).pages, ["/b"]);
     }
 
     #[test]
@@ -279,7 +292,7 @@ mod tests {
         let old = output(&[("index.html", "x"), ("b/index.html", "b")]);
         let new = output(&[("index.html", "x")]);
         let got = diff(&old, &new);
-        assert_eq!(got.removed, ["/b/"]);
+        assert_eq!(got.removed, ["/b"]);
         assert!(got.pages.is_empty());
     }
 

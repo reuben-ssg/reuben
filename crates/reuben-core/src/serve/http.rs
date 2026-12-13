@@ -17,8 +17,9 @@ const LIVE_SCRIPT_TAG: &str = "<script src=\"/__reuben/live.js\"></script>";
 /// `preload`, `modulepreload`).
 /// Assets that a stylesheet references through CSS `url()`, and ES-module imports, are not covered.
 pub const LIVE_SCRIPT: &str = r#"(function () {
+  function norm(p) { try { p = decodeURI(p); } catch (e) {} return p.replace(/\/index\.html$/, '/').replace(/\.html$/, '').replace(/(.)\/$/, '$1'); }
   var tag = document.currentScript, also = tag && tag.getAttribute('data-page');
-  function norm(p) { try { p = decodeURI(p); } catch (e) {} return p.replace(/\/index\.html?$/, '/'); }
+  also = also && norm(also);
   function local(u) {
     try {
       u = new URL(u, location.href);
@@ -63,7 +64,6 @@ pub const LIVE_SCRIPT: &str = r#"(function () {
     var c = JSON.parse(e.data);
     function has(list, p) { return p !== null && list.indexOf(p) >= 0; }
     if (has(c.pages, here) || has(c.removed, here) || has(c.pages, also)) { location.reload(); return; }
-    if (also && has(c.pages, here + '/')) { location.reload(); return; }
     var used = document.querySelectorAll('[src],[srcset],[poster],object[data],link[href],use,image');
     for (var i = 0; i < used.length; i++) {
       var found = urls(used[i]);
@@ -85,7 +85,7 @@ pub const LIVE_SCRIPT: &str = r#"(function () {
 pub enum Route {
     /// Serve the output entry with this key.
     File(PathBuf),
-    /// Send a 301 to this path (a directory URL without its trailing slash).
+    /// Send a 301 to this path (the other form of a page's URL: with or without its trailing slash).
     Redirect(String),
     NotFound,
     /// The path tried to escape the output or was malformed.
@@ -110,19 +110,39 @@ pub fn route(path: &str, files: &BTreeMap<PathBuf, OutputFile>) -> Route {
         }
     }
     let index = key.join("index.html");
-    if path.ends_with('/') || key.as_os_str().is_empty() {
+    let mut page = key.clone().into_os_string();
+    page.push(".html");
+    let page = PathBuf::from(page);
+    if key.as_os_str().is_empty() {
         return found(index, files);
     }
-    if files.contains_key(&index) {
-        return Route::Redirect(directory_url(&key));
+    if path.ends_with('/') {
+        if files.contains_key(&index) {
+            return Route::File(index);
+        }
+        if files.contains_key(&page) {
+            return Route::Redirect(url(&key, false));
+        }
+        return Route::NotFound;
     }
-    found(key, files)
+    if files.contains_key(&key) {
+        return Route::File(key);
+    }
+    if files.contains_key(&page) {
+        return Route::File(page);
+    }
+    if files.contains_key(&index) {
+        return Route::Redirect(url(&key, true));
+    }
+    Route::NotFound
 }
 
-/// `/seg/seg/`, built from the routed key so a request like `//docs` can't become the protocol-relative `//docs/`.
-fn directory_url(key: &Path) -> String {
-    let mut url = String::from("/");
+/// `/seg/seg`, with a trailing slash when `directory`, built from the routed key so a request like `//docs` can't
+/// become the protocol-relative `//docs/`.
+fn url(key: &Path, directory: bool) -> String {
+    let mut url = String::new();
     for seg in key.components() {
+        url.push('/');
         for b in seg.as_os_str().to_string_lossy().bytes() {
             if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
                 url.push(char::from(b));
@@ -130,6 +150,8 @@ fn directory_url(key: &Path) -> String {
                 url.push_str(&format!("%{b:02X}"));
             }
         }
+    }
+    if directory {
         url.push('/');
     }
     url
@@ -228,6 +250,37 @@ mod tests {
         assert_eq!(route("/b.txt", &f), Route::File("b.txt".into()));
         assert_eq!(route("/nope", &f), Route::NotFound);
         assert_eq!(route("/nope/", &f), Route::NotFound);
+    }
+
+    #[test]
+    fn route_serves_html_without_the_extension() {
+        let f = files(&["blog/hello.html", "docs/index.html"]);
+        assert_eq!(
+            route("/blog/hello", &f),
+            Route::File("blog/hello.html".into())
+        );
+        assert_eq!(
+            route("/blog/hello.html", &f),
+            Route::File("blog/hello.html".into())
+        );
+        assert_eq!(route("/docs", &f), Route::Redirect("/docs/".into()));
+        assert_eq!(
+            route("/blog/hello/", &f),
+            Route::Redirect("/blog/hello".into())
+        );
+        assert_eq!(
+            route("//blog/hello/", &f),
+            Route::Redirect("/blog/hello".into())
+        );
+        assert_eq!(route("/docs/", &f), Route::File("docs/index.html".into()));
+        assert_eq!(route("/nope/", &f), Route::NotFound);
+    }
+
+    #[test]
+    fn live_script_norm_matches_url_of() {
+        assert!(LIVE_SCRIPT.contains(
+            r"return p.replace(/\/index\.html$/, '/').replace(/\.html$/, '').replace(/(.)\/$/, '$1');"
+        ));
     }
 
     #[test]
