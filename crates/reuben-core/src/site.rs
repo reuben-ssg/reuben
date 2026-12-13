@@ -70,9 +70,9 @@ pub struct Page {
     pub route: Route,
     /// What scripts see as `page.slug`: front matter `slug`, else the file name without its date prefix.
     pub slug: String,
-    /// The URL 0.6 gave a page that a date prefix moved, kept while neither its own `slug` nor an `address` is in
-    /// effect for it.
-    pub dated_url: Option<String>,
+    /// A date prefix moved the page from the URL 0.6 gave it, [`Page::dated_url`], and neither its own `slug` nor an
+    /// `address` is in effect for it. A flag rather than the URL, as every page carries it and few are moved.
+    pub dated: bool,
     /// The file that set each front matter value, keyed by dotted path.
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
@@ -142,6 +142,11 @@ impl Page {
             Some(kept) => Cow::Borrowed(&kept.code_ranges),
             None => Cow::Owned(page::code_ranges(&self.body, math)),
         }
+    }
+
+    /// The URL 0.6 gave a page that its date prefix moved, if [`Page::dated`].
+    pub fn dated_url(&self) -> Option<String> {
+        self.dated.then(|| route_for_page(&self.rel, true).url)
     }
 }
 
@@ -1356,7 +1361,7 @@ impl Site {
 
         // From page data alone, so an incremental rebuild gives the same warnings as a clean one.
         for p in &pages {
-            if let Some(dated) = &p.dated_url {
+            if let Some(dated) = p.dated_url() {
                 let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
                 let stem = p.rel.file_stem().unwrap_or_default().to_string_lossy();
                 warnings.push(format!(
@@ -2799,11 +2804,7 @@ fn load_page_from(
         };
     let mut front_matter = front_matter;
     let mut sources = merged.sources;
-    let Placed {
-        route,
-        slug,
-        dated_url,
-    } = place(
+    let Placed { route, slug, dated } = place(
         kind,
         path,
         rel,
@@ -2827,7 +2828,7 @@ fn load_page_from(
         front_matter,
         route,
         slug,
-        dated_url,
+        dated,
         front_matter_sources: sources,
         draft_excluded: false,
         pre_block: None,
@@ -2837,11 +2838,11 @@ fn load_page_from(
     })
 }
 
-/// Where a page is written, the slug it shows, and the 0.6 URL of a page its date prefix moved.
+/// Where a page is written, the slug it shows, and whether its date prefix moved it from its 0.6 URL.
 struct Placed {
     route: Route,
     slug: String,
-    dated_url: Option<String>,
+    dated: bool,
 }
 
 /// Routes a page by its `address`, `slug` and date prefix. A date prefix fills in a missing `date`, and the page is
@@ -2887,11 +2888,14 @@ fn place(
         } else {
             route_for_template(rel, trailing_slash)
         };
-        let slug = fm.slug.clone().unwrap_or_else(|| last_segment(&route.url));
+        let slug = fm
+            .slug
+            .as_deref()
+            .map_or_else(|| last_segment(&route.url), str::to_string);
         return Ok(Placed {
             route,
             slug,
-            dated_url: None,
+            dated: false,
         });
     }
 
@@ -2904,7 +2908,7 @@ fn place(
         sources.insert("date".into(), path.to_path_buf());
     }
     let slug = match (&fm.slug, is_index) {
-        (Some(s), _) => s.clone(),
+        (Some(s), _) => s.to_string(),
         (None, true) => rel
             .parent()
             .and_then(Path::file_name)
@@ -2967,13 +2971,8 @@ fn place(
             route.file.display()
         ))]);
     }
-    let dated_url = (prefix.is_some() && fm.slug.is_none() && address.is_none())
-        .then(|| route_for_page(rel, true).url);
-    Ok(Placed {
-        route,
-        slug,
-        dated_url,
-    })
+    let dated = prefix.is_some() && fm.slug.is_none() && address.is_none();
+    Ok(Placed { route, slug, dated })
 }
 
 /// A page's 0.6 slug: the last segment of its URL.
@@ -3144,7 +3143,7 @@ mod tests {
             sidecar: sidecar.map(PathBuf::from),
             route: route_for_template(Path::new("side.css"), true),
             slug: "side.css".into(),
-            dated_url: None,
+            dated: false,
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
             pre_block: None,

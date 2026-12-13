@@ -282,7 +282,7 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned(),
-            dated_url: None,
+            dated: false,
             front_matter_sources: Default::default(),
             draft_excluded: false,
             pre_block: None,
