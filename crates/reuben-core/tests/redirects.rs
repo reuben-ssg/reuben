@@ -440,3 +440,25 @@ fn aliases_under_the_dev_server_path_are_reserved() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn a_redirect_file_that_is_another_redirects_folder_is_one_error_naming_both() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("aliases: [\"/a.html\"]", "a")),
+        ("content/b.md", &fm("aliases: [\"/a.html/x/\"]", "b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectConflict { from, others },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectConflict, got {errors:?}");
+    };
+    assert!(path.ends_with("content/a.md"), "{path:?}");
+    assert_eq!(from, "/a.html");
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert!(others[0].ends_with("content/b.md"), "{others:?}");
+}

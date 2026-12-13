@@ -2154,11 +2154,7 @@ impl Site {
         let mut errors = Vec::new();
         let mut colliding = HashSet::new();
         for (file, source) in sources {
-            if file
-                .components()
-                .next()
-                .is_some_and(|c| c.as_os_str() == "__reuben")
-            {
+            if is_reserved(file) {
                 errors.push(Error::new(
                     source,
                     ErrorKind::ReservedOutputPath(file.to_path_buf()),
@@ -2261,11 +2257,7 @@ fn redirect_clashes(
     }
     let mut errors = Vec::new();
     for (r, sources) in redirects.iter().zip(named) {
-        if r.file
-            .components()
-            .next()
-            .is_some_and(|c| c.as_os_str() == "__reuben")
-        {
+        if is_reserved(&r.file) {
             errors.push(Error::new(
                 &r.page.source,
                 ErrorKind::ReservedOutputPath(r.file.clone()),
@@ -3197,6 +3189,13 @@ fn page_redirects(
     })
 }
 
+/// Whether an output file is in the `__reuben/` folder, which the dev server keeps.
+fn is_reserved(file: &Path) -> bool {
+    file.components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "__reuben")
+}
+
 /// An output file's key for telling files apart: its path, lower-cased, since on macOS and Windows `Notes/` and
 /// `notes/` are the same directory.
 pub(crate) fn output_key(file: &Path) -> Cow<'_, str> {
@@ -3210,7 +3209,7 @@ pub(crate) fn output_key(file: &Path) -> Cow<'_, str> {
 
 /// Each folder above an [`output_key`], as the text before one of its separators: slicing the key is cheaper than
 /// `Path::ancestors`, which parses the path again for every step.
-fn key_folders(key: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn key_folders(key: &str) -> impl Iterator<Item = &str> {
     key.char_indices()
         .filter(|&(_, c)| std::path::is_separator(c))
         .map(|(i, _)| &key[..i])

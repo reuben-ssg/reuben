@@ -1,14 +1,14 @@
 //! Redirects: the previous addresses a page is reached from, by `aliases` and `prev_address`.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::address::Pattern;
 use crate::error::{Error, ErrorKind};
 use crate::route::route_for_address;
-use crate::site::check_file_names;
-use crate::site::{Page, output_key, same_file};
+use crate::site::{Page, check_file_names, key_folders, output_key, same_file};
 
 /// An alias is one exact site-relative address, in the address syntax, whose file has plain names.
 pub(crate) fn check_alias(alias: &str) -> Result<(), String> {
@@ -47,8 +47,7 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
         let first = redirects.len();
         let froms = r.aliases.iter().chain(r.prev.as_ref()).map(|a| &**a);
         for from in froms {
-            // Built segment by segment, so its separators are the ones a page's own file has.
-            let file: PathBuf = route_for_address(from).file.components().collect();
+            let file = route_for_address(from).file;
             if same_file(&file, &page.route.file) {
                 continue;
             }
@@ -66,28 +65,46 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
     (redirects, errors)
 }
 
-/// One error per output file that pages other than one redirect from, on the first page in path order.
+/// One error per output file that more than one page redirects from, on the first page in path order, and one per
+/// file that is also a folder another redirect builds into.
 fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
     let mut by_file: HashMap<Cow<'_, str>, Vec<&Redirect>> = HashMap::new();
     for r in redirects {
         by_file.entry(output_key(&r.file)).or_default().push(r);
     }
-    let mut errors: Vec<Error> = by_file
-        .into_values()
-        .filter(|group| group.iter().any(|r| !std::ptr::eq(r.page, group[0].page)))
-        .map(|mut group| {
-            group.sort_by_key(|r| &r.page.source);
-            let first = group[0];
-            let others = group[1..].iter().map(|r| r.page.source.clone()).collect();
-            Error::new(
+    // For each redirect file, the pages whose redirects build inside a folder of that name.
+    let mut inside: HashMap<&str, BTreeSet<&Path>> = HashMap::new();
+    for (key, group) in &by_file {
+        for name in key_folders(key).filter(|name| by_file.contains_key(*name)) {
+            inside
+                .entry(name)
+                .or_default()
+                .extend(group.iter().map(|r| r.page.source.as_path()));
+        }
+    }
+    let mut errors = Vec::new();
+    for (key, mut group) in by_file.iter().map(|(k, g)| (k, g.clone())) {
+        group.sort_by_key(|r| &r.page.source);
+        let first = group[0];
+        if group.len() > 1 {
+            errors.push(Error::new(
                 &first.page.source,
                 ErrorKind::RedirectConflict {
                     from: first.from.to_string(),
-                    others,
+                    others: group[1..].iter().map(|r| r.page.source.clone()).collect(),
                 },
-            )
-        })
-        .collect();
+            ));
+        }
+        if let Some(pages) = inside.get(key.as_ref()) {
+            errors.push(Error::new(
+                &first.page.source,
+                ErrorKind::RedirectConflict {
+                    from: first.from.to_string(),
+                    others: pages.iter().map(|p| p.to_path_buf()).collect(),
+                },
+            ));
+        }
+    }
     errors.sort_by(|a, b| a.path.cmp(&b.path));
     errors
 }
@@ -154,21 +171,29 @@ mod tests {
         assert_eq!(redirects.capacity(), 0);
     }
 
-    /// A redirect's file is keyed like a page's: built segment by segment, so on Windows both use `\`.
+    /// A redirect's file is keyed like the real route of a page with an `address`, whatever the platform's separator.
     #[test]
-    fn a_redirect_file_has_the_same_key_as_a_page_file_on_every_platform() {
-        let tmp = site_of(&[(
-            "content/a.md",
-            "---\ntitle: T\naliases: [\"/Notes/Deep/x/\"]\n---\na\n",
-        )]);
+    fn a_redirect_file_has_the_same_key_as_a_moved_pages_route() {
+        let tmp = site_of(&[
+            (
+                "content/moved.md",
+                "---\ntitle: T\naddress: /Notes/Deep/x/\n---\na\n",
+            ),
+            (
+                "content/b.md",
+                "---\ntitle: T\naliases: [\"/notes/deep/x/\"]\n---\nb\n",
+            ),
+        ]);
         let site = crate::site::Site::load(tmp.path()).unwrap();
         let pages: Vec<&Page> = site.pages.iter().collect();
         let (redirects, _) = collect(&pages);
-        let by_segments: PathBuf = ["Notes", "Deep", "x", "index.html"].iter().collect();
-        assert_eq!(redirects[0].file, by_segments);
+        let moved = pages
+            .iter()
+            .find(|p| p.rel == Path::new("moved.md"))
+            .unwrap();
         assert_eq!(
-            redirects[0].file.to_string_lossy(),
-            by_segments.to_string_lossy()
+            output_key(&redirects[0].file),
+            output_key(&moved.route.file)
         );
     }
 

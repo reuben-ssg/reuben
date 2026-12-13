@@ -55,14 +55,14 @@ pub fn route_for_page(rel: &Path, trailing_slash: bool) -> Route {
 /// Routes a page from an `address`, which starts with `/`. An address ending in `/` is a directory's `index.html`,
 /// one ending in `.html` is that file, and any other is served as written from `<address>.html`.
 pub fn route_for_address(address: &str) -> Route {
-    let trimmed = address.trim_start_matches('/');
-    let file = if trimmed.is_empty() || address.ends_with('/') {
-        PathBuf::from(trimmed).join("index.html")
-    } else if address.ends_with(".html") {
-        PathBuf::from(trimmed)
-    } else {
-        PathBuf::from(format!("{trimmed}.html"))
-    };
+    // Built one segment at a time, so the file has the platform's separators like every other route's.
+    let mut file: PathBuf = address.split('/').filter(|s| !s.is_empty()).collect();
+    if address.ends_with('/') || file.as_os_str().is_empty() {
+        file.push("index.html");
+    } else if !address.ends_with(".html") {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        file.set_file_name(format!("{name}.html"));
+    }
     Route {
         url: address.to_string(),
         file,
@@ -89,6 +89,22 @@ pub fn route_for_template(rel: &Path, trailing_slash: bool) -> Route {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn an_address_route_is_built_segment_by_segment() {
+        assert_eq!(
+            route_for_address("/a/b/").file,
+            Path::new("a").join("b").join("index.html")
+        );
+        assert_eq!(
+            route_for_address("/a/b").file,
+            Path::new("a").join("b.html")
+        );
+        assert_eq!(
+            route_for_address("/a/b.html").file,
+            Path::new("a").join("b.html")
+        );
+    }
 
     #[test]
     fn template_routes() {
