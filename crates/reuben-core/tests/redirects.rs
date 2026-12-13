@@ -286,3 +286,157 @@ fn folder_files_can_set_prev_address_but_not_aliases() {
     let r = redirects(&site, "c/2024-05-01-x.md").expect("redirects");
     assert_eq!(r.prev.as_deref(), Some("/c/2024/x/"));
 }
+
+fn only_kinds<'a>(errors: &'a [Error], on: &str) -> Vec<&'a ErrorKind> {
+    errors
+        .iter()
+        .filter(|e| e.path.ends_with(on))
+        .map(|e| &e.kind)
+        .collect()
+}
+
+#[test]
+fn two_pages_redirecting_one_address_is_one_error_naming_both() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("aliases: [\"/same/\"]", "a")),
+        ("content/b.md", &fm("aliases: [\"/same/\"]", "b")),
+        ("content/c.md", &fm("aliases: [\"/Same/\"]", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectConflict { from, others },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectConflict, got {errors:?}");
+    };
+    assert!(path.ends_with("content/a.md"), "{path:?}");
+    assert_eq!(from, "/same/");
+    assert_eq!(others.len(), 2, "{others:?}");
+    assert!(others[0].ends_with("content/b.md"), "{others:?}");
+    assert!(others[1].ends_with("content/c.md"), "{others:?}");
+}
+
+#[test]
+fn one_address_twice_to_one_page_is_one_redirect() {
+    let tmp = site_of(&[
+        (
+            "content/blog/_dir.toml",
+            "prev_address = \"/:year/:month/:day/:slug.html\"\n",
+        ),
+        (
+            "content/blog/2024-05-01-x.md",
+            &fm("aliases: [\"/2024/05/01/x.html\"]", "x"),
+        ),
+    ]);
+    build(&tmp).unwrap();
+}
+
+#[test]
+fn an_alias_onto_a_real_output_is_an_error_naming_both() {
+    let tmp = site_of(&[
+        (
+            "content/a.md",
+            &fm("aliases: [\"/b/\", \"/legacy.html\"]", "a"),
+        ),
+        ("content/b.md", &page("b")),
+        ("static/legacy.html", "<p>legacy</p>"),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    let on_a = only_kinds(&errors, "content/a.md");
+    assert_eq!(on_a.len(), 2, "{errors:?}");
+    let named: Vec<(&str, &Path)> = on_a
+        .iter()
+        .map(|k| match k {
+            ErrorKind::RedirectOverPage { from, page } => (from.as_str(), page.as_path()),
+            other => panic!("expected RedirectOverPage, got {other:?}"),
+        })
+        .collect();
+    assert!(
+        named
+            .iter()
+            .any(|(f, p)| *f == "/b/" && p.ends_with("content/b.md")),
+        "{named:?}"
+    );
+    assert!(
+        named
+            .iter()
+            .any(|(f, p)| *f == "/legacy.html" && p.ends_with("static/legacy.html")),
+        "{named:?}"
+    );
+}
+
+#[test]
+fn prev_address_onto_another_page_is_one_error_naming_both() {
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "prev_address = \"/:slug/\"\n"),
+        ("content/blog/about.md", &page("a")),
+        ("content/blog/x.md", &page("x")),
+        ("content/blog/y.md", &page("y")),
+        ("content/about.md", &page("top")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectOverPage { from, page },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectOverPage, got {errors:?}");
+    };
+    assert!(path.ends_with("content/blog/about.md"), "{path:?}");
+    assert_eq!(from, "/about/");
+    assert!(page.ends_with("content/about.md"), "{page:?}");
+}
+
+#[test]
+fn an_alias_of_its_own_address_is_skipped() {
+    let tmp = site_of(&[(
+        "content/blog/hello.md",
+        &fm(
+            "aliases: [\"/blog/hello/\", \"/Blog/Hello/\"]",
+            "its own text",
+        ),
+    )]);
+    build(&tmp).unwrap();
+    let text = std::fs::read_to_string(tmp.path().join("dist/blog/hello/index.html")).unwrap();
+    assert!(text.contains("its own text"), "{text}");
+}
+
+#[test]
+fn drafts_give_no_redirects() {
+    let tmp = site_of(&[
+        ("content/d.md", &fm("draft: true\naliases: [\"/b/\"]", "d")),
+        ("content/b.md", &page("b")),
+    ]);
+    build(&tmp).unwrap();
+    let errors = Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: true,
+            out: tmp.path().join("dist-drafts"),
+            jobs: None,
+        })
+        .unwrap_err();
+    let on_d = only_kinds(&errors, "content/d.md");
+    assert!(
+        matches!(on_d.as_slice(), [ErrorKind::RedirectOverPage { .. }]),
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn aliases_under_the_dev_server_path_are_reserved() {
+    let tmp = site_of(&[("content/a.md", &fm("aliases: [\"/__reuben/x/\"]", "a"))]);
+    let errors = build(&tmp).unwrap_err();
+    let on_a = only_kinds(&errors, "content/a.md");
+    assert!(
+        matches!(on_a.as_slice(), [ErrorKind::ReservedOutputPath(_)]),
+        "{errors:?}"
+    );
+}

@@ -72,6 +72,10 @@ pub enum ErrorKind {
     OutputCollision { others: Vec<PathBuf>, file: PathBuf },
     #[error("builds to the file {}, but {} inside a folder of that name", file.display(), inside_phrase(inside))]
     OutputFolderCollision { file: PathBuf, inside: Vec<PathBuf> },
+    #[error("redirects from `{from}`, which {} also redirect{} from", list_paths(others), if others.len() == 1 { "s" } else { "" })]
+    RedirectConflict { from: String, others: Vec<PathBuf> },
+    #[error("redirects from `{from}`, but {} builds to that file or to a folder clashing with it", page.display())]
+    RedirectOverPage { from: String, page: PathBuf },
     #[error("builds to {}, but `__reuben/` is reserved for the dev server", .0.display())]
     ReservedOutputPath(PathBuf),
     #[error(
@@ -139,6 +143,14 @@ impl Clone for ErrorKind {
             Self::OutputFolderCollision { file, inside } => Self::OutputFolderCollision {
                 file: file.clone(),
                 inside: inside.clone(),
+            },
+            Self::RedirectConflict { from, others } => Self::RedirectConflict {
+                from: from.clone(),
+                others: others.clone(),
+            },
+            Self::RedirectOverPage { from, page } => Self::RedirectOverPage {
+                from: from.clone(),
+                page: page.clone(),
             },
             Self::ReservedOutputPath(p) => Self::ReservedOutputPath(p.clone()),
             Self::UnsafeOutputDir => Self::UnsafeOutputDir,

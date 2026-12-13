@@ -30,6 +30,7 @@ use crate::layout::Layouts;
 use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
 use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, prepare_staging};
 use crate::page::{Failed, PreBlock};
+use crate::redirects;
 use crate::route::{Route, route_for_address, route_for_page, route_for_template};
 use crate::scan::{self, ScanCache};
 use crate::script::bindings::{self, ModuleSet};
@@ -1010,7 +1011,10 @@ impl Site {
 
         // Everything below adds to one list, sorted once at the end, so no stage hides another's errors.
         let mut errors = self.load_errors.clone();
-        let (mut collision_errors, colliding) = self.check_collisions(&pages, opts.drafts);
+        let (redirects, mut redirect_errors) = redirects::collect(&pages);
+        errors.append(&mut redirect_errors);
+        let (mut collision_errors, colliding) =
+            self.check_collisions(&pages, opts.drafts, &redirects);
         errors.append(&mut collision_errors);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
         let collections = if self.collections_named {
@@ -2127,7 +2131,12 @@ impl Site {
 
     /// Fails if two sources (pages or static files) would write the same output file. Also returns the colliding
     /// output paths, lowercased.
-    fn check_collisions(&self, pages: &[&Page], drafts: bool) -> (Vec<Error>, HashSet<String>) {
+    fn check_collisions(
+        &self,
+        pages: &[&Page],
+        drafts: bool,
+        redirects: &[redirects::Redirect],
+    ) -> (Vec<Error>, HashSet<String>) {
         let statics = self.static_sources(drafts);
         let sources = pages
             .iter()
@@ -2155,13 +2164,7 @@ impl Site {
                     ErrorKind::ReservedOutputPath(file.to_path_buf()),
                 ));
             }
-            let key = match file.to_string_lossy() {
-                Cow::Borrowed(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
-                    Cow::Borrowed(s)
-                }
-                text => Cow::Owned(text.to_lowercase()),
-            };
-            match seen.entry(key) {
+            match seen.entry(output_key(file)) {
                 hash_map::Entry::Occupied(first) => {
                     repeats
                         .entry(first.key().clone())
@@ -2198,14 +2201,7 @@ impl Site {
         // A file can't share a name with a folder holding another output.
         let mut clashes: HashMap<&str, (&Path, &Path, BTreeSet<&Path>)> = HashMap::new();
         for &(ref key, inside) in &firsts {
-            // Each folder above the key, as the text before one of its separators: slicing the key is cheaper than
-            // `Path::ancestors`, which parses the path again for every step.
-            let folders = key
-                .char_indices()
-                .filter(|&(_, c)| std::path::is_separator(c))
-                .map(|(i, _)| &key[..i])
-                .filter(|name| !name.is_empty());
-            for name in folders {
+            for name in key_folders(key) {
                 if let Some((owned, &(file, source))) = seen.get_key_value(name) {
                     clashes
                         .entry(owned.as_ref())
@@ -2228,8 +2224,64 @@ impl Site {
                 },
             )
         }));
+        if !redirects.is_empty() {
+            errors.extend(redirect_clashes(redirects, &seen, &firsts));
+        }
         (errors, colliding)
     }
+}
+
+/// The errors for redirects whose file is one a page or static file builds, or shares a name with a folder holding
+/// one, or is inside the `__reuben/` folder. `seen` and `firsts` are `check_collisions`'s.
+fn redirect_clashes(
+    redirects: &[redirects::Redirect],
+    seen: &HashMap<Cow<'_, str>, (&Path, &Path)>,
+    firsts: &[(Cow<'_, str>, &Path)],
+) -> Vec<Error> {
+    let keys: Vec<Cow<'_, str>> = redirects.iter().map(|r| output_key(&r.file)).collect();
+    let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        by_key.entry(key).or_default().push(i);
+    }
+    // For each redirect, the sources it clashes with.
+    let mut named: Vec<BTreeSet<&Path>> = vec![BTreeSet::new(); redirects.len()];
+    for (i, key) in keys.iter().enumerate() {
+        let above = key_folders(key).filter_map(|name| seen.get(name));
+        for &(_, source) in seen.get(key.as_ref()).into_iter().chain(above) {
+            named[i].insert(source);
+        }
+    }
+    // A redirect's file can also be a folder holding a page or static file.
+    for (key, inside) in firsts {
+        for name in key_folders(key) {
+            for &i in by_key.get(name).into_iter().flatten() {
+                named[i].insert(inside);
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    for (r, sources) in redirects.iter().zip(named) {
+        if r.file
+            .components()
+            .next()
+            .is_some_and(|c| c.as_os_str() == "__reuben")
+        {
+            errors.push(Error::new(
+                &r.page.source,
+                ErrorKind::ReservedOutputPath(r.file.clone()),
+            ));
+        }
+        errors.extend(sources.into_iter().map(|source| {
+            Error::new(
+                &r.page.source,
+                ErrorKind::RedirectOverPage {
+                    from: r.from.to_string(),
+                    page: source.to_path_buf(),
+                },
+            )
+        }));
+    }
+    errors
 }
 
 impl Site {
@@ -3145,8 +3197,28 @@ fn page_redirects(
     })
 }
 
+/// An output file's key for telling files apart: its path, lower-cased, since on macOS and Windows `Notes/` and
+/// `notes/` are the same directory.
+pub(crate) fn output_key(file: &Path) -> Cow<'_, str> {
+    match file.to_string_lossy() {
+        Cow::Borrowed(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
+            Cow::Borrowed(s)
+        }
+        text => Cow::Owned(text.to_lowercase()),
+    }
+}
+
+/// Each folder above an [`output_key`], as the text before one of its separators: slicing the key is cheaper than
+/// `Path::ancestors`, which parses the path again for every step.
+fn key_folders(key: &str) -> impl Iterator<Item = &str> {
+    key.char_indices()
+        .filter(|&(_, c)| std::path::is_separator(c))
+        .map(|(i, _)| &key[..i])
+        .filter(|name| !name.is_empty())
+}
+
 /// Whether two output files are the same file on a case-insensitive filesystem.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     let lower = |p: &Path| {
         p.components()
             .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
@@ -3803,7 +3875,7 @@ mod tests {
             page.route.file = route.into();
         }
         let pages: Vec<&Page> = site.pages.iter().collect();
-        let (errors, colliding) = site.check_collisions(&pages, false);
+        let (errors, colliding) = site.check_collisions(&pages, false, &[]);
         let mut colliding: Vec<String> = colliding.into_iter().collect();
         colliding.sort();
         assert_eq!(
