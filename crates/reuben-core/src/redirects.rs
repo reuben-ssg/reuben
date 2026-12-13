@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::address::Pattern;
+use crate::assets::percent_encode;
 use crate::error::{Error, ErrorKind};
+use crate::html::{escape_attr, escape_text};
 use crate::route::route_for_address;
 use crate::site::{Page, check_file_names, key_folders, output_key, same_file};
 
@@ -109,6 +111,53 @@ fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
     errors
 }
 
+/// The most static rules Cloudflare Pages reads from `_redirects`; Netlify reads more, so more is only a warning.
+pub(crate) const CLOUDFLARE_RULES: usize = 2000;
+
+/// The `_redirects` text and how many rules it holds: `existing` first, byte for byte, with a `\n` added only if it
+/// doesn't end with one, then a `<from> <to> 301` rule per redirect in from-address order, each address percent-encoded
+/// and prefixed with the base path. The count takes in the site's own rules, the lines starting with `/`.
+pub(crate) fn rules_text(
+    base_path: &str,
+    redirects: &[Redirect],
+    existing: Option<&str>,
+) -> (String, usize) {
+    let base = base_path.trim_end_matches('/');
+    let mut sorted: Vec<&Redirect> = redirects.iter().collect();
+    sorted.sort_by(|a, b| a.from.cmp(b.from));
+    let mut out = String::new();
+    let mut count = redirects.len();
+    if let Some(text) = existing.filter(|t| !t.is_empty()) {
+        out.push_str(text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+        count += text.lines().filter(|l| l.starts_with('/')).count();
+    }
+    for r in sorted {
+        out.push_str(&format!(
+            "{base}{} {base}{} 301\n",
+            percent_encode(r.from),
+            percent_encode(&r.page.route.url)
+        ));
+    }
+    (out, count)
+}
+
+/// A redirect page: no layout, a refresh to `href`, the canonical URL, `noindex`, and a link for browsers that ignore
+/// the refresh. `href` and `canonical` are encoded already; `title` is the target page's.
+pub(crate) fn page_html(title: &str, href: &str, canonical: &str) -> String {
+    let title = escape_text(title);
+    let href = escape_attr(href);
+    let canonical = escape_attr(canonical);
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
+         <meta http-equiv=\"refresh\" content=\"0; url={href}\">\n<link rel=\"canonical\" href=\"{canonical}\">\n\
+         <meta name=\"robots\" content=\"noindex\">\n</head>\n<body>\n\
+         <p>This page has moved to <a href=\"{href}\">{title}</a>.</p>\n</body>\n</html>\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +244,43 @@ mod tests {
             output_key(&redirects[0].file),
             output_key(&moved.route.file)
         );
+    }
+
+    #[test]
+    fn rule_lines_are_sorted_and_encoded() {
+        let tmp = site_of(&[(
+            "content/About Us.md",
+            "---\ntitle: T\naliases: [\"/caf\u{e9}/\", \"/b/\", \"/a/\"]\n---\na\n",
+        )]);
+        let site = crate::site::Site::load(tmp.path()).unwrap();
+        let pages: Vec<&Page> = site.pages.iter().collect();
+        let (mut redirects, errors) = collect(&pages);
+        assert!(errors.is_empty(), "{errors:?}");
+        redirects.reverse();
+        let (text, count) = rules_text("/", &redirects, None);
+        assert_eq!(
+            text,
+            "/a/ /About%20Us/ 301\n/b/ /About%20Us/ 301\n/caf%C3%A9/ /About%20Us/ 301\n"
+        );
+        assert_eq!(count, 3);
+        let (text, count) = rules_text("/repo/", &redirects[..1], Some("/x /y 302\n# note\n/z /w"));
+        assert_eq!(
+            text,
+            "/x /y 302\n# note\n/z /w\n/repo/caf%C3%A9/ /repo/About%20Us/ 301\n"
+        );
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn redirect_pages_escape_their_title() {
+        let html = page_html("A & <B>", "/a/?x=\"1\"", "/a/");
+        assert!(html.contains("<title>A &amp; &lt;B&gt;</title>"), "{html}");
+        assert!(html.contains("url=/a/?x=&quot;1&quot;\""), "{html}");
+        assert!(
+            html.starts_with("<!doctype html>\n<html lang=\"en\">\n"),
+            "{html}"
+        );
+        assert!(html.ends_with("</html>\n"), "{html}");
     }
 
     #[test]

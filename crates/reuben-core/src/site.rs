@@ -369,7 +369,8 @@ pub(crate) struct KeptOutput {
     /// but stylesheets), in the site's order. A page whose address changed has a new output path, and the entry at
     /// its previous one must not stay.
     pages: Vec<(PathBuf, PathBuf)>,
-    /// Every other key: copied files, stylesheets, the sitemap and `_headers`, which a render works out afresh.
+    /// Every other key: copied files, stylesheets, the sitemap, `_headers`, `_redirects` and redirect pages, which a
+    /// render works out afresh.
     extras: Vec<PathBuf>,
     /// How many pages' entries the render that kept this wrote, for tests.
     #[cfg(test)]
@@ -1342,6 +1343,13 @@ impl Site {
         } = m;
 
         let mut warnings = Vec::new();
+        // From page data alone, like the sitemap, so an incremental rebuild writes what a clean one does.
+        if !redirects.is_empty() {
+            match self.write_redirects(&redirects, &pages, &statics, &mut output, &mut extras) {
+                Ok(warning) => warnings.extend(warning),
+                Err(e) => errors.push(e),
+            }
+        }
         if self.config.sitemap && !self.user_provides_sitemap(&pages, &statics) {
             if self.config.base_url.starts_with("http://")
                 || self.config.base_url.starts_with("https://")
@@ -1888,6 +1896,76 @@ impl Site {
                 .rel
                 .parent()
                 .is_some_and(|dir| dirs::under_broken(&self.broken_dirs, dir))
+    }
+
+    /// Adds a redirect page at each redirect's file, with `[redirects] pages`, and the rules to `_redirects` after the
+    /// site's own, with `rules`; every key goes into `extras`. Returns the warning for more rules than Cloudflare reads,
+    /// or the error for a `_redirects` that a template builds or that can't be read.
+    fn write_redirects(
+        &self,
+        redirects: &[redirects::Redirect],
+        pages: &[&Page],
+        statics: &[(PathBuf, PathBuf)],
+        output: &mut Output,
+        extras: &mut Vec<PathBuf>,
+    ) -> Result<Option<String>, Error> {
+        let base = check::base_path(&self.config.base_url);
+        if self.config.redirects.pages {
+            let prefix = base.trim_end_matches('/');
+            let absolute = self.config.base_url.starts_with("http://")
+                || self.config.base_url.starts_with("https://");
+            for r in redirects {
+                // A redirect over a real output is already an error, and isn't written over it.
+                if output.files.contains_key(&r.file) {
+                    continue;
+                }
+                let url = assets::percent_encode(&r.page.route.url);
+                let href = format!("{prefix}{url}");
+                let canonical = match absolute {
+                    true => url_for(&self.config.base_url, &url),
+                    false => href.clone(),
+                };
+                let title = match r.page.front_matter.title.as_str() {
+                    "" => r.page.route.url.as_str(),
+                    title => title,
+                };
+                let html = redirects::page_html(title, &href, &canonical);
+                extras.push(r.file.clone());
+                output
+                    .files
+                    .insert(r.file.clone(), OutputFile::Bytes(html.into_bytes().into()));
+            }
+        }
+        if !self.config.redirects.rules {
+            return Ok(None);
+        }
+        let key = Path::new("_redirects");
+        if let Some(template) = pages.iter().find(|p| p.route.file == key) {
+            return Err(Error::new(
+                &template.source,
+                ErrorKind::Config(
+                    "builds `_redirects` from a template, so the rules for pages' `aliases` and `prev_address` \
+                     can't be added to it; make it a plain static file, or set `[redirects] rules = false`"
+                        .into(),
+                ),
+            ));
+        }
+        let existing = match statics.iter().find(|(rel, _)| rel == key) {
+            Some((_, src)) => Some(fs::read_to_string(src).map_err(|e| Error::new(src, e))?),
+            None => None,
+        };
+        let (text, count) = redirects::rules_text(&base, redirects, existing.as_deref());
+        extras.push(key.to_path_buf());
+        output.files.insert(
+            key.to_path_buf(),
+            OutputFile::Bytes(text.into_bytes().into()),
+        );
+        Ok((count > redirects::CLOUDFLARE_RULES).then(|| {
+            format!(
+                "_redirects has {count} rules, but Cloudflare Pages reads at most 2,000; \
+                 Netlify reads them all, or set `[redirects] rules = false` and serve them some other way"
+            )
+        }))
     }
 
     /// A page or copied file that already writes `sitemap.xml` (any case) takes the place of the generated one.

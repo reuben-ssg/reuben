@@ -462,3 +462,226 @@ fn a_redirect_file_that_is_another_redirects_folder_is_one_error_naming_both() {
     assert_eq!(others.len(), 1, "{others:?}");
     assert!(others[0].ends_with("content/b.md"), "{others:?}");
 }
+
+fn build_report(tmp: &TempDir) -> reuben_core::site::BuildReport {
+    Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_or_else(|f| panic!("{f:?}"))
+}
+
+fn read(tmp: &TempDir, rel: &str) -> String {
+    std::fs::read_to_string(tmp.path().join("dist").join(rel))
+        .unwrap_or_else(|e| panic!("dist/{rel}: {e}"))
+}
+
+/// The redirect page Task 3's interface gives, written out here since `page_html` is crate-private.
+fn moved(title: &str, href: &str, canonical: &str) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
+         <meta http-equiv=\"refresh\" content=\"0; url={href}\">\n<link rel=\"canonical\" href=\"{canonical}\">\n\
+         <meta name=\"robots\" content=\"noindex\">\n</head>\n<body>\n\
+         <p>This page has moved to <a href=\"{href}\">{title}</a>.</p>\n</body>\n</html>\n"
+    )
+}
+
+const HELLO: &str =
+    "---\ntitle: Hello\naliases: [\"/posts/hello/\", \"/2019/hello.html\"]\n---\nhi\n";
+
+#[test]
+fn redirects_write_rules_and_pages() {
+    let tmp = site_of(&[("content/blog/hello.md", HELLO)]);
+    let report = build_report(&tmp);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/2019/hello.html /blog/hello/ 301\n/posts/hello/ /blog/hello/ 301\n"
+    );
+    let want = moved("Hello", "/blog/hello/", "/blog/hello/");
+    assert_eq!(read(&tmp, "2019/hello.html"), want);
+    assert_eq!(read(&tmp, "posts/hello/index.html"), want);
+    assert_eq!(report.pages_written, 1, "redirect pages aren't counted");
+}
+
+#[test]
+fn handwritten_rules_come_first_unchanged() {
+    let alias = "---\ntitle: Hello\naliases: [\"/2019/hello.html\"]\n---\nhi\n";
+    for (mine, want) in [
+        (
+            "/a /b 302",
+            "/a /b 302\n/2019/hello.html /blog/hello/ 301\n",
+        ),
+        (
+            "/a /b 302\r\n",
+            "/a /b 302\r\n/2019/hello.html /blog/hello/ 301\n",
+        ),
+    ] {
+        let tmp = site_of(&[
+            ("content/blog/hello.md", alias),
+            ("static/_redirects", mine),
+        ]);
+        build_report(&tmp);
+        assert_eq!(read(&tmp, "_redirects"), want, "{mine:?}");
+    }
+}
+
+#[test]
+fn handwritten_rules_pass_unchanged_without_redirects() {
+    let mine = b"/a /b 302\r\n/c /d  301";
+    let tmp = site_of(&[("content/blog/hello.md", &page("hi"))]);
+    tmp.child("static/_redirects").write_binary(mine).unwrap();
+    build_report(&tmp);
+    assert_eq!(
+        std::fs::read(tmp.path().join("dist/_redirects")).unwrap(),
+        mine
+    );
+
+    let tmp = site_of(&[("content/blog/hello.md", &page("hi"))]);
+    build_report(&tmp);
+    assert!(!tmp.path().join("dist/_redirects").exists());
+}
+
+#[test]
+fn base_path_prefixes_both_sides() {
+    let tmp = site_of(&[
+        ("reuben.toml", "base_url = \"https://x.github.io/repo/\"\n"),
+        (
+            "content/blog/hello.md",
+            "---\ntitle: Hello\naliases: [\"/2019/hello.html\"]\n---\nhi\n",
+        ),
+    ]);
+    build_report(&tmp);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/repo/2019/hello.html /repo/blog/hello/ 301\n"
+    );
+    assert_eq!(
+        read(&tmp, "2019/hello.html"),
+        moved(
+            "Hello",
+            "/repo/blog/hello/",
+            "https://x.github.io/repo/blog/hello/"
+        )
+    );
+}
+
+#[test]
+fn addresses_are_percent_encoded() {
+    let tmp = site_of(&[(
+        "content/About Us.md",
+        "---\ntitle: About\naliases: [\"/caf\u{e9}/\"]\n---\nhi\n",
+    )]);
+    build_report(&tmp);
+    assert_eq!(read(&tmp, "_redirects"), "/caf%C3%A9/ /About%20Us/ 301\n");
+    assert_eq!(
+        read(&tmp, "caf\u{e9}/index.html"),
+        moved("About", "/About%20Us/", "/About%20Us/")
+    );
+}
+
+#[test]
+fn no_slash_from_addresses_follow_their_own_form() {
+    for slash in [true, false] {
+        let tmp = site_of(&[
+            ("reuben.toml", &format!("trailing_slash = {slash}\n")),
+            ("content/a.md", &fm("aliases: [\"/before\"]", "a")),
+        ]);
+        build_report(&tmp);
+        assert!(tmp.path().join("dist/before.html").is_file(), "{slash}");
+        assert!(
+            !tmp.path().join("dist/before/index.html").exists(),
+            "{slash}"
+        );
+    }
+}
+
+#[test]
+fn rules_and_pages_switch_off() {
+    let alias = "---\ntitle: Hello\naliases: [\"/2019/hello.html\"]\n---\nhi\n";
+    let tmp = site_of(&[
+        ("reuben.toml", "[redirects]\nrules = false\n"),
+        ("content/blog/hello.md", alias),
+        ("static/_redirects", "/a /b 302"),
+    ]);
+    build_report(&tmp);
+    assert_eq!(read(&tmp, "_redirects"), "/a /b 302");
+    assert!(tmp.path().join("dist/2019/hello.html").is_file());
+
+    let tmp = site_of(&[
+        ("reuben.toml", "[redirects]\npages = false\n"),
+        ("content/blog/hello.md", alias),
+    ]);
+    build_report(&tmp);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/2019/hello.html /blog/hello/ 301\n"
+    );
+    assert!(!tmp.path().join("dist/2019/hello.html").exists());
+}
+
+#[test]
+fn redirect_pages_skip_the_sitemap_and_checks() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "base_url = \"https://x.dev/\"\nsitemap = true\n",
+        ),
+        ("content/blog/hello.md", HELLO),
+    ]);
+    let report = build_report(&tmp);
+    let sitemap = read(&tmp, "sitemap.xml");
+    assert!(
+        sitemap.contains("<loc>https://x.dev/blog/hello/</loc>"),
+        "{sitemap}"
+    );
+    assert!(!sitemap.contains("2019"), "{sitemap}");
+    assert!(!sitemap.contains("posts"), "{sitemap}");
+    for f in &report.findings {
+        let path = f.path.to_string_lossy();
+        assert!(!path.contains("2019") && !path.contains("posts"), "{f:?}");
+    }
+}
+
+#[test]
+fn too_many_rules_for_cloudflare_warns() {
+    let list: Vec<String> = (0..2001).map(|i| format!("\"/r{i}/\"")).collect();
+    let tmp = site_of(&[
+        ("reuben.toml", "[redirects]\npages = false\n"),
+        (
+            "content/a.md",
+            &fm(&format!("aliases: [{}]", list.join(", ")), "a"),
+        ),
+    ]);
+    let report = build_report(&tmp);
+    let warned: Vec<&String> = report
+        .warnings
+        .iter()
+        .filter(|w| w.contains("2001") && w.contains("2,000"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{:?}", report.warnings);
+}
+
+#[test]
+fn a_templated_redirects_file_cant_take_rules() {
+    let template = "---\ntitle: R\n---\n/a /b 302\n";
+    let tmp = site_of(&[
+        ("static/_redirects", template),
+        ("content/a.md", &fm("aliases: [\"/before/\"]", "a")),
+    ]);
+    let errors = build(&tmp).unwrap_err().errors;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].path.ends_with("static/_redirects"), "{errors:?}");
+    assert!(
+        errors[0].to_string().contains("rules = false"),
+        "{errors:?}"
+    );
+
+    let tmp = site_of(&[
+        ("static/_redirects", template),
+        ("content/a.md", &page("a")),
+    ]);
+    build(&tmp).unwrap();
+}
