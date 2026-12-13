@@ -2111,6 +2111,9 @@ impl Site {
         let mut seen: HashMap<Cow<'_, str>, (&Path, &Path)> =
             HashMap::with_capacity(pages.len() + statics.len());
         let mut repeats: HashMap<Cow<'_, str>, Vec<(&Path, &Path)>> = HashMap::new();
+        // Each key with its first source, in the sources' order, which follows the pages in memory more closely than
+        // the map's order does.
+        let mut firsts: Vec<(Cow<'_, str>, &Path)> = Vec::with_capacity(seen.capacity());
         let mut errors = Vec::new();
         let mut colliding = HashSet::new();
         for (file, source) in sources {
@@ -2138,6 +2141,7 @@ impl Site {
                         .push((file, source));
                 }
                 hash_map::Entry::Vacant(slot) => {
+                    firsts.push((slot.key().clone(), source));
                     slot.insert((file, source));
                 }
             }
@@ -2165,11 +2169,15 @@ impl Site {
 
         // A file can't share a name with a folder holding another output.
         let mut clashes: HashMap<&str, (&Path, &Path, BTreeSet<&Path>)> = HashMap::new();
-        for (key, &(_, inside)) in &seen {
-            for ancestor in Path::new(key.as_ref()).ancestors().skip(1) {
-                let Some(name) = ancestor.to_str().filter(|n| !n.is_empty()) else {
-                    continue;
-                };
+        for &(ref key, inside) in &firsts {
+            // Each folder above the key, as the text before one of its separators: slicing the key is cheaper than
+            // `Path::ancestors`, which parses the path again for every step.
+            let folders = key
+                .char_indices()
+                .filter(|&(_, c)| std::path::is_separator(c))
+                .map(|(i, _)| &key[..i])
+                .filter(|name| !name.is_empty());
+            for name in folders {
                 if let Some((owned, &(file, source))) = seen.get_key_value(name) {
                     clashes
                         .entry(owned.as_ref())
