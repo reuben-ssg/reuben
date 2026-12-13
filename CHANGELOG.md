@@ -7,7 +7,7 @@
 `trailing_slash` in `reuben.toml` (default `true`) picks the form of every page address: `false` serves `/blog/hello` from `blog/hello.html` instead of `/blog/hello/` from `blog/hello/index.html`.
 The home page stays `/` and `404.md` stays `/404.html` either way.
 `address` in front matter or a `_dir.toml` sets a Markdown page's address, either exactly (`/about-us.html`) or as a pattern of tokens (`/blog/:year/:month/:slug/`) that applies to a folder and its subfolders.
-The tokens are `:year`, `:month`, `:day`, `:slug`, `:filename`, `:title` (slugified), `:section`, `:path` and `:categories`; an address ending in `/` is written as `…/index.html`, one ending in `.html` as that file, and any other as `….html`.
+The tokens are `:year`, `:month`, `:day`, `:slug`, `:filename`, `:title` (slugified: accents dropped, `ß` to `ss` and similar, runs of other characters to one `-`), `:section`, `:path` and `:categories`; an address ending in `/` is written as `…/index.html`, one ending in `.html` as that file, and any other as `….html`.
 An `index.md` takes only an `address` from its own front matter, and templates and `404.md` keep their paths.
 A bad pattern in a `_dir.toml` is one error naming that file, and a page that can't fill a token, such as a page without a `date` under `:year`, is an error naming the page.
 `slug` in front matter replaces the last segment of a page's address and is what `page.slug` shows; it is front matter only, so `slug` in a `_dir.toml` is an error.

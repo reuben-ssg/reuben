@@ -5,8 +5,9 @@ use std::path::Path;
 use jiff::civil;
 use unicode_normalization::UnicodeNormalization;
 
-/// Lower-cases, strips accents, replaces each run of anything but ASCII letters, digits and `-` with one `-`,
-/// and trims `-` from both ends. Existing hyphens pass through unchanged.
+/// Lower-cases, strips accents, transliterates the letters that have no decomposition (`ß` to `ss`, `ø` to `o`,
+/// `ł` to `l`, `æ` to `ae`, `œ` to `oe`, `đ` to `d`, `þ` to `th`), replaces each run of anything but ASCII letters
+/// and digits with one `-`, and trims `-` from both ends.
 pub(crate) fn slugify(s: &str) -> String {
     let mut out = String::new();
     let mut pending_dash = false;
@@ -15,17 +16,31 @@ pub(crate) fn slugify(s: &str) -> String {
         .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
         .flat_map(char::to_lowercase)
     {
-        if c.is_ascii_alphanumeric() || c == '-' {
-            if pending_dash {
+        let letters = match c {
+            'ß' => "ss",
+            'ø' => "o",
+            'ł' => "l",
+            'æ' => "ae",
+            'œ' => "oe",
+            'đ' => "d",
+            'þ' => "th",
+            _ => "",
+        };
+        if !letters.is_empty() || c.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() {
                 out.push('-');
             }
             pending_dash = false;
-            out.push(c);
+            if letters.is_empty() {
+                out.push(c);
+            } else {
+                out.push_str(letters);
+            }
         } else {
             pending_dash = true;
         }
     }
-    out.trim_matches('-').to_string()
+    out
 }
 
 /// Splits a leading `YYYY-MM-DD-` off a file stem when it is a real date followed by more text.
@@ -316,9 +331,27 @@ mod tests {
     }
 
     #[test]
-    fn slugify_passes_hyphens_through() {
-        assert_eq!(slugify("a--b"), "a--b");
-        assert_eq!(slugify("a - b"), "a---b");
+    fn slugify_collapses_hyphens() {
+        assert_eq!(slugify("a - b"), "a-b");
+        assert_eq!(slugify("a--b"), "a-b");
+        assert_eq!(slugify("Rust - A Guide"), "rust-a-guide");
+        assert_eq!(slugify("Rust — A Guide"), "rust-a-guide");
+    }
+
+    #[test]
+    fn slugify_transliterates() {
+        for (input, want) in [
+            ("Straße", "strasse"),
+            ("Øre", "ore"),
+            ("Łódź", "lodz"),
+            ("Æsir", "aesir"),
+            ("Œuvre", "oeuvre"),
+            ("Đorđe", "dorde"),
+            ("Þór", "thor"),
+            ("ẞ", "ss"),
+        ] {
+            assert_eq!(slugify(input), want, "{input}");
+        }
     }
 
     #[test]
