@@ -650,6 +650,12 @@ impl Site {
                 })
                 .collect()
         };
+        // Sized up front: growing the list would copy every page moved into it so far, each time it grows.
+        let loaded_pages = loaded_all
+            .iter()
+            .filter(|l| matches!(l, Ok(Some(_))))
+            .count();
+        pages.reserve(loaded_pages);
         for ((path, rel), loaded) in to_load.into_iter().zip(loaded_all) {
             let is_markdown = path.extension().is_some_and(|e| e == "md");
             match loaded {
