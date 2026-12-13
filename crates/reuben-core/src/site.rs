@@ -650,12 +650,14 @@ impl Site {
                 })
                 .collect()
         };
-        // Sized up front: growing the list would copy every page moved into it so far, each time it grows.
+        // Sized up front: growing the list would copy every page moved into it so far, each time it grows. Rounded up
+        // to the power of two that growing would have reached: glibc places a block by size, and an exact one, a few
+        // megabytes on a large site, left `serve` holding about 20 MB more after four edits.
         let loaded_pages = loaded_all
             .iter()
             .filter(|l| matches!(l, Ok(Some(_))))
             .count();
-        pages.reserve(loaded_pages);
+        pages.reserve(loaded_pages.next_power_of_two());
         for ((path, rel), loaded) in to_load.into_iter().zip(loaded_all) {
             let is_markdown = path.extension().is_some_and(|e| e == "md");
             match loaded {
