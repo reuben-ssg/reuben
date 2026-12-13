@@ -713,3 +713,34 @@ fn undated_page_under_prev_address_warns() {
     ]);
     assert!(build_report(&tmp).warnings.is_empty());
 }
+
+#[test]
+fn a_non_utf8_redirects_file_cant_take_rules() {
+    let tmp = site_of(&[("content/a.md", &fm("aliases: [\"/before/\"]", "a"))]);
+    tmp.child("static/_redirects")
+        .write_binary(b"/caf\xe9 /x 301\n")
+        .unwrap();
+    let errors = build(&tmp).unwrap_err().errors;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let message = errors[0].to_string();
+    assert!(
+        message.contains("UTF-8") && message.contains("rules = false"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_sites_own_rules_count_toward_the_cloudflare_limit() {
+    let own: String = (0..2000).map(|i| format!("/own{i} /x 302\n")).collect();
+    let tmp = site_of(&[
+        ("reuben.toml", "[redirects]\npages = false\n"),
+        ("static/_redirects", &own),
+        ("content/a.md", &fm("aliases: [\"/before/\"]", "a")),
+    ]);
+    let report = build_report(&tmp);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("2001")),
+        "{:?}",
+        report.warnings
+    );
+}

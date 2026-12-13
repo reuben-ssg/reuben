@@ -1975,7 +1975,17 @@ impl Site {
             ));
         }
         let existing = match statics.iter().find(|(rel, _)| rel == key) {
-            Some((_, src)) => Some(fs::read_to_string(src).map_err(|e| Error::new(src, e))?),
+            Some((_, src)) => Some(fs::read_to_string(src).map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => Error::new(
+                    src,
+                    ErrorKind::Config(
+                        "isn't UTF-8, so the rules for pages' `aliases` and `prev_address` can't be added to it; \
+                         save it as UTF-8, or set `[redirects] rules = false`"
+                            .into(),
+                    ),
+                ),
+                _ => Error::new(src, e),
+            })?),
             None => None,
         };
         let (text, count) = redirects::rules_text(&base, redirects, existing.as_deref());
