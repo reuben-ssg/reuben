@@ -657,3 +657,34 @@ fn a_bound_name_that_resolves_to_another_module() {
     h.write("content/a.md", &page("A", "# A\n\nThird.\n"));
     h.rebuild();
 }
+
+/// A link through a redirect gives a finding on the linking page, which a rebuild that reuses it must still get right
+/// when only the redirect set changed: with the site's own `_redirects` and `pages = false`, the output keys don't.
+#[test]
+fn link_findings_follow_redirects() {
+    let aliased =
+        |slug: &str| format!("---\ntitle: Hello\n{slug}aliases: [\"/posts/hello/\"]\n---\nHi.\n");
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"S\"\n[redirects]\npages = false\n"),
+        ("layouts/default.html", LAYOUT),
+        ("static/_redirects", "/a /b 302\n"),
+        (
+            "content/index.md",
+            &page("Home", "# Home\n\n[hello](/posts/hello/)\n"),
+        ),
+        ("content/blog/hello.md", &page("Hello", "# Hello\n\nHi.\n")),
+    ]);
+    assert!(!h.findings().contains("redirects to"));
+    h.write("content/blog/hello.md", &aliased(""));
+    h.rebuild();
+    assert!(
+        h.findings().contains("redirects to `/blog/hello/`"),
+        "{}",
+        h.findings()
+    );
+    h.write("content/blog/hello.md", &aliased("slug: hi\n"));
+    h.rebuild();
+    h.write("content/blog/hello.md", &page("Hello", "# Hello\n\nHi.\n"));
+    h.rebuild();
+    assert!(!h.findings().contains("redirects to"));
+}
