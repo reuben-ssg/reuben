@@ -28,6 +28,7 @@ pub mod math;
 pub mod merge;
 pub mod output;
 pub mod page;
+pub(crate) mod redirects;
 pub mod route;
 pub(crate) mod scan;
 pub mod script;

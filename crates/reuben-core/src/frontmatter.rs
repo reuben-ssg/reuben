@@ -37,6 +37,11 @@ struct RawFrontMatter {
     /// Binds the page's modules, so it is kept out of `extra`. The site reads it before typing the front matter.
     #[serde(default, rename = "modules")]
     _modules: Option<serde::de::IgnoredAny>,
+    /// Redirects to the page, which the site reads before typing the front matter, so kept out of `extra` too.
+    #[serde(default, rename = "aliases")]
+    _aliases: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "prev_address")]
+    _prev_address: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -288,6 +293,12 @@ mod raw_tests {
     fn modules_is_reserved() {
         let p = parse("---\ntitle: Hi\nmodules: [price]\n---\n").unwrap();
         assert!(!p.front_matter.extra.contains_key("modules"));
+    }
+
+    #[test]
+    fn redirect_fields_are_reserved() {
+        let p = parse("---\ntitle: Hi\naliases: [/a/]\nprev_address: 3\n---\n").unwrap();
+        assert!(p.front_matter.extra.is_empty());
     }
 
     #[test]

@@ -73,6 +73,9 @@ pub struct Page {
     /// A date prefix moved the page from the URL 0.6 gave it, [`Page::dated_url`], and neither its own `slug` nor an
     /// `address` is in effect for it. A flag rather than the URL, as every page carries it and few are moved.
     pub dated: bool,
+    /// The addresses that redirect to the page, `None` when it has none and nothing to warn about. Boxed, as nearly
+    /// every page has none.
+    pub redirects: Option<Box<PageRedirects>>,
     /// The file that set each front matter value, keyed by dotted path.
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
@@ -87,6 +90,18 @@ pub struct Page {
     /// The `modules` value of the page's own front matter, if it has one, whose names were resolved against the
     /// site's modules. Kept so a later load can resolve them again before it takes the page.
     pub(crate) own_modules: Option<Box<serde_json::Value>>,
+}
+
+/// A page's previous addresses, from its `aliases` and the `prev_address` in effect for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRedirects {
+    /// The page's own `aliases`, as written, each checked.
+    pub aliases: Box<[Box<str>]>,
+    /// The address `prev_address` gives the page, `None` when its file is the page's own.
+    pub prev: Option<Box<str>>,
+    /// Why `prev_address` gave the page no address, such as a missing `date`; `None` when the page has `aliases`,
+    /// which stand in for it.
+    pub prev_unknown: Option<Box<str>>,
 }
 
 /// Pages of an earlier load that a new load may take in place of reading them again: each one's own files (its
@@ -2794,6 +2809,10 @@ fn load_page_from(
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         merged.value.insert("title".into(), name.into());
     }
+    // `aliases` can only be the page's own, as a `_dir.toml` can't set them.
+    let own_aliases = raw.value.get("aliases");
+    // Cloned rather than removed, which would reorder the page's other fields.
+    let prev_address = merged.value.get("prev_address").cloned();
     let (front_matter, rules, modules) =
         match (frontmatter::from_value(merged.value), rules, modules) {
             (Ok(front_matter), Ok(rules), Ok(modules)) => (front_matter, rules, modules),
@@ -2812,12 +2831,21 @@ fn load_page_from(
         };
     let mut front_matter = front_matter;
     let mut sources = merged.sources;
-    let Placed { route, slug, dated } = place(
+    let Placed {
+        route,
+        slug,
+        dated,
+        redirects,
+    } = place(
         kind,
         path,
         rel,
         &mut front_matter,
         &mut sources,
+        RedirectFields {
+            aliases: own_aliases,
+            prev_address: prev_address.as_ref(),
+        },
         trailing_slash,
     )
     .map_err(|errors| LoadFailure {
@@ -2837,6 +2865,7 @@ fn load_page_from(
         route,
         slug,
         dated,
+        redirects,
         front_matter_sources: sources,
         draft_excluded: false,
         pre_block: None,
@@ -2846,21 +2875,32 @@ fn load_page_from(
     })
 }
 
-/// Where a page is written, the slug it shows, and whether its date prefix moved it from its 0.6 URL.
+/// Where a page is written, the slug it shows, whether its date prefix moved it from its 0.6 URL, and the addresses
+/// that redirect to it.
 struct Placed {
     route: Route,
     slug: String,
     dated: bool,
+    redirects: Option<Box<PageRedirects>>,
 }
 
-/// Routes a page by its `address`, `slug` and date prefix. A date prefix fills in a missing `date`, and the page is
-/// recorded as its source. Every problem with the slug or address is returned.
+/// A page's redirect fields, read before its front matter is typed: its own `aliases`, and the `prev_address` in
+/// effect for it, whose file is in the page's sources.
+struct RedirectFields<'a> {
+    aliases: Option<&'a serde_json::Value>,
+    prev_address: Option<&'a serde_json::Value>,
+}
+
+/// Routes a page by its `address`, `slug` and date prefix, and reads the addresses that redirect to it. A date prefix
+/// fills in a missing `date`, and the page is recorded as its source. Every problem with the slug, address, `aliases`
+/// or `prev_address` is returned; a `prev_address` that can't give this page an address is noted, not an error.
 fn place(
     kind: PageKind,
     path: &Path,
     rel: &Path,
     fm: &mut FrontMatter,
     sources: &mut BTreeMap<String, PathBuf>,
+    asked: RedirectFields,
     trailing_slash: bool,
 ) -> Result<Placed, Vec<Error>> {
     let fail = |message: String| Error::new(path, ErrorKind::Address(message));
@@ -2873,11 +2913,67 @@ fn place(
     let stem = rel
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-    let is_index = matches!(kind, PageKind::Markdown) && stem == "index";
-    let is_404 = matches!(kind, PageKind::Markdown) && rel == Path::new("404.md");
+    let is_template = matches!(kind, PageKind::Template { .. });
+    let is_index = !is_template && stem == "index";
+    let is_404 = !is_template && rel == Path::new("404.md");
 
-    if matches!(kind, PageKind::Template { .. }) || is_404 {
-        let mut errors = Vec::new();
+    let mut errors = Vec::new();
+    // Only a page a browser shows can be redirected to.
+    let html_page = !is_template || rel.extension().is_some_and(|e| e == "html");
+    let aliases: Box<[Box<str>]> = match asked.aliases {
+        Some(_) if !html_page => {
+            let name = rel.file_name().unwrap_or_default().to_string_lossy();
+            errors.push(fail(format!(
+                "`aliases` apply to Markdown pages and `.html` templates, so `{name}` can't set them"
+            )));
+            Box::default()
+        }
+        value => read_aliases(value).unwrap_or_else(|messages| {
+            errors.extend(messages.into_iter().map(fail));
+            Box::default()
+        }),
+    };
+    // `prev_address` follows `address`: an `index.md` honours only its own, and templates and `404.md` ignore an
+    // inherited one and can't set their own.
+    let prev_from = asked
+        .prev_address
+        .and_then(|_| sources.get("prev_address"))
+        .cloned();
+    let own_prev = prev_from.as_deref() == Some(path);
+    let prev_pattern = match (asked.prev_address, prev_from.as_deref()) {
+        (Some(_), Some(_)) if own_prev && (is_template || is_404) => {
+            errors.push(fail(if is_404 {
+                "`404.md` is always served at `/404.html`, so it can't set `prev_address`"
+                    .to_string()
+            } else {
+                "`prev_address` applies to Markdown pages only; a template keeps its path"
+                    .to_string()
+            }));
+            None
+        }
+        (Some(_), Some(_)) if !own_prev && (is_template || is_404 || is_index) => None,
+        (None | Some(serde_json::Value::Null), _) | (_, None) => None,
+        (Some(serde_json::Value::String(written)), Some(from)) => match Pattern::parse(written) {
+            Ok(pattern) => Some((pattern, written.as_str(), from)),
+            Err(e) if own_prev => {
+                errors.push(fail(e));
+                None
+            }
+            Err(e) => {
+                errors.push(fail(format!(
+                    "{e} (the `prev_address` `{written}` is set in {})",
+                    from.display()
+                )));
+                None
+            }
+        },
+        (Some(_), Some(_)) => {
+            errors.push(fail("`prev_address` must be a string".to_string()));
+            None
+        }
+    };
+
+    if is_template || is_404 {
         if own_address {
             errors.push(fail(if is_404 {
                 "`404.md` is always served at `/404.html`, so it can't set `address`".to_string()
@@ -2904,6 +3000,7 @@ fn place(
             route,
             slug,
             dated: false,
+            redirects: page_redirects(aliases, None, None),
         });
     }
 
@@ -2927,36 +3024,39 @@ fn place(
     if (fm.slug.is_some() || !is_index)
         && let Err(e) = check_slug(&slug)
     {
-        return Err(vec![fail(e)]);
+        errors.push(fail(e));
+        return Err(errors);
     }
     if is_index && own_address && rel == Path::new("index.md") {
-        return Err(vec![fail(
+        errors.push(fail(
             "the home page is always served at `/`, so it can't set `address`".to_string(),
-        )]);
+        ));
+        return Err(errors);
     }
+    let facts = Facts {
+        slug: &slug,
+        filename: &filename,
+        title: &fm.title,
+        date: fm.date.as_deref(),
+        rel_dir: rel.parent().unwrap_or(Path::new("")),
+        categories: fm.extra.get("categories"),
+    };
     let address = address_from
         .as_deref()
         .filter(|_| !is_index || own_address)
         .zip(fm.address.as_deref());
     let route = match address {
         Some((from, written)) => {
-            let facts = Facts {
-                slug: &slug,
-                filename: &filename,
-                title: &fm.title,
-                date: fm.date.as_deref(),
-                rel_dir: rel.parent().unwrap_or(Path::new("")),
-                categories: fm.extra.get("categories"),
-            };
             let expanded = Pattern::parse(written).and_then(|p| p.expand(&facts));
             match expanded {
                 Ok(a) => route_for_address(&a),
-                Err(e) if from == path => return Err(vec![fail(e)]),
                 Err(e) => {
-                    return Err(vec![fail(format!(
-                        "{e} (the address `{written}` is set in {})",
-                        from.display()
-                    ))]);
+                    errors.push(fail(if from == path {
+                        e
+                    } else {
+                        format!("{e} (the address `{written}` is set in {})", from.display())
+                    }));
+                    return Err(errors);
                 }
             }
         }
@@ -2965,22 +3065,112 @@ fn place(
     };
     // A page with neither keeps its 0.6 path unchecked.
     let moved = address.is_some() || fm.slug.is_some();
-    if moved
-        && let Some(bad) = route.file.components().find_map(|c| match c {
-            Component::Normal(s) => {
-                let s = s.to_string_lossy();
-                s.contains(['\\', ':']).then(|| s.into_owned())
-            }
-            other => Some(other.as_os_str().to_string_lossy().into_owned()),
-        })
-    {
-        return Err(vec![fail(format!(
-            "the address builds to `{}`, and `{bad}` isn't a plain folder or file name (no `\\` or `:`)",
-            route.file.display()
-        ))]);
+    if moved && let Err(e) = check_file_names(&route.file) {
+        errors.push(fail(e));
     }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let (prev, prev_unknown) = match prev_pattern {
+        None => (None, None),
+        Some((pattern, written, from)) => {
+            let prev = pattern.expand(&facts).and_then(|a| {
+                let file = route_for_address(&a).file;
+                check_file_names(&file).map(|()| (a, file))
+            });
+            match prev {
+                Ok((_, file)) if same_file(&file, &route.file) => (None, None),
+                Ok((a, _)) => (Some(a.into_boxed_str()), None),
+                Err(e) => {
+                    let set_in = if own_prev {
+                        String::new()
+                    } else {
+                        format!(", set in {},", from.display())
+                    };
+                    let why = format!("`prev_address` `{written}`{set_in} gives no address: {e}");
+                    (None, Some(why.into_boxed_str()))
+                }
+            }
+        }
+    };
     let dated = prefix.is_some() && fm.slug.is_none() && address.is_none();
-    Ok(Placed { route, slug, dated })
+    Ok(Placed {
+        route,
+        slug,
+        dated,
+        redirects: page_redirects(aliases, prev, prev_unknown),
+    })
+}
+
+/// A page's own `aliases`, each checked; every problem is returned.
+fn read_aliases(value: Option<&serde_json::Value>) -> Result<Box<[Box<str>]>, Vec<String>> {
+    let not_a_list = || vec!["`aliases` must be a list of addresses".to_string()];
+    let items = match value {
+        None | Some(serde_json::Value::Null) => return Ok(Box::default()),
+        Some(serde_json::Value::Array(items)) => items,
+        Some(_) => return Err(not_a_list()),
+    };
+    let mut aliases = Vec::with_capacity(items.len());
+    let mut errors = Vec::new();
+    for item in items {
+        match item.as_str() {
+            Some(alias) => match crate::redirects::check_alias(alias) {
+                Ok(()) => aliases.push(Box::from(alias)),
+                Err(e) => errors.push(e),
+            },
+            None => errors.extend(not_a_list()),
+        }
+    }
+    if errors.is_empty() {
+        Ok(aliases.into_boxed_slice())
+    } else {
+        Err(errors)
+    }
+}
+
+/// The page's redirects, or `None` when there are none and nothing to note.
+fn page_redirects(
+    aliases: Box<[Box<str>]>,
+    prev: Option<Box<str>>,
+    prev_unknown: Option<Box<str>>,
+) -> Option<Box<PageRedirects>> {
+    // Its own aliases stand in for a previous address `prev_address` couldn't give.
+    let prev_unknown = prev_unknown.filter(|_| aliases.is_empty());
+    (!aliases.is_empty() || prev.is_some() || prev_unknown.is_some()).then(|| {
+        Box::new(PageRedirects {
+            aliases,
+            prev,
+            prev_unknown,
+        })
+    })
+}
+
+/// Whether two output files are the same file on a case-insensitive filesystem.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let lower = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    lower(a) == lower(b)
+}
+
+/// Every folder and file name in an output path is a plain name, which no `\` or `:` is in.
+pub(crate) fn check_file_names(file: &Path) -> Result<(), String> {
+    let bad = file.components().find_map(|c| match c {
+        Component::Normal(s) => {
+            let s = s.to_string_lossy();
+            s.contains(['\\', ':']).then(|| s.into_owned())
+        }
+        other => Some(other.as_os_str().to_string_lossy().into_owned()),
+    });
+    match bad {
+        None => Ok(()),
+        Some(bad) => Err(format!(
+            "the address builds to `{}`, and `{bad}` isn't a plain folder or file name (no `\\` or `:`)",
+            file.display()
+        )),
+    }
 }
 
 /// A page's 0.6 slug: the last segment of its URL.
@@ -3152,6 +3342,7 @@ mod tests {
             route: route_for_template(Path::new("side.css"), true),
             slug: "side.css".into(),
             dated: false,
+            redirects: None,
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
             pre_block: None,

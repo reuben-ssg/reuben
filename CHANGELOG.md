@@ -13,12 +13,17 @@ A bad pattern in a `_dir.toml` is one error naming that file, and a page that ca
 `slug` in front matter replaces the last segment of a page's address and is what `page.slug` shows; it is front matter only, so `slug` in a `_dir.toml` is an error.
 A `slug` or `address` can't hold `\`, `?` or `#`, and no folder or file name in the resulting path can hold `\` or `:`.
 A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` to `2024-05-01`, unless front matter sets one, and its slug to `hello`, so it is served at `/blog/hello/`; only a real calendar date at the very start counts.
+`aliases` in a page's front matter lists the previous addresses that redirect to it, such as `["/2019/hello.html", "/posts/hello/"]`; each is one exact site-relative address with no `:token`, and Markdown pages and `.html` templates can set them, but a `_dir.toml` can't.
+`prev_address` sets a pattern, in the same syntax as `address`, for the address each Markdown page had before, in a `_dir.toml` or a page's own front matter.
+Set beside `address`, as in `address = "/:year/:month/:slug/"` with `prev_address = "/:year/:month/:day/:slug.html"`, it moves a folder to new addresses in one step, keeping each page reachable from its previous one.
+A previous address that is the page's own is skipped, and a page that `prev_address` can't give an address, such as one without a `date` under `:year`, is noted rather than an error.
 
 ### Changed scripting
 
 `slug` and `address` are no longer free-form extra front matter fields (breaking): a site that used `slug` as a field of its own now gets it used as the page's slug, which moves the page, and `address` sets the page's address.
 A site that kept something else in `address`, a street address say, now gets an error on every such page (breaking); rename the field.
 Scripts can no longer read it as `page.address`, so read it under its new name.
+`aliases` and `prev_address` are no longer free-form extra front matter fields either (breaking): scripts can't read them as `page.aliases` or `page.prev_address`, and a site that kept something else under either name now gets them read as redirects; rename the field.
 
 A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
 An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
@@ -99,6 +104,7 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `script::IncludedHeading` gained a `scope` field, the byte range of the include copy whose `#fragment` links are renamed with the heading.
 `reuben_a11y::LinkKeys::Candidates` is a struct variant with `exact` and `other` key lists in place of a tuple of keys (breaking).
 `FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
+`site::Page` gained a `redirects` field, an `Option<Box<site::PageRedirects>>` holding the page's checked `aliases`, the address `prev_address` gives it as `prev`, and as `prev_unknown` why `prev_address` gave none.
 
 ## 0.6.0 (2026-12-07)
 
