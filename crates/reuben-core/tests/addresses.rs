@@ -568,6 +568,8 @@ fn a_path_that_leaves_the_output_folder_is_an_address_error() {
     }
 }
 
+// `c:x.md` can't exist on Windows, where NTFS reads the colon as an alternate data stream.
+#[cfg(not(windows))]
 #[test]
 fn a_token_that_fills_in_a_drive_prefix_is_an_address_error() {
     let tmp = site_of(&[
