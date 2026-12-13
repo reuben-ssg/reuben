@@ -84,6 +84,10 @@ Criterion reports no significant change on the `build` benchmark at any size or 
 The same 5,000-page site with `trailing_slash = false` builds in the same time and peaks 2.4 MB higher, for the warnings its slash-form links now get.
 The machine was busier than usual during this run, so differences under about 5% are within its noise.
 
+Redirects, measured the same way against the commit before them, for a site that uses none of their features: `reuben build` on a 5,000-page site takes 0.99 s and 87.4 MB at its peak, against 0.97 s and 87.4 MB (medians of five runs), within the spread of 0.93 s to 1.05 s across both.
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
+`reuben serve` on the 10,000-page site reports a median of 210 ms for a one-page edit, against 216.5 ms, within the spread of twelve edits each; it holds 200.7 MB after its first build either way, and 247.4 MB after four edits, against 246.8 MB (medians of three runs).
+
 ### Fixed
 
 The `shadowed-function` warning now also catches a method-style function that uses `this`, such as `fn len() { this.len() }`, which replaces the built-in `len` for method calls.
