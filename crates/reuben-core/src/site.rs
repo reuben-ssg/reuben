@@ -1577,10 +1577,7 @@ impl Site {
                         &base,
                         links,
                         |key| output.files.contains_key(Path::new(key)),
-                        |key| match redirect_targets.is_empty() {
-                            true => None,
-                            false => redirect_to(key),
-                        },
+                        redirect_to,
                     )
                 }
                 _ => Vec::new(),
@@ -3270,6 +3267,8 @@ fn place(
                         let from = root.and_then(|r| from.strip_prefix(r).ok()).unwrap_or(from);
                         format!(" (set in {})", from.to_string_lossy().replace('\\', "/"))
                     };
+                    // The expansion's reason names "the address", which here is the `prev_address` pattern.
+                    let e = e.replacen("the address ", "the pattern ", 1);
                     let why = format!("`prev_address` `{written}`{set_in}: {e}");
                     (None, Some(why.into_boxed_str()))
                 }

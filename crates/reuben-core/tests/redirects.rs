@@ -700,12 +700,27 @@ fn undated_page_under_prev_address_warns() {
         .filter(|w| w.contains("prev_address"))
         .collect();
     assert_eq!(warned.len(), 1, "{:?}", report.warnings);
-    let w = warned[0];
-    assert!(w.starts_with("content/blog/x.md "), "{w}");
-    assert!(w.contains("`/:year/:slug/`"), "{w}");
-    assert!(w.contains("content/blog/_dir.toml"), "{w}");
-    assert!(w.contains("date"), "{w}");
-    assert!(w.contains("aliases"), "{w}");
+    let x_warning = "content/blog/x.md gets no redirect from `prev_address` `/:year/:slug/` \
+                     (set in content/blog/_dir.toml): the pattern uses a date token but the page has no `date`; \
+                     give it an `aliases` entry if it had a previous address";
+    assert_eq!(warned[0], x_warning);
+
+    // Its own `prev_address` names no file, and warned pages come in source order.
+    let tmp = site_of(&[
+        dir_toml,
+        ("content/blog/x.md", &page("x")),
+        ("content/a.md", &fm("prev_address: /:year/a/", "a")),
+    ]);
+    let report = build_report(&tmp);
+    assert_eq!(
+        report.warnings,
+        [
+            "content/a.md gets no redirect from `prev_address` `/:year/a/`: \
+             the pattern uses a date token but the page has no `date`; \
+             give it an `aliases` entry if it had a previous address",
+            x_warning,
+        ]
+    );
 
     let tmp = site_of(&[
         dir_toml,

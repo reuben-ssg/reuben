@@ -262,8 +262,7 @@ pub fn unbuilt_links<'r>(
             else {
                 return None;
             };
-            // Checked first, since a redirect page may be built at the same file.
-            let message = if let Some(to) = exact.iter().find_map(|k| redirected(k)) {
+            let through = |to: &str| {
                 let kind = match link.kind {
                     LinkKind::Anchor => "links to",
                     LinkKind::Resource => "references",
@@ -272,8 +271,15 @@ pub fn unbuilt_links<'r>(
                     "{kind} `{}`, which redirects to `{to}`; link to the page",
                     link.href
                 )
+            };
+            // A redirect is checked before what's built, since a redirect page may be built at the same file; the
+            // other form of a redirect's address is one too, as hosts match a rule with or without the slash.
+            let message = if let Some(to) = exact.iter().find_map(|k| redirected(k)) {
+                through(to)
             } else if exact.iter().any(|k| built_exists(k)) {
                 return None;
+            } else if let Some(to) = other.iter().find_map(|k| redirected(k)) {
+                through(to)
             } else if other.iter().any(|k| built_exists(k)) {
                 other_form_message(&link.href)
             } else {
@@ -774,6 +780,12 @@ mod tests {
             link("/2019/hello.html"),
             link("/2019/hello.html#top"),
             link("/blog/hello/"),
+            link("/2019/hello"),
+            LocalLink {
+                href: "/2019/hello.html".into(),
+                line: 2,
+                kind: LinkKind::Resource,
+            },
         ];
         let built = ["2019/hello.html", "blog/hello/index.html", "index.html"];
         let found = unbuilt_links(
@@ -791,6 +803,8 @@ mod tests {
             [
                 "links to `/2019/hello.html`, which redirects to `/blog/hello/`; link to the page",
                 "links to `/2019/hello.html#top`, which redirects to `/blog/hello/`; link to the page",
+                "links to `/2019/hello`, which redirects to `/blog/hello/`; link to the page",
+                "references `/2019/hello.html`, which redirects to `/blog/hello/`; link to the page",
             ]
         );
         assert!(found.iter().all(|f| f.rule == Rule::LinkTarget));

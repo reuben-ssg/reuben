@@ -688,7 +688,7 @@ fn link_to_a_redirect_is_a_warning() {
             ("reuben.toml", &format!("[redirects]\npages = {pages}\n")),
             (
                 "content/index.md",
-                &page("[old](/posts/hello/) and [new](@/blog/hello.md)"),
+                &page("[prev](/posts/hello/), [bare](/posts/hello) and [new](@/blog/hello.md)"),
             ),
             (
                 "content/blog/hello.md",
@@ -704,7 +704,10 @@ fn link_to_a_redirect_is_a_warning() {
             .collect();
         assert_eq!(
             found,
-            ["links to `/posts/hello/`, which redirects to `/blog/hello/`; link to the page"],
+            [
+                "links to `/posts/hello/`, which redirects to `/blog/hello/`; link to the page",
+                "links to `/posts/hello`, which redirects to `/blog/hello/`; link to the page",
+            ],
             "pages = {pages}"
         );
     }
