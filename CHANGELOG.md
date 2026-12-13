@@ -50,7 +50,7 @@ Link checks also resolve pages written as `.html` files under `trailing_slash = 
 `serve` now takes drafts, `static/` templates and pages whose front matter binds modules from the last load while their own files are unchanged, instead of reading them again on every rebuild, and a rebuild after a file comes or goes, or the config or a `_dir.toml` changes, looks at each file once instead of twice.
 `serve` keeps one copy of the findings between rebuilds instead of two.
 `build`, `check` and `serve` read each source file once when printing its warnings and stream them to stderr.
-A load sizes its page list up front instead of growing it, which copied the pages already in it each time; on a 10,000-page site this takes about 2.5 ms off every `serve` rebuild.
+A load sizes its page list up front instead of growing it, which copied the pages already in it each time; on a 10,000-page site the load's page-list step takes about 2.5 ms less on every `serve` rebuild.
 
 Measured on the same 4-core Intel i7-6700 running Linux as 0.6.0, with the CPU governor set to `performance`, alternating 0.6.0 and this release.
 `reuben build` on a 5,000-page site, with its warnings sent to a file, takes 1.13 s and 84.6 MB at its peak, against 1.64 s and 84.3 MB for 0.6.0 (medians of five runs).
@@ -62,6 +62,11 @@ On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuil
 An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
 Against the commit before the include fixes, on the same machine and governor, alternating the two: `reuben build` on a 5,000-page site takes 0.97 s and 86.7 MB at its peak, against 0.95 s and 86.3 MB (medians of five runs).
 Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages, and `reuben serve` uses 199 MB after its first build of the 10,000-page site either way.
+
+Page addresses, measured the same way against the commit before them, for a site that uses none of their features: `reuben build` on a 5,000-page site takes 0.96 s and 87.4 MB at its peak, against 0.98 s and 86.8 MB (medians of five runs).
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
+`reuben serve` on the 10,000-page site reports medians of 203 ms to 207 ms for a one-page edit across runs, against 201 ms to 205 ms, within the spread of the edits; it holds 247 MB after four edits, as the commit before does, and 201 MB after its first build, against 199 MB.
+The same 5,000-page site with `trailing_slash = false` builds in the same time and peaks 2.4 MB higher, for the warnings its slash-form links now get.
 The machine was busier than usual during this run, so differences under about 5% are within its noise.
 
 ### Fixed
