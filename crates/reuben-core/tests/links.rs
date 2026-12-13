@@ -680,3 +680,32 @@ fn plain_anchors_reach_pages_through_their_html_address() {
     let lines: Vec<usize> = got.iter().map(|g| g.0).collect();
     assert_eq!(lines, [6, 8], "{got:?}");
 }
+
+#[test]
+fn link_to_a_redirect_is_a_warning() {
+    for pages in [true, false] {
+        let tmp = site_of(&[
+            ("reuben.toml", &format!("[redirects]\npages = {pages}\n")),
+            (
+                "content/index.md",
+                &page("[old](/posts/hello/) and [new](@/blog/hello.md)"),
+            ),
+            (
+                "content/blog/hello.md",
+                "---\ntitle: Hello\naliases: [\"/posts/hello/\"]\n---\nhi\n",
+            ),
+        ]);
+        let report = build_report(&tmp).unwrap();
+        let found: Vec<&String> = report
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::LinkTarget)
+            .map(|f| &f.message)
+            .collect();
+        assert_eq!(
+            found,
+            ["links to `/posts/hello/`, which redirects to `/blog/hello/`; link to the page"],
+            "pages = {pages}"
+        );
+    }
+}

@@ -58,6 +58,7 @@ An output collision is now one error per output file naming every page or static
 A page written to a file while another output is written inside a folder of the same name, such as `/x.html` beside `/x.html/`, is now an error.
 A plain link using the other form of a page, such as `/about` for a page served at `/about/`, is now a `link-target` warning; it used to pass silently.
 Link checks also resolve pages written as `.html` files under `trailing_slash = false`.
+A link to an address that redirects, from a page's `aliases` or `prev_address`, is a `link-target` warning naming the page it redirects to, whether or not `[redirects] pages` writes a page there, so the site's own links skip the hop.
 
 ### Performance
 
@@ -115,6 +116,7 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
 `site::Page` gained a `redirects` field, an `Option<Box<site::PageRedirects>>` holding the page's checked `aliases`, the address `prev_address` gives it as `prev`, and as `prev_unknown` why `prev_address` gave none.
 `error::ErrorKind` gained `RedirectConflict` and `RedirectOverPage`.
+`check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to.
 `Config` gained a `redirects` field, a `config::RedirectsConfig` with `rules` and `pages`, so struct literals no longer compile.
 
 ## 0.6.0 (2026-12-07)

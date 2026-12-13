@@ -324,6 +324,8 @@ pub(crate) struct LinkCache {
     base: String,
     /// The source of every page the render merged, in path order.
     sources: Vec<PathBuf>,
+    /// Each redirect's file and the URL of the page it redirects to, sorted by file, which a link to the file names.
+    redirects: Vec<(PathBuf, Box<str>)>,
     /// How many findings those pages had, `link-target` and anchor ones included, without the script findings. They
     /// are sorted and without repeats, so one run per page, in `sources` order, since findings sort by path first;
     /// a list handed back to splice into must be that list, so it must have this many.
@@ -1543,6 +1545,21 @@ impl Site {
         // A failed build is missing pages, so a link to one would be reported as broken for no fault of the page.
         let check_links = errors.is_empty();
         let base = check::base_path(&self.config.base_url);
+        // Each redirect's file and the URL of the page it redirects to, sorted by file, empty without redirects.
+        let mut redirect_targets: Vec<(PathBuf, Box<str>)> = redirects
+            .iter()
+            .map(|r| {
+                let to = format!("{}{}", base.trim_end_matches('/'), r.page.route.url);
+                (r.file.clone(), to.into_boxed_str())
+            })
+            .collect();
+        redirect_targets.sort();
+        let redirect_to = |key: &str| -> Option<&str> {
+            let at = redirect_targets
+                .binary_search_by(|(file, _)| file.as_path().cmp(Path::new(key)))
+                .ok()?;
+            Some(&redirect_targets[at].1)
+        };
         #[cfg(test)]
         let mut checked = 0;
         #[cfg_attr(not(test), allow(unused_mut))]
@@ -1560,6 +1577,10 @@ impl Site {
                         &base,
                         links,
                         |key| output.files.contains_key(Path::new(key)),
+                        |key| match redirect_targets.is_empty() {
+                            true => None,
+                            false => redirect_to(key),
+                        },
                     )
                 }
                 _ => Vec::new(),
@@ -1601,6 +1622,7 @@ impl Site {
                         .zip(&order)
                         .all(|(s, &i)| s.as_os_str() == entries[i].page.source.as_os_str())
                     && last.keys.iter().eq(output.files.keys())
+                    && last.redirects == redirect_targets
             });
         let done = session.map(|s| {
             s.done
@@ -1675,6 +1697,7 @@ impl Site {
                 keys,
                 base,
                 sources,
+                redirects: redirect_targets,
                 len: page_findings.len(),
                 #[cfg(test)]
                 checked,
