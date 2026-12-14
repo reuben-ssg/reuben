@@ -1012,3 +1012,48 @@ fn a_clash_names_the_spelling_that_gets_a_rule() {
     assert_eq!(from, "/x.html");
     assert!(page.ends_with("static/x.html"), "{page:?}");
 }
+
+#[test]
+fn a_folder_clash_names_the_page_that_writes_the_file() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("aliases: [\"/a\"]", "a")),
+        ("content/b.md", &fm("aliases: [\"/a.html\"]", "b")),
+        ("content/c.md", &fm("aliases: [\"/a.html/x/\"]", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let folder: Vec<&Error> = errors
+        .iter()
+        .filter(|e| matches!(e.kind, ErrorKind::RedirectFolderConflict { .. }))
+        .collect();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectFolderConflict { from, .. },
+        },
+    ] = folder[..]
+    else {
+        panic!("expected one RedirectFolderConflict, got {errors:?}");
+    };
+    assert!(path.ends_with("content/b.md"), "{path:?}");
+    assert_eq!(from, "/a.html");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e.kind, ErrorKind::RedirectConflict { .. })),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_implicit_alias_under_the_reserved_folder_is_not_reported_twice() {
+    let tmp = site_of(&[(
+        "content/a.md",
+        &fm("address: /__reuben/x/\naliases: [\"/__reuben/x\"]", "a"),
+    )]);
+    let errors = build(&tmp).unwrap_err();
+    let reserved = errors
+        .iter()
+        .filter(|e| matches!(e.kind, ErrorKind::ReservedOutputPath(_)))
+        .count();
+    assert_eq!(reserved, 1, "{errors:?}");
+}

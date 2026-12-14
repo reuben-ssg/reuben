@@ -2400,7 +2400,11 @@ fn redirect_clashes(
         }
     }
     let mut errors = Vec::new();
-    for r in redirects.iter().filter(|r| is_reserved(&r.file)) {
+    // An implicit redirect writes no file; its page's own reserved file is reported already.
+    for r in redirects
+        .iter()
+        .filter(|r| !r.implicit && is_reserved(&r.file))
+    {
         errors.push(Error::new(
             &r.page.source,
             ErrorKind::ReservedOutputPath(r.file.clone()),

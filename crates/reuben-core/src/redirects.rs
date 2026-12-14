@@ -139,10 +139,12 @@ fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
             ));
         }
         if let Some(pages) = inside.get(key.as_ref()) {
+            // `inside` has only files that a redirect writes, so there is a written one to name.
+            let writer = group.iter().find(|r| !r.implicit).unwrap_or(&first);
             errors.push(Error::new(
-                &first.page.source,
+                &writer.page.source,
                 ErrorKind::RedirectFolderConflict {
-                    from: first.from.to_string(),
+                    from: writer.from.to_string(),
                     inside: pages.iter().map(|p| p.to_path_buf()).collect(),
                 },
             ));
