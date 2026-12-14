@@ -91,6 +91,7 @@ Criterion reports no significant change on the `build` benchmark at any size or 
 
 ### Fixed
 
+A page, static file or redirect under `__Reuben/` or any other case of the dev server's `__reuben/` folder is now an error too, since on macOS and Windows it is the same folder.
 The `shadowed-function` warning now also catches a method-style function that uses `this`, such as `fn len() { this.len() }`, which replaces the built-in `len` for method calls.
 A failing include is no longer reported for pages under a broken `_dir.toml`, whose own errors are already hidden, so the `_dir.toml` error stands alone.
 A sidecar function is now hidden from blocks only when it has the name and number of parameters of one of Reuben's helpers, so `fn escape(text, quote)` is callable from a block while `fn escape(text)` still is not.
