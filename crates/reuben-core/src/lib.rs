@@ -14,6 +14,7 @@ pub mod dirs;
 pub mod doc;
 pub mod error;
 pub mod explain;
+pub(crate) mod fmedit;
 pub mod frontmatter;
 pub mod headings;
 pub mod highlight;
