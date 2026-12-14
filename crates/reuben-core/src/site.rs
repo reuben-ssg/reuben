@@ -2268,7 +2268,7 @@ impl Site {
     /// Fails if two sources (pages or static files) would write the same output file, or if a redirect's file is one
     /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths as their
     /// [`output_key`]s; a redirect never joins them, as it is simply not written.
-    fn check_collisions(
+    pub(crate) fn check_collisions(
         &self,
         pages: &[&Page],
         drafts: bool,

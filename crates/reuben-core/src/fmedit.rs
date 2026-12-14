@@ -1,9 +1,6 @@
 //! Adds addresses to a page's `aliases` in its front matter, in the style the list is written in, and checks the
 //! result by parsing it again.
 
-// `mv` calls this when it plans a page move, which comes in the next part of the work.
-#![allow(dead_code)]
-
 use std::ops::Range;
 
 use serde_json::Value;

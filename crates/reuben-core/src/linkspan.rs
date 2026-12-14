@@ -4,9 +4,6 @@
 //! link's start reliably but not where its destination is, so the destination is read from the text after the link's
 //! own `]`, by CommonMark's rules, and kept only when it decodes to the URL comrak gave the link. A link that can't be
 //! placed that way is reported, never guessed.
-
-// `mv` reads these from its link edits, which come in the next part of the work.
-#![allow(dead_code)]
 //!
 //! Reference definitions have no node in comrak's tree, so each line that could be one is tried by parsing the page
 //! again with its destination replaced by a sentinel: it is a definition in use exactly when some link's URL becomes
@@ -844,6 +841,7 @@ pub(crate) fn html_dests(file: &str) -> Result<Vec<DestSpan>, Vec<Located>> {
 
 /// Checks that `edited` is `file` with exactly the destinations in `changed` (ranges in `file`, and their new text)
 /// replaced: every other byte the same, the same links in the same places, each holding what it should.
+#[cfg(test)]
 pub(crate) fn verify(
     file: &str,
     edited: &str,
@@ -854,6 +852,7 @@ pub(crate) fn verify(
 }
 
 /// [`verify`] for a layout.
+#[cfg(test)]
 pub(crate) fn verify_html(
     file: &str,
     edited: &str,
