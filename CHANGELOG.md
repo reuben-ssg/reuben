@@ -40,6 +40,12 @@ A file that changed, or a destination that appeared, between planning and moving
 If a rename fails, the renames and folders made before it are undone, so the site is as it was; if an edited file can't be put in place, every other one still is, and the error names where each waiting file is.
 Paths are relative to the site root, or to the current folder when it is inside the site, or absolute inside the site, and moving into an existing folder works as `mv` does.
 
+A table whose only key is `include`, anywhere below a config file's top level, is replaced by the TOML file it names, as in `menu = { include = "menus.toml" }` in `[params]` or `[collections]`.
+As a list item, the file's table becomes the item, or a file holding only `items = [...]` supplies several items at that point.
+Paths are relative to the file that holds the table and must stay inside the site; included files can include others, and can hold `include` globs of their own, whose matches merge into them.
+A cycle of includes is an error naming the whole chain, and an error from an included file, such as an unknown key, names that file.
+`reuben explain` shows a key an included file set at its line in that file.
+
 ### Changed scripting
 
 `slug` and `address` are no longer free-form extra front matter fields (breaking): a site that used `slug` as a field of its own now gets it used as the page's slug, which moves the page, and `address` sets the page's address.
@@ -73,6 +79,12 @@ A page written to a file while another output is written inside a folder of the 
 A plain link using the other form of a page, such as `/about` for a page served at `/about/`, is now a `link-target` warning; it used to pass silently.
 Link checks also resolve pages written as `.html` files under `trailing_slash = false`.
 A link to an address that redirects, from a page's `aliases` or `prev_address`, is a `link-target` warning naming the page it redirects to, whether or not `[redirects] pages` writes a page there, so the site's own links skip the hop; a link to the address's other form, such as `/posts/hello` for `/posts/hello/`, is one too.
+
+### Changed config
+
+A table whose only key is `include`, such as `x = { include = "a" }` in `[params]`, now includes that file (breaking); add a second key, or rename it, to keep it as a plain value.
+`include` at the top level of a config file is still a list of globs; a string there is now an error that points to include tables.
+Every config error is now reported in one run, where loading stopped at the first, and an error about `theme` or `params` names the file that set it.
 
 ### Performance
 
@@ -141,6 +153,8 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to (breaking).
 `Config` gained a `redirects` field, a `config::RedirectsConfig` with `rules` and `pages`, so struct literals no longer compile.
 The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of renames, edits, aliases, notes and problems, and makes it with `MovePlan::apply`.
+`config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
+`Config` gained `source_paths`, each included key's path inside its file, and `files`, every config file read, so struct literals no longer compile.
 
 ## 0.6.0 (2026-12-07)
 

@@ -248,9 +248,17 @@ impl Site {
                 continue;
             };
             let source = match self.config.sources.get(key) {
+                // A key an include table supplied is found by its path inside that file.
                 Some(file) => Source::Config {
                     file: file.clone(),
-                    line: texts.line(file, Format::Toml, key),
+                    line: texts.line(
+                        file,
+                        Format::Toml,
+                        self.config
+                            .source_paths
+                            .get(key)
+                            .map_or(key, String::as_str),
+                    ),
                 },
                 // Not set by any file: the built-in default.
                 None => Source::Computed,

@@ -83,6 +83,25 @@ fn four_layers_show_the_winner() {
 }
 
 #[test]
+fn a_key_from_an_include_table_shows_its_line_in_that_file() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "title = \"T\"\n[params]\nmenu = { include = \"config/menu.toml\" }\n",
+        ),
+        ("config/menu.toml", "# menu\n\n[docs]\nurl = \"/docs/\"\n"),
+        ("content/index.md", POST),
+    ]);
+    let ex = explain(&tmp, "content/index.md");
+    let url = entry(&ex, "site.params.menu.docs.url");
+    let Source::Config { file, line } = &url.source else {
+        panic!("{:?}", url.source);
+    };
+    assert_eq!(*file, tmp.path().join("config/menu.toml"));
+    assert_eq!(*line, Some(4));
+}
+
+#[test]
 fn names_come_in_the_documented_order() {
     let tmp = site(&[
         ("reuben.toml", "title = \"T\"\n"),

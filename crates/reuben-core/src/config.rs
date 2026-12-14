@@ -25,7 +25,13 @@ pub struct Config {
     pub redirects: RedirectsConfig,
     /// The accessibility rules that are on for every page, before a page's own switches.
     pub a11y: RuleSet,
+    /// The file that set each leaf key, by its dotted path.
     pub sources: BTreeMap<String, PathBuf>,
+    /// A key's dotted path inside the file that set it, for keys that file supplies through an include table,
+    /// where it differs from the key's path in the config.
+    pub source_paths: BTreeMap<String, String>,
+    /// Every config file read, in the order they were read.
+    pub files: Vec<PathBuf>,
 }
 
 /// The `[markdown]` table: every byte Reuben adds beyond the Markdown's own HTML is opt-in, except the accessibility
@@ -176,7 +182,7 @@ fn read_layer(path: &Path) -> Result<Option<Map<String, Value>>, Error> {
 
 /// Merges `reuben.toml`, its `include` globs, then `reuben.<env>.toml`, as `build` and `serve` read it.
 /// A missing `reuben.toml` or env file is fine; unknown keys in the merged result are errors so typos surface.
-pub fn load(root: &Path, env: Option<&str>) -> Result<Config, Error> {
+pub fn load(root: &Path, env: Option<&str>) -> Result<Config, Vec<Error>> {
     load_with(root, env, false)
 }
 
@@ -186,32 +192,93 @@ pub const LINT_RULES: [Rule; 2] = [Rule::MissingField, Rule::ShadowedFunction];
 
 /// [`load`], with `lint` saying whether this is `reuben check`, which turns the [`LINT_RULES`] on unless the site
 /// disables them. `build` and `serve` leave them off unless the site lists them in `a11y.enable`.
-pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, Error> {
+pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, Vec<Error>> {
+    load_traced(root, env, lint).0
+}
+
+/// The config files a load read, and the include targets it looked for and didn't find, whether or not the load
+/// worked, so `serve` can watch them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Trace {
+    pub files: Vec<PathBuf>,
+    pub missing: Vec<PathBuf>,
+}
+
+/// [`load_with`], with the [`Trace`] of what it read.
+pub fn load_traced(
+    root: &Path,
+    env: Option<&str>,
+    lint: bool,
+) -> (Result<Config, Vec<Error>>, Trace) {
+    let mut reader = Reader::new(root);
+    let loaded = load_from(&mut reader, root, env, lint);
+    let trace = Trace {
+        files: reader.files,
+        missing: reader.missing,
+    };
+    (loaded, trace)
+}
+
+fn load_from(
+    reader: &mut Reader,
+    root: &Path,
+    env: Option<&str>,
+    lint: bool,
+) -> Result<Config, Vec<Error>> {
     let path = root.join("reuben.toml");
     let mut layered = Layered::default();
     let mut includes = Vec::new();
 
-    if let Some(mut base) = read_layer(&path)? {
+    if let Some(mut base) = reader.read(&path)? {
         if let Some(globs) = base.remove("include") {
             includes = serde_json::from_value::<Vec<String>>(globs).map_err(|e| {
-                Error::new(
+                vec![Error::new(
                     &path,
-                    ErrorKind::Config(format!("`include` must be a list of globs: {e}")),
-                )
+                    ErrorKind::Config(format!(
+                        "`include` at the top level must be a list of globs: {e}; to include a file as a value, use a table such as `menu = {{ include = \"menu.toml\" }}`"
+                    )),
+                )]
             })?;
         }
-        layered.merge(base, &path);
+        reader.merge(&mut layered, base, &path);
     }
 
     for pattern in &includes {
-        for file in expand_glob(root, pattern, &path)? {
-            merge_layer(&mut layered, &file)?;
+        for file in expand_glob(root, pattern, &path).map_err(|e| vec![e])? {
+            merge_layer(reader, &mut layered, &file)?;
         }
     }
     if let Some(env) = env {
-        merge_layer(&mut layered, &root.join(format!("reuben.{env}.toml")))?;
+        merge_layer(
+            reader,
+            &mut layered,
+            &root.join(format!("reuben.{env}.toml")),
+        )?;
     }
+    let source_paths = reader.source_paths(&layered);
+    let files = reader.files.clone();
+    match finish(root, &path, layered, source_paths, files, lint) {
+        Ok(config) if reader.errors.is_empty() => Ok(config),
+        Ok(_) => Err(std::mem::take(&mut reader.errors)),
+        Err(mut errors) => {
+            let mut all = std::mem::take(&mut reader.errors);
+            all.append(&mut errors);
+            Err(all)
+        }
+    }
+}
 
+/// The merged layers, checked and turned into a [`Config`].
+fn finish(
+    root: &Path,
+    path: &Path,
+    layered: Layered,
+    source_paths: BTreeMap<String, String>,
+    files: Vec<PathBuf>,
+    lint: bool,
+) -> Result<Config, Vec<Error>> {
+    let path = path.to_path_buf();
+    let mut errors = Vec::new();
     let raw: Raw = serde_json::from_value(Value::Object(layered.value.clone())).map_err(|e| {
         let mistyped = layered
             .value
@@ -222,20 +289,21 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
         let blamed = blame(&layered, &e.to_string())
             .or(mistyped)
             .unwrap_or_else(|| path.clone());
-        Error::new(blamed, ErrorKind::Config(e.to_string()))
+        vec![Error::new(blamed, ErrorKind::Config(e.to_string()))]
     })?;
     let theme = raw.theme.map(|t| root.join(t));
     if let Some(theme) = &theme
         && !theme.is_dir()
     {
-        return Err(Error::new(
-            &path,
+        let blamed = layered.sources.get("theme").unwrap_or(&path);
+        errors.push(Error::new(
+            blamed,
             ErrorKind::Config(format!("theme `{}` is not a directory", theme.display())),
         ));
     }
     if let Err(message) = crate::css::targets(&raw.css.targets) {
         let blamed = layered.sources.get("css.targets").unwrap_or(&path);
-        return Err(Error::new(
+        errors.push(Error::new(
             blamed,
             ErrorKind::Config(format!("css.targets: {message}")),
         ));
@@ -260,7 +328,7 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
             .map(|id| format!("unknown accessibility rule `{id}`"))
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(Error::new(blamed, ErrorKind::Config(message)));
+        errors.push(Error::new(blamed, ErrorKind::Config(message)));
     }
     let mut problems = Vec::new();
     if raw.assets.headers && !raw.assets.hash {
@@ -281,7 +349,10 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
             .or_else(|| layered.sources.get("assets.headers"))
             .or_else(|| layered.sources.get("assets.hash"))
             .unwrap_or(&path);
-        return Err(Error::new(blamed, ErrorKind::Config(problems.join("; "))));
+        errors.push(Error::new(blamed, ErrorKind::Config(problems.join("; "))));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
     }
     Ok(Config {
         title: raw.title.unwrap_or_default(),
@@ -297,6 +368,8 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
         redirects: raw.redirects,
         a11y,
         sources: layered.sources,
+        source_paths,
+        files,
     })
 }
 
@@ -332,17 +405,341 @@ fn nested_path(value: &Map<String, Value>, key: &str) -> Option<String> {
     None
 }
 
-fn merge_layer(layered: &mut Layered, file: &Path) -> Result<(), Error> {
-    if let Some(layer) = read_layer(file)? {
+fn merge_layer(reader: &mut Reader, layered: &mut Layered, file: &Path) -> Result<(), Vec<Error>> {
+    if let Some(layer) = reader.read(file)? {
         if layer.contains_key("include") {
-            return Err(Error::new(
+            return Err(vec![Error::new(
                 file,
                 ErrorKind::Config("`include` is only allowed in `reuben.toml`".into()),
-            ));
+            )]);
         }
-        layered.merge(layer, file);
+        reader.merge(layered, layer, file);
     }
     Ok(())
+}
+
+/// Each leaf of an expanded value: its dotted path in the config, the file that set it, and its path in that file.
+type Leaves = Vec<(String, PathBuf, String)>;
+
+/// Reads config files, expanding include tables, and keeps every file read, every problem, and where each leaf came
+/// from.
+struct Reader {
+    root: PathBuf,
+    files: Vec<PathBuf>,
+    /// Include targets looked for and not found, for the watcher.
+    missing: Vec<PathBuf>,
+    errors: Vec<Error>,
+    /// The last layer's leaves, for `merge`.
+    leaves: Leaves,
+    /// Included leaves' paths inside their files, by config path, as of the last merge.
+    paths: BTreeMap<String, String>,
+}
+
+impl Reader {
+    fn new(root: &Path) -> Self {
+        Reader {
+            root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            files: Vec::new(),
+            missing: Vec::new(),
+            errors: Vec::new(),
+            leaves: Vec::new(),
+            paths: BTreeMap::new(),
+        }
+    }
+
+    /// One layer, its include tables expanded; a missing file is `None`, and an unreadable one an error. Problems
+    /// inside the layer are kept in `errors`, leaving the rest of it to merge.
+    fn read(&mut self, path: &Path) -> Result<Option<Map<String, Value>>, Vec<Error>> {
+        let Some(layer) = read_layer(path).map_err(|e| vec![e])? else {
+            return Ok(None);
+        };
+        self.files.push(path.to_path_buf());
+        let mut chain = vec![self.canonical(path)];
+        let (map, leaves) = self.expand_map(layer, path, "", "", &mut chain);
+        self.leaves = leaves;
+        Ok(Some(map))
+    }
+
+    /// Merges a layer, then gives each leaf an include table supplied its own file.
+    fn merge(&mut self, layered: &mut Layered, layer: Map<String, Value>, file: &Path) {
+        layered.merge(layer, file);
+        for (key, source, in_file) in std::mem::take(&mut self.leaves) {
+            self.paths.remove(&key);
+            if source != file && layered.sources.contains_key(&key) {
+                if in_file != key {
+                    self.paths.insert(key.clone(), in_file);
+                }
+                layered.sources.insert(key, source);
+            }
+        }
+    }
+
+    fn source_paths(&self, layered: &Layered) -> BTreeMap<String, String> {
+        self.paths
+            .iter()
+            .filter(|(k, _)| layered.sources.contains_key(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn expand_map(
+        &mut self,
+        map: Map<String, Value>,
+        file: &Path,
+        key: &str,
+        in_file: &str,
+        chain: &mut Vec<PathBuf>,
+    ) -> (Map<String, Value>, Leaves) {
+        let mut out = Map::new();
+        let mut leaves = Vec::new();
+        for (k, v) in map {
+            let key = join_key(key, &k);
+            let in_file = join_key(in_file, &k);
+            // A failed include table's key is left out, so it adds no type error of its own.
+            if let Some((v, mut l)) = self.expand(v, file, &key, &in_file, chain) {
+                leaves.append(&mut l);
+                out.insert(k, v);
+            }
+        }
+        (out, leaves)
+    }
+
+    /// `value`, set at `key` in the config and at `in_file` in `file`, with its include tables replaced; `None` when
+    /// it is an include table that failed.
+    fn expand(
+        &mut self,
+        value: Value,
+        file: &Path,
+        key: &str,
+        in_file: &str,
+        chain: &mut Vec<PathBuf>,
+    ) -> Option<(Value, Leaves)> {
+        let leaf = || vec![(key.to_string(), file.to_path_buf(), in_file.to_string())];
+        match value {
+            Value::Object(map) => match include_of(&map) {
+                Some(Ok(target)) => {
+                    let (map, leaves) = self.include(file, key, &target, chain)?;
+                    let leaves = if map.is_empty() {
+                        // An empty included table is a leaf of the file that holds it.
+                        leaf()
+                    } else {
+                        leaves
+                    };
+                    Some((Value::Object(map), leaves))
+                }
+                Some(Err(())) => {
+                    self.errors.push(Error::new(
+                        file,
+                        ErrorKind::Config(format!(
+                            "`{key}`: an include table's `include` is a file path, such as `{{ include = \"menu.toml\" }}`"
+                        )),
+                    ));
+                    None
+                }
+                None if map.is_empty() => Some((Value::Object(map), leaf())),
+                None => {
+                    let (map, leaves) = self.expand_map(map, file, key, in_file, chain);
+                    Some((Value::Object(map), leaves))
+                }
+            },
+            // A list is one leaf, of the file that holds it.
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let target = match &item {
+                        Value::Object(map) => match include_of(map) {
+                            Some(Ok(target)) => Some(target),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(target) = target else {
+                        if let Some((item, _)) = self.expand(item, file, key, in_file, chain) {
+                            out.push(item);
+                        }
+                        continue;
+                    };
+                    let Some((mut table, _)) = self.include(file, key, &target, chain) else {
+                        continue;
+                    };
+                    match table.remove("items") {
+                        Some(Value::Array(spliced)) if table.is_empty() => out.extend(spliced),
+                        Some(_) => {
+                            let named = file.parent().unwrap_or(Path::new("")).join(&target);
+                            self.errors.push(Error::new(
+                                named,
+                                ErrorKind::Config(
+                                    "`items` supplies list items only when it is the file's only key and holds a list; move the other keys into an item"
+                                        .into(),
+                                ),
+                            ));
+                        }
+                        None => out.push(Value::Object(table)),
+                    }
+                }
+                Some((Value::Array(out), leaf()))
+            }
+            value => Some((value, leaf())),
+        }
+    }
+
+    /// The table the file an include table in `file`, at `key`, names, expanded; `None` after an error.
+    fn include(
+        &mut self,
+        file: &Path,
+        key: &str,
+        target: &str,
+        chain: &mut Vec<PathBuf>,
+    ) -> Option<(Map<String, Value>, Leaves)> {
+        let named = file.parent().unwrap_or(Path::new("")).join(target);
+        let Ok(canonical) = named.canonicalize() else {
+            self.missing.push(named);
+            return self.fail(
+                file,
+                format!("`{key}`: the included `{target}` doesn't exist"),
+            );
+        };
+        if !canonical.starts_with(&self.root) {
+            return self.fail(
+                file,
+                format!("`{key}`: the included `{target}` is outside the site"),
+            );
+        }
+        self.load_value(file, &named, canonical, key, chain)
+    }
+
+    /// Reads `named` as a value at `key`, merging the files its own `include` globs match into it.
+    fn load_value(
+        &mut self,
+        holder: &Path,
+        named: &Path,
+        canonical: PathBuf,
+        key: &str,
+        chain: &mut Vec<PathBuf>,
+    ) -> Option<(Map<String, Value>, Leaves)> {
+        if chain.contains(&canonical) {
+            let mut names: Vec<String> = chain.iter().map(|p| self.shown(p)).collect();
+            names.push(self.shown(&canonical));
+            // The chain starts at the first file that repeats, so it reads as the cycle itself.
+            let first = names
+                .iter()
+                .position(|n| *n == self.shown(&canonical))
+                .unwrap_or(0);
+            let cycle = names[first..].join(" -> ");
+            return self.fail(holder, format!("`{key}`: includes form a cycle: {cycle}"));
+        }
+        let mut table = match read_layer(named) {
+            Ok(Some(table)) => table,
+            Ok(None) => {
+                self.missing.push(named.to_path_buf());
+                return self.fail(
+                    holder,
+                    format!(
+                        "`{key}`: the included `{}` doesn't exist",
+                        self.shown(named)
+                    ),
+                );
+            }
+            Err(e) => {
+                self.errors.push(e);
+                return None;
+            }
+        };
+        self.files.push(named.to_path_buf());
+        let globs = match table.remove("include") {
+            None => Vec::new(),
+            Some(globs) => match serde_json::from_value::<Vec<String>>(globs) {
+                Ok(globs) => globs,
+                Err(e) => {
+                    return self.fail(
+                        named,
+                        format!("`include` at the top level must be a list of globs: {e}"),
+                    );
+                }
+            },
+        };
+        chain.push(canonical);
+        let mut parts = vec![self.expand_map(table, named, key, "", chain)];
+        for pattern in &globs {
+            let matched = match expand_glob(&self.root.clone(), pattern, named) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.errors.push(e);
+                    continue;
+                }
+            };
+            for m in matched {
+                let c = self.canonical(&m);
+                if let Some(part) = self.load_value(named, &m, c, key, chain) {
+                    parts.push(part);
+                }
+            }
+        }
+        chain.pop();
+        if parts.len() == 1 {
+            return parts.pop();
+        }
+        // Tables merge, other values replace, as layers do; each surviving leaf keeps the file that set it.
+        let mut merged = Layered::default();
+        let mut by_part = Vec::new();
+        for (n, (map, leaves)) in parts.into_iter().enumerate() {
+            merged.merge(map, Path::new(&n.to_string()));
+            by_part.push(leaves);
+        }
+        let prefix = if key.is_empty() {
+            String::new()
+        } else {
+            format!("{key}.")
+        };
+        let mut leaves = Vec::new();
+        for (rel, part) in &merged.sources {
+            let n: usize = part.to_string_lossy().parse().unwrap_or(0);
+            let full = format!("{prefix}{rel}");
+            if let Some(found) = by_part[n].iter().find(|(k, _, _)| *k == full) {
+                leaves.push(found.clone());
+            }
+        }
+        Some((merged.value, leaves))
+    }
+
+    fn fail<T>(&mut self, path: &Path, message: String) -> Option<T> {
+        self.errors
+            .push(Error::new(path, ErrorKind::Config(message)));
+        None
+    }
+
+    fn canonical(&self, path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// A path as the site's author writes it: relative to the root, with `/`.
+    fn shown(&self, path: &Path) -> String {
+        let path = self.canonical(path);
+        path.strip_prefix(&self.root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+}
+
+/// A table's include target: `Some(Ok(path))` for an include table, `Some(Err(()))` for a table whose only key is
+/// `include` with a value that isn't a string, `None` for any other table.
+fn include_of(map: &Map<String, Value>) -> Option<Result<String, ()>> {
+    if map.len() != 1 {
+        return None;
+    }
+    match map.get("include")? {
+        Value::String(s) => Some(Ok(s.clone())),
+        _ => Some(Err(())),
+    }
+}
+
+fn join_key(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_string()
+    } else {
+        format!("{prefix}.{key}")
+    }
 }
 
 /// Matches are sorted by path so merge order doesn't depend on the filesystem.
@@ -390,7 +787,7 @@ mod tests {
         tmp.child("reuben.toml")
             .write_str("[css]\ntargets = \"not a query ###\"\n")
             .unwrap();
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.toml"), "{err}");
         assert!(err.to_string().contains("targets"), "{err}");
 
@@ -430,7 +827,7 @@ mod tests {
         tmp.child("reuben.toml")
             .write_str("titel = \"x\"\n")
             .unwrap();
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.to_string().contains("titel"), "{err}");
     }
 
@@ -448,7 +845,7 @@ mod tests {
     fn unknown_redirects_key_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[redirects]\npage = true\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.to_string().contains("page"), "{err}");
     }
 
@@ -501,7 +898,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "include = [\"config/*.toml\"]\n");
         write(&tmp, "config/1.toml", "include = [\"other/*.toml\"]\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.path.ends_with("config/1.toml"), "{err}");
     }
 
@@ -524,7 +921,7 @@ mod tests {
     fn unknown_collection_key_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[collections.blog]\nsrot = \"date\"\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.to_string().contains("srot"), "{err}");
     }
 
@@ -548,7 +945,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "include = [\"config/*.toml\"]\n");
         write(&tmp, "config/1.toml", "titel = \"x\"\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.path.ends_with("config/1.toml"), "{err}");
         assert!(err.to_string().contains("titel"), "{err}");
     }
@@ -562,7 +959,7 @@ mod tests {
             "reuben.production.toml",
             "[collections.blog]\nsrot = \"date\"\n",
         );
-        let err = load(tmp.path(), Some("production")).unwrap_err();
+        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         assert!(err.to_string().contains("srot"), "{err}");
     }
@@ -588,7 +985,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
         write(&tmp, "reuben.prod.toml", "trailing_slash = \"no\"\n");
-        let err = load(tmp.path(), Some("prod")).unwrap_err();
+        let err = load(tmp.path(), Some("prod")).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.prod.toml"), "{err}");
     }
 
@@ -629,7 +1026,7 @@ mod tests {
     fn markdown_unknown_key_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[markdown]\nmaths = true\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(matches!(err.kind, ErrorKind::Config(_)), "{err}");
         assert!(err.path.ends_with("reuben.toml"), "{err}");
         assert!(err.to_string().contains("maths"), "{err}");
@@ -640,7 +1037,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
         write(&tmp, "reuben.production.toml", "[markdown]\nmaths = true\n");
-        let err = load(tmp.path(), Some("production")).unwrap_err();
+        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         assert!(err.to_string().contains("maths"), "{err}");
     }
@@ -650,7 +1047,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "include = [\"config/*.toml\"]\n");
         write(&tmp, "config/1.toml", "[markdown]\nmaths = true\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.path.ends_with("config/1.toml"), "{err}");
     }
 
@@ -680,7 +1077,7 @@ mod tests {
     fn assets_headers_without_hash_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[assets]\nheaders = true\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(matches!(err.kind, ErrorKind::Config(_)), "{err}");
         assert!(
             err.to_string()
@@ -697,7 +1094,7 @@ mod tests {
             "reuben.toml",
             "[css]\nbundle = false\n[assets]\nhash = true\n",
         );
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(
             err.to_string()
                 .contains("`hash = true` needs `[css] bundle = true`"),
@@ -709,7 +1106,7 @@ mod tests {
     fn assets_bad_keep_glob_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[assets]\nkeep = [\"[x\"]\n");
-        let err = load(tmp.path(), None).unwrap_err();
+        let err = load(tmp.path(), None).unwrap_err().remove(0);
         assert!(err.to_string().contains("[x"), "{err}");
     }
 
@@ -721,7 +1118,7 @@ mod tests {
             "reuben.toml",
             "[assets]\nheaders = true\nkeep = [\"[x\"]\n",
         );
-        let text = load(tmp.path(), None).unwrap_err().to_string();
+        let text = load(tmp.path(), None).unwrap_err().remove(0).to_string();
         assert!(
             text.contains("`headers = true` needs `hash = true`"),
             "{text}"
@@ -734,10 +1131,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
         write(&tmp, "reuben.production.toml", "[css]\ntargts = []\n");
-        let err = load(tmp.path(), Some("production")).unwrap_err();
+        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         write(&tmp, "reuben.production.toml", "[a11y]\ndisabel = []\n");
-        let err = load(tmp.path(), Some("production")).unwrap_err();
+        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
     }
 
@@ -750,7 +1147,7 @@ mod tests {
             "reuben.production.toml",
             "[a11y]\nenable = [\"missing-field\", \"nope\"]\n",
         );
-        let err = load(tmp.path(), Some("production")).unwrap_err();
+        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         assert!(
             err.to_string()

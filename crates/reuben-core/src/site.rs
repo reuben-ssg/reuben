@@ -525,8 +525,7 @@ impl Site {
         let mut pages = Vec::new();
         let mut outcome = LoadOutcome::default();
 
-        let config =
-            config::load_with(root, opts.env.as_deref(), opts.lint).map_err(|e| vec![e])?;
+        let config = config::load_with(root, opts.env.as_deref(), opts.lint)?;
         let mut engine = ScriptEngine::new(root);
         engine.set_base_url(&config.base_url);
         engine.set_markdown(&config.markdown);
