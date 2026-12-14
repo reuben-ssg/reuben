@@ -477,3 +477,326 @@ fn a_symlinked_source_or_destination_folder_is_refused() {
     let (_, problems) = run(&tmp, "content/a.md", "content/linked/a.md");
     assert_eq!(kinds(&problems), ["Symlink"], "{problems:?}");
 }
+
+// Task 4: links to what moved.
+
+use std::collections::BTreeMap;
+
+use reuben_core::mv::{destination, link_edits};
+
+fn fm(body: &str) -> String {
+    format!("---\ntitle: T\n---\n{body}")
+}
+
+/// Every file the move edits, by its path after the move, with its whole text after the edits, and the problems.
+fn edited(tmp: &TempDir, from: &str, to: &str) -> (BTreeMap<String, String>, Vec<MoveProblem>) {
+    let site = Site::load(tmp.path()).unwrap();
+    let req = request(from, to);
+    let (moved, problems) = moved(&site, &req);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dest = destination(&site, &req).unwrap();
+    let (edits, problems) = link_edits(&site, &moved, &req.from, &dest);
+    let mut by_file: BTreeMap<String, (String, Vec<_>)> = BTreeMap::new();
+    for e in edits {
+        let key = e.file.to_string_lossy().replace('\\', "/");
+        let entry = by_file.entry(key).or_insert_with(|| {
+            (
+                std::fs::read_to_string(tmp.path().join(&e.source)).unwrap(),
+                Vec::new(),
+            )
+        });
+        entry.1.push((e.range, e.text));
+    }
+    let files = by_file
+        .into_iter()
+        .map(|(file, (mut text, mut changes))| {
+            changes.sort_by_key(|c| std::cmp::Reverse(c.0.start));
+            for (range, new) in changes {
+                text.replace_range(range, &new);
+            }
+            (file, text)
+        })
+        .collect();
+    (files, problems)
+}
+
+fn ok_edits(tmp: &TempDir, from: &str, to: &str) -> BTreeMap<String, String> {
+    let (files, problems) = edited(tmp, from, to);
+    assert!(problems.is_empty(), "{problems:?}");
+    files
+}
+
+fn expect(files: &BTreeMap<String, String>, want: &[(&str, &str)]) {
+    let want: BTreeMap<String, String> = want
+        .iter()
+        .map(|(f, t)| (f.to_string(), t.to_string()))
+        .collect();
+    assert_eq!(*files, want);
+}
+
+#[test]
+fn source_links_to_a_moved_page_follow_it() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("no links\n")),
+        (
+            "content/b.md",
+            &fm("[x](@/a.md) [y](@/a.md#top) [z](a.md) [q](a.md?v=1)\n"),
+        ),
+        (
+            "content/docs/c.md",
+            &fm("[w](../a.md) and [r]\n\n[r]: ../a.md\n"),
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/blog/a.md");
+    expect(
+        &files,
+        &[
+            (
+                "content/b.md",
+                &fm("[x](@/blog/a.md) [y](@/blog/a.md#top) [z](blog/a.md) [q](blog/a.md?v=1)\n"),
+            ),
+            (
+                "content/docs/c.md",
+                &fm("[w](../blog/a.md) and [r]\n\n[r]: ../blog/a.md\n"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_moved_pages_own_relative_links_are_kept_right() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/a.md",
+            &fm("[s](b.md) [self](a.md#x) [r](@/b.md) <a href=\"b.md\">raw</a>\n"),
+        ),
+        ("content/b.md", &fm("")),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/blog/z.md");
+    expect(
+        &files,
+        &[(
+            "content/blog/z.md",
+            &fm("[s](../b.md) [self](z.md#x) [r](@/b.md) <a href=\"b.md\">raw</a>\n"),
+        )],
+    );
+}
+
+#[test]
+fn a_moved_folder_keeps_its_inner_links_and_fixes_rooted_ones() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/docs/a.md",
+            &fm("[b](b.md) [r](@/docs/b.md) [o](../other.md)\n"),
+        ),
+        ("content/docs/b.md", &fm("")),
+        ("content/docs/_card.md", "[a](@/docs/a.md)\n"),
+        (
+            "content/other.md",
+            &fm("[a](@/docs/a.md) [rel](docs/b.md) [x](@/docs/missing.md)\n"),
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/docs", "content/guide");
+    expect(
+        &files,
+        &[
+            ("content/guide/_card.md", "[a](@/guide/a.md)\n"),
+            (
+                "content/guide/a.md",
+                &fm("[b](b.md) [r](@/guide/b.md) [o](../other.md)\n"),
+            ),
+            (
+                "content/other.md",
+                &fm("[a](@/guide/a.md) [rel](guide/b.md) [x](@/docs/missing.md)\n"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn includes_are_rewritten_too() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "includes/note.md",
+            "See [a](@/a.md) and <a href=\"@/a.md#t\">this</a>.\n",
+        ),
+        ("content/_card.md", "[a](@/a.md)\n"),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/b.md");
+    expect(
+        &files,
+        &[
+            ("content/_card.md", "[a](@/b.md)\n"),
+            (
+                "includes/note.md",
+                "See [a](@/b.md) and <a href=\"@/b.md#t\">this</a>.\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn links_to_a_moved_static_file_under_every_base_path() {
+    let tmp = site_of(&[
+        ("reuben.toml", "base_url = \"https://x.github.io/repo/\"\n"),
+        (
+            "reuben.prod.toml",
+            "base_url = \"https://example.org/site/\"\n",
+        ),
+        ("static/img/a.png", "png"),
+        (
+            "content/index.md",
+            &fm(
+                "![a](/img/a.png) ![r](img/a.png) ![b](/repo/img/a.png) ![p](/site/img/a.png?v=2)\n",
+            ),
+        ),
+        (
+            "content/docs/p.md",
+            &fm("![u](../img/a.png) <img src=\"/img/a.png\"> ![o](/img/other.png)\n"),
+        ),
+        ("includes/n.md", "![a](/img/a.png)\n"),
+        (
+            "layouts/base.html",
+            "<html><img src=\"/repo/img/a.png\" alt=\"\">{{ page.content }}</html>\n",
+        ),
+    ]);
+    let files = ok_edits(&tmp, "static/img/a.png", "static/pics/b.png");
+    expect(
+        &files,
+        &[
+            (
+                "content/docs/p.md",
+                &fm("![u](../img/a.png) <img src=\"/pics/b.png\"> ![o](/img/other.png)\n"),
+            ),
+            (
+                "content/index.md",
+                &fm(
+                    "![a](/pics/b.png) ![r](pics/b.png) ![b](/repo/pics/b.png) ![p](/site/pics/b.png?v=2)\n",
+                ),
+            ),
+            ("includes/n.md", "![a](/pics/b.png)\n"),
+            (
+                "layouts/base.html",
+                "<html><img src=\"/repo/pics/b.png\" alt=\"\">{{ page.content }}</html>\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_content_asset_beside_a_moved_page_is_still_reached() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/index.md", &fm("![p](pic.png)\n")),
+        ("content/blog/pic.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "content/blog/index.md", "content/news/index.md");
+    expect(
+        &files,
+        &[("content/news/index.md", &fm("![p](../blog/pic.png)\n"))],
+    );
+}
+
+#[test]
+fn new_names_are_encoded_and_unchanged_ones_keep_their_bytes() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            &fm("[a](/my%7Edir/a.png) [b](</my%7Edir/a.png>) <img src='/my%7Edir/a.png'>\n"),
+        ),
+        ("static/my~dir/a.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "static/my~dir/a.png", "static/my~dir/a b.png");
+    expect(
+        &files,
+        &[(
+            "content/index.md",
+            &fm(
+                "[a](/my%7Edir/a%20b.png) [b](</my%7Edir/a%20b.png>) <img src='/my%7Edir/a%20b.png'>\n",
+            ),
+        )],
+    );
+}
+
+#[test]
+fn links_that_need_no_change_are_left_alone() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "content/x.md",
+            &fm("[n](@/blog/a.md) <a href=\"a.md\">raw</a> [e](https://e.org/a.md) [h](#a)\n"),
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/blog/a.md");
+    expect(&files, &[]);
+}
+
+#[test]
+fn a_destination_holding_a_block_stops_a_page_move() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "content/x.md",
+            &fm("{% let base = \"@/\"; %}\n\n[x]({{ base }}a.md)\n"),
+        ),
+    ]);
+    let (_, problems) = edited(&tmp, "content/a.md", "content/b.md");
+    assert_eq!(kinds(&problems), ["Placeholder"], "{problems:?}");
+    assert!(
+        problems[0].to_string().contains("content/x.md:6"),
+        "{}",
+        problems[0]
+    );
+    // A static move leaves a link that a block makes as it is.
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            &fm("{% let base = \"/\"; %}\n\n![x]({{ base }}a.png)\n"),
+        ),
+        ("static/a.png", "png"),
+    ]);
+    let (_, problems) = edited(&tmp, "static/a.png", "static/b.png");
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn drafts_and_templates_are_rewritten_and_a_theme_is_not() {
+    let tmp = site_of(&[
+        ("reuben.toml", "theme = \"t\"\n"),
+        (
+            "t/layouts/page.html",
+            "<img src=\"/img/a.png\">{{ page.content }}\n",
+        ),
+        ("content/index.md", &fm("")),
+        (
+            "content/d.md",
+            "---\ntitle: D\ndraft: true\n---\n![a](/img/a.png)\n",
+        ),
+        (
+            "static/feed.xml",
+            "---\ntitle: F\n---\n<link href=\"/img/a.png\"/>{{ page.title }}\n",
+        ),
+        ("static/img/a.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "static/img/a.png", "static/img/b.png");
+    expect(
+        &files,
+        &[
+            (
+                "content/d.md",
+                "---\ntitle: D\ndraft: true\n---\n![a](/img/b.png)\n",
+            ),
+            (
+                "static/feed.xml",
+                "---\ntitle: F\n---\n<link href=\"/img/b.png\"/>{{ page.title }}\n",
+            ),
+        ],
+    );
+}

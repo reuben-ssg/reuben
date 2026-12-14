@@ -68,6 +68,7 @@ fn line_of(starts: &[usize], offset: usize) -> usize {
 /// A page's body as the build parses it, with the way back from the parsed text to the file.
 struct Parsed<'f> {
     file: &'f str,
+    front_matter: bool,
     body_line: usize,
     body_start: usize,
     file_starts: Vec<usize>,
@@ -77,15 +78,21 @@ struct Parsed<'f> {
 }
 
 impl<'f> Parsed<'f> {
-    fn new(file: &'f str, math: bool) -> Result<Self, Vec<Located>> {
-        let raw = frontmatter::parse_raw(file).map_err(|_| vec![Located { line: 1 }])?;
-        let body = raw.body;
+    fn new(file: &'f str, math: bool, front_matter: bool) -> Result<Self, Vec<Located>> {
+        let (body, body_line) = match front_matter {
+            true => {
+                let raw = frontmatter::parse_raw(file).map_err(|_| vec![Located { line: 1 }])?;
+                (raw.body, raw.body_line)
+            }
+            false => (file, 1),
+        };
         let code = page::code_ranges(body, math);
-        let extracted = blocks::extract(body, raw.body_line, &code)
+        let extracted = blocks::extract(body, body_line, &code)
             .map_err(|e| vec![Located { line: e.span.line }])?;
         Ok(Self {
             file,
-            body_line: raw.body_line,
+            front_matter,
+            body_line,
             // The body is a slice of the file, after the BOM and front matter.
             body_start: body.as_ptr() as usize - file.as_ptr() as usize,
             file_starts: line_starts(file),
@@ -213,7 +220,70 @@ enum Target {
 /// and in raw HTML. Each is checked by splicing a sentinel into every span and parsing again: exactly the nodes it
 /// should make must change, and nothing else.
 pub(crate) fn markdown_dests(file: &str, math: bool) -> Result<Vec<DestSpan>, Vec<Located>> {
-    let parsed = Parsed::new(file, math)?;
+    dests_in(Parsed::new(file, math, true)?, math)
+}
+
+/// [`markdown_dests`] for an include, which has no front matter.
+pub(crate) fn include_dests(file: &str, math: bool) -> Result<Vec<DestSpan>, Vec<Located>> {
+    dests_in(Parsed::new(file, math, false)?, math)
+}
+
+/// [`html_dests`] for a template, after its front matter.
+pub(crate) fn template_dests(file: &str) -> Result<Vec<DestSpan>, Vec<Located>> {
+    let raw = frontmatter::parse_raw(file).map_err(|_| vec![Located { line: 1 }])?;
+    let start = raw.body.as_ptr() as usize - file.as_ptr() as usize;
+    let lines = raw.body_line - 1;
+    let spans = html_dests(raw.body).map_err(|e| {
+        e.into_iter()
+            .map(|l| Located {
+                line: l.line + lines,
+            })
+            .collect::<Vec<_>>()
+    })?;
+    Ok(spans
+        .into_iter()
+        .map(|s| DestSpan {
+            range: s.range.start + start..s.range.end + start,
+            ..s
+        })
+        .collect())
+}
+
+/// What a file is, for reading its links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// A Markdown page, with front matter.
+    Page,
+    /// A Markdown include, without.
+    Include,
+    /// A template with front matter that isn't Markdown.
+    Template,
+    /// A layout, or an HTML include.
+    Layout,
+}
+
+/// Every link destination in `file`, read as `shape`.
+pub(crate) fn dests(file: &str, shape: Shape, math: bool) -> Result<Vec<DestSpan>, Vec<Located>> {
+    match shape {
+        Shape::Page => markdown_dests(file, math),
+        Shape::Include => include_dests(file, math),
+        Shape::Template => template_dests(file),
+        Shape::Layout => html_dests(file),
+    }
+}
+
+/// [`verify`] for a file of any shape.
+pub(crate) fn verify_as(
+    shape: Shape,
+    file: &str,
+    edited: &str,
+    math: bool,
+    changed: &[(Range<usize>, String)],
+) -> Result<(), Located> {
+    verify_with(file, edited, changed, |f| dests(f, shape, math))
+}
+
+fn dests_in(parsed: Parsed<'_>, math: bool) -> Result<Vec<DestSpan>, Vec<Located>> {
     let text = parsed.text();
     let nodes = infos(text, &parsed.text_starts, math);
     let mut found: Vec<(DestSpan, Target, usize)> = Vec::new();
@@ -435,7 +505,7 @@ fn check_by_splicing(
         from = range.end;
     }
     spliced.push_str(&file[from..]);
-    let Ok(after_parse) = Parsed::new(&spliced, math) else {
+    let Ok(after_parse) = Parsed::new(&spliced, math, parsed.front_matter) else {
         return everywhere();
     };
     let after = infos(after_parse.text(), &after_parse.text_starts, math);

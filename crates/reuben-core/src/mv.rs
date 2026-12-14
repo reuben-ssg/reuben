@@ -1,18 +1,22 @@
 //! `reuben mv`: works out a move of a page, a folder or a static file in full before anything on disk changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
+use crate::assets::percent_encode;
 use crate::css::is_partial_css;
 use crate::dirs::{self, DirDefaults};
 use crate::error::Error;
 use crate::frontmatter;
+use crate::linkspan::{self, DestKind, Shape};
 use crate::script::bindings;
 use crate::site::{
     Page, PageKind, RouteFailure, Site, content_walk_loads, is_junk, is_static_sidecar, output_key,
     route_page,
 };
+use crate::{check, config, html, links};
 
 /// A move, with both paths relative to the site root, such as `content/a.md` to `content/blog/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +106,16 @@ pub enum MoveProblem {
     ChangesKind { path: PathBuf, dest: PathBuf },
     #[error("`mv` couldn't read {0}")]
     Unreadable(Error),
+    #[error(
+        "{}:{line}: `mv` can't tell where this link's destination is written",
+        slashed(path)
+    )]
+    CantLocate { path: PathBuf, line: usize },
+    #[error(
+        "{}:{line}: a block makes part of this link, so `mv` can't tell whether it points at what moves",
+        slashed(path)
+    )]
+    Placeholder { path: PathBuf, line: usize },
     #[error("the site doesn't load cleanly, so `mv` can't see every link: {0}")]
     LoadError(Error),
     #[error("at its new place, {0}")]
@@ -177,12 +191,7 @@ fn plan(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<
             to: to.clone(),
         });
     }
-    // Into an existing folder, as `mv(1)` does, unless that folder is the source itself in another case.
-    let into = root.join(&to).is_dir() && !same_path(&to, &from);
-    let dest = match (into, from.file_name()) {
-        (true, Some(name)) => to.join(name),
-        _ => to.clone(),
-    };
+    let dest = destination(site, req).unwrap_or_else(|| to.clone());
     match from == dest {
         true => fixed_names(&[&from], problems),
         false => fixed_names(&[&from, &dest], problems),
@@ -540,4 +549,390 @@ fn other_device(root: &Path, from: &Path, dest: &Path) -> Option<MoveProblem> {
 #[cfg(not(unix))]
 fn other_device(_root: &Path, _from: &Path, _dest: &Path) -> Option<MoveProblem> {
     None
+}
+
+/// Where a move puts `req.from`: into `req.to` when that is an existing folder (as `mv(1)` does, unless it is the
+/// source itself in another case), otherwise at `req.to`. `None` when either isn't under content/ or static/.
+pub fn destination(site: &Site, req: &MoveRequest) -> Option<PathBuf> {
+    let (_, from) = top_of(&req.from)?;
+    let (_, to) = top_of(&req.to)?;
+    let into = site.root.join(&to).is_dir() && !same_path(&to, &from);
+    Some(match (into, from.file_name()) {
+        (true, Some(name)) => to.join(name),
+        _ => to,
+    })
+}
+
+/// One change to a file's text: `range` is in the file as it is now, at `source`, and `file` is where the file is
+/// after the move. Both paths are relative to the site root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub file: PathBuf,
+    pub source: PathBuf,
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+/// The segments of a `/`-separated path, without empty ones and `.`, with `..` applied to `base`; `None` when `..`
+/// climbs above it.
+fn joined(base: &[String], path: &str) -> Option<Vec<String>> {
+    let mut parts = base.to_vec();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p.to_string()),
+        }
+    }
+    Some(parts)
+}
+
+/// The relative path from the folder `from` to `to`, both as segments.
+fn relative(from: &[String], to: &[String]) -> String {
+    let common = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<&str> = vec![".."; from.len() - common];
+    parts.extend(to[common..].iter().map(String::as_str));
+    parts.join("/")
+}
+
+fn segments(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The folder a page's links are relative to, from its site-relative URL.
+fn url_dir(url: &str) -> Vec<String> {
+    let dir = &url[..url.rfind('/').map_or(0, |i| i + 1)];
+    joined(&[], dir).unwrap_or_default()
+}
+
+/// `new` (a decoded path) as a destination: each segment keeps the bytes it was written with in `written` when its
+/// decoded name is unchanged, and new names are percent-encoded.
+fn write_path(written: &str, reusable: bool, new: &str) -> String {
+    let kept: HashMap<String, &str> = match reusable {
+        true => written
+            .split('/')
+            .map(|w| (links::percent_decode(w), w))
+            .collect(),
+        false => HashMap::new(),
+    };
+    new.split('/')
+        .map(|seg| match kept.get(seg) {
+            Some(w) => (*w).to_string(),
+            None => percent_encode(seg),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The base path of `base_url` under every config the site has: `reuben.toml` and each `reuben.<env>.toml`, longest
+/// first, so `/repo/` is tried before `/`.
+fn base_paths(site: &Site) -> Vec<String> {
+    let mut bases = vec![check::base_path(&site.config.base_url)];
+    if let Ok(entries) = fs::read_dir(&site.root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(env) = name
+                .strip_prefix("reuben.")
+                .and_then(|n| n.strip_suffix(".toml"))
+            else {
+                continue;
+            };
+            if let Ok(config) = config::load(&site.root, Some(env)) {
+                bases.push(check::base_path(&config.base_url));
+            }
+        }
+    }
+    bases.push("/".into());
+    bases.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    bases.dedup();
+    bases
+}
+
+/// Every file with links in it that `mv` rewrites, as (path relative to the root, how to read it, its page).
+fn link_files(site: &Site) -> Vec<(PathBuf, Shape, Option<&Page>)> {
+    let root = site.root.as_path();
+    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_path_buf();
+    let mut files: Vec<(PathBuf, Shape, Option<&Page>)> = site
+        .pages
+        .iter()
+        .map(|p| {
+            let shape = match p.kind {
+                PageKind::Markdown => Shape::Page,
+                PageKind::Template { .. } => Shape::Template,
+            };
+            (rel(&p.source), shape, Some(p))
+        })
+        .collect();
+    let walk = |dir: &str| {
+        walkdir::WalkDir::new(root.join(dir))
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| rel(e.path()))
+            .collect::<Vec<_>>()
+    };
+    let ext = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
+    for path in walk("includes") {
+        if ext(&path, "md") {
+            files.push((path, Shape::Include, None));
+        } else if ext(&path, "html") {
+            files.push((path, Shape::Layout, None));
+        }
+    }
+    // `_name.md` under content/ is an include.
+    for path in walk("content") {
+        if ext(&path, "md")
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('_'))
+        {
+            files.push((path, Shape::Include, None));
+        }
+    }
+    for path in walk("layouts") {
+        if ext(&path, "html") {
+            files.push((path, Shape::Layout, None));
+        }
+    }
+    files
+}
+
+/// Every edit that keeps the site's links reaching what `moved` takes elsewhere, and every link that stops the move.
+/// `from` and `dest` are the paths the move renames (relative to the root), which carry everything under them.
+pub fn link_edits(
+    site: &Site,
+    moved: &[Moved],
+    from: &Path,
+    dest: &Path,
+) -> (Vec<Edit>, Vec<MoveProblem>) {
+    let root = site.root.as_path();
+    let from = top_of(from).map_or_else(|| from.to_path_buf(), |t| t.1);
+    let dest = top_of(dest).map_or_else(|| dest.to_path_buf(), |t| t.1);
+    let after = |p: &Path| -> PathBuf {
+        match p.strip_prefix(&from) {
+            Ok(rest) if rest.as_os_str().is_empty() => dest.clone(),
+            Ok(rest) => dest.join(rest),
+            Err(_) => p.to_path_buf(),
+        }
+    };
+    let content = Path::new("content");
+    let content_after = |rel: &Path| -> PathBuf {
+        let moved = after(&content.join(rel));
+        moved
+            .strip_prefix(content)
+            .map_or(moved.clone(), Path::to_path_buf)
+    };
+    let math = site.config.markdown.math;
+    let pages: HashSet<PathBuf> = site
+        .pages
+        .iter()
+        .filter(|p| p.kind == PageKind::Markdown && !p.from_static)
+        .map(|p| p.rel.clone())
+        .collect();
+    // What links reach by URL: static files, content assets and templates, before and after the move.
+    let file_moves: HashMap<String, String> = moved
+        .iter()
+        .filter(|m| m.kind != MovedKind::Page && m.prev_url != m.url)
+        .map(|m| (m.prev_url.clone(), m.url.clone()))
+        .collect();
+    let mut known: HashSet<String> = site
+        .static_files
+        .iter()
+        .chain(site.content_assets.iter().map(|(a, _)| a))
+        .map(|rel| format!("/{}", slashed(rel)))
+        .collect();
+    known.extend(
+        site.pages
+            .iter()
+            .filter(|p| p.kind != PageKind::Markdown)
+            .map(|p| p.route.url.clone()),
+    );
+    let new_url: HashMap<&Path, &str> = moved
+        .iter()
+        .map(|m| (m.source.as_path(), m.url.as_str()))
+        .collect();
+    let pages_move = moved.iter().any(|m| {
+        matches!(m.kind, MovedKind::Page | MovedKind::Template) && m.source.starts_with(content)
+    });
+    let bases = base_paths(site);
+
+    let mut edits = Vec::new();
+    let mut problems = Vec::new();
+    for (path, shape, page) in link_files(site) {
+        let text = match fs::read_to_string(root.join(&path)) {
+            Ok(t) => t,
+            Err(e) => {
+                problems.push(MoveProblem::Unreadable(Error::new(root.join(&path), e)));
+                continue;
+            }
+        };
+        let spans = match linkspan::dests(&text, shape, math) {
+            Ok(s) => s,
+            Err(lost) => {
+                problems.extend(lost.into_iter().map(|l| MoveProblem::CantLocate {
+                    path: path.clone(),
+                    line: l.line,
+                }));
+                continue;
+            }
+        };
+        let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+        // The file's place under content/ before and after, for its relative source links.
+        let content_rel = path.strip_prefix(content).ok().map(Path::to_path_buf);
+        let markdown = matches!(shape, Shape::Page | Shape::Include);
+        let mut changes: Vec<(Range<usize>, String)> = Vec::new();
+        for span in &spans {
+            if span.kind == DestKind::UnusedReference {
+                continue;
+            }
+            if span.has_block() {
+                if pages_move {
+                    problems.push(MoveProblem::Placeholder {
+                        path: path.clone(),
+                        line: line_of(span.range.start),
+                    });
+                }
+                continue;
+            }
+            let written = &text[span.range.clone()];
+            let url_path = &span.url[..span.url.find(['?', '#']).unwrap_or(span.url.len())];
+            // Bytes can be kept only where the destination is written as its URL, with no escapes or entities.
+            let reusable = written == url_path;
+            let html = span.kind == DestKind::HtmlAttr;
+            let new_text = match links::parse_source_link(&span.url) {
+                // Source links: in Markdown, and in raw HTML only with `@/`; relative ones only in pages.
+                Some(Ok(link))
+                    if markdown
+                        && (!html || link.rooted)
+                        && (link.rooted || shape == Shape::Page) =>
+                {
+                    let base = match (link.rooted, &content_rel) {
+                        (true, _) => Vec::new(),
+                        (false, Some(rel)) => rel.parent().map(segments).unwrap_or_default(),
+                        (false, None) => continue,
+                    };
+                    let Some(target) =
+                        joined(&base, &link.path).map(|t| t.iter().collect::<PathBuf>())
+                    else {
+                        continue;
+                    };
+                    if !pages.contains(&target) {
+                        continue;
+                    }
+                    let target_after = content_after(&target);
+                    let target_segs = segments(&target_after);
+                    if link.rooted {
+                        if target_after == target {
+                            continue;
+                        }
+                        let rest = written.strip_prefix("@/").unwrap_or(written);
+                        format!("@/{}", write_path(rest, reusable, &target_segs.join("/")))
+                    } else {
+                        let Some(rel) = &content_rel else {
+                            continue;
+                        };
+                        let dir_after = content_after(rel)
+                            .parent()
+                            .map(segments)
+                            .unwrap_or_default();
+                        if joined(&dir_after, &link.path).as_ref() == Some(&target_segs) {
+                            continue;
+                        }
+                        write_path(written, reusable, &relative(&dir_after, &target_segs))
+                    }
+                }
+                Some(_) => continue,
+                None => {
+                    if url_path.is_empty()
+                        || links::has_scheme(url_path)
+                        || url_path.starts_with("//")
+                    {
+                        continue;
+                    }
+                    match url_path.strip_prefix('/') {
+                        // Root-relative, under one of the site's base paths.
+                        Some(_) => {
+                            let Some((base, site_path)) = bases.iter().find_map(|b| {
+                                let rest = url_path.strip_prefix(b.as_str())?;
+                                Some((b, format!("/{rest}")))
+                            }) else {
+                                continue;
+                            };
+                            let Some(to) = file_moves.get(&links::percent_decode(&site_path))
+                            else {
+                                continue;
+                            };
+                            let written_rest = written.get(base.len()..).unwrap_or("");
+                            format!("{base}{}", write_path(written_rest, reusable, &to[1..]))
+                        }
+                        // Relative to the page's URL, in a page only.
+                        None => {
+                            let Some(page) = page.filter(|_| shape == Shape::Page) else {
+                                continue;
+                            };
+                            let decoded = links::percent_decode(url_path);
+                            let dir = url_dir(&page.route.url);
+                            let Some(target) = joined(&dir, &decoded) else {
+                                continue;
+                            };
+                            let target_url = format!("/{}", target.join("/"));
+                            let to = match file_moves.get(&target_url) {
+                                Some(to) => to.clone(),
+                                None if known.contains(&target_url) => target_url,
+                                None => continue,
+                            };
+                            let page_url = new_url
+                                .get(path.as_path())
+                                .copied()
+                                .unwrap_or(&page.route.url);
+                            let dir_after = url_dir(page_url);
+                            let to_segs = joined(&[], &to).unwrap_or_default();
+                            if joined(&dir_after, &decoded).as_ref() == Some(&to_segs) {
+                                continue;
+                            }
+                            write_path(written, reusable, &relative(&dir_after, &to_segs))
+                        }
+                    }
+                }
+            };
+            let new_text = match html {
+                true => html::escape_attr(&new_text).into_owned(),
+                false => new_text,
+            };
+            if new_text != written {
+                changes.push((span.range.clone(), new_text));
+            }
+        }
+        if changes.is_empty() {
+            continue;
+        }
+        // Each edited file is checked: the same links, with only these destinations changed.
+        let mut edited = text.clone();
+        let mut sorted = changes.clone();
+        sorted.sort_by_key(|c| std::cmp::Reverse(c.0.start));
+        for (range, new) in &sorted {
+            edited.replace_range(range.clone(), new);
+        }
+        if let Err(at) = linkspan::verify_as(shape, &text, &edited, math, &changes) {
+            problems.push(MoveProblem::CantLocate {
+                path: path.clone(),
+                line: at.line,
+            });
+            continue;
+        }
+        let file = after(&path);
+        edits.extend(changes.into_iter().map(|(range, text)| Edit {
+            file: file.clone(),
+            source: path.clone(),
+            range,
+            text,
+        }));
+    }
+    (edits, problems)
 }
