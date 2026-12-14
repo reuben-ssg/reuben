@@ -1067,3 +1067,14 @@ fn an_implicit_alias_under_the_reserved_folder_is_not_reported_twice() {
         .count();
     assert_eq!(reserved, 1, "{errors:?}");
 }
+
+#[test]
+fn near_misses_of_the_dev_server_path_build() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("aliases: [\"/__Reuben\"]", "a")),
+        ("content/b.md", &fm("address: /__reubén/x/", "b")),
+        ("static/__REUBEN.txt", "s"),
+    ]);
+    build_report(&tmp);
+    assert!(tmp.path().join("dist/__Reuben.html").is_file());
+}
