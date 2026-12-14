@@ -255,6 +255,34 @@ fn reserved_prefix_is_a_render_error() {
 }
 
 #[test]
+fn reserved_prefix_is_an_error_in_any_case() {
+    // On macOS and Windows `__Reuben/` is the dev server's `__reuben/` folder.
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("content/index.md")
+        .write_str("---\ntitle: Home\n---\nhi\n")
+        .unwrap();
+    tmp.child("content/a.md")
+        .write_str("---\ntitle: A\naddress: /__Reuben/x/\n---\na\n")
+        .unwrap();
+    tmp.child("static/__REUBEN/y.txt").write_str("y").unwrap();
+    let site = Site::load(tmp.path()).unwrap();
+    let errs = site
+        .render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .unwrap_err();
+    for source in ["content/a.md", "static/__REUBEN/y.txt"] {
+        assert!(
+            errs.iter()
+                .any(|e| e.path.ends_with(source)
+                    && matches!(e.kind, ErrorKind::ReservedOutputPath(_))),
+            "{source}: {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn serve_rebuild_sees_an_edited_include() {
     let tmp = assert_fs::TempDir::new().unwrap();
     tmp.child("includes/note.md").write_str("first\n").unwrap();

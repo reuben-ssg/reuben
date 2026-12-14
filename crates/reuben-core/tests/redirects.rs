@@ -937,10 +937,20 @@ fn a_reserved_spelling_is_an_error_beside_another_spelling() {
         &fm("aliases: [\"/__Reuben/x/\", \"/__reuben/x/\"]", "a"),
     )]);
     let errors = build(&tmp).unwrap_err();
+    let on_a = only_kinds(&errors, "content/a.md");
     assert!(
-        errors
-            .iter()
-            .any(|e| matches!(e.kind, ErrorKind::ReservedOutputPath(_))),
+        matches!(on_a.as_slice(), [ErrorKind::ReservedOutputPath(_)]),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_alias_under_the_dev_server_path_in_another_case_is_reserved() {
+    let tmp = site_of(&[("content/a.md", &fm("aliases: [\"/__Reuben/x/\"]", "a"))]);
+    let errors = build(&tmp).unwrap_err();
+    let on_a = only_kinds(&errors, "content/a.md");
+    assert!(
+        matches!(on_a.as_slice(), [ErrorKind::ReservedOutputPath(_)]),
         "{errors:?}"
     );
 }

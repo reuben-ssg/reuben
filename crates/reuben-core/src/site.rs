@@ -2400,11 +2400,13 @@ fn redirect_clashes(
         }
     }
     let mut errors = Vec::new();
-    // An implicit redirect writes no file; its page's own reserved file is reported already.
-    for r in redirects
-        .iter()
-        .filter(|r| !r.implicit && is_reserved(&r.file))
-    {
+    // An implicit redirect writes no file; its page's own reserved file is reported already. A page's spellings of
+    // one file, such as `/__reuben/x/` and `/__Reuben/x/`, are one error.
+    let mut reserved: HashSet<(&Path, &str)> = HashSet::new();
+    for (r, key) in redirects.iter().zip(&keys) {
+        if r.implicit || !is_reserved(&r.file) || !reserved.insert((r.page.source.as_path(), key)) {
+            continue;
+        }
         errors.push(Error::new(
             &r.page.source,
             ErrorKind::ReservedOutputPath(r.file.clone()),
@@ -3352,11 +3354,14 @@ fn page_redirects(
     })
 }
 
-/// Whether an output file is in the `__reuben/` folder, which the dev server keeps.
+/// Whether an output file is in the `__reuben/` folder, which the dev server keeps, in any case: on macOS and Windows
+/// `__Reuben/` is the same folder.
 fn is_reserved(file: &Path) -> bool {
-    file.components()
-        .next()
-        .is_some_and(|c| c.as_os_str() == "__reuben")
+    file.components().next().is_some_and(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("__reuben"))
+    })
 }
 
 /// An output file's key for telling files apart: its path, lower-cased, since on macOS and Windows `Notes/` and
