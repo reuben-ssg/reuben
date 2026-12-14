@@ -1690,7 +1690,7 @@ fn a_plan_with_problems_is_never_applied() {
 }
 
 #[test]
-fn a_failed_stage_changes_nothing() {
+fn what_changed_or_an_earlier_stage_stops_the_apply() {
     let files = [
         ("content/index.md", fm("[a](@/a.md)\n")),
         ("content/b.md", fm("[a](@/a.md)\n")),
@@ -1705,7 +1705,7 @@ fn a_failed_stage_changes_nothing() {
     let before = tree(tmp.path());
     assert!(matches!(
         plan.apply(tmp.path()),
-        Err(ApplyError::Stage { .. })
+        Err(ApplyError::Changed { .. })
     ));
     assert_eq!(tree(tmp.path()), before);
     assert!(!tmp.path().join(".reuben-mv").exists());
@@ -1716,7 +1716,7 @@ fn a_failed_stage_changes_nothing() {
     let before = tree(tmp.path());
     assert!(matches!(
         plan.apply(tmp.path()),
-        Err(ApplyError::Stage { .. })
+        Err(ApplyError::StageExists)
     ));
     assert_eq!(tree(tmp.path()), before);
 }
@@ -1854,4 +1854,125 @@ fn a_moved_site_builds_the_same_site_at_the_new_addresses() {
             assert!(expected, "{from}: unexpected {path}");
         }
     }
+}
+
+// The final review's cases.
+
+#[test]
+fn apply_refuses_what_changed_since_the_plan() {
+    let files = [
+        ("content/index.md", fm("[a](@/a.md) [c](@/c.md)\n")),
+        ("content/a.md", fm("")),
+        ("content/c.md", fm("")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    // A destination that appeared.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    tmp.child("content/b.md").write_str("precious").unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Changed { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+    // A file the plan edits, changed.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    tmp.child("content/index.md")
+        .write_str(&fm("[x](@/c.md) [a](@/a.md)\n"))
+        .unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Changed { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+    assert!(!tmp.path().join(".reuben-mv").exists());
+    // A source that's gone: a sidecar, which nothing edits.
+    let tmp = site_of(&files);
+    tmp.child("content/c.rhai")
+        .write_str("fn f() { 1 }\n")
+        .unwrap();
+    let plan = planned(&tmp, "content/c.md", "content/d.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    std::fs::remove_file(tmp.path().join("content/c.rhai")).unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Changed { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn an_include_linking_to_a_new_draft_stops_the_move() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ include(\"note.md\") }}\n",
+        ),
+        ("includes/note.md", "[a](@/a.md)\n"),
+        ("content/a.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/wip/a.md");
+    assert_eq!(names(&plan.problems), ["Draft"], "{:?}", plan.problems);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_layouts_are_read_and_never_replaced() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "shared/page.html",
+            "<img src=\"/img/x.png\">{{ url_for(\"@/a.md\") }}{{ page.content }}",
+        ),
+        ("static/img/x.png", "png"),
+    ]);
+    std::fs::create_dir_all(tmp.path().join("layouts")).unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("shared/page.html"),
+        tmp.path().join("layouts/default.html"),
+    )
+    .unwrap();
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["SourceReference"],
+        "{:?}",
+        plan.problems
+    );
+    // The link would be rewritten through the symbolic link, which `mv` doesn't follow.
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert_eq!(names(&plan.problems), ["Symlink"], "{:?}", plan.problems);
+}
+
+#[test]
+fn urls_in_stylesheet_strings_are_skipped() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "static/css/site.css",
+            ".b{content:\"url(\";background:url(../img/x.png)}\n",
+        ),
+        ("static/img/x.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert_eq!(
+        names(&plan.problems),
+        ["StaticReference"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn moving_onto_an_index_page_is_one_problem() {
+    let tmp = site_of(&[("content/index.md", &fm("")), ("content/a.md", &fm(""))]);
+    let plan = planned(&tmp, "content/a.md", "content/index.md");
+    assert_eq!(names(&plan.problems), ["FixedName"], "{:?}", plan.problems);
 }

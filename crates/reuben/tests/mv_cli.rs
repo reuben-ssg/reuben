@@ -128,3 +128,38 @@ fn problems_are_all_listed_and_nothing_changes() {
         fm("[a](@/a.md)\n")
     );
 }
+
+#[test]
+fn absolute_paths_in_the_site_work_and_errors_leave_off_the_root() {
+    let tmp = site(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        ("content/c.md", "---\ntitle: C\naddress: /x/\n---\n"),
+    ]);
+    let root = tmp.path().canonicalize().unwrap();
+    let assert = reuben()
+        .arg("mv")
+        .arg(root.join("content/a.md"))
+        .arg(root.join("content/x.md"))
+        .arg("--root")
+        .arg(tmp.path())
+        .assert()
+        .failure();
+    let (_, stderr) = output(&assert);
+    let root_text = root.display().to_string();
+    let given = tmp.path().display().to_string();
+    assert!(stderr.starts_with("error: "), "{stderr}");
+    assert!(
+        !stderr.contains(&root_text) && !stderr.contains(&given),
+        "{stderr}"
+    );
+    reuben()
+        .arg("mv")
+        .arg(root.join("content/a.md"))
+        .arg(root.join("content/b.md"))
+        .arg("--root")
+        .arg(tmp.path())
+        .assert()
+        .success();
+    assert!(tmp.path().join("content/b.md").exists());
+}

@@ -192,6 +192,15 @@ pub struct MovePlan {
     pub aliases: Vec<(PathBuf, Vec<String>)>,
     pub notes: Vec<Note>,
     pub problems: Vec<MoveProblem>,
+    /// A hash of each edited file as it was planned, so `apply` refuses one that changed since.
+    planned: Vec<(PathBuf, u64)>,
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// `path` with `/` between its parts. Only on Windows is `\\` a separator; elsewhere it's part of a name.
@@ -834,7 +843,7 @@ fn link_files(site: &Site) -> Vec<(PathBuf, Shape, Option<&Page>)> {
             .into_iter()
             .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().is_file())
             .map(|e| rel(e.path()))
             .collect::<Vec<_>>()
     };
@@ -1136,6 +1145,17 @@ pub fn link_edits(
 /// checks would reject, and notes. Nothing on disk changes.
 pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
     let (moved, mut problems) = moved(site, req);
+    // A fixed name that's also taken is one problem, not two.
+    let fixed: Vec<PathBuf> = problems
+        .iter()
+        .filter_map(|p| match p {
+            MoveProblem::FixedName { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    problems.retain(|p| {
+        !matches!(p, MoveProblem::DestinationExists { existing, .. } if fixed.contains(existing))
+    });
     let mut out = MovePlan::default();
     let (Some((side, from)), Some(dest)) = (
         top_of(&req.from),
@@ -1333,16 +1353,39 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         .map(|m| m.source.clone())
         .collect();
 
-    problems.extend(
-        moved_site_errors(site, &moved, &routed, &drafted, &out.renames)
-            .into_iter()
-            .map(MoveProblem::WouldCollide),
-    );
+    // A destination that's refused already says why the moved site would be wrong.
+    let refused = problems.iter().any(|p| {
+        matches!(
+            p,
+            MoveProblem::FixedName { .. } | MoveProblem::DestinationExists { .. }
+        )
+    });
+    if !refused {
+        problems.extend(
+            moved_site_errors(site, &moved, &routed, &drafted, &out.renames)
+                .into_iter()
+                .map(MoveProblem::WouldCollide),
+        );
+    }
     problems.extend(script_references(site, &moved, &out.renames));
     problems.extend(css_references(site, &out.renames));
     let (notes, found) = mentions(site, &moved, &newly_drafted, &out.edits, &problems);
     out.notes.extend(notes);
     problems.extend(found);
+    // Each edited file as planned; one reached through a symbolic link would be replaced by a plain file.
+    let mut edited: Vec<&Path> = out.edits.iter().map(|e| e.source.as_path()).collect();
+    edited.sort();
+    edited.dedup();
+    for path in edited {
+        let full = root.join(path);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
+            problems.push(MoveProblem::Symlink {
+                path: path.to_path_buf(),
+            });
+        }
+        let text = fs::read_to_string(&full).unwrap_or_default();
+        out.planned.push((path.to_path_buf(), text_hash(&text)));
+    }
     out.problems = problems;
     out
 }
@@ -1456,7 +1499,7 @@ fn script_chunks(site: &Site) -> Vec<Chunk> {
             .into_iter()
             .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().is_file())
         {
             let path = rel(entry.path());
             if !path
@@ -1696,7 +1739,7 @@ fn mentions(
                 .into_iter()
                 .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
                 .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_file())
+                .filter(|e| e.path().is_file())
                 .map(|e| {
                     e.path()
                         .strip_prefix(root)
@@ -1902,6 +1945,30 @@ fn source_linkers(site: &Site) -> Vec<(PathBuf, PathBuf)> {
             }
         }
     }
+    // An include's source links are rooted, and count as a published page's, since any page may include it.
+    for (path, shape, _) in link_files(site) {
+        if shape != Shape::Include {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(root.join(&path)) else {
+            continue;
+        };
+        let Ok(spans) = linkspan::dests(&text, Shape::Include, math) else {
+            continue;
+        };
+        for span in spans.iter().filter(|s| s.kind != DestKind::UnusedReference) {
+            let url = match span.kind {
+                DestKind::HtmlAttr => splice::unescape(&span.url),
+                _ => span.url.clone(),
+            };
+            if let Some(Ok(link)) = links::parse_source_link(&url)
+                && link.rooted
+                && let Some(target) = joined(&[], &link.path)
+            {
+                out.push((path.clone(), target.iter().collect()));
+            }
+        }
+    }
     out
 }
 
@@ -2027,7 +2094,7 @@ fn css_references(site: &Site, renames: &[(PathBuf, PathBuf)]) -> Vec<MoveProble
             .into_iter()
             .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().is_file())
         {
             let css = entry
                 .path()
@@ -2077,6 +2144,18 @@ fn css_urls(text: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        // A string's text is no `url(`.
+        if let Some(&q @ (b'"' | b'\'')) = bytes.get(i)
+            && !text[..i]
+                .trim_end()
+                .to_ascii_lowercase()
+                .ends_with("@import")
+        {
+            i = text[i + 1..]
+                .find(char::from(q))
+                .map_or(bytes.len(), |e| i + 1 + e + 1);
+            continue;
+        }
         if bytes[i..].starts_with(b"/*") {
             i = text[i + 2..]
                 .find("*/")
@@ -2127,6 +2206,15 @@ pub enum ApplyError {
     #[error("the move has problems, so nothing was changed")]
     HasProblems,
     #[error(
+        "`{}` {reason} since the move was planned, so nothing was changed; run `mv` again",
+        slashed(path)
+    )]
+    Changed { path: PathBuf, reason: String },
+    #[error(
+        "`{STAGE}` is already there, from an earlier `mv`, so nothing was changed; look in it, then remove it"
+    )]
+    StageExists,
+    #[error(
         "couldn't stage the edit to `{}`: {source}; nothing was changed",
         slashed(path)
     )]
@@ -2135,11 +2223,10 @@ pub enum ApplyError {
         source: std::io::Error,
     },
     #[error(
-        "renaming `{}` to `{}` failed: {source}; {}; the edited files are in `{}`",
+        "renaming `{}` to `{}` failed: {source}; {}",
         slashed(from),
         slashed(to),
-        done_so_far(done),
-        slashed(stage)
+        done_so_far(done, stage)
     )]
     Rename {
         from: PathBuf,
@@ -2160,15 +2247,16 @@ pub enum ApplyError {
     },
 }
 
-fn done_so_far(done: &[(PathBuf, PathBuf)]) -> String {
+fn done_so_far(done: &[(PathBuf, PathBuf)], stage: &Path) -> String {
     match done {
-        [] => "nothing was renamed".into(),
+        [] => "nothing was changed".into(),
         done => format!(
-            "renamed so far: {}",
+            "renamed so far: {}; the edited files are in `{}`",
             done.iter()
                 .map(|(f, t)| format!("`{}` to `{}`", slashed(f), slashed(t)))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            slashed(stage)
         ),
     }
 }
@@ -2192,15 +2280,29 @@ impl MovePlan {
         };
         // A stage left by an earlier run may hold the only copy of an edit, so it is never reused.
         if fs::symlink_metadata(&stage).is_ok() {
-            return Err(stage_error(
-                &stage_rel,
-                std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!(
-                        "`{STAGE}` is already there, from an earlier `mv`; look in it, then remove it"
-                    ),
-                ),
-            ));
+            return Err(ApplyError::StageExists);
+        }
+        // What was planned must still be so: each source there, each destination free, each edited file as read.
+        let changed = |path: &Path, reason: &str| ApplyError::Changed {
+            path: path.to_path_buf(),
+            reason: reason.into(),
+        };
+        for (from, to) in &self.renames {
+            if fs::symlink_metadata(root.join(from)).is_err() {
+                return Err(changed(from, "is gone"));
+            }
+            // A rename that changes only case finds the source itself there.
+            let case_only = same_path(from, to) && from != to;
+            if !case_only && fs::symlink_metadata(root.join(to)).is_ok() {
+                return Err(changed(to, "appeared"));
+            }
+        }
+        for (path, hash) in &self.planned {
+            match fs::read_to_string(root.join(path)) {
+                Ok(text) if text_hash(&text) == *hash => {}
+                Ok(_) => return Err(changed(path, "changed")),
+                Err(_) => return Err(changed(path, "is gone or unreadable")),
+            }
         }
         // Each edited file, by its path before the move, with its edits and its path after.
         let mut by_source: Vec<(&Path, &Path, Vec<&Edit>)> = Vec::new();
@@ -2251,6 +2353,10 @@ impl MovePlan {
                 fs::rename(root.join(from), root.join(to))
             })();
             if let Err(source) = renamed {
+                // Before the first rename the stage is all there is to undo.
+                if done.is_empty() {
+                    let _ = fs::remove_dir_all(&stage);
+                }
                 return Err(ApplyError::Rename {
                     from: from.clone(),
                     to: to.clone(),

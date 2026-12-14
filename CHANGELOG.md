@@ -36,7 +36,8 @@ The moved site is checked as the build checks it, with and without drafts: a new
 So do source paths and relative include and module names in scripts and blocks, which `mv` doesn't rewrite, and a moved static file's address anywhere it can't rewrite it, such as a stylesheet, `_headers` or `data/`.
 A moved page's previous address mentioned in such a place is a note instead, since its alias keeps it working, and so is a change of folder defaults such as `layout`.
 Every problem is listed in one run, and with any problem nothing changes; `--dry-run` prints the renames, link edits, aliases and notes without making them.
-Paths are relative to the site root, or to the current folder when it is inside the site, and moving into an existing folder works as `mv` does.
+A file that changed, or a destination that appeared, between planning and moving stops the move before anything is written, and a file reached through a symbolic link is never replaced.
+Paths are relative to the site root, or to the current folder when it is inside the site, or absolute inside the site, and moving into an existing folder works as `mv` does.
 
 ### Changed scripting
 

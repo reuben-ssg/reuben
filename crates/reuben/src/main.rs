@@ -379,6 +379,25 @@ fn slashed(path: &Path) -> String {
 /// `from` and `to` relative to the site root: as given, or from the current folder when it's inside the site and
 /// `from` names something there.
 fn site_paths(root: &Path, from: &Path, to: &Path) -> (PathBuf, PathBuf) {
+    // Absolute paths inside the site are read from its root.
+    if from.is_absolute() || to.is_absolute() {
+        let roots: Vec<PathBuf> = [std::path::absolute(root).ok(), root.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let inside = |p: &Path| {
+            if !p.is_absolute() {
+                return Some(p.to_path_buf());
+            }
+            let p = lexical(p);
+            roots
+                .iter()
+                .find_map(|r| p.strip_prefix(r).ok().map(Path::to_path_buf))
+        };
+        if let (Some(f), Some(t)) = (inside(from), inside(to)) {
+            return (f, t);
+        }
+    }
     let as_given = (from.to_path_buf(), to.to_path_buf());
     let (Ok(root), Ok(cwd)) = (root.canonicalize(), std::env::current_dir()) else {
         return as_given;
@@ -409,6 +428,37 @@ fn site_paths(root: &Path, from: &Path, to: &Path) -> (PathBuf, PathBuf) {
     (join(from), join(to))
 }
 
+/// `p` with `.` and `..` worked out from its text alone.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A problem's text with the site root left off its paths.
+fn without_root(text: &str, root: &Path) -> String {
+    let mut out = text.to_string();
+    let roots = [Some(root.to_path_buf()), root.canonicalize().ok()];
+    for r in roots.into_iter().flatten() {
+        let prefix = format!("{}{}", r.display(), std::path::MAIN_SEPARATOR);
+        for lead in ["`", " ", "("] {
+            out = out.replace(&format!("{lead}{prefix}"), lead);
+        }
+        if let Some(rest) = out.strip_prefix(&prefix) {
+            out = rest.to_string();
+        }
+    }
+    out
+}
+
 /// `reuben mv`: plans the move, prints it, and makes it unless it's a dry run or has problems.
 fn move_files(from: &Path, to: &Path, root: &Path, dry_run: bool) -> ExitCode {
     use reuben_core::mv::{MoveRequest, plan};
@@ -424,7 +474,7 @@ fn move_files(from: &Path, to: &Path, root: &Path, dry_run: bool) -> ExitCode {
     let plan = plan(&site, &MoveRequest { from, to });
     if !plan.problems.is_empty() {
         for p in &plan.problems {
-            eprintln!("error: {p}");
+            eprintln!("error: {}", without_root(&p.to_string(), root));
         }
         eprintln!(
             "{}; nothing was moved",
