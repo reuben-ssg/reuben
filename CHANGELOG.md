@@ -93,6 +93,7 @@ Criterion reports no significant change on the `build` benchmark at any size or 
 
 ### Fixed
 
+Raw HTML that ends inside a tag, such as `<a href="x.md` with no closing quote, no longer makes the build panic.
 A page, static file or redirect under `__Reuben/` or any other case of the dev server's `__reuben/` folder is now an error too, since on macOS and Windows it is the same folder.
 Output names that differ only by trailing dots or spaces, such as `notes./` and `notes/`, now collide as they do on Windows, which drops them, and `__reuben./` is reserved like `__reuben/`.
 An address or alias with a folder or file name of only dots or spaces, which Windows can't create, is now an error.

@@ -538,7 +538,8 @@ pub(crate) fn attr_values(html: &str, keep: fn(&str) -> bool) -> Vec<Range<usize
     let blank = |b: u8| b.is_ascii_whitespace();
     let mut found = Vec::new();
     let mut i = 0;
-    while let Some(at) = html[i..].find('<') {
+    // A tag left open at the end steps `i` past it.
+    while let Some(at) = html.get(i..).and_then(|rest| rest.find('<')) {
         i += at + 1;
         if html[i..].starts_with("!--") {
             i = html[i..].find("-->").map_or(end, |e| i + e + 3);
