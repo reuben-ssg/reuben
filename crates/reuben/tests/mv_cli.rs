@@ -1,0 +1,130 @@
+use assert_cmd::Command;
+use assert_fs::TempDir;
+use assert_fs::prelude::*;
+
+fn reuben() -> Command {
+    Command::cargo_bin("reuben").unwrap()
+}
+
+fn site(files: &[(&str, &str)]) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+fn fm(body: &str) -> String {
+    format!("---\ntitle: T\n---\n{body}")
+}
+
+fn output(assert: &assert_cmd::assert::Assert) -> (String, String) {
+    let out = assert.get_output();
+    (
+        String::from_utf8(out.stdout.clone()).unwrap(),
+        String::from_utf8(out.stderr.clone()).unwrap(),
+    )
+}
+
+fn two_pages() -> TempDir {
+    site(&[
+        ("content/index.md", &fm("\n[a](@/a.md)\n")),
+        ("content/a.md", &fm("")),
+        ("data/x.toml", "link = \"/a/\"\n"),
+    ])
+}
+
+#[test]
+fn a_dry_run_prints_the_plan_and_changes_nothing() {
+    let tmp = two_pages();
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/a.md",
+            "content/blog/a.md",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/a.md -> content/blog/a.md\n\
+         content/index.md:5: @/a.md -> @/blog/a.md\n\
+         alias /a/ added to content/blog/a.md\n\
+         note: data/x.toml:1: mentions `/a/`, which moves to `/blog/a/`\n\
+         dry run: nothing was changed\n"
+    );
+    assert!(tmp.path().join("content/a.md").exists());
+    assert!(!tmp.path().join("content/blog").exists());
+}
+
+#[test]
+fn a_move_is_made_and_move_is_its_other_name() {
+    for command in ["mv", "move"] {
+        let tmp = two_pages();
+        let assert = reuben()
+            .args([command, "content/a.md", "content/blog/a.md", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success();
+        let (stdout, _) = output(&assert);
+        assert!(
+            stdout.starts_with("moved content/a.md -> content/blog/a.md\n"),
+            "{stdout}"
+        );
+        let read = |p: &str| std::fs::read_to_string(tmp.path().join(p)).unwrap();
+        assert_eq!(read("content/index.md"), fm("\n[a](@/blog/a.md)\n"));
+        assert!(read("content/blog/a.md").contains("aliases: [\"/a/\"]"));
+        assert!(!tmp.path().join("content/a.md").exists());
+    }
+}
+
+#[test]
+fn paths_are_read_from_the_current_folder_when_it_is_in_the_site() {
+    let tmp = two_pages();
+    reuben()
+        .current_dir(tmp.path().join("content"))
+        .args(["mv", "a.md", "b.md", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    assert!(tmp.path().join("content/b.md").exists());
+}
+
+#[test]
+fn problems_are_all_listed_and_nothing_changes() {
+    let tmp = site(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        ("content/a.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+        (
+            "layouts/default.html",
+            "{{ url_for(\"@/a.md\") }}{{ page.content }}",
+        ),
+    ]);
+    let assert = reuben()
+        .args(["mv", "content/a.md", "content/wip/a.md", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .failure()
+        .code(1);
+    let (stdout, stderr) = output(&assert);
+    assert_eq!(stdout, "");
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("error: "))
+        .collect();
+    assert_eq!(errors.len(), 2, "{stderr}");
+    assert!(
+        stderr.ends_with("2 errors; nothing was moved\n"),
+        "{stderr}"
+    );
+    assert!(tmp.path().join("content/a.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("content/index.md")).unwrap(),
+        fm("[a](@/a.md)\n")
+    );
+}

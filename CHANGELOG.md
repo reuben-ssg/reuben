@@ -28,6 +28,15 @@ A `_redirects` built from a template can't take the rules, so it is an error whi
 More than 2,000 rules, Cloudflare Pages' limit, is a warning, since Netlify reads them all.
 With `pages`, each from-address gets a small HTML redirect page with a refresh, a canonical link and `noindex`, using no layout and left out of the sitemap, the checks and the page count.
 When `base_url` has a path, such as `https://x.github.io/repo/`, it prefixes both sides of each rule and the redirect page's links, and addresses with spaces or non-ASCII are percent-encoded; redirects don't need a `base_url`.
+`reuben mv <from> <to>`, or `reuben move`, moves a page, a folder under `content/`, or a file or folder under `static/`, and rewrites every link to what moved.
+It rewrites `@/` and relative `.md` links, links to static files and content assets in Markdown, raw HTML, templates and the site's own layouts, and a moved page's own relative links, changing only the bytes of each link's destination.
+A moved page whose address changes gets its previous address added to its `aliases`, and so does a `prev_address` redirect the new place would lose, so every previous address keeps working.
+Each edited file is parsed again before anything is written, and an edit that would change anything else is refused.
+The moved site is checked as the build checks it, with and without drafts: a new address that collides with another page, file or redirect, or a published page left linking to a draft, stops the move.
+So do source paths and relative include and module names in scripts and blocks, which `mv` doesn't rewrite, and a moved static file's address anywhere it can't rewrite it, such as a stylesheet, `_headers` or `data/`.
+A moved page's previous address mentioned in such a place is a note instead, since its alias keeps it working, and so is a change of folder defaults such as `layout`.
+Every problem is listed in one run, and with any problem nothing changes; `--dry-run` prints the renames, link edits, aliases and notes without making them.
+Paths are relative to the site root, or to the current folder when it is inside the site, and moving into an existing folder works as `mv` does.
 
 ### Changed scripting
 
@@ -129,6 +138,7 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `error::ErrorKind` gained `RedirectConflict`, `RedirectFolderConflict`, `RedirectOverOtherForm` and `RedirectOverPage`.
 `check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to (breaking).
 `Config` gained a `redirects` field, a `config::RedirectsConfig` with `rules` and `pages`, so struct literals no longer compile.
+The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of renames, edits, aliases, notes and problems, and makes it with `MovePlan::apply`.
 
 ## 0.6.0 (2026-12-07)
 

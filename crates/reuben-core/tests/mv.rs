@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
-use reuben_core::mv::{MovePlan, MoveProblem, MoveRequest, Moved, MovedKind, moved, plan};
-use reuben_core::site::Site;
+use reuben_core::mv::{
+    ApplyError, MovePlan, MoveProblem, MoveRequest, Moved, MovedKind, moved, plan,
+};
+use reuben_core::site::{BuildOptions, LoadOptions, Site};
 
 fn site_of(files: &[(&str, &str)]) -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -1640,4 +1642,216 @@ fn a_draft_link_the_site_has_already_isnt_new() {
     ]);
     let plan = planned(&tmp, "content/a.md", "content/c.md");
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+// Task 7: applying a plan.
+
+/// Every file under `root` with its bytes and, on Unix, its mode, in path order.
+fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>, u32)> {
+    let mut out: Vec<(PathBuf, Vec<u8>, u32)> = walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            let rel = e.path().strip_prefix(root).unwrap().to_path_buf();
+            (rel, std::fs::read(e.path()).unwrap(), mode(e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn mode(_: &Path) -> u32 {
+    0
+}
+
+#[test]
+fn a_plan_with_problems_is_never_applied() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        ("content/a.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/wip/a.md");
+    assert!(!plan.problems.is_empty());
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::HasProblems)
+    ));
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn a_failed_stage_changes_nothing() {
+    let files = [
+        ("content/index.md", fm("[a](@/a.md)\n")),
+        ("content/b.md", fm("[a](@/a.md)\n")),
+        ("content/a.md", fm("")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    // A file the plan edits is gone by the time it's applied.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    std::fs::remove_file(tmp.path().join("content/index.md")).unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Stage { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+    assert!(!tmp.path().join(".reuben-mv").exists());
+    // A stage left by an earlier run is never reused or removed.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    tmp.child(".reuben-mv").write_str("mine").unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Stage { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn applying_moves_edits_and_keeps_permissions() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        ("content/a.md", &fm("[i](@/index.md)\n")),
+        ("content/a.rhai", "fn f() { 1 }\n"),
+    ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(tmp.path().join("content/index.md"), perms).unwrap();
+    }
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    plan.apply(tmp.path()).unwrap();
+    let read = |p: &str| std::fs::read_to_string(tmp.path().join(p)).unwrap();
+    assert_eq!(read("content/index.md"), fm("[a](@/blog/a.md)\n"));
+    assert_eq!(
+        read("content/blog/a.md"),
+        "---\ntitle: T\naliases: [\"/a/\"]\n---\n[i](@/index.md)\n"
+    );
+    assert_eq!(read("content/blog/a.rhai"), "fn f() { 1 }\n");
+    assert!(!tmp.path().join("content/a.md").exists());
+    assert!(!tmp.path().join(".reuben-mv").exists());
+    #[cfg(unix)]
+    assert_eq!(mode(&tmp.path().join("content/index.md")) & 0o777, 0o640);
+}
+
+/// Every file `site` builds, keyed by its output path.
+fn built(root: &Path, out: &str) -> std::collections::BTreeMap<String, String> {
+    let out = root.parent().unwrap().join(out);
+    Site::load_and_build(
+        root,
+        &LoadOptions::default(),
+        &BuildOptions {
+            drafts: false,
+            out: out.clone(),
+            jobs: Some(1),
+        },
+    )
+    .unwrap_or_else(|f| panic!("{:?}", f.errors));
+    walkdir::WalkDir::new(&out)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            let rel = e
+                .path()
+                .strip_prefix(&out)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (
+                rel,
+                String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_moved_site_builds_the_same_site_at_the_new_addresses() {
+    for (from, to) in [
+        ("content/a.md", "content/notes/a.md"),
+        ("content/docs", "content/guide"),
+    ] {
+        let outer = TempDir::new().unwrap();
+        let site = outer.child("site");
+        for (path, text) in [
+            (
+                "content/index.md",
+                fm("[a](@/a.md) [b](@/docs/b.md) [c](docs/index.md)\n\n![p](/img/p.png)\n"),
+            ),
+            ("content/a.md", fm("[b](docs/b.md) [home](@/index.md)\n")),
+            ("content/docs/index.md", fm("[b](b.md) [a](../a.md)\n")),
+            (
+                "content/docs/b.md",
+                fm("[up](index.md) [a](@/a.md) <a href=\"@/a.md\">raw</a>\n"),
+            ),
+            ("static/img/p.png", "png".to_string()),
+            (
+                "layouts/default.html",
+                "<main>{{ page.content }}</main>\n".to_string(),
+            ),
+        ] {
+            site.child(path).write_str(&text).unwrap();
+        }
+        let before = built(site.path(), "before");
+        let loaded = Site::load(site.path()).unwrap();
+        let (moved, _) = moved(&loaded, &request(from, to));
+        let plan = plan(&loaded, &request(from, to));
+        assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+        plan.apply(site.path()).unwrap();
+        let after = built(site.path(), "after");
+        let file_of = |url: &str| format!("{}index.html", &url[1..]);
+        let urls: Vec<(String, String)> = moved
+            .iter()
+            .filter(|m| m.kind == MovedKind::Page)
+            .map(|m| (m.prev_url.clone(), m.url.clone()))
+            .collect();
+        for (path, text) in &before {
+            if path == "sitemap.xml" || path == "_redirects" {
+                continue;
+            }
+            let new_path = urls
+                .iter()
+                .find(|(prev, _)| file_of(prev) == *path)
+                .map_or(path.clone(), |(_, url)| file_of(url));
+            let got = after
+                .get(&new_path)
+                .unwrap_or_else(|| panic!("{from}: no {new_path} in {:?}", after.keys()));
+            // Each moved URL put back, whole URLs only.
+            let mut back = got.clone();
+            for (prev, url) in &urls {
+                for attr in ["href", "src"] {
+                    back =
+                        back.replace(&format!("{attr}=\"{url}\""), &format!("{attr}=\"{prev}\""));
+                }
+            }
+            assert_eq!(&back, text, "{from}: {path}");
+        }
+        // The only new files are the redirect pages at each previous address, and the sitemap and redirects.
+        for path in after.keys() {
+            let expected = before.contains_key(path)
+                || urls
+                    .iter()
+                    .any(|(prev, url)| *path == file_of(url) || *path == file_of(prev))
+                || path == "sitemap.xml"
+                || path == "_redirects";
+            assert!(expected, "{from}: unexpected {path}");
+        }
+    }
 }

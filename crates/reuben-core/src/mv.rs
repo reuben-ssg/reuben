@@ -2119,3 +2119,158 @@ fn css_urls(text: &str) -> Vec<(usize, &str)> {
     }
     out
 }
+
+/// Why applying a plan failed. Only [`ApplyError::Rename`] and [`ApplyError::Place`] leave anything changed, and they
+/// say what was done.
+#[derive(Debug, thiserror::Error)]
+pub enum ApplyError {
+    #[error("the move has problems, so nothing was changed")]
+    HasProblems,
+    #[error(
+        "couldn't stage the edit to `{}`: {source}; nothing was changed",
+        slashed(path)
+    )]
+    Stage {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error(
+        "renaming `{}` to `{}` failed: {source}; {}; the edited files are in `{}`",
+        slashed(from),
+        slashed(to),
+        done_so_far(done),
+        slashed(stage)
+    )]
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        source: std::io::Error,
+        done: Vec<(PathBuf, PathBuf)>,
+        stage: PathBuf,
+    },
+    #[error(
+        "putting the edited `{}` in place failed: {source}; every rename was done, and the edited files not yet in place are in `{}`",
+        slashed(path),
+        slashed(stage)
+    )]
+    Place {
+        path: PathBuf,
+        source: std::io::Error,
+        stage: PathBuf,
+    },
+}
+
+fn done_so_far(done: &[(PathBuf, PathBuf)]) -> String {
+    match done {
+        [] => "nothing was renamed".into(),
+        done => format!(
+            "renamed so far: {}",
+            done.iter()
+                .map(|(f, t)| format!("`{}` to `{}`", slashed(f), slashed(t)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// The folder under the site root where `apply` writes edited files before anything is renamed.
+pub const STAGE: &str = ".reuben-mv";
+
+impl MovePlan {
+    /// Makes the move under `root`: writes every edited file into [`STAGE`] (keeping each file's permissions), then
+    /// renames, then puts each edited file in its place after the move. A plan with problems is refused. A failure
+    /// while staging changes nothing; one after the first rename says what was done.
+    pub fn apply(&self, root: &Path) -> Result<(), ApplyError> {
+        if !self.problems.is_empty() {
+            return Err(ApplyError::HasProblems);
+        }
+        let stage = root.join(STAGE);
+        let stage_rel = PathBuf::from(STAGE);
+        let stage_error = |path: &Path, source| ApplyError::Stage {
+            path: path.to_path_buf(),
+            source,
+        };
+        // A stage left by an earlier run may hold the only copy of an edit, so it is never reused.
+        if fs::symlink_metadata(&stage).is_ok() {
+            return Err(stage_error(
+                &stage_rel,
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "`{STAGE}` is already there, from an earlier `mv`; look in it, then remove it"
+                    ),
+                ),
+            ));
+        }
+        // Each edited file, by its path before the move, with its edits and its path after.
+        let mut by_source: Vec<(&Path, &Path, Vec<&Edit>)> = Vec::new();
+        for e in &self.edits {
+            match by_source.iter_mut().find(|(s, _, _)| *s == e.source) {
+                Some((_, _, edits)) => edits.push(e),
+                None => by_source.push((&e.source, &e.file, vec![e])),
+            }
+        }
+        fs::create_dir(&stage).map_err(|e| stage_error(&stage_rel, e))?;
+        let mut staged: Vec<(PathBuf, &Path)> = Vec::new();
+        for (n, (source, file, mut edits)) in by_source.into_iter().enumerate() {
+            let written = (|| -> std::io::Result<PathBuf> {
+                let path = root.join(source);
+                let mut text = fs::read_to_string(&path)?;
+                edits.sort_by_key(|e| std::cmp::Reverse(e.range.start));
+                for e in edits {
+                    if e.range.end > text.len()
+                        || !text.is_char_boundary(e.range.start)
+                        || !text.is_char_boundary(e.range.end)
+                    {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "the file changed since the move was planned",
+                        ));
+                    }
+                    text.replace_range(e.range.clone(), &e.text);
+                }
+                let to = stage.join(n.to_string());
+                fs::write(&to, text)?;
+                fs::set_permissions(&to, fs::metadata(&path)?.permissions())?;
+                Ok(to)
+            })();
+            match written {
+                Ok(to) => staged.push((to, file)),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&stage);
+                    return Err(stage_error(source, e));
+                }
+            }
+        }
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (from, to) in &self.renames {
+            let renamed = (|| {
+                if let Some(parent) = root.join(to).parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(root.join(from), root.join(to))
+            })();
+            if let Err(source) = renamed {
+                return Err(ApplyError::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                    source,
+                    done,
+                    stage: stage_rel,
+                });
+            }
+            done.push((from.clone(), to.clone()));
+        }
+        for (staged, file) in staged {
+            if let Err(source) = fs::rename(&staged, root.join(file)) {
+                return Err(ApplyError::Place {
+                    path: file.to_path_buf(),
+                    source,
+                    stage: stage_rel,
+                });
+            }
+        }
+        let _ = fs::remove_dir(&stage);
+        Ok(())
+    }
+}
