@@ -532,7 +532,7 @@ fn source_attr_values(html: &str) -> Vec<Range<usize>> {
 
 /// The byte range of each `href` or `src` attribute value in `html` that `keep` accepts.
 /// Only text inside a start tag counts, so prose that quotes an attribute is left alone.
-fn attr_values(html: &str, keep: fn(&str) -> bool) -> Vec<Range<usize>> {
+pub(crate) fn attr_values(html: &str, keep: fn(&str) -> bool) -> Vec<Range<usize>> {
     let bytes = html.as_bytes();
     let end = bytes.len();
     let blank = |b: u8| b.is_ascii_whitespace();
