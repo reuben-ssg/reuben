@@ -451,16 +451,22 @@ fn a_redirect_file_that_is_another_redirects_folder_is_one_error_naming_both() {
     let [
         Error {
             path,
-            kind: ErrorKind::RedirectConflict { from, others },
+            kind: ErrorKind::RedirectFolderConflict { from, inside },
         },
     ] = errors.as_slice()
     else {
-        panic!("expected one RedirectConflict, got {errors:?}");
+        panic!("expected one RedirectFolderConflict, got {errors:?}");
     };
     assert!(path.ends_with("content/a.md"), "{path:?}");
     assert_eq!(from, "/a.html");
-    assert_eq!(others.len(), 1, "{others:?}");
-    assert!(others[0].ends_with("content/b.md"), "{others:?}");
+    assert_eq!(inside.len(), 1, "{inside:?}");
+    assert!(inside[0].ends_with("content/b.md"), "{inside:?}");
+    let message = errors[0].to_string();
+    assert!(
+        message.contains("inside a folder of that name"),
+        "{message}"
+    );
+    assert!(!message.contains("also redirect"), "{message}");
 }
 
 fn build_report(tmp: &TempDir) -> reuben_core::site::BuildReport {
@@ -758,4 +764,54 @@ fn the_sites_own_rules_count_toward_the_cloudflare_limit() {
         "{:?}",
         report.warnings
     );
+}
+
+#[test]
+fn an_alias_of_its_own_other_form_is_skipped() {
+    let tmp = site_of(&[(
+        "content/about.md",
+        &fm("aliases: [\"/about\", \"/About\"]", "a"),
+    )]);
+    build_report(&tmp);
+    assert!(!tmp.path().join("dist/about.html").exists());
+    assert!(!tmp.path().join("dist/About.html").exists());
+    assert!(!tmp.path().join("dist/_redirects").exists());
+
+    let tmp = site_of(&[
+        ("reuben.toml", "trailing_slash = false\n"),
+        ("content/about.md", &fm("aliases: [\"/about/\"]", "a")),
+    ]);
+    build_report(&tmp);
+    assert!(tmp.path().join("dist/about.html").is_file());
+    assert!(!tmp.path().join("dist/about/index.html").exists());
+    assert!(!tmp.path().join("dist/_redirects").exists());
+
+    // The home page has no other form, and a page at `/b/` keeps a redirect from `/b.html`, which shares a file
+    // with `/b` but isn't its other form.
+    let tmp = site_of(&[("content/b.md", &fm("aliases: [\"/b.html\"]", "b"))]);
+    build_report(&tmp);
+    assert_eq!(read(&tmp, "_redirects"), "/b.html /b/ 301\n");
+    let tmp = site_of(&[("content/index.md", &fm("aliases: [\"/home/\"]", "h"))]);
+    build_report(&tmp);
+    assert_eq!(read(&tmp, "_redirects"), "/home/ / 301\n");
+}
+
+#[test]
+fn two_spellings_of_one_file_give_a_rule_each() {
+    for pages in [true, false] {
+        let tmp = site_of(&[
+            ("reuben.toml", &format!("[redirects]\npages = {pages}\n")),
+            (
+                "content/blog/hello.md",
+                "---\ntitle: Hello\naliases: [\"/x\", \"/x.html\", \"/Posts/\", \"/posts/\"]\n---\nhi\n",
+            ),
+        ]);
+        build_report(&tmp);
+        assert_eq!(
+            read(&tmp, "_redirects"),
+            "/Posts/ /blog/hello/ 301\n/posts/ /blog/hello/ 301\n/x /blog/hello/ 301\n/x.html /blog/hello/ 301\n",
+            "pages = {pages}"
+        );
+        assert_eq!(tmp.path().join("dist/x.html").is_file(), pages);
+    }
 }

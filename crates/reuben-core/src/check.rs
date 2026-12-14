@@ -272,8 +272,8 @@ pub fn unbuilt_links<'r>(
                     link.href
                 )
             };
-            // A redirect is checked before what's built, since a redirect page may be built at the same file; the
-            // other form of a redirect's address is one too, as hosts match a rule with or without the slash.
+            // A redirect is checked before what's built, since a redirect page may be built at the same file. A link to
+            // the other form of a redirect's address names the redirect too, as following it ends up there.
             let message = if let Some(to) = exact.iter().find_map(|k| redirected(k)) {
                 through(to)
             } else if exact.iter().any(|k| built_exists(k)) {

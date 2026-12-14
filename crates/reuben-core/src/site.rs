@@ -1958,9 +1958,11 @@ impl Site {
             let prefix = base.trim_end_matches('/');
             let absolute = self.config.base_url.starts_with("http://")
                 || self.config.base_url.starts_with("https://");
+            // Each file once, though a page may name it in two spellings, such as `/x` and `/x.html`.
+            let mut written: HashSet<Cow<'_, str>> = HashSet::new();
             for r in redirects {
                 // A redirect over a real output is already an error, and isn't written over it.
-                if output.files.contains_key(&r.file) {
+                if output.files.contains_key(&r.file) || !written.insert(output_key(&r.file)) {
                     continue;
                 }
                 let url = assets::percent_encode(&r.page.route.url);
@@ -2016,8 +2018,10 @@ impl Site {
         );
         Ok((count > redirects::CLOUDFLARE_RULES).then(|| {
             format!(
-                "_redirects has {count} rules, but Cloudflare Pages reads at most 2,000; \
-                 Netlify reads them all, or set `[redirects] rules = false` and serve them some other way"
+                "_redirects has {count} rules, but Cloudflare Pages reads at most {},{:03}; \
+                 Netlify reads them all, or set `[redirects] rules = false` and serve them some other way",
+                redirects::CLOUDFLARE_RULES / 1000,
+                redirects::CLOUDFLARE_RULES % 1000,
             )
         }))
     }
@@ -2261,8 +2265,9 @@ impl Site {
         theme.chain(site).chain(assets).collect()
     }
 
-    /// Fails if two sources (pages or static files) would write the same output file. Also returns the colliding
-    /// output paths, lowercased.
+    /// Fails if two sources (pages or static files) would write the same output file, or if a redirect's file is one
+    /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths, lowercased; a
+    /// redirect never joins them, as it is simply not written.
     fn check_collisions(
         &self,
         pages: &[&Page],

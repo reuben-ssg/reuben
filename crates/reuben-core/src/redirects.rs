@@ -38,8 +38,9 @@ pub(crate) struct Redirect<'a> {
     pub page: &'a Page,
 }
 
-/// Every page's aliases then its `prev`, except those whose file is the page's own, merged per lower-cased file and
-/// target and sorted by `from`; and an error for each file that two pages redirect from.
+/// Every page's aliases then its `prev`, except those whose file is the page's own or that of its address's other
+/// form, merged per page and address as written and sorted by `from`; and an error for each file that two pages
+/// redirect from. Two spellings of one file, such as `/x` and `/x.html`, are a redirect each, so each gets its rule.
 pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>) {
     let mut redirects: Vec<Redirect<'a>> = Vec::new();
     for &page in pages {
@@ -47,19 +48,18 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
             continue;
         };
         let first = redirects.len();
+        let other_form = other_form(&page.route.url).map(|url| url.to_lowercase());
         let froms = r.aliases.iter().chain(r.prev.as_ref()).map(|a| &**a);
         for from in froms {
             let file = route_for_address(from).file;
-            if same_file(&file, &page.route.file) {
+            // Hosts, and `serve`, already send the other form of a page's address to the page. It is compared as
+            // written, since `/a.html` shares a file with `/a` but no host sends it to the page at `/a/`.
+            let own = same_file(&file, &page.route.file)
+                || other_form.as_deref() == Some(from.to_lowercase().as_str());
+            if own || redirects[first..].iter().any(|p| p.from == from) {
                 continue;
             }
-            let key = output_key(&file);
-            let repeat = redirects[first..]
-                .iter()
-                .any(|p| output_key(&p.file) == key);
-            if !repeat {
-                redirects.push(Redirect { from, file, page });
-            }
+            redirects.push(Redirect { from, file, page });
         }
     }
     redirects.sort_by(|a, b| a.from.cmp(b.from));
@@ -67,8 +67,19 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
     (redirects, errors)
 }
 
+/// The other form of a page's address, `/a/` for `/a` and `/a` for `/a/`; the home page and an address naming its
+/// `.html` file have none.
+fn other_form(url: &str) -> Option<String> {
+    match url.strip_suffix('/') {
+        Some("") => None,
+        Some(bare) => Some(bare.to_string()),
+        None if url.ends_with(".html") => None,
+        None => Some(format!("{url}/")),
+    }
+}
+
 /// One error per output file that more than one page redirects from, on the first page in path order, and one per
-/// file that is also a folder another redirect builds into.
+/// file that is also a folder another page's redirect builds into.
 fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
     let mut by_file: HashMap<Cow<'_, str>, Vec<&Redirect>> = HashMap::new();
     for r in redirects {
@@ -88,21 +99,28 @@ fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
     for (key, mut group) in by_file.iter().map(|(k, g)| (k, g.clone())) {
         group.sort_by_key(|r| &r.page.source);
         let first = group[0];
-        if group.len() > 1 {
+        // Spellings of one file from one page are one redirect page, not a clash.
+        let mut others: Vec<PathBuf> = group[1..]
+            .iter()
+            .filter(|r| r.page.source != first.page.source)
+            .map(|r| r.page.source.clone())
+            .collect();
+        others.dedup();
+        if !others.is_empty() {
             errors.push(Error::new(
                 &first.page.source,
                 ErrorKind::RedirectConflict {
                     from: first.from.to_string(),
-                    others: group[1..].iter().map(|r| r.page.source.clone()).collect(),
+                    others,
                 },
             ));
         }
         if let Some(pages) = inside.get(key.as_ref()) {
             errors.push(Error::new(
                 &first.page.source,
-                ErrorKind::RedirectConflict {
+                ErrorKind::RedirectFolderConflict {
                     from: first.from.to_string(),
-                    others: pages.iter().map(|p| p.to_path_buf()).collect(),
+                    inside: pages.iter().map(|p| p.to_path_buf()).collect(),
                 },
             ));
         }
@@ -123,8 +141,11 @@ pub(crate) fn rules_text(
     existing: Option<&str>,
 ) -> (String, usize) {
     let base = base_path.trim_end_matches('/');
+    // `collect` sorts already, so this only sorts a list that comes some other way.
     let mut sorted: Vec<&Redirect> = redirects.iter().collect();
-    sorted.sort_by(|a, b| a.from.cmp(b.from));
+    if !sorted.is_sorted_by(|a, b| a.from <= b.from) {
+        sorted.sort_by(|a, b| a.from.cmp(b.from));
+    }
     let mut out = String::new();
     let mut count = redirects.len();
     if let Some(text) = existing.filter(|t| !t.is_empty()) {

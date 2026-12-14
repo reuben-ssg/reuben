@@ -3,8 +3,8 @@
 //! [`Incremental`] is the session `reuben serve` keeps between rebuilds. Each rebuild loads the site again, works out
 //! which pages a change can reach, renders only those, and takes every other page's result and diagnostics from the
 //! last rebuild. What looks across pages (collisions, collections, stylesheets, hashing, the sitemap, `_headers`,
-//! `_redirects` and redirect pages, anchors and `link-target`) is worked out afresh each time from the merged results, so the output and diagnostics
-//! are the ones a clean render of the same files gives.
+//! `_redirects` and redirect pages, anchors and `link-target`) is worked out afresh each time from the merged
+//! results, so the output and diagnostics are the ones a clean render of the same files gives.
 
 pub(crate) mod analysis;
 pub(crate) mod cache;

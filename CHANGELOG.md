@@ -16,11 +16,11 @@ A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` t
 `aliases` in a page's front matter lists the previous addresses that redirect to it, such as `["/2019/hello.html", "/posts/hello/"]`; each is one exact site-relative address with no `:token`, and Markdown pages and `.html` templates can set them, but a `_dir.toml` can't.
 `prev_address` sets a pattern, in the same syntax as `address`, for the address each Markdown page had before, in a `_dir.toml` or a page's own front matter.
 Set beside `address`, as in `address = "/:year/:month/:slug/"` with `prev_address = "/:year/:month/:day/:slug.html"`, it moves a folder to new addresses in one step, keeping each page reachable from its previous one.
-A previous address that is the page's own is skipped silently.
+A previous address or an alias that is the page's own, or the other form of it such as `/about` for `/about/`, is skipped silently, since hosts already send that form to the page.
 A page that `prev_address` can't give an address, such as one without a `date` under `:year`, gets no redirect and a warning in every build naming the page, the pattern and why, until it is given an `aliases` entry of its own.
 A from-address that is a built page or static file, or that two pages claim, is an error naming both, whether it is an alias or comes from `prev_address`.
 Each redirect is written two ways, under a new `[redirects]` table whose `rules` and `pages` are both on by default.
-With `rules`, a `<from> <to> 301` rule per redirect goes into `_redirects`, sorted by from-address, after the site's own `static/_redirects`, which is kept byte for byte so its rules win.
+With `rules`, a `<from> <to> 301` rule per redirect, one for each spelling of an address such as `/x` and `/x.html`, goes into `_redirects`, sorted by from-address, after the site's own `static/_redirects`, which is kept byte for byte so its rules win.
 A `_redirects` built from a template can't take the rules, so it is an error while there are some; make it a plain static file or set `rules = false`.
 More than 2,000 rules, Cloudflare Pages' limit, is a warning, since Netlify reads them all.
 With `pages`, each from-address gets a small HTML redirect page with a refresh, a canonical link and `noindex`, using no layout and left out of the sitemap, the checks and the page count.
@@ -119,8 +119,8 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `reuben_a11y::LinkKeys::Candidates` is a struct variant with `exact` and `other` key lists in place of a tuple of keys (breaking).
 `FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
 `site::Page` gained a `redirects` field, an `Option<Box<site::PageRedirects>>` holding the page's checked `aliases`, the address `prev_address` gives it as `prev`, and as `prev_unknown` why `prev_address` gave none.
-`error::ErrorKind` gained `RedirectConflict` and `RedirectOverPage`.
-`check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to.
+`error::ErrorKind` gained `RedirectConflict`, `RedirectFolderConflict` and `RedirectOverPage`.
+`check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to (breaking).
 `Config` gained a `redirects` field, a `config::RedirectsConfig` with `rules` and `pages`, so struct literals no longer compile.
 
 ## 0.6.0 (2026-12-07)
