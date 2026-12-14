@@ -579,32 +579,7 @@ impl Site {
         let mut failed_markdown = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
             .into_iter()
-            .filter(|(path, rel)| {
-                let is_markdown = path.extension().is_some_and(|e| e == "md");
-                if !is_markdown && path.file_name().is_some_and(|n| n == "_dir.toml") {
-                    return false;
-                }
-                // Sidecars hold build scripts, which must never be published.
-                if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
-                {
-                    return false;
-                }
-                // `_name.md` is an include and no `_` file is published. `_name.css` partials stay loaded so a
-                // stylesheet can import them; the CSS pass never writes them out.
-                if !is_css(rel)
-                    && path
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with('_'))
-                {
-                    return false;
-                }
-                !(rel
-                    .components()
-                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-                    || is_junk(rel))
-            })
+            .filter(|(_, rel)| content_walk_loads(rel))
             .collect();
         let taken: Vec<Option<Page>> = if reusable.is_empty() {
             Vec::new()
@@ -2293,7 +2268,7 @@ impl Site {
     /// Fails if two sources (pages or static files) would write the same output file, or if a redirect's file is one
     /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths as their
     /// [`output_key`]s; a redirect never joins them, as it is simply not written.
-    fn check_collisions(
+    pub(crate) fn check_collisions(
         &self,
         pages: &[&Page],
         drafts: bool,
@@ -3046,67 +3021,44 @@ fn load_page_from(
     let own_modules = raw.value.remove(bindings::KEY);
     let rel_dir = rel.parent().unwrap_or(Path::new(""));
     let dirs = folders.dirs;
-    let mut merged = dirs.map_or_else(Default::default, |d| d.defaults_for(rel_dir));
     let mut layers = dirs.map_or_else(Vec::new, |d| d.layers_for(rel_dir));
     let modules = folders.bind(&layers, own_modules.as_ref(), path);
     layers.push((&raw.value, path));
     let rules = page_rules(rules, &layers);
-    merged.merge(raw.value.clone(), path);
-    // Only Markdown pages need a title; any other template is named after its file.
-    let untitled = match merged.value.get("title") {
-        None | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::String(t)) => t.trim().is_empty(),
-        Some(_) => false,
+    let routed = route_page(kind, path, rel, &raw.value, dirs, trailing_slash);
+    let (routed, rules, modules) = match (routed, rules, modules) {
+        (Ok(routed), Ok(rules), Ok(modules)) => (routed, rules, modules),
+        // Routing is only reported once the page's rules and modules are good, as before.
+        (Err(RouteFailure::Place(errors)), Ok(_), Ok(_)) => {
+            return Err(LoadFailure {
+                errors,
+                from_defaults: Vec::new(),
+            });
+        }
+        (routed, rules, modules) => {
+            let mut errors = rules.err().unwrap_or_default();
+            errors.extend(modules.err().unwrap_or_default());
+            let from_defaults = match routed {
+                Err(RouteFailure::FrontMatter(e)) => vec![e],
+                _ => Vec::new(),
+            };
+            return Err(LoadFailure {
+                errors,
+                from_defaults,
+            });
+        }
     };
-    if matches!(kind, PageKind::Template { .. }) && untitled {
-        let name = rel
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        merged.value.insert("title".into(), name.into());
-    }
-    // `aliases` can only be the page's own, as a `_dir.toml` can't set them.
-    let own_aliases = raw.value.get("aliases");
-    // Cloned rather than removed, which would reorder the page's other fields.
-    let prev_address = merged.value.get("prev_address").cloned();
-    let (front_matter, rules, modules) =
-        match (frontmatter::from_value(merged.value), rules, modules) {
-            (Ok(front_matter), Ok(rules), Ok(modules)) => (front_matter, rules, modules),
-            (front_matter, rules, modules) => {
-                let mut errors = rules.err().unwrap_or_default();
-                errors.extend(modules.err().unwrap_or_default());
-                return Err(LoadFailure {
-                    errors,
-                    from_defaults: front_matter
-                        .err()
-                        .map(|e| Error::new(path, e))
-                        .into_iter()
-                        .collect(),
-                });
-            }
-        };
-    let mut front_matter = front_matter;
-    let mut sources = merged.sources;
-    let Placed {
-        route,
-        slug,
-        dated,
-        redirects,
-    } = place(
-        kind,
-        path,
-        rel,
-        &mut front_matter,
-        &mut sources,
-        RedirectFields {
-            aliases: own_aliases,
-            prev_address: prev_address.as_ref(),
-        },
-        trailing_slash,
-    )
-    .map_err(|errors| LoadFailure {
-        errors,
-        from_defaults: Vec::new(),
-    })?;
+    let Routed {
+        front_matter,
+        sources,
+        placed:
+            Placed {
+                route,
+                slug,
+                dated,
+                redirects,
+            },
+    } = routed;
     let sidecar = listing.sidecar(path);
     Ok(Page {
         kind,
@@ -3130,13 +3082,79 @@ fn load_page_from(
     })
 }
 
+/// A page's typed front matter, where each value came from, and where it is placed.
+pub(crate) struct Routed {
+    pub front_matter: FrontMatter,
+    pub sources: BTreeMap<String, PathBuf>,
+    pub placed: Placed,
+}
+
+/// Why a page couldn't be routed: its merged front matter doesn't type, or placing it failed.
+pub(crate) enum RouteFailure {
+    FrontMatter(Error),
+    Place(Vec<Error>),
+}
+
+/// Merges a page's own front matter `own` (without `modules`) over the folder defaults `dirs` gives for its folder,
+/// types it, and places it, as a build does for the file at `path`, `content/<rel>` (or `static/<rel>` with no
+/// `dirs`). `reuben mv` calls it with a path the page doesn't have yet.
+pub(crate) fn route_page(
+    kind: PageKind,
+    path: &Path,
+    rel: &Path,
+    own: &serde_json::Map<String, serde_json::Value>,
+    dirs: Option<&DirDefaults>,
+    trailing_slash: bool,
+) -> Result<Routed, RouteFailure> {
+    let rel_dir = rel.parent().unwrap_or(Path::new(""));
+    let mut merged = dirs.map_or_else(Default::default, |d| d.defaults_for(rel_dir));
+    merged.merge(own.clone(), path);
+    // Only Markdown pages need a title; any other template is named after its file.
+    let untitled = match merged.value.get("title") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(t)) => t.trim().is_empty(),
+        Some(_) => false,
+    };
+    if matches!(kind, PageKind::Template { .. }) && untitled {
+        let name = rel
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        merged.value.insert("title".into(), name.into());
+    }
+    // `aliases` can only be the page's own, as a `_dir.toml` can't set them.
+    let own_aliases = own.get("aliases");
+    // Cloned rather than removed, which would reorder the page's other fields.
+    let prev_address = merged.value.get("prev_address").cloned();
+    let mut front_matter = frontmatter::from_value(merged.value)
+        .map_err(|e| RouteFailure::FrontMatter(Error::new(path, e)))?;
+    let mut sources = merged.sources;
+    let placed = place(
+        kind,
+        path,
+        rel,
+        &mut front_matter,
+        &mut sources,
+        RedirectFields {
+            aliases: own_aliases,
+            prev_address: prev_address.as_ref(),
+        },
+        trailing_slash,
+    )
+    .map_err(RouteFailure::Place)?;
+    Ok(Routed {
+        front_matter,
+        sources,
+        placed,
+    })
+}
+
 /// Where a page is written, the slug it shows, whether its date prefix moved it from its 0.6 URL, and the addresses
 /// that redirect to it.
-struct Placed {
-    route: Route,
-    slug: String,
-    dated: bool,
-    redirects: Option<Box<PageRedirects>>,
+pub(crate) struct Placed {
+    pub route: Route,
+    pub slug: String,
+    pub dated: bool,
+    pub redirects: Option<Box<PageRedirects>>,
 }
 
 /// A page's redirect fields, read before its front matter is typed: its own `aliases`, and the `prev_address` in
@@ -3621,12 +3639,39 @@ fn mark_draft_excluded(pages: &mut [Page], dirs: &DirDefaults) {
 
 /// True when `rel` (under `static_dir`) is the sidecar script of a static template, compared case-insensitively
 /// because a case-insensitive filesystem resolves the sidecar whatever its case.
-fn is_static_sidecar(pages: &[Page], static_dir: &Path, rel: &Path) -> bool {
+pub(crate) fn is_static_sidecar(pages: &[Page], static_dir: &Path, rel: &Path) -> bool {
     let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     let file = lower(&static_dir.join(rel));
     pages
         .iter()
         .any(|p| p.from_static && p.sidecar.as_deref().is_some_and(|s| lower(s) == file))
+}
+
+/// Whether the content walk loads the file at `rel` (under `content/`) as a page, template or asset.
+pub(crate) fn content_walk_loads(rel: &Path) -> bool {
+    let Some(name) = rel.file_name() else {
+        return false;
+    };
+    let is_markdown = rel.extension().is_some_and(|e| e == "md");
+    if !is_markdown && name == "_dir.toml" {
+        return false;
+    }
+    // Sidecars hold build scripts, which must never be published.
+    if rel
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+    {
+        return false;
+    }
+    // `_name.md` is an include and no `_` file is published. `_name.css` partials stay loaded so a stylesheet can
+    // import them; the CSS pass never writes them out.
+    if !is_css(rel) && name.to_string_lossy().starts_with('_') {
+        return false;
+    }
+    !(rel
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        || is_junk(rel))
 }
 
 /// OS and editor leftovers that are never published, wherever they sit.

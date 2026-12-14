@@ -712,3 +712,15 @@ fn link_to_a_redirect_is_a_warning() {
         );
     }
 }
+
+#[test]
+fn a_quoted_attribute_left_open_at_the_end_doesnt_stop_the_build() {
+    for body in [
+        "<div>\n<a href=\"x.md>foo</a>\n",
+        "<div>\n<a href=\"@/x.md\n",
+        "<div><a href",
+    ] {
+        let tmp = site_of(&[("content/index.md", &page(body))]);
+        let _ = build(&tmp);
+    }
+}

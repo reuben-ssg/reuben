@@ -179,6 +179,31 @@ impl DirDefaults {
             .map(|(dir, file)| (dir.as_path(), &file.value, file.source.as_path()))
     }
 
+    /// The defaults as they would be once the folder `from` (relative to `content/`) is moved to `to`: each
+    /// `_dir.toml` at or under `from` is keyed under `to` instead. Each file's `source` stays the real file, which
+    /// messages and front matter sources name.
+    pub(crate) fn moved(&self, from: &Path, to: &Path) -> DirDefaults {
+        let rekey = |dir: &Path| match dir.strip_prefix(from) {
+            Ok(rest) => to.join(rest),
+            Err(_) => dir.to_path_buf(),
+        };
+        DirDefaults {
+            folders: self
+                .folders
+                .iter()
+                .map(|(dir, file)| {
+                    let file = FolderFile {
+                        value: file.value.clone(),
+                        source: file.source.clone(),
+                        drafted: file.drafted,
+                    };
+                    (rekey(dir), file)
+                })
+                .collect(),
+            broken: self.broken.iter().map(|dir| rekey(dir)).collect(),
+        }
+    }
+
     pub(crate) fn broken(&self) -> &BTreeSet<PathBuf> {
         &self.broken
     }
