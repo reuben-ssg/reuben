@@ -263,3 +263,177 @@ fn symlinks_are_refused() {
     let (_, problems) = run(&tmp, "content/docs", "content/guide");
     assert_eq!(kinds(&problems), ["Symlink"], "{problems:?}");
 }
+
+#[test]
+fn a_destination_that_changes_what_the_file_is_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/t.html", &page("")),
+        ("content/docs/c.md", &page("")),
+        ("static/feed.xml", "---\ntitle: F\n---\nfeed\n"),
+        ("static/x.txt", "x"),
+    ]);
+    for (from, to) in [
+        ("content/a.md", "content/b"),
+        ("content/a.md", "content/b.txt"),
+        ("content/a.md", "content/b.html"),
+        ("content/a.md", "content/_a.md"),
+        ("content/a.md", "content/.hidden/a.md"),
+        ("content/a.md", "content/a.md~"),
+        ("content/a.md", "content/a.rhai"),
+        ("content/t.html", "content/t.md"),
+        ("content/docs", "content/.trash"),
+        ("static/feed.xml", "static/feed.md"),
+        ("static/x.txt", "static/x.rhai"),
+        ("static/x.txt", "static/.DS_Store"),
+    ] {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems),
+            ["ChangesKind"],
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+    // An extension in another case is still the same kind of file, and a static file needs no particular extension.
+    ok(&tmp, "content/a.md", "content/b.MD");
+    ok(&tmp, "static/x.txt", "static/x.html");
+    ok(&tmp, "static/x.txt", "static/.well-known/x.txt");
+}
+
+#[test]
+fn a_static_templates_sidecar_moves_with_it_and_not_alone() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("static/css/side.css", "---\ntitle: S\n---\nbody {}\n"),
+        ("static/css/side.rhai", "fn x() { 1 }\n"),
+    ]);
+    let (_, problems) = run(&tmp, "static/css/side.rhai", "static/css/other.rhai");
+    assert_eq!(kinds(&problems), ["NotMovable"], "{problems:?}");
+    let moved = ok(&tmp, "static/css", "static/styles");
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    let m = find(&moved, "static/css/side.css");
+    assert_eq!(m.kind, MovedKind::Template);
+    assert_eq!(
+        m.sidecar,
+        Some((
+            PathBuf::from("static/css/side.rhai"),
+            PathBuf::from("static/styles/side.rhai")
+        ))
+    );
+}
+
+#[test]
+fn a_stray_script_at_the_destination_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/docs/c.md", &page("")),
+        ("content/docs/c.rhai", "fn x() { 1 }\n"),
+        ("content/stray/B.RHAI", "fn y() { 1 }\n"),
+    ]);
+    let (_, problems) = run(&tmp, "content/a.md", "content/stray/b.md");
+    assert_eq!(kinds(&problems), ["DestinationExists"], "{problems:?}");
+}
+
+#[test]
+fn where_the_destination_cant_be() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/note.txt", "x"),
+        ("content/docs/c.md", &page("")),
+    ]);
+    let cases = [
+        ("content/a.md", "content/a.md", "SamePlace"),
+        ("content/a.md", "content/./a.md", "SamePlace"),
+        ("content/a.md", "content/note.txt/a.md", "ParentIsAFile"),
+        ("content/docs", "content/Docs/inner", "IntoItself"),
+        (
+            "content/missing.md",
+            "content/index.md",
+            "NoSource FixedName",
+        ),
+        ("content", "content/x", "NotMovable IntoItself"),
+        ("static", "static/x", "NoSource"),
+    ];
+    for (from, to, kind) in cases {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems).join(" "),
+            kind,
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+    // A folder renamed only in case is allowed.
+    let moved = ok(&tmp, "content/docs", "content/Docs");
+    assert_eq!(find(&moved, "content/docs/c.md").url, "/Docs/c/");
+}
+
+#[test]
+fn load_errors_are_listed_beside_an_early_problem() {
+    let tmp = site_of(&[
+        ("content/a.md", &page("")),
+        ("content/bad.md", "---\ntitle: [\n---\nx\n"),
+    ]);
+    for (from, to, kind) in [
+        ("content/missing.md", "content/b.md", "NoSource LoadError"),
+        ("content/a.md", "elsewhere/a.md", "Outside LoadError"),
+        ("content/a.md", "static/a.md", "Across LoadError"),
+    ] {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems).join(" "),
+            kind,
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_and_destination_folder_patterns_apply() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/docs/_dir.toml", "address = \"/manual/:slug/\"\n"),
+        (
+            "content/docs/deep/_dir.toml",
+            "address = \"/deep/:slug/\"\n",
+        ),
+        ("content/docs/deep/d.md", &page("")),
+        ("content/docs/c.md", &page("")),
+        ("content/notes/_dir.toml", "address = \"/n/:slug/\"\n"),
+        ("content/a.md", &page("")),
+    ]);
+    let moved = ok(&tmp, "content/docs", "content/guide");
+    assert_eq!(find(&moved, "content/docs/c.md").url, "/manual/c/");
+    assert_eq!(find(&moved, "content/docs/deep/d.md").url, "/deep/d/");
+    let moved = ok(&tmp, "content/a.md", "content/notes/a.md");
+    assert_eq!(moved[0].url, "/n/a/");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_source_or_destination_folder_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/real/b.md", &page("")),
+    ]);
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/a.md"),
+        tmp.path().join("content/l.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/real"),
+        tmp.path().join("content/linked"),
+    )
+    .unwrap();
+    let (_, problems) = run(&tmp, "content/l.md", "content/m.md");
+    assert!(
+        kinds(&problems).contains(&"Symlink".to_string()),
+        "{problems:?}"
+    );
+    let (_, problems) = run(&tmp, "content/a.md", "content/linked/a.md");
+    assert_eq!(kinds(&problems), ["Symlink"], "{problems:?}");
+}

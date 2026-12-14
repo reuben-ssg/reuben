@@ -1,5 +1,6 @@
 //! `reuben mv`: works out a move of a page, a folder or a static file in full before anything on disk changes.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -7,7 +8,10 @@ use crate::dirs::{self, DirDefaults};
 use crate::error::Error;
 use crate::frontmatter;
 use crate::script::bindings;
-use crate::site::{Page, PageKind, RouteFailure, Site, output_key, route_page};
+use crate::site::{
+    Page, PageKind, RouteFailure, Site, content_walk_loads, is_junk, is_static_sidecar, output_key,
+    route_page,
+};
 
 /// A move, with both paths relative to the site root, such as `content/a.md` to `content/blog/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +85,22 @@ pub enum MoveProblem {
         slashed(existing)
     )]
     DestinationExists { path: PathBuf, existing: PathBuf },
+    #[error("`{}` is already where it would move to", slashed(path))]
+    SamePlace { path: PathBuf },
+    #[error(
+        "`{}` can't be made, because `{}` is a file",
+        slashed(path),
+        slashed(file)
+    )]
+    ParentIsAFile { path: PathBuf, file: PathBuf },
+    #[error(
+        "`{}` would be something else at `{}`: a name the build skips, a script, or another type of page",
+        slashed(path),
+        slashed(dest)
+    )]
+    ChangesKind { path: PathBuf, dest: PathBuf },
+    #[error("`mv` couldn't read {0}")]
+    Unreadable(Error),
     #[error("the site doesn't load cleanly, so `mv` can't see every link: {0}")]
     LoadError(Error),
     #[error("at its new place, {0}")]
@@ -120,6 +140,12 @@ fn top_of(path: &Path) -> Option<(Top, PathBuf)> {
 /// anywhere leaves the list to be ignored; it is still filled as far as it can be, so each problem shows at once.
 pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
     let mut problems: Vec<MoveProblem> = Vec::new();
+    let out = plan(site, req, &mut problems);
+    problems.extend(site.load_errors.iter().cloned().map(MoveProblem::LoadError));
+    (out, problems)
+}
+
+fn plan(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<Moved> {
     let root = site.root.as_path();
     let from_top = top_of(&req.from);
     let to_top = top_of(&req.to);
@@ -129,28 +155,30 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
                 problems.push(MoveProblem::Outside { path: path.clone() });
             }
         }
-        return (Vec::new(), problems);
+        return Vec::new();
     };
+    let from_abs = root.join(&from);
+    let meta = fs::symlink_metadata(&from_abs).ok();
+    let is_dir = meta.as_ref().is_some_and(fs::Metadata::is_dir);
+    match &meta {
+        None => problems.push(MoveProblem::NoSource { path: from.clone() }),
+        Some(_) if from.components().count() < 2 => {
+            problems.push(MoveProblem::NotMovable { path: from.clone() });
+        }
+        Some(_) => {}
+    }
     if from_side != to_side {
         problems.push(MoveProblem::Across {
             from: from.clone(),
             to: to.clone(),
         });
     }
-    let from_abs = root.join(&from);
-    let Ok(meta) = fs::symlink_metadata(&from_abs) else {
-        problems.push(MoveProblem::NoSource { path: from });
-        return (Vec::new(), problems);
-    };
     // Into an existing folder, as `mv(1)` does, unless that folder is the source itself in another case.
     let into = root.join(&to).is_dir() && !same_path(&to, &from);
     let dest = match (into, from.file_name()) {
         (true, Some(name)) => to.join(name),
         _ => to.clone(),
     };
-    if from.components().count() < 2 {
-        problems.push(MoveProblem::NotMovable { path: from.clone() });
-    }
     for fixed in ["content/index.md", "content/404.md"] {
         for path in [&from, &dest] {
             if path == Path::new(fixed) {
@@ -158,15 +186,59 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
             }
         }
     }
-    if meta.is_dir() && dest.starts_with(&from) {
+    // Compared as macOS and Windows see names, so `docs` can't move into `Docs/inner` either.
+    let (from_key, dest_key) = (output_key(&from), output_key(&dest));
+    let (from_key, dest_key) = (Path::new(from_key.as_ref()), Path::new(dest_key.as_ref()));
+    if is_dir && dest_key != from_key && dest_key.starts_with(from_key) {
         problems.push(MoveProblem::IntoItself {
             from: from.clone(),
             to: dest.clone(),
         });
     }
+    let Some(meta) = meta else {
+        return Vec::new();
+    };
+    if from_side != to_side || from.components().count() < 2 {
+        return Vec::new();
+    }
+    if dest == from {
+        problems.push(MoveProblem::SamePlace { path: from });
+        return Vec::new();
+    }
+    // Each folder above the destination must be a folder, and not a link to one.
+    for above in dest
+        .ancestors()
+        .skip(1)
+        .filter(|a| a.components().count() > 1)
+    {
+        match fs::symlink_metadata(root.join(above)) {
+            Ok(m) if m.file_type().is_symlink() => {
+                problems.push(MoveProblem::Symlink {
+                    path: above.to_path_buf(),
+                });
+            }
+            Ok(m) if !m.is_dir() => problems.push(MoveProblem::ParentIsAFile {
+                path: dest.clone(),
+                file: above.to_path_buf(),
+            }),
+            _ => {}
+        }
+    }
+    // A folder moved under a `.` name is skipped by the content walk, and all it holds with it.
+    if is_dir
+        && from_side == Top::Content
+        && dest
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
+        problems.push(MoveProblem::ChangesKind {
+            path: from.clone(),
+            dest: dest.clone(),
+        });
+    }
     if meta.file_type().is_symlink() {
         problems.push(MoveProblem::Symlink { path: from.clone() });
-    } else if meta.is_dir() {
+    } else if is_dir {
         for entry in walkdir::WalkDir::new(&from_abs).sort_by_file_name() {
             match entry {
                 Ok(e) if e.path_is_symlink() => problems.push(MoveProblem::Symlink {
@@ -179,7 +251,7 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
                 Ok(_) => {}
                 Err(e) => {
                     let path = e.path().unwrap_or(&from_abs).to_path_buf();
-                    problems.push(MoveProblem::LoadError(Error::new(
+                    problems.push(MoveProblem::Unreadable(Error::new(
                         path,
                         std::io::Error::from(e),
                     )));
@@ -190,9 +262,8 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
     if let Some(problem) = other_device(root, &from, &dest) {
         problems.push(problem);
     }
-    problems.extend(site.load_errors.iter().cloned().map(MoveProblem::LoadError));
 
-    let files: Vec<PathBuf> = match meta.is_dir() {
+    let files: Vec<PathBuf> = match is_dir {
         true => walkdir::WalkDir::new(&from_abs)
             .sort_by_file_name()
             .into_iter()
@@ -203,14 +274,18 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
         false => vec![from_abs.clone()],
     };
     let dirs = match from_side {
-        Top::Content if meta.is_dir() => {
+        Top::Content if is_dir => {
             let content = |p: &Path| p.strip_prefix("content").unwrap_or(p).to_path_buf();
             Some(load_dirs(root).moved(&content(&from), &content(&dest)))
         }
         Top::Content => Some(load_dirs(root)),
         Top::Static => None,
     };
+    let by_source: HashMap<&Path, &Page> =
+        site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
     let mut out = Vec::new();
+    // The destination, and each moving or would-be sidecar's, mustn't exist.
+    let mut targets: Vec<(PathBuf, PathBuf)> = vec![(from.clone(), dest.clone())];
     for file in &files {
         let rel_root = file.strip_prefix(root).unwrap_or(file).to_path_buf();
         let rest = rel_root.strip_prefix(&from).unwrap_or(Path::new(""));
@@ -218,15 +293,31 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
             true => dest.clone(),
             false => dest.join(rest),
         };
-        match what_is(site, from_side, file) {
+        let what = what_is(site, &by_source, from_side, file);
+        if !is_dir
+            && let Some(what) = &what
+            && changes_kind(from_side, what, &rel_root, &dest_file)
+        {
+            problems.push(MoveProblem::ChangesKind {
+                path: rel_root,
+                dest: dest_file,
+            });
+            continue;
+        }
+        match what {
             Some(What::Page(page)) => {
                 match place_at(site, page, root, &dest_file, from_side, dirs.as_ref()) {
                     Ok(url) => {
+                        let sidecar_dest = dest_file.with_extension("rhai");
                         let sidecar = page.sidecar.as_ref().map(|s| {
                             let src = s.strip_prefix(root).unwrap_or(s).to_path_buf();
-                            let ext = dest_file.with_extension("rhai");
-                            (src, ext)
+                            (src, sidecar_dest.clone())
                         });
+                        if !is_dir {
+                            // A script already there would become this page's sidecar.
+                            let src = sidecar.as_ref().map_or_else(PathBuf::new, |s| s.0.clone());
+                            targets.push((src, sidecar_dest));
+                        }
                         let kind = match page.kind {
                             PageKind::Markdown => MovedKind::Page,
                             PageKind::Template { .. } => MovedKind::Template,
@@ -244,7 +335,7 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
                 }
             }
             // A content asset belongs to the pages beside it, and moves with their folder.
-            Some(What::File(MovedKind::Asset)) if !meta.is_dir() => {
+            Some(What::File(MovedKind::Asset)) if !is_dir => {
                 problems.push(MoveProblem::NotMovable { path: rel_root });
             }
             Some(What::File(kind)) => {
@@ -262,15 +353,9 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
                 });
             }
             // A `_dir.toml`, include or script moves with its folder, and is no page or file of its own.
-            None if meta.is_dir() => {}
+            None if is_dir => {}
             None => problems.push(MoveProblem::NotMovable { path: rel_root }),
         }
-    }
-
-    // The destination, and each moving sidecar's, mustn't exist.
-    let mut targets: Vec<(PathBuf, PathBuf)> = vec![(from.clone(), dest.clone())];
-    if !meta.is_dir() {
-        targets.extend(out.iter().filter_map(|m| m.sidecar.clone()));
     }
     for (source, target) in targets {
         if let Some(existing) = existing_like(root, &target, &source) {
@@ -280,7 +365,28 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
             });
         }
     }
-    (out, problems)
+    out
+}
+
+/// Whether the file at `source` would be something else to the build at `dest`: skipped by the walk, a script, or a
+/// page or template of another type. Both paths are relative to the site root.
+fn changes_kind(side: Top, what: &What, source: &Path, dest: &Path) -> bool {
+    let ext = |p: &Path| p.extension().map(|e| e.to_ascii_lowercase());
+    let script = dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rhai"));
+    let under = dest.components().skip(1).collect::<PathBuf>();
+    let loaded = match side {
+        Top::Content => content_walk_loads(&under),
+        Top::Static => !script && !is_junk(&under),
+    };
+    let same_type = match what {
+        What::Page(_) => ext(source) == ext(dest),
+        // A content asset is a file without front matter, so a `.md` name would make it a page.
+        What::File(MovedKind::Asset) => ext(dest).is_none_or(|e| e != "md"),
+        What::File(_) => true,
+    };
+    !loaded || !same_type
 }
 
 enum What<'a> {
@@ -289,18 +395,27 @@ enum What<'a> {
 }
 
 /// What the file at `file` (absolute) is to the build, or `None` for a file that isn't moved on its own.
-fn what_is<'a>(site: &'a Site, side: Top, file: &Path) -> Option<What<'a>> {
-    if let Some(page) = site.pages.iter().find(|p| p.source == file) {
+fn what_is<'a>(
+    site: &Site,
+    by_source: &HashMap<&Path, &'a Page>,
+    side: Top,
+    file: &Path,
+) -> Option<What<'a>> {
+    if let Some(page) = by_source.get(file) {
         return Some(What::Page(page));
     }
     let (dir, kind) = match side {
         Top::Content => ("content", MovedKind::Asset),
         Top::Static => ("static", MovedKind::Static),
     };
-    let rel = file.strip_prefix(site.root.join(dir)).ok()?;
+    let top = site.root.join(dir);
+    let rel = file.strip_prefix(&top).ok()?;
     let known = match side {
         Top::Content => site.content_assets.iter().any(|(a, _)| a == rel),
-        Top::Static => site.static_files.iter().any(|s| s == rel),
+        // A static template's sidecar is in the static files, but it is the template's, and moves with it.
+        Top::Static => {
+            site.static_files.iter().any(|s| s == rel) && !is_static_sidecar(&site.pages, &top, rel)
+        }
     };
     known.then_some(What::File(kind))
 }

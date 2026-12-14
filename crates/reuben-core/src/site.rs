@@ -579,32 +579,7 @@ impl Site {
         let mut failed_markdown = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
             .into_iter()
-            .filter(|(path, rel)| {
-                let is_markdown = path.extension().is_some_and(|e| e == "md");
-                if !is_markdown && path.file_name().is_some_and(|n| n == "_dir.toml") {
-                    return false;
-                }
-                // Sidecars hold build scripts, which must never be published.
-                if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
-                {
-                    return false;
-                }
-                // `_name.md` is an include and no `_` file is published. `_name.css` partials stay loaded so a
-                // stylesheet can import them; the CSS pass never writes them out.
-                if !is_css(rel)
-                    && path
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with('_'))
-                {
-                    return false;
-                }
-                !(rel
-                    .components()
-                    .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-                    || is_junk(rel))
-            })
+            .filter(|(_, rel)| content_walk_loads(rel))
             .collect();
         let taken: Vec<Option<Page>> = if reusable.is_empty() {
             Vec::new()
@@ -3636,12 +3611,39 @@ fn mark_draft_excluded(pages: &mut [Page], dirs: &DirDefaults) {
 
 /// True when `rel` (under `static_dir`) is the sidecar script of a static template, compared case-insensitively
 /// because a case-insensitive filesystem resolves the sidecar whatever its case.
-fn is_static_sidecar(pages: &[Page], static_dir: &Path, rel: &Path) -> bool {
+pub(crate) fn is_static_sidecar(pages: &[Page], static_dir: &Path, rel: &Path) -> bool {
     let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     let file = lower(&static_dir.join(rel));
     pages
         .iter()
         .any(|p| p.from_static && p.sidecar.as_deref().is_some_and(|s| lower(s) == file))
+}
+
+/// Whether the content walk loads the file at `rel` (under `content/`) as a page, template or asset.
+pub(crate) fn content_walk_loads(rel: &Path) -> bool {
+    let Some(name) = rel.file_name() else {
+        return false;
+    };
+    let is_markdown = rel.extension().is_some_and(|e| e == "md");
+    if !is_markdown && name == "_dir.toml" {
+        return false;
+    }
+    // Sidecars hold build scripts, which must never be published.
+    if rel
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+    {
+        return false;
+    }
+    // `_name.md` is an include and no `_` file is published. `_name.css` partials stay loaded so a stylesheet can
+    // import them; the CSS pass never writes them out.
+    if !is_css(rel) && name.to_string_lossy().starts_with('_') {
+        return false;
+    }
+    !(rel
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        || is_junk(rel))
 }
 
 /// OS and editor leftovers that are never published, wherever they sit.
