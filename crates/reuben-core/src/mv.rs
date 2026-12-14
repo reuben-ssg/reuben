@@ -136,7 +136,7 @@ pub enum MoveProblem {
     #[error("after the move, {0}")]
     WouldCollide(Error),
     #[error(
-        "`{}` would become a draft, which the build leaves out, but {} link to it",
+        "`{}` is a draft after the move, which the build leaves out, but {} link to it",
         slashed(page),
         linked_from.iter().map(|p| format!("`{}`", slashed(p))).collect::<Vec<_>>().join(", ")
     )]
@@ -1246,11 +1246,9 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         };
         let rel_after = m.dest.strip_prefix(top_name(side)).unwrap_or(&m.dest);
         let dir_after = rel_after.parent().unwrap_or(Path::new(""));
-        let draft = final_route.front_matter.draft
-            || dirs.as_ref().is_some_and(|d| d.folder_drafted(dir_after))
-            || drafted_by_index(site, &moved, side)
-                .iter()
-                .any(|d| dir_after.starts_with(d));
+        // Its own `draft`, with the folder defaults at its new place; folders and drafted `index.md` pages are
+        // worked out for every page below.
+        let draft = final_route.front_matter.draft;
         // Folder defaults that differ at the new place, besides the address they give.
         if let (Some(now), Some(after)) = (&dirs_now, &dirs)
             && !page.from_static
@@ -1260,12 +1258,26 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                 now.defaults_for(dir_now).value,
                 after.defaults_for(dir_after).value,
             );
-            let mut keys: Vec<&String> = a
+            let mut keys: Vec<&str> = a
                 .keys()
                 .chain(b.keys())
                 .filter(|k| !matches!(k.as_str(), "address" | "prev_address"))
                 .filter(|k| a.get(*k) != b.get(*k))
+                .map(String::as_str)
                 .collect();
+            // The modules each `_dir.toml` binds, which the defaults leave out; the same names in another file can
+            // be other modules.
+            let modules = |d: &DirDefaults, dir: &Path| -> Vec<(serde_json::Value, PathBuf)> {
+                d.layers_for(dir)
+                    .into_iter()
+                    .filter_map(|(values, file)| {
+                        Some((values.get(bindings::KEY)?.clone(), file.to_path_buf()))
+                    })
+                    .collect()
+            };
+            if modules(now, dir_now) != modules(after, dir_after) {
+                keys.push(bindings::KEY);
+            }
             keys.sort();
             keys.dedup();
             if !keys.is_empty() {
@@ -1283,50 +1295,52 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         routed.insert(m.source.clone(), (final_route, draft));
     }
 
-    // A page that becomes a draft mustn't be linked from published pages.
-    let linkers = source_linkers(site);
+    // Every page's draft state after the move, which a drafted `index.md` or `_dir.toml` moving can change for pages
+    // that stay.
+    let drafted = drafts_after(site, &moved, &routed, dirs.as_ref(), side);
+    let is_draft_now = |p: &Path| {
+        by_source
+            .get(root.join(p).as_path())
+            .is_some_and(|p| p.draft_excluded)
+    };
+    let is_draft_after = |p: &Path| drafted.get(p).copied().unwrap_or(false);
+    // A published page mustn't link to a draft, where it doesn't now.
     let mut drafts: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-    for m in &moved {
-        let Some((_, draft)) = routed.get(&m.source) else {
-            continue;
-        };
-        let Some(page) = by_source.get(root.join(&m.source).as_path()) else {
-            continue;
-        };
-        if !*draft || page.draft_excluded {
+    for (linker, target) in source_linkers(site) {
+        let target = Path::new("content").join(target);
+        if !by_source.contains_key(root.join(&target).as_path()) {
             continue;
         }
-        let mut from_pages: Vec<PathBuf> = linkers
-            .iter()
-            .filter(|(_, target)| *target == page.rel)
-            .map(|(linker, _)| linker.clone())
-            .filter(|linker| {
-                let published = by_source
-                    .get(root.join(linker).as_path())
-                    .is_some_and(|p| !p.draft_excluded);
-                let draft_after = routed.get(linker).is_some_and(|(_, d)| *d);
-                published && !draft_after
-            })
-            .collect();
-        from_pages.sort();
-        from_pages.dedup();
-        if !from_pages.is_empty() {
-            drafts.push((m.source.clone(), from_pages));
+        let broken_after = !is_draft_after(&linker) && is_draft_after(&target);
+        let broken_now = !is_draft_now(&linker) && is_draft_now(&target);
+        if !broken_after || broken_now {
+            continue;
+        }
+        match drafts.iter_mut().find(|(t, _)| *t == target) {
+            Some((_, from)) if from.contains(&linker) => {}
+            Some((_, from)) => from.push(linker),
+            None => drafts.push((target, vec![linker])),
         }
     }
-    problems.extend(
-        drafts
-            .into_iter()
-            .map(|(page, linked_from)| MoveProblem::Draft { page, linked_from }),
-    );
+    drafts.sort();
+    problems.extend(drafts.into_iter().map(|(page, mut linked_from)| {
+        linked_from.sort();
+        MoveProblem::Draft { page, linked_from }
+    }));
+    let newly_drafted: HashSet<PathBuf> = moved
+        .iter()
+        .filter(|m| is_draft_after(&m.source) && !is_draft_now(&m.source))
+        .map(|m| m.source.clone())
+        .collect();
 
     problems.extend(
-        moved_site_errors(site, &moved, &routed)
+        moved_site_errors(site, &moved, &routed, &drafted, &out.renames)
             .into_iter()
             .map(MoveProblem::WouldCollide),
     );
     problems.extend(script_references(site, &moved, &out.renames));
-    let (notes, found) = mentions(site, &moved, &out.edits, &problems);
+    problems.extend(css_references(site, &out.renames));
+    let (notes, found) = mentions(site, &moved, &newly_drafted, &out.edits, &problems);
     out.notes.extend(notes);
     problems.extend(found);
     out.problems = problems;
@@ -1531,15 +1545,10 @@ fn script_references(
             let callee = lit.callee.as_deref();
             // Relative `.md` links a page's code makes, resolved against the page.
             if let Some(page) = &chunk.page {
-                let mut candidates: Vec<&str> = text
+                let candidates: Vec<&str> = text
                     .match_indices("](")
                     .map(|(at, _)| source_path_at(&text[at + 2..]))
                     .collect();
-                if !matches!(callee, Some("include" | "import"))
-                    && !text.contains(char::is_whitespace)
-                {
-                    candidates.push(source_path_at(text));
-                }
                 for path in candidates {
                     if !path.ends_with(".md")
                         || path.starts_with(['@', '/', '.'])
@@ -1625,6 +1634,7 @@ fn source_path_at(text: &str) -> &str {
 fn mentions(
     site: &Site,
     moved: &[Moved],
+    newly_drafted: &HashSet<PathBuf>,
     edits: &[Edit],
     problems: &[MoveProblem],
 ) -> (Vec<Note>, Vec<MoveProblem>) {
@@ -1633,7 +1643,9 @@ fn mentions(
     // (needle, its new form, whether it's a note).
     let mut needles: Vec<(String, String, bool)> = Vec::new();
     for m in moved.iter().filter(|m| m.prev_url != m.url) {
-        let aliased = m.source.starts_with("content")
+        // A page that becomes a draft has no redirect written, so a mention of it breaks.
+        let aliased = !newly_drafted.contains(&m.source)
+            && m.source.starts_with("content")
             && (m.kind == MovedKind::Page
                 || (m.kind == MovedKind::Template
                     && m.source
@@ -1793,24 +1805,57 @@ fn top_name(side: Top) -> &'static str {
     }
 }
 
-/// The folders (relative to the top folder) a drafted `index.md` hides after the move.
-fn drafted_by_index(site: &Site, moved: &[Moved], side: Top) -> Vec<PathBuf> {
-    if side != Top::Content {
-        return Vec::new();
-    }
+/// Whether each page (by its path relative to the root before the move) is a draft after it: its own `draft`, a
+/// `_dir.toml` with `draft = true` over its new folder, or a drafted `index.md` above it, as the build works it out.
+fn drafts_after(
+    site: &Site,
+    moved: &[Moved],
+    routed: &HashMap<PathBuf, (Routed, bool)>,
+    dirs: Option<&DirDefaults>,
+    side: Top,
+) -> HashMap<PathBuf, bool> {
     let root = site.root.as_path();
-    site.pages
+    // Under static/ nothing moves under content/, whose folders stay as they are.
+    let dirs_now = (side == Top::Static).then(|| load_dirs(root));
+    let dirs = dirs.or(dirs_now.as_ref());
+    // (source, place relative to its top folder after the move, its own draft, from static/).
+    let pages: Vec<(PathBuf, PathBuf, bool, bool)> = site
+        .pages
         .iter()
-        .filter(|p| !p.from_static && p.front_matter.draft)
-        .filter(|p| p.rel.file_name().is_some_and(|n| n == "index.md"))
-        .filter_map(|p| {
-            let rel = p.source.strip_prefix(root).unwrap_or(&p.source);
+        .map(|p| {
+            let source = p
+                .source
+                .strip_prefix(root)
+                .unwrap_or(&p.source)
+                .to_path_buf();
             let after = moved
                 .iter()
-                .find(|m| m.source == rel)
-                .map_or(rel.to_path_buf(), |m| m.dest.clone());
-            let dir = after.strip_prefix("content").ok()?.parent()?.to_path_buf();
-            (!dir.as_os_str().is_empty()).then_some(dir)
+                .find(|m| m.source == source)
+                .map_or_else(|| source.clone(), |m| m.dest.clone());
+            let own = routed
+                .get(&source)
+                .map_or(p.front_matter.draft, |(_, draft)| *draft);
+            let rel: PathBuf = after.components().skip(1).collect();
+            (source, rel, own, p.from_static)
+        })
+        .collect();
+    let by_index: HashSet<PathBuf> = pages
+        .iter()
+        .filter(|(_, rel, own, from_static)| {
+            *own && !from_static && rel.file_name().is_some_and(|n| n == "index.md")
+        })
+        .filter_map(|(_, rel, _, _)| rel.parent().map(Path::to_path_buf))
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    pages
+        .into_iter()
+        .map(|(source, rel, own, from_static)| {
+            let dir = rel.parent().unwrap_or(Path::new(""));
+            let drafted = own
+                || (!from_static
+                    && (dirs.is_some_and(|d| d.folder_drafted(dir))
+                        || dir.ancestors().any(|d| by_index.contains(d))));
+            (source, drafted)
         })
         .collect()
 }
@@ -1865,6 +1910,8 @@ fn moved_site_errors(
     site: &Site,
     moved: &[Moved],
     routed: &HashMap<PathBuf, (Routed, bool)>,
+    drafted: &HashMap<PathBuf, bool>,
+    renames: &[(PathBuf, PathBuf)],
 ) -> Vec<Error> {
     let root = site.root.as_path();
     let Ok(mut after) = Site::load(root) else {
@@ -1876,17 +1923,19 @@ fn moved_site_errors(
             .strip_prefix(root)
             .unwrap_or(&page.source)
             .to_path_buf();
+        if let Some(&draft) = drafted.get(&rel) {
+            page.draft_excluded = draft;
+        }
         let Some(m) = moved.iter().find(|m| m.source == rel) else {
             continue;
         };
-        let Some((r, draft)) = routed.get(&rel) else {
+        let Some((r, _)) = routed.get(&rel) else {
             continue;
         };
         page.source = root.join(&m.dest);
         page.rel = m.dest.components().skip(1).collect();
         page.route = r.placed.route.clone();
         page.redirects = r.placed.redirects.clone();
-        page.draft_excluded = *draft;
     }
     for m in moved {
         let under = |p: &Path| p.components().skip(1).collect::<PathBuf>();
@@ -1928,7 +1977,27 @@ fn moved_site_errors(
         }
         out
     };
-    let before: HashSet<String> = errors(site).iter().map(ToString::to_string).collect();
+    // The current site's errors, with each moved path written as it will be, so one it has already isn't new.
+    let mut renamed_paths: Vec<(String, String)> = renames
+        .iter()
+        .map(|(f, d)| {
+            (
+                root.join(f).display().to_string(),
+                root.join(d).display().to_string(),
+            )
+        })
+        .collect();
+    renamed_paths.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+    let before: HashSet<String> = errors(site)
+        .iter()
+        .map(|e| {
+            let mut text = e.to_string();
+            for (f, d) in &renamed_paths {
+                text = text.replace(f.as_str(), d);
+            }
+            text
+        })
+        .collect();
     errors(&after)
         .into_iter()
         .filter(|e| !before.contains(&e.to_string()))
@@ -1945,4 +2014,108 @@ fn renamed(renames: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+/// Each relative `url()` and `@import` in a stylesheet under static/ or content/ whose file the move would stop
+/// reaching: the file moves, or the stylesheet does, and not together. `mv` doesn't rewrite stylesheets.
+fn css_references(site: &Site, renames: &[(PathBuf, PathBuf)]) -> Vec<MoveProblem> {
+    let root = site.root.as_path();
+    let mut problems = Vec::new();
+    for dir in ["static", "content"] {
+        for entry in walkdir::WalkDir::new(root.join(dir))
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+        {
+            let css = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(entry.path())
+                .to_path_buf();
+            if !css
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+            {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let dir_now = css.parent().unwrap_or(Path::new(""));
+            let css_after = renamed(renames, &css);
+            let dir_after = css_after.parent().unwrap_or(Path::new(""));
+            for (at, value) in css_urls(&text) {
+                if value.is_empty() || value.starts_with(['/', '#']) || links::has_scheme(value) {
+                    continue;
+                }
+                let path =
+                    links::percent_decode(&value[..value.find(['?', '#']).unwrap_or(value.len())]);
+                let Some(target) = norm(&dir_now.join(&path)) else {
+                    continue;
+                };
+                if !root.join(&target).is_file() {
+                    continue;
+                }
+                if norm(&dir_after.join(&path)) != Some(renamed(renames, &target)) {
+                    problems.push(MoveProblem::StaticReference {
+                        file: css.clone(),
+                        line: text[..at].matches('\n').count() + 1,
+                        text: value.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Each `url(…)` value and `@import "…"` name in a stylesheet, outside comments, with where it starts.
+fn css_urls(text: &str) -> Vec<(usize, &str)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/*") {
+            i = text[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |e| i + 2 + e + 2);
+            continue;
+        }
+        let rest = &text[i..];
+        let value_at = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+            Some(i + 4)
+        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("@import") {
+            let after = i + 7 + (text[i + 7..].len() - text[i + 7..].trim_start().len());
+            match bytes.get(after) {
+                Some(b'"' | b'\'') => Some(after),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(mut start) = value_at else {
+            i += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        while bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
+            start += 1;
+        }
+        let (start, end) = match bytes.get(start) {
+            Some(&q @ (b'"' | b'\'')) => {
+                let end = text[start + 1..]
+                    .find(char::from(q))
+                    .map_or(bytes.len(), |e| start + 1 + e);
+                (start + 1, end)
+            }
+            _ => {
+                let end = text[start..].find(')').map_or(bytes.len(), |e| start + e);
+                (start, end)
+            }
+        };
+        out.push((start, text[start..end].trim()));
+        i = end.max(i + 1);
+    }
+    out
 }

@@ -61,6 +61,7 @@ pub(crate) fn literals(src: &str) -> Vec<Literal> {
             }
             '"' | '`' => {
                 let start_line = line;
+                let mut inner_literals = Vec::new();
                 let mut text = String::new();
                 i += 1;
                 while i < chars.len() && chars[i] != c {
@@ -76,9 +77,51 @@ pub(crate) fn literals(src: &str) -> Vec<Literal> {
                             Some('r') => text.push('\r'),
                             Some('0') => text.push('\0'),
                             Some('\n') => line += 1,
+                            // `\xHH`, `\uHHHH` and `\UHHHHHHHH`.
+                            Some(&kind @ ('x' | 'u' | 'U')) => {
+                                let digits = match kind {
+                                    'x' => 2,
+                                    'u' => 4,
+                                    _ => 8,
+                                };
+                                let hex: String = chars[i + 1..].iter().take(digits).collect();
+                                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                                    Some(decoded) if hex.len() == digits => {
+                                        text.push(decoded);
+                                        i += digits;
+                                    }
+                                    _ => text.push(kind),
+                                }
+                            }
                             Some(&other) => text.push(other),
                             None => {}
                         }
+                    } else if ch == '$' && c == '`' && chars.get(i + 1) == Some(&'{') {
+                        // An interpolation is code: its literals are read too, on their own lines.
+                        let start = i + 2;
+                        let mut depth = 1;
+                        let mut end = start;
+                        while end < chars.len() {
+                            match chars[end] {
+                                '{' => depth += 1,
+                                '}' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            end += 1;
+                        }
+                        let code: String = chars[start..end.min(chars.len())].iter().collect();
+                        for mut inner in literals(&code) {
+                            inner.line += line - 1;
+                            inner_literals.push(inner);
+                        }
+                        text.extend(&chars[i..(end + 1).min(chars.len())]);
+                        line += code.matches('\n').count();
+                        i = end;
                     } else {
                         text.push(ch);
                     }
@@ -89,6 +132,7 @@ pub(crate) fn literals(src: &str) -> Vec<Literal> {
                     line: start_line,
                     callee: last_name.take(),
                 });
+                out.append(&mut inner_literals);
             }
             c if c.is_alphabetic() || c == '_' => {
                 let start = i;
@@ -137,6 +181,18 @@ mod tests {
         assert_eq!(
             texts("\"a\nb\" \"c\""),
             [("a\nb".into(), 1, None), ("c".into(), 2, None)]
+        );
+    }
+
+    #[test]
+    fn interpolations_and_escapes_are_read() {
+        assert_eq!(
+            texts("`a ${include(\"./_c.md\")}\n${ {1} } b`\n\"\\x41\\u00e9\\xZ\""),
+            [
+                ("a ${include(\"./_c.md\")}\n${ {1} } b".into(), 1, None),
+                ("./_c.md".into(), 1, Some("include".into())),
+                ("A\u{e9}xZ".into(), 3, None),
+            ]
         );
     }
 
