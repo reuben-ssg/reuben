@@ -152,6 +152,8 @@ struct Info {
     lines: Option<(usize, usize)>,
     /// The first line a block covers, and its last, for code and HTML blocks.
     block: Option<(usize, usize)>,
+    /// A link's text, when it is a single piece of text, which an autolink's is.
+    child: Option<String>,
 }
 
 fn infos(text: &str, text_starts: &[usize], math: bool) -> Vec<Info> {
@@ -198,12 +200,22 @@ fn infos(text: &str, text_starts: &[usize], math: bool) -> Vec<Info> {
                 NodeValue::CodeBlock(_) => (Sig::Other(format!("{:?}", ast.value)), None, span),
                 value => (Sig::Other(format!("{value:?}")), None, None),
             };
+            let child = match (node.first_child(), node.last_child()) {
+                (Some(a), Some(b)) if kind.is_some() && a.same_node(b) => {
+                    match &a.data.borrow().value {
+                        NodeValue::Text(t) => Some(t.to_string()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             Info {
                 sig,
                 kind,
                 at,
                 lines: kind.and_then(|_| lines()),
                 block,
+                child,
             }
         })
         .collect()
@@ -338,7 +350,9 @@ fn dests_in(parsed: Parsed<'_>, math: bool) -> Result<Vec<DestSpan>, Vec<Located
                     Target::Links(vec![i]),
                 );
             }
-            Some((_, Found::Autolink)) => {}
+            // Only a link that is its own URL, written there, is an autolink; any other is looked for below.
+            Some((at, Found::Autolink))
+                if is_autolink_of(&text[at..], node.child.as_deref(), url) => {}
             _ => waiting.push(i),
         }
     }
@@ -350,29 +364,27 @@ fn dests_in(parsed: Parsed<'_>, math: bool) -> Result<Vec<DestSpan>, Vec<Located
         .map(|(a, b)| a..=b)
         .collect();
     let mut claimed = vec![false; nodes.len()];
-    for (n, (range, pointy)) in definition_candidates(text, &not_definitions)
-        .into_iter()
-        .enumerate()
-    {
-        let sentinel = format!("\u{E002}{n}\u{E003}");
-        let tried = format!("{}{sentinel}{}", &text[..range.start], &text[range.end..]);
-        let tried_nodes = infos(&tried, &line_starts(&tried), math);
-        if tried_nodes.len() != nodes.len() {
-            continue;
-        }
-        let users: Vec<usize> = tried_nodes
+    let candidates = definition_candidates(text, &not_definitions);
+    // One parse with every candidate's destination replaced by its own sentinel; where that changes the tree's
+    // shape, one parse per candidate instead.
+    let classes = match classify(text, &candidates, &nodes, math) {
+        Some(c) => c,
+        None => candidates
             .iter()
-            .enumerate()
-            .filter(|(_, t)| matches!(&t.sig, Sig::Link { url, .. } if *url == sentinel))
-            .map(|(i, _)| i)
-            .collect();
+            .map(|c| {
+                classify(text, std::slice::from_ref(c), &nodes, math)
+                    .and_then(|mut v| v.pop())
+                    .unwrap_or(Class::NotDefinition)
+            })
+            .collect(),
+    };
+    for ((range, pointy), class) in candidates.into_iter().zip(classes) {
         let written = &text[range.clone()];
-        let (kind, url) = match users.first() {
-            Some(&i) => (DestKind::Reference, link_url(i).to_string()),
-            // Text that only looks like a definition changes when its "destination" does.
-            None if tried_nodes.iter().zip(&nodes).any(|(t, n)| t.sig != n.sig) => continue,
-            None => match definition_url(written, pointy) {
-                Some(url) => (DestKind::UnusedReference, url),
+        let (kind, url, users) = match class {
+            Class::Used(users) => (DestKind::Reference, link_url(users[0]).to_string(), users),
+            Class::NotDefinition => continue,
+            Class::Unused => match definition_url(written, pointy) {
+                Some(url) => (DestKind::UnusedReference, url, Vec::new()),
                 None => {
                     lost.push(parsed.located(range.start));
                     continue;
@@ -633,6 +645,72 @@ fn place_lines<'t>(
     })
 }
 
+/// What a line that could hold a reference definition turned out to be.
+enum Class {
+    /// A definition these links and images use.
+    Used(Vec<usize>),
+    /// A definition nothing uses.
+    Unused,
+    /// Text, or anything else that isn't a definition.
+    NotDefinition,
+}
+
+/// Parses `text` with each of `candidates` replaced by its own sentinel, and tells what each is: a definition in use
+/// when a link's URL becomes its sentinel, text when its sentinel shows anywhere else, and an unused definition when
+/// it shows nowhere. `None` when the tree's shape changed, so its nodes can't be compared.
+fn classify(
+    text: &str,
+    candidates: &[(Range<usize>, bool)],
+    nodes: &[Info],
+    math: bool,
+) -> Option<Vec<Class>> {
+    let sentinel = |n: usize| format!("\u{E002}{n}\u{E003}");
+    let mut tried = String::with_capacity(text.len());
+    let mut from = 0;
+    for (n, (range, _)) in candidates.iter().enumerate() {
+        tried.push_str(&text[from..range.start]);
+        tried.push_str(&sentinel(n));
+        from = range.end;
+    }
+    tried.push_str(&text[from..]);
+    let after = infos(&tried, &line_starts(&tried), math);
+    if after.len() != nodes.len() {
+        return None;
+    }
+    Some(
+        (0..candidates.len())
+            .map(|n| {
+                let s = sentinel(n);
+                let users: Vec<usize> = after
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, a)| matches!(&a.sig, Sig::Link { url, .. } if *url == s))
+                    .map(|(i, _)| i)
+                    .collect();
+                if !users.is_empty() {
+                    Class::Used(users)
+                } else if after.iter().any(|a| shows(&a.sig, &s)) {
+                    Class::NotDefinition
+                } else {
+                    Class::Unused
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Whether `sentinel` is anywhere in what a node holds. A node's Debug text escapes it, so that is searched for too.
+fn shows(sig: &Sig, sentinel: &str) -> bool {
+    match sig {
+        Sig::Link { url, title } => url.contains(sentinel) || title.contains(sentinel),
+        Sig::Html(t) => t.contains(sentinel),
+        Sig::Other(debug) => {
+            let escaped = format!("{sentinel:?}");
+            debug.contains(sentinel) || debug.contains(escaped.trim_matches('"'))
+        }
+    }
+}
+
 /// Lines that could hold a reference definition, as the range of the destination in `text` and whether it is in
 /// `<` `>`. Only a parse tells which are definitions in use.
 fn definition_candidates(
@@ -666,11 +744,16 @@ fn definition_candidates(
         let start = skip_space(bytes, i + 2);
         match bytes.get(start) {
             Some(b'<') => {
-                let Some(end) = text[start + 1..]
-                    .find(['>', '\n', '<'])
-                    .map(|e| start + 1 + e)
-                    .filter(|&e| bytes[e] == b'>')
-                else {
+                let mut e = start + 1;
+                let end = loop {
+                    match bytes.get(e) {
+                        Some(b'\\') => e += 2,
+                        Some(b'>') => break Some(e),
+                        Some(b'\n' | b'<') | None => break None,
+                        Some(_) => e += 1,
+                    }
+                };
+                let Some(end) = end else {
                     continue;
                 };
                 found.push((start + 1..end, true));
@@ -786,6 +869,29 @@ fn verify_with(
     find: impl Fn(&str) -> Result<Vec<DestSpan>, Vec<Located>>,
 ) -> Result<(), Located> {
     let first = |e: Vec<Located>| e.first().copied().unwrap_or(Located { line: 1 });
+    // The edited text must be the file with exactly these changes.
+    let mut sorted = changed.to_vec();
+    sorted.sort_by_key(|c| std::cmp::Reverse(c.0.start));
+    let mut expected = file.to_string();
+    for (range, text) in &sorted {
+        if range.end > expected.len()
+            || !expected.is_char_boundary(range.start)
+            || !expected.is_char_boundary(range.end)
+        {
+            return Err(Located { line: 1 });
+        }
+        expected.replace_range(range.clone(), text);
+    }
+    if expected != edited {
+        let at = expected
+            .bytes()
+            .zip(edited.bytes())
+            .position(|(x, y)| x != y)
+            .unwrap_or(0);
+        return Err(Located {
+            line: line_of(&line_starts(edited), at),
+        });
+    }
     let before = find(file).map_err(first)?;
     let after = find(edited).map_err(first)?;
     let line_in = |text: &str, offset: usize| Located {
@@ -905,6 +1011,21 @@ fn inline_dest(text: &str, at: usize, kind: DestKind, url: &str, math: bool) -> 
         Some(b')') => Found::Dest { range, pointy },
         _ => Found::Reference,
     }
+}
+
+/// Whether `rest` starts with an autolink whose only text is `child`, to `url`: `<child>` or `child` bare, with `url`
+/// being `child` or `child` with the scheme comrak adds.
+fn is_autolink_of(rest: &str, child: Option<&str>, url: &str) -> bool {
+    let Some(child) = child.filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    let named = [
+        url,
+        url.trim_start_matches("mailto:"),
+        url.trim_start_matches("http://"),
+    ]
+    .contains(&child);
+    named && (rest.starts_with(&format!("<{child}>")) || rest.starts_with(child))
 }
 
 /// Whether `rest` starts with an autolink to `url`, as `<…>` or as a bare URL or address.
@@ -1270,6 +1391,62 @@ mod tests {
                 "{s:?} in {file:?}"
             );
         }
+    }
+
+    /// A link comrak places on a `<` or on text that starts with its URL isn't taken for an autolink.
+    #[test]
+    fn a_misplaced_link_is_never_taken_for_an_autolink() {
+        for body in [
+            "Read [x](y.md)\n\n[r]: <a.md>\nRead [x](y.md)\n",
+            "[r]: b.md\nxxxxx[a](b.md)\n",
+            "> [r]: <x.md>\n> Read [x](y.md)\n",
+            "- [r]: <x.md>\n  Read [x](y.md)\n",
+            "| a |\n|---|\n| \\|<[n](o.md) |\n",
+        ] {
+            let file = page(body);
+            if let Ok(spans) = markdown_dests(&file, false) {
+                let inline = spans.iter().filter(|s| matches!(s.kind, Inline)).count();
+                assert_eq!(inline, body.matches("](").count(), "{body:?}: {spans:?}");
+                check_spans(&file, &spans);
+            }
+        }
+        // Real autolinks are still just skipped.
+        assert_eq!(
+            written(&page("<https://x.org/a> www.y.org <me@z.org> [a](b.md)\n")),
+            ["b.md"]
+        );
+    }
+
+    #[test]
+    fn an_escaped_bracket_in_a_pointy_definition() {
+        assert_eq!(written(&page("[a][r]\n\n[r]: <a\\>b.md>\n")), ["a\\>b.md"]);
+    }
+
+    #[test]
+    fn many_definitions_take_one_parse() {
+        let mut body = String::new();
+        for n in 0..300 {
+            body.push_str(&format!("[l{n}][r{n}] "));
+        }
+        body.push_str("\n\n");
+        for n in 0..300 {
+            body.push_str(&format!("[r{n}]: p{n}.md\n"));
+        }
+        let start = std::time::Instant::now();
+        let spans = markdown_dests(&page(&body), false).unwrap();
+        assert_eq!(spans.len(), 300);
+        // One parse per definition took seconds here.
+        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn verify_wants_the_changes_and_nothing_else() {
+        let file = page("[a](b.md) \u{E00F}\n");
+        let spans = markdown_dests(&file, false).unwrap();
+        let change = [(spans[0].range.clone(), "c.md".to_string())];
+        let edited = file.replace("b.md", "c.md");
+        assert_eq!(verify(&file, &edited, false, &change), Ok(()));
+        assert!(verify(&file, &edited.replace('\u{E00F}', "x"), false, &change).is_err());
     }
 
     #[test]
