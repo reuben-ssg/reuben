@@ -2359,9 +2359,37 @@ impl Site {
         }));
         if !redirects.is_empty() {
             errors.extend(redirect_clashes(redirects, &seen, &firsts));
+            errors.extend(over_static_indexes(redirects, &seen, &statics));
         }
         (errors, colliding)
     }
+}
+
+/// An error for each redirect from a static folder index's other form, such as `/docs` for `static/docs/index.html`,
+/// which hosts send to the folder. Pages' other forms are `redirects::collect`'s.
+fn over_static_indexes(
+    redirects: &[redirects::Redirect],
+    seen: &HashMap<Cow<'_, str>, (&Path, &Path)>,
+    statics: &[(PathBuf, PathBuf)],
+) -> Vec<Error> {
+    let static_sources: HashSet<&Path> = statics.iter().map(|(_, s)| s.as_path()).collect();
+    redirects
+        .iter()
+        .filter(|r| !r.implicit && !r.from.ends_with('/') && !r.from.ends_with(".html"))
+        .filter_map(|r| {
+            let index = route_for_address(&format!("{}/", r.from)).file;
+            let &(_, source) = seen.get(output_key(&index).as_ref())?;
+            static_sources.contains(source).then(|| {
+                Error::new(
+                    &r.page.source,
+                    ErrorKind::RedirectOverOtherForm {
+                        from: r.from.to_string(),
+                        page: source.to_path_buf(),
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// The errors for redirects whose file is one a page or static file builds, or shares a name with a folder holding

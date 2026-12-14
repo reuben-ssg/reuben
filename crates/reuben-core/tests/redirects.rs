@@ -1193,3 +1193,34 @@ fn an_alias_of_another_pages_other_form_is_an_error() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn an_alias_of_a_static_index_files_other_form_is_an_error() {
+    let tmp = site_of(&[
+        ("static/docs/index.html", "<p>docs</p>"),
+        ("content/c.md", &fm("aliases: [\"/docs\"]", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectOverOtherForm { from, page },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectOverOtherForm, got {errors:?}");
+    };
+    assert!(path.ends_with("content/c.md"), "{path:?}");
+    assert_eq!(from, "/docs");
+    assert!(page.ends_with("static/docs/index.html"), "{page:?}");
+    // Near-misses: the folder's own address, and a static file that isn't a folder's index.
+    let tmp = site_of(&[
+        ("static/docs/index.html", "<p>docs</p>"),
+        ("static/notes.html", "<p>notes</p>"),
+        (
+            "content/c.md",
+            &fm("aliases: [\"/notes/\", \"/docs.html\"]", "c"),
+        ),
+    ]);
+    build(&tmp).unwrap();
+}
