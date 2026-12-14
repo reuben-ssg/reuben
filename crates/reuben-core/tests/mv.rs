@@ -270,9 +270,14 @@ fn a_destination_that_changes_what_the_file_is_is_refused() {
         ("content/index.md", &page("")),
         ("content/a.md", &page("")),
         ("content/t.html", &page("")),
+        ("content/t.css", &page("")),
         ("content/docs/c.md", &page("")),
         ("static/feed.xml", "---\ntitle: F\n---\nfeed\n"),
         ("static/x.txt", "x"),
+        ("static/a.css", "a {}"),
+        ("static/_p.css", "p {}"),
+        ("static/s.rhai", "a published script"),
+        ("static/dots/y.txt", "y"),
     ]);
     for (from, to) in [
         ("content/a.md", "content/b"),
@@ -285,8 +290,17 @@ fn a_destination_that_changes_what_the_file_is_is_refused() {
         ("content/t.html", "content/t.md"),
         ("content/docs", "content/.trash"),
         ("static/feed.xml", "static/feed.md"),
-        ("static/x.txt", "static/x.rhai"),
         ("static/x.txt", "static/.DS_Store"),
+        // Only `md` in lower case is Markdown, as the build reads it.
+        ("content/a.md", "content/b.MD"),
+        ("content/t.html", "content/t.MD"),
+        ("content/a.md", "content/_a.css"),
+        // A `_` stylesheet is a partial, imported and never written out.
+        ("content/t.css", "content/_t.css"),
+        ("static/a.css", "static/_a.css"),
+        ("static/_p.css", "static/p.css"),
+        // A script beside a static template is its sidecar.
+        ("static/x.txt", "static/feed.rhai"),
     ] {
         let (_, problems) = run(&tmp, from, to);
         assert_eq!(
@@ -295,10 +309,21 @@ fn a_destination_that_changes_what_the_file_is_is_refused() {
             "{from} -> {to}: {problems:?}"
         );
     }
-    // An extension in another case is still the same kind of file, and a static file needs no particular extension.
-    ok(&tmp, "content/a.md", "content/b.MD");
+    // A static file needs no particular extension.
     ok(&tmp, "static/x.txt", "static/x.html");
     ok(&tmp, "static/x.txt", "static/.well-known/x.txt");
+    ok(&tmp, "static/dots", "static/.dots");
+    // A script that is no template's sidecar is a static file like any other.
+    ok(&tmp, "static/s.rhai", "static/t.rhai");
+    ok(&tmp, "static/x.txt", "static/notes.rhai");
+    // A content asset alone isn't movable, whatever its new name.
+    let tmp = site_of(&[("content/index.md", &page("")), ("content/note.txt", "n")]);
+    let (_, problems) = run(&tmp, "content/note.txt", "content/note.md");
+    assert_eq!(
+        kinds(&problems),
+        ["NotMovable", "ChangesKind"],
+        "{problems:?}"
+    );
 }
 
 #[test]
@@ -321,6 +346,18 @@ fn a_static_templates_sidecar_moves_with_it_and_not_alone() {
             PathBuf::from("static/styles/side.rhai")
         ))
     );
+}
+
+#[test]
+fn a_stray_script_at_a_templates_destination_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("static/feed.xml", "---\ntitle: F\n---\nfeed\n"),
+        ("static/other.css", "---\ntitle: O\n---\na {}\n"),
+        ("static/other.rhai", "fn x() { 1 }\n"),
+    ]);
+    let (_, problems) = run(&tmp, "static/feed.xml", "static/other.xml");
+    assert_eq!(kinds(&problems), ["DestinationExists"], "{problems:?}");
 }
 
 #[test]
@@ -349,6 +386,9 @@ fn where_the_destination_cant_be() {
         ("content/a.md", "content/./a.md", "SamePlace"),
         ("content/a.md", "content/note.txt/a.md", "ParentIsAFile"),
         ("content/docs", "content/Docs/inner", "IntoItself"),
+        ("content/index.md", "elsewhere/x.md", "Outside FixedName"),
+        ("content/index.md", "content/", "FixedName SamePlace"),
+        ("content/a.md", "static/note.txt/a.md", "Across"),
         (
             "content/missing.md",
             "content/index.md",

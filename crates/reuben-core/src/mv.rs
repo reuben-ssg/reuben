@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::css::is_partial_css;
 use crate::dirs::{self, DirDefaults};
 use crate::error::Error;
 use crate::frontmatter;
@@ -155,6 +156,9 @@ fn plan(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<
                 problems.push(MoveProblem::Outside { path: path.clone() });
             }
         }
+        if let Some((_, from)) = from_top {
+            fixed_names(&[&from], problems);
+        }
         return Vec::new();
     };
     let from_abs = root.join(&from);
@@ -179,12 +183,9 @@ fn plan(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<
         (true, Some(name)) => to.join(name),
         _ => to.clone(),
     };
-    for fixed in ["content/index.md", "content/404.md"] {
-        for path in [&from, &dest] {
-            if path == Path::new(fixed) {
-                problems.push(MoveProblem::FixedName { path: path.clone() });
-            }
-        }
+    match from == dest {
+        true => fixed_names(&[&from], problems),
+        false => fixed_names(&[&from, &dest], problems),
     }
     // Compared as macOS and Windows see names, so `docs` can't move into `Docs/inner` either.
     let (from_key, dest_key) = (output_key(&from), output_key(&dest));
@@ -201,7 +202,8 @@ fn plan(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<
     if from_side != to_side || from.components().count() < 2 {
         return Vec::new();
     }
-    if dest == from {
+    // The same path, or the same file reached through a folder typed in another case.
+    if dest == from || (same_path(&dest, &from) && dest.file_name() == from.file_name()) {
         problems.push(MoveProblem::SamePlace { path: from });
         return Vec::new();
     }
@@ -296,8 +298,14 @@ fn plan(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<
         let what = what_is(site, &by_source, from_side, file);
         if !is_dir
             && let Some(what) = &what
-            && changes_kind(from_side, what, &rel_root, &dest_file)
+            && changes_kind(site, from_side, what, &rel_root, &dest_file)
         {
+            // A content asset alone is no move of its own, whatever its new name.
+            if matches!(what, What::File(MovedKind::Asset)) {
+                problems.push(MoveProblem::NotMovable {
+                    path: rel_root.clone(),
+                });
+            }
             problems.push(MoveProblem::ChangesKind {
                 path: rel_root,
                 dest: dest_file,
@@ -368,25 +376,54 @@ fn plan(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<
     out
 }
 
-/// Whether the file at `source` would be something else to the build at `dest`: skipped by the walk, a script, or a
-/// page or template of another type. Both paths are relative to the site root.
-fn changes_kind(side: Top, what: &What, source: &Path, dest: &Path) -> bool {
+/// Whether the file at `source` would be something else to the build at `dest`: skipped by the walk, a script, a
+/// stylesheet partial, or a page or template of another type. Both paths are relative to the site root.
+fn changes_kind(site: &Site, side: Top, what: &What, source: &Path, dest: &Path) -> bool {
+    // Only `md` in lower case is Markdown, as the walk reads it.
+    let markdown = |p: &Path| p.extension().is_some_and(|e| e == "md");
     let ext = |p: &Path| p.extension().map(|e| e.to_ascii_lowercase());
-    let script = dest
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("rhai"));
     let under = dest.components().skip(1).collect::<PathBuf>();
     let loaded = match side {
         Top::Content => content_walk_loads(&under),
-        Top::Static => !script && !is_junk(&under),
+        Top::Static => !is_junk(&under) && !static_sidecar_at(site, dest),
     };
     let same_type = match what {
-        What::Page(_) => ext(source) == ext(dest),
+        What::Page(page) if page.kind == PageKind::Markdown => markdown(dest),
+        What::Page(_) => !markdown(dest) && ext(source) == ext(dest),
         // A content asset is a file without front matter, so a `.md` name would make it a page.
-        What::File(MovedKind::Asset) => ext(dest).is_none_or(|e| e != "md"),
+        What::File(MovedKind::Asset) => !markdown(dest),
         What::File(_) => true,
     };
-    !loaded || !same_type
+    !(loaded && same_type && is_partial_css(source) == is_partial_css(dest))
+}
+
+/// Whether `dest` (relative to the root) names the sidecar of a static template, by the same name in any case.
+fn static_sidecar_at(site: &Site, dest: &Path) -> bool {
+    if !dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+    {
+        return false;
+    }
+    let key = output_key(dest);
+    site.pages.iter().filter(|p| p.from_static).any(|p| {
+        let rel = Path::new("static").join(&p.rel).with_extension("rhai");
+        output_key(&rel) == key
+    })
+}
+
+/// A `FixedName` for each of `paths` that is a page whose address comes from its name.
+fn fixed_names(paths: &[&PathBuf], problems: &mut Vec<MoveProblem>) {
+    for path in paths {
+        if ["content/index.md", "content/404.md"]
+            .iter()
+            .any(|f| path.as_path() == Path::new(f))
+        {
+            problems.push(MoveProblem::FixedName {
+                path: path.to_path_buf(),
+            });
+        }
+    }
 }
 
 enum What<'a> {
@@ -476,7 +513,12 @@ fn existing_like(root: &Path, target: &Path, source: &Path) -> Option<PathBuf> {
             p.file_name()
                 .is_some_and(|n| output_key(Path::new(n)) == key)
         })
-        .filter(|p| p != source)
+        // The source itself, also when the destination names its folder in another case.
+        .filter(|p| {
+            p != source
+                && !(p.file_name() == source.file_name()
+                    && p.parent().map(output_key) == source.parent().map(output_key))
+        })
         .collect();
     names.sort();
     names.into_iter().next()
