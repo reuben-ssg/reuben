@@ -81,6 +81,8 @@ pub enum ErrorKind {
     RedirectFolderConflict { from: String, inside: Vec<PathBuf> },
     #[error("redirects from `{from}`, but {} builds to that file or to a folder clashing with it", page.display())]
     RedirectOverPage { from: String, page: PathBuf },
+    #[error("redirects from `{from}`, but {} is at its other form, and hosts send it there", page.display())]
+    RedirectOverOtherForm { from: String, page: PathBuf },
     #[error("builds to {}, but `__reuben/` is reserved for the dev server", .0.display())]
     ReservedOutputPath(PathBuf),
     #[error(
@@ -167,6 +169,10 @@ impl Clone for ErrorKind {
                 inside: inside.clone(),
             },
             Self::RedirectOverPage { from, page } => Self::RedirectOverPage {
+                from: from.clone(),
+                page: page.clone(),
+            },
+            Self::RedirectOverOtherForm { from, page } => Self::RedirectOverOtherForm {
                 from: from.clone(),
                 page: page.clone(),
             },

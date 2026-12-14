@@ -1403,15 +1403,28 @@ impl Site {
             source.to_string_lossy().replace('\\', "/")
         };
         for p in &pages {
-            let why = p
-                .redirects
-                .as_deref()
-                .and_then(|r| r.prev_unknown.as_deref());
-            if let Some(why) = why {
+            let Some(r) = p.redirects.as_deref() else {
+                continue;
+            };
+            if let Some(why) = r.prev_unknown.as_deref() {
                 warnings.push(format!(
                     "{} gets no redirect from {why}; give it an `aliases` entry if it had a previous address",
                     name(p),
                 ));
+            }
+            // A previous address that is the page's own file only as macOS and Windows read it gets no redirect: its page would replace the
+            // page on macOS and Windows, and a rule could send the page to itself on a host that ignores case.
+            for from in r.aliases.iter().chain(r.prev.as_ref()) {
+                let file = route_for_address(from).file;
+                if file != p.route.file && same_file(&file, &p.route.file) {
+                    warnings.push(format!(
+                        "{} gets no redirect from `{from}`, which names its own file on macOS and Windows, \
+                         where case and trailing dots are ignored, though its address is `{}`: a host that tells \
+                         the two apart serves nothing there; remove it, or give the page an address of its own",
+                        name(p),
+                        p.route.url,
+                    ));
+                }
             }
         }
         // A redirect from a dated page's 0.6 address resolves its warning; the files are gathered only when some
@@ -3354,24 +3367,57 @@ fn page_redirects(
     })
 }
 
-/// Whether an output file is in the `__reuben/` folder, which the dev server keeps, in any case: on macOS and Windows
-/// `__Reuben/` is the same folder.
+/// Whether an output file is in the `__reuben/` folder, which the dev server keeps, as Windows reads the name: in any
+/// case, and without trailing dots and spaces, so `__Reuben/` and `__reuben./` are the same folder.
 fn is_reserved(file: &Path) -> bool {
     file.components().next().is_some_and(|c| {
         c.as_os_str()
             .to_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("__reuben"))
+            .is_some_and(|name| windows_name(name).eq_ignore_ascii_case("__reuben"))
     })
 }
 
-/// An output file's key for telling files apart: its path, lower-cased, since on macOS and Windows `Notes/` and
-/// `notes/` are the same directory.
+/// A file or folder name as Windows stores it, which drops trailing dots and spaces.
+fn windows_name(name: &str) -> &str {
+    name.trim_end_matches(['.', ' '])
+}
+
+/// An output file's key for telling files apart: its path as macOS and Windows read it, lower-cased, since there
+/// `Notes/` and `notes/` are the same directory, and on Windows without each name's trailing dots and spaces, since
+/// `notes./` and `notes /` are `notes/` too.
 pub(crate) fn output_key(file: &Path) -> Cow<'_, str> {
-    match file.to_string_lossy() {
-        Cow::Borrowed(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
+    let text = file.to_string_lossy();
+    // A name ends at a separator or at the end of the path; one pass over the bytes, as this runs for every file.
+    let trailing = |s: &str| {
+        let b = s.as_bytes();
+        let trims = |c: u8| c == b'.' || c == b' ';
+        b.last().is_some_and(|&c| trims(c))
+            || b.windows(2)
+                .any(|w| trims(w[0]) && std::path::is_separator(w[1] as char))
+    };
+    match text {
+        Cow::Borrowed(s)
+            if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) && !trailing(s) =>
+        {
             Cow::Borrowed(s)
         }
-        text => Cow::Owned(text.to_lowercase()),
+        text => {
+            let lower = text.to_lowercase();
+            if !trailing(&lower) {
+                return Cow::Owned(lower);
+            }
+            // Each name trimmed, each separator kept as written.
+            let mut key = String::with_capacity(lower.len());
+            let mut rest = lower.as_str();
+            while let Some(at) = rest.find(std::path::is_separator) {
+                let sep = rest[at..].chars().next().unwrap_or('/');
+                key.push_str(windows_name(&rest[..at]));
+                key.push(sep);
+                rest = &rest[at + sep.len_utf8()..];
+            }
+            key.push_str(windows_name(rest));
+            Cow::Owned(key)
+        }
     }
 }
 
@@ -3384,14 +3430,9 @@ pub(crate) fn key_folders(key: &str) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
-/// Whether two output files are the same file on a case-insensitive filesystem.
+/// Whether two output files are the same file on macOS or Windows, by their [`output_key`]s.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    let lower = |p: &Path| {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect::<Vec<_>>()
-    };
-    lower(a) == lower(b)
+    output_key(a) == output_key(b)
 }
 
 /// Every folder and file name in an output path is a plain name, which no `\` or `:` is in.

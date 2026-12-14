@@ -18,6 +18,8 @@ A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` t
 Set beside `address`, as in `address = "/:year/:month/:slug/"` with `prev_address = "/:year/:month/:day/:slug.html"`, it moves a folder to new addresses in one step, keeping each page reachable from its previous one.
 A previous address or an alias that is the page's own, or the other form of it such as `/about` for `/about/`, is skipped silently, since hosts already send that form to the page.
 Another page building that form, or redirecting from it, is still an error.
+A redirect from another page's other form, such as `/about` while that page is at `/about/`, is an error naming the page, since hosts send that address to it.
+An alias that is the page's own file only as macOS and Windows read it, such as `/ABOUT/` or `/about./` for `/about/`, gets no redirect and a warning, since its redirect page would replace the page there.
 A page that `prev_address` can't give an address, such as one without a `date` under `:year`, gets no redirect and a warning in every build naming the page, the pattern and why, until it is given an `aliases` entry of its own.
 A from-address that is a built page or static file, or that two pages claim, is an error naming both, whether it is an alias or comes from `prev_address`.
 Each redirect is written two ways, under a new `[redirects]` table whose `rules` and `pages` are both on by default.
@@ -92,6 +94,7 @@ Criterion reports no significant change on the `build` benchmark at any size or 
 ### Fixed
 
 A page, static file or redirect under `__Reuben/` or any other case of the dev server's `__reuben/` folder is now an error too, since on macOS and Windows it is the same folder.
+Output names that differ only by trailing dots or spaces, such as `notes./` and `notes/`, now collide as they do on Windows, which drops them, and `__reuben./` is reserved like `__reuben/`.
 The `shadowed-function` warning now also catches a method-style function that uses `this`, such as `fn len() { this.len() }`, which replaces the built-in `len` for method calls.
 A failing include is no longer reported for pages under a broken `_dir.toml`, whose own errors are already hidden, so the `_dir.toml` error stands alone.
 A sidecar function is now hidden from blocks only when it has the name and number of parameters of one of Reuben's helpers, so `fn escape(text, quote)` is callable from a block while `fn escape(text)` still is not.
@@ -121,7 +124,7 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `reuben_a11y::LinkKeys::Candidates` is a struct variant with `exact` and `other` key lists in place of a tuple of keys (breaking).
 `FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
 `site::Page` gained a `redirects` field, an `Option<Box<site::PageRedirects>>` holding the page's checked `aliases`, the address `prev_address` gives it as `prev`, and as `prev_unknown` why `prev_address` gave none.
-`error::ErrorKind` gained `RedirectConflict`, `RedirectFolderConflict` and `RedirectOverPage`.
+`error::ErrorKind` gained `RedirectConflict`, `RedirectFolderConflict`, `RedirectOverOtherForm` and `RedirectOverPage`.
 `check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to (breaking).
 `Config` gained a `redirects` field, a `config::RedirectsConfig` with `rules` and `pages`, so struct literals no longer compile.
 

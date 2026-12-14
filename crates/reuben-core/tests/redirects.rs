@@ -1078,3 +1078,70 @@ fn near_misses_of_the_dev_server_path_build() {
     build_report(&tmp);
     assert!(tmp.path().join("dist/__Reuben.html").is_file());
 }
+
+#[test]
+fn an_alias_that_is_its_own_page_in_another_case_warns() {
+    let tmp = site_of(&[(
+        "content/about.md",
+        &fm(
+            "aliases: [\"/ABOUT/\", \"/about./\", \"/about/index.html\"]",
+            "a",
+        ),
+    )]);
+    let report = build_report(&tmp);
+    let warning = |from: &str| {
+        format!(
+            "content/about.md gets no redirect from `{from}`, which names its own file on macOS and Windows, \
+             where case and trailing dots are ignored, though its address is `/about/`: a host that tells the two \
+             apart serves nothing there; remove it, or give the page an address of its own"
+        )
+    };
+    assert_eq!(report.warnings, [warning("/ABOUT/"), warning("/about./")]);
+    assert!(!tmp.path().join("dist/_redirects").exists());
+    assert!(!tmp.path().join("dist/about./index.html").exists());
+}
+
+#[test]
+fn an_alias_of_another_pages_other_form_is_an_error() {
+    for (toml, owner, from) in [
+        ("", "content/about.md", "/about"),
+        ("trailing_slash = false\n", "content/about.md", "/about/"),
+    ] {
+        let tmp = site_of(&[
+            ("reuben.toml", toml),
+            ("content/about.md", &page("a")),
+            ("content/c.md", &fm(&format!("aliases: [\"{from}\"]"), "c")),
+        ]);
+        let errors = build(&tmp).unwrap_err();
+        let [
+            Error {
+                path,
+                kind: ErrorKind::RedirectOverOtherForm { from: f, page },
+            },
+        ] = errors.as_slice()
+        else {
+            panic!("expected one RedirectOverOtherForm, got {errors:?}");
+        };
+        assert!(path.ends_with("content/c.md"), "{path:?}");
+        assert_eq!(f, from);
+        assert!(page.ends_with(owner), "{page:?}");
+        let message = errors[0].to_string();
+        assert!(message.contains("hosts send it there"), "{message}");
+    }
+    // The page's own claim of its other form is the one RedirectConflict, not a second error.
+    let tmp = site_of(&[
+        ("content/about.md", &fm("aliases: [\"/about\"]", "a")),
+        ("content/c.md", &fm("aliases: [\"/about\"]", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [Error {
+                kind: ErrorKind::RedirectConflict { .. },
+                ..
+            }]
+        ),
+        "{errors:?}"
+    );
+}
