@@ -156,10 +156,6 @@ fn yaml_insert(
     items: &[String],
     newline: &str,
 ) -> Result<Insert, String> {
-    // Anchors and aliases tie values together, which an edit could pull apart.
-    if lines.iter().any(|(_, l)| has_anchor(l)) {
-        return Err("its front matter uses a YAML anchor or alias".into());
-    }
     let key = lines.iter().position(|(_, l)| {
         l.strip_prefix("aliases")
             .is_some_and(|r| r.trim_start().starts_with(':'))
@@ -222,33 +218,6 @@ fn yaml_insert(
         .map(|i| format!("{pad}- {i}{newline}"))
         .collect();
     Ok((after..after, text))
-}
-
-/// Whether a YAML line defines or uses an anchor (`&name`, `*name`) outside quotes.
-fn has_anchor(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut quote = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        match (quote, b) {
-            (None, b'"' | b'\'') => quote = Some(b),
-            (Some(q), c) if c == q => quote = None,
-            (None, b'#') if i == 0 || bytes[i - 1] == b' ' => return false,
-            (None, b'&' | b'*') => {
-                let before = i.checked_sub(1).map(|p| bytes[p]);
-                let starts =
-                    before.is_none_or(|c| matches!(c, b' ' | b'[' | b',' | b'{' | b'-' | b':'));
-                if starts
-                    && bytes
-                        .get(i + 1)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 /// The insertion for TOML front matter whose lines are `lines`, the first starting at `body_start`.
@@ -434,7 +403,8 @@ mod tests {
     #[test]
     fn refused() {
         for file in [
-            "---\ntitle: &t T\nother: *t\n---\n",
+            // An anchor on the list ties another value to it.
+            "---\ntitle: T\naliases: &a [/x/]\nother: *a\n---\n",
             "---\ntitle: T\naliases: /x/\n---\n",
             "+++\ntitle = \"T\"\naliases = [\n  \"/x/\", # one\n]\n+++\n",
             "---\ntitle: [\n---\n",
@@ -446,5 +416,20 @@ mod tests {
         ] {
             assert!(add_aliases(file, &["/a/"]).is_err(), "{file:?}");
         }
+    }
+
+    #[test]
+    fn emphasis_and_anchors_elsewhere_are_fine() {
+        assert_eq!(
+            added(
+                "---\ntitle: The *best* guide\ndescription: |\n  Use *this* & that\n---\n",
+                &["/a/"]
+            ),
+            "---\ntitle: The *best* guide\ndescription: |\n  Use *this* & that\naliases: [\"/a/\"]\n---\n"
+        );
+        assert_eq!(
+            added("---\ntitle: &t T\nextra:\n  name: *t\n---\n", &["/a/"]),
+            "---\ntitle: &t T\nextra:\n  name: *t\naliases: [\"/a/\"]\n---\n"
+        );
     }
 }

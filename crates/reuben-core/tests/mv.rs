@@ -1092,7 +1092,7 @@ fn an_alias_the_build_would_refuse_is_a_problem() {
         ("content/index.md", &fm("")),
         (
             "content/a.md",
-            "---\ntitle: &t A\nextra:\n  name: *t\n---\n",
+            "+++\ntitle = \"A\"\naliases = [\n  \"/q/\", # kept\n]\n+++\n",
         ),
     ]);
     let plan = planned(&tmp, "content/a.md", "content/b.md");
@@ -1183,7 +1183,7 @@ fn every_problem_is_listed_at_once() {
         ("content/index.md", &fm("[a](@/a.md)\n")),
         (
             "content/a.md",
-            "---\ntitle: &t A\nextra:\n  name: *t\n---\n",
+            "+++\ntitle = \"A\"\naliases = [\n  \"/q/\", # kept\n]\n+++\n",
         ),
         ("content/c.md", "---\ntitle: C\naddress: /wip/a/\n---\n"),
         ("content/wip/_dir.toml", "draft = true\n"),

@@ -145,6 +145,8 @@ struct Info {
     kind: Option<DestKind>,
     /// Where comrak says the node starts in the text.
     at: Option<usize>,
+    /// Where comrak says the node ends in the text, just after its last byte.
+    end: Option<usize>,
     /// The lines of the paragraph, heading or table row a link is in.
     lines: Option<(usize, usize)>,
     /// The first line a block covers, and its last, for code and HTML blocks.
@@ -164,6 +166,10 @@ fn infos(text: &str, text_starts: &[usize], math: bool) -> Vec<Info> {
                 .get(pos.start.line.max(1) - 1)
                 .map(|s| s + pos.start.column.max(1) - 1)
                 .filter(|&at| at < text.len());
+            let end = text_starts
+                .get(pos.end.line.max(1) - 1)
+                .map(|s| s + pos.end.column)
+                .filter(|&end| end <= text.len());
             let lines = || {
                 node.ancestors().skip(1).find_map(|a| {
                     let d = a.data.borrow();
@@ -210,6 +216,7 @@ fn infos(text: &str, text_starts: &[usize], math: bool) -> Vec<Info> {
                 sig,
                 kind,
                 at,
+                end,
                 lines: kind.and_then(|_| lines()),
                 block,
                 child,
@@ -349,7 +356,11 @@ fn dests_in(parsed: Parsed<'_>, math: bool) -> Result<Vec<DestSpan>, Vec<Located
             }
             // Only a link that is its own URL, written there, is an autolink; any other is looked for below.
             Some((at, Found::Autolink))
-                if is_autolink_of(&text[at..], node.child.as_deref(), url) => {}
+                if is_autolink_of(
+                    node.end.and_then(|end| text.get(at..end)).unwrap_or(""),
+                    node.child.as_deref(),
+                    url,
+                ) => {}
             _ => waiting.push(i),
         }
     }
@@ -744,7 +755,8 @@ fn definition_candidates(
                 let mut e = start + 1;
                 let end = loop {
                     match bytes.get(e) {
-                        Some(b'\\') => e += 2,
+                        // A backslash escapes the next byte, but never the line's end.
+                        Some(b'\\') if !matches!(bytes.get(e + 1), Some(b'\n') | None) => e += 2,
                         Some(b'>') => break Some(e),
                         Some(b'\n' | b'<') | None => break None,
                         Some(_) => e += 1,
@@ -873,7 +885,8 @@ fn verify_with(
     sorted.sort_by_key(|c| std::cmp::Reverse(c.0.start));
     let mut expected = file.to_string();
     for (range, text) in &sorted {
-        if range.end > expected.len()
+        if range.start > range.end
+            || range.end > expected.len()
             || !expected.is_char_boundary(range.start)
             || !expected.is_char_boundary(range.end)
         {
@@ -886,7 +899,7 @@ fn verify_with(
             .bytes()
             .zip(edited.bytes())
             .position(|(x, y)| x != y)
-            .unwrap_or(0);
+            .unwrap_or(expected.len().min(edited.len()));
         return Err(Located {
             line: line_of(&line_starts(edited), at),
         });
@@ -1014,7 +1027,7 @@ fn inline_dest(text: &str, at: usize, kind: DestKind, url: &str, math: bool) -> 
 
 /// Whether `rest` starts with an autolink whose only text is `child`, to `url`: `<child>` or `child` bare, with `url`
 /// being `child` or `child` with the scheme comrak adds.
-fn is_autolink_of(rest: &str, child: Option<&str>, url: &str) -> bool {
+fn is_autolink_of(written: &str, child: Option<&str>, url: &str) -> bool {
     let Some(child) = child.filter(|c| !c.is_empty()) else {
         return false;
     };
@@ -1024,7 +1037,26 @@ fn is_autolink_of(rest: &str, child: Option<&str>, url: &str) -> bool {
         url.trim_start_matches("http://"),
     ]
     .contains(&child);
-    named && (rest.starts_with(&format!("<{child}>")) || rest.starts_with(child))
+    if !named {
+        return false;
+    }
+    if written == child || written == format!("<{child}>") {
+        return true;
+    }
+    // `<…>` with entities in it, which comrak decodes: it must parse, alone, as an autolink to `url`.
+    if !(written.starts_with('<') && written.ends_with('>') && written.contains('&')) {
+        return false;
+    }
+    let arena = Arena::new();
+    let root = parse_document(&arena, written, &markdown::options(false));
+    let links: Vec<String> = root
+        .descendants()
+        .filter_map(|n| match &n.data.borrow().value {
+            NodeValue::Link(l) => Some(l.url.clone()),
+            _ => None,
+        })
+        .collect();
+    links == [url]
 }
 
 /// Whether `rest` starts with an autolink to `url`, as `<…>` or as a bare URL or address.
@@ -1694,5 +1726,43 @@ mod tests {
                 by as char
             );
         }
+    }
+
+    #[test]
+    fn a_backslash_before_the_end_of_a_pointy_definition_line_is_no_escape() {
+        let file = page("[a]: <x\\\n[b]: y.md>\n");
+        let _ = markdown_dests(&file, false);
+    }
+
+    #[test]
+    fn a_misplaced_link_named_by_its_url_is_never_an_autolink() {
+        let file = page("[guide]: guide.md\nRead the [guide.md](guide.md) first.\n");
+        // Reported is fine; dropped is not.
+        if let Ok(spans) = markdown_dests(&file, false) {
+            assert!(
+                spans.iter().any(|s| s.kind == DestKind::Inline),
+                "{spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn autolinks_with_entities_are_autolinks() {
+        for body in [
+            "<https://x.org/a&amp;b>\n",
+            "Visit <https://x.org/?a=1&amp;b=2> or [l](b.md).\n",
+        ] {
+            let file = page(body);
+            assert!(markdown_dests(&file, false).is_ok(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn verify_refuses_a_reversed_range_and_names_the_line_text_was_added_on() {
+        let file = page("[a](b.md)\n");
+        let at = file.find("b.md").unwrap();
+        assert!(verify(&file, &file, false, &[(at + 4..at, String::new())]).is_err());
+        let longer = format!("{file}more\n");
+        assert_eq!(verify(&file, &longer, false, &[]), Err(Located { line: 5 }));
     }
 }
