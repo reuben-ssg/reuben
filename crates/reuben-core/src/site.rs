@@ -1049,8 +1049,7 @@ impl Site {
         let stager = stage.map(|dir| Stage::new(dir.to_path_buf()));
         let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
         let ids_now = |page: &Page| {
-            !colliding.is_empty()
-                && colliding.contains(&page.route.file.to_string_lossy().to_lowercase())
+            !colliding.is_empty() && colliding.contains(output_key(&page.route.file).as_ref())
         };
         // Writes a rendered page except CSS to the stage, if there is one, keeping none of its text. In a session it
         // also returns the hash of what it wrote, for the next cached build to compare with. A fresh page's text comes
@@ -1403,14 +1402,39 @@ impl Site {
             source.to_string_lossy().replace('\\', "/")
         };
         for p in &pages {
-            let why = p
-                .redirects
-                .as_deref()
-                .and_then(|r| r.prev_unknown.as_deref());
-            if let Some(why) = why {
+            let Some(r) = p.redirects.as_deref() else {
+                continue;
+            };
+            if let Some(why) = r.prev_unknown.as_deref() {
                 warnings.push(format!(
                     "{} gets no redirect from {why}; give it an `aliases` entry if it had a previous address",
                     name(p),
+                ));
+            }
+            // An alias or previous address that is the page's own file only as macOS or Windows reads it gets no
+            // redirect: its page would replace the page there, and a rule could send the page to itself on a host
+            // that ignores case.
+            let mut named: Vec<&str> = Vec::new();
+            for from in r.aliases.iter().chain(r.prev.as_ref()) {
+                let file = route_for_address(from).file;
+                if file == p.route.file
+                    || !same_file(&file, &p.route.file)
+                    || named.contains(&&**from)
+                {
+                    continue;
+                }
+                named.push(from);
+                let lower = |f: &Path| f.to_string_lossy().to_lowercase();
+                let (differs, there) = match lower(&file) == lower(&p.route.file) {
+                    true => ("only by case", "on macOS and Windows"),
+                    false => ("only by case, trailing dots or spaces", "on Windows"),
+                };
+                warnings.push(format!(
+                    "{} gets no redirect from `{from}`, which differs from its address `{}` {differs}, so {there} \
+                     it is the page's own file: a host that tells the two apart serves nothing there; remove it, \
+                     or give the page an address of its own",
+                    name(p),
+                    p.route.url,
                 ));
             }
         }
@@ -2267,8 +2291,8 @@ impl Site {
     }
 
     /// Fails if two sources (pages or static files) would write the same output file, or if a redirect's file is one
-    /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths, lowercased; a
-    /// redirect never joins them, as it is simply not written.
+    /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths as their
+    /// [`output_key`]s; a redirect never joins them, as it is simply not written.
     fn check_collisions(
         &self,
         pages: &[&Page],
@@ -2360,9 +2384,37 @@ impl Site {
         }));
         if !redirects.is_empty() {
             errors.extend(redirect_clashes(redirects, &seen, &firsts));
+            errors.extend(over_static_indexes(redirects, &seen, &statics));
         }
         (errors, colliding)
     }
+}
+
+/// An error for each redirect from a static folder index's other form, such as `/docs` for `static/docs/index.html`,
+/// which hosts send to the folder. Pages' other forms are `redirects::collect`'s.
+fn over_static_indexes(
+    redirects: &[redirects::Redirect],
+    seen: &HashMap<Cow<'_, str>, (&Path, &Path)>,
+    statics: &[(PathBuf, PathBuf)],
+) -> Vec<Error> {
+    let static_sources: HashSet<&Path> = statics.iter().map(|(_, s)| s.as_path()).collect();
+    redirects
+        .iter()
+        .filter(|r| !r.implicit && !r.from.ends_with('/') && !r.from.ends_with(".html"))
+        .filter_map(|r| {
+            let index = route_for_address(&format!("{}/", r.from)).file;
+            let &(_, source) = seen.get(output_key(&index).as_ref())?;
+            static_sources.contains(source).then(|| {
+                Error::new(
+                    &r.page.source,
+                    ErrorKind::RedirectOverOtherForm {
+                        from: r.from.to_string(),
+                        page: source.to_path_buf(),
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// The errors for redirects whose file is one a page or static file builds, or shares a name with a folder holding
@@ -3282,7 +3334,9 @@ fn place(
                 check_file_names(&file).map(|()| (a, file))
             });
             match prev {
-                Ok((_, file)) if same_file(&file, &route.file) => (None, None),
+                // Only the exact file is dropped quietly; a variant of it in case or trailing dots is kept, gets
+                // no redirect from `redirects::collect`, and is named by a warning.
+                Ok((_, file)) if file == route.file => (None, None),
                 Ok((a, _)) => (Some(a.into_boxed_str()), None),
                 Err(e) => {
                     // Named from the site root, as the warning it becomes names the page: `prev_address` is only
@@ -3354,24 +3408,57 @@ fn page_redirects(
     })
 }
 
-/// Whether an output file is in the `__reuben/` folder, which the dev server keeps, in any case: on macOS and Windows
-/// `__Reuben/` is the same folder.
+/// Whether an output file is in the `__reuben/` folder, which the dev server keeps, as Windows reads the name: in any
+/// case, and without trailing dots and spaces, so `__Reuben/` and `__reuben./` are the same folder.
 fn is_reserved(file: &Path) -> bool {
     file.components().next().is_some_and(|c| {
         c.as_os_str()
             .to_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case("__reuben"))
+            .is_some_and(|name| windows_name(name).eq_ignore_ascii_case("__reuben"))
     })
 }
 
-/// An output file's key for telling files apart: its path, lower-cased, since on macOS and Windows `Notes/` and
-/// `notes/` are the same directory.
+/// A file or folder name as Windows stores it, which drops trailing dots and spaces.
+fn windows_name(name: &str) -> &str {
+    name.trim_end_matches(['.', ' '])
+}
+
+/// An output file's key for telling files apart: its path as macOS and Windows read it, lower-cased, since there
+/// `Notes/` and `notes/` are the same directory, and on Windows without each name's trailing dots and spaces, since
+/// `notes./` and `notes /` are `notes/` too.
 pub(crate) fn output_key(file: &Path) -> Cow<'_, str> {
-    match file.to_string_lossy() {
-        Cow::Borrowed(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
+    let text = file.to_string_lossy();
+    // A name ends at a separator or at the end of the path; one pass over the bytes, as this runs for every file.
+    let trailing = |s: &str| {
+        let b = s.as_bytes();
+        let trims = |c: u8| c == b'.' || c == b' ';
+        b.last().is_some_and(|&c| trims(c))
+            || b.windows(2)
+                .any(|w| trims(w[0]) && std::path::is_separator(w[1] as char))
+    };
+    match text {
+        Cow::Borrowed(s)
+            if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) && !trailing(s) =>
+        {
             Cow::Borrowed(s)
         }
-        text => Cow::Owned(text.to_lowercase()),
+        text => {
+            let lower = text.to_lowercase();
+            if !trailing(&lower) {
+                return Cow::Owned(lower);
+            }
+            // Each name trimmed, each separator kept as written.
+            let mut key = String::with_capacity(lower.len());
+            let mut rest = lower.as_str();
+            while let Some(at) = rest.find(std::path::is_separator) {
+                let sep = rest[at..].chars().next().unwrap_or('/');
+                key.push_str(windows_name(&rest[..at]));
+                key.push(sep);
+                rest = &rest[at + sep.len_utf8()..];
+            }
+            key.push_str(windows_name(rest));
+            Cow::Owned(key)
+        }
     }
 }
 
@@ -3384,18 +3471,26 @@ pub(crate) fn key_folders(key: &str) -> impl Iterator<Item = &str> {
         .filter(|name| !name.is_empty())
 }
 
-/// Whether two output files are the same file on a case-insensitive filesystem.
+/// Whether two output files are the same file on macOS or Windows, by their [`output_key`]s.
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    let lower = |p: &Path| {
-        p.components()
-            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-            .collect::<Vec<_>>()
-    };
-    lower(a) == lower(b)
+    output_key(a) == output_key(b)
 }
 
 /// Every folder and file name in an output path is a plain name, which no `\` or `:` is in.
 pub(crate) fn check_file_names(file: &Path) -> Result<(), String> {
+    let empty = file.components().find_map(|c| match c {
+        Component::Normal(s) => {
+            let s = s.to_string_lossy();
+            windows_name(&s).is_empty().then(|| s.into_owned())
+        }
+        _ => None,
+    });
+    if let Some(name) = empty {
+        return Err(format!(
+            "the address builds to `{}`, and `{name}` is only dots or spaces, which Windows can't use as a name",
+            file.display()
+        ));
+    }
     let bad = file.components().find_map(|c| match c {
         Component::Normal(s) => {
             let s = s.to_string_lossy();
@@ -4728,5 +4823,28 @@ mod tests {
                 .any(|m| m.contains("Variable not found: global::collections")),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn output_keys_read_names_as_windows_does() {
+        let key = |p: &str| output_key(Path::new(p)).into_owned();
+        assert!(matches!(
+            output_key(Path::new("a/b.html")),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(output_key(Path::new("a..html")), Cow::Borrowed(_)));
+        assert_eq!(key("Notes/A.html"), "notes/a.html");
+        assert_eq!(key("notes./index.html"), "notes/index.html");
+        assert_eq!(key("notes /x. ."), "notes/x");
+        assert_eq!(key("Été./x.html"), "été/x.html");
+        assert_eq!(
+            key("a\\b./c"),
+            if cfg!(windows) { "a\\b\\c" } else { "a\\b/c" }
+        );
+        assert!(same_file(
+            Path::new("x./index.html"),
+            Path::new("X/index.html")
+        ));
+        assert!(!same_file(Path::new("x.html"), Path::new("x/index.html")));
     }
 }

@@ -79,8 +79,41 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
         }
     }
     redirects.sort_by(|a, b| a.from.cmp(b.from));
-    let errors = conflicts(&redirects);
+    let mut errors = conflicts(&redirects);
+    errors.extend(over_other_forms(pages, &redirects));
     (redirects, errors)
+}
+
+/// An error for each redirect from another page's other form, such as `/about` for a page at `/about/`, which hosts
+/// send to that page. When the page claims the address itself, the clash is already a `RedirectConflict`.
+fn over_other_forms(pages: &[&Page], redirects: &[Redirect]) -> Vec<Error> {
+    // Only sites with redirects pay for the page lookup.
+    if redirects.iter().all(|r| r.implicit) {
+        return Vec::new();
+    }
+    let by_url: HashMap<&str, &Page> = pages.iter().map(|&p| (p.route.url.as_str(), p)).collect();
+    let claimed: BTreeSet<&str> = redirects
+        .iter()
+        .filter(|r| r.implicit)
+        .map(|r| r.from)
+        .collect();
+    redirects
+        .iter()
+        .filter(|r| !r.implicit && !claimed.contains(r.from))
+        .filter_map(|r| {
+            let url = other_form(r.from)?;
+            let owner = by_url.get(url.as_str())?;
+            (!std::ptr::eq(*owner, r.page)).then(|| {
+                Error::new(
+                    &r.page.source,
+                    ErrorKind::RedirectOverOtherForm {
+                        from: r.from.to_string(),
+                        page: owner.source.clone(),
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// The other form of a page's address, `/a/` for `/a` and `/a` for `/a/`; the home page and an address naming its

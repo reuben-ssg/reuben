@@ -642,3 +642,34 @@ fn the_upgrade_warning_names_the_0_6_address_without_trailing_slash() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn trailing_dots_and_spaces_name_the_same_file_as_on_windows() {
+    for spelling in ["/notes./", "/notes /", "/notes. ./"] {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("content/b.md")
+            .write_str(&format!("---\ntitle: B\naddress: \"{spelling}\"\n---\nb\n"))
+            .unwrap();
+        tmp.child("content/c.md")
+            .write_str("---\ntitle: C\naddress: /notes/\n---\nc\n")
+            .unwrap();
+        let errors = build(&tmp).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e.kind, ErrorKind::OutputCollision { .. })),
+            "{spelling}: {errors:?}"
+        );
+    }
+    let tmp = TempDir::new().unwrap();
+    tmp.child("content/a.md")
+        .write_str("---\ntitle: A\naddress: \"/__reuben./x/\"\n---\na\n")
+        .unwrap();
+    let errors = build(&tmp).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e.kind, ErrorKind::ReservedOutputPath(_))),
+        "{errors:?}"
+    );
+}
