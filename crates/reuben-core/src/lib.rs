@@ -26,6 +26,7 @@ pub mod locate;
 pub mod markdown;
 pub mod math;
 pub mod merge;
+pub mod mv;
 pub mod output;
 pub mod page;
 pub(crate) mod redirects;

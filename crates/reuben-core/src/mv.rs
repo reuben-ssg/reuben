@@ -1,0 +1,386 @@
+//! `reuben mv`: works out a move of a page, a folder or a static file in full before anything on disk changes.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::dirs::{self, DirDefaults};
+use crate::error::Error;
+use crate::frontmatter;
+use crate::script::bindings;
+use crate::site::{Page, PageKind, RouteFailure, Site, output_key, route_page};
+
+/// A move, with both paths relative to the site root, such as `content/a.md` to `content/blog/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveRequest {
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+
+/// What a moved file is to the build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovedKind {
+    /// A Markdown page.
+    Page,
+    /// A file with front matter that isn't Markdown, under `content/` or `static/`.
+    Template,
+    /// A file copied from `static/`.
+    Static,
+    /// A file copied from `content/` that isn't a page.
+    Asset,
+}
+
+/// One page, template, static file or content asset that a move takes somewhere else, with paths relative to the
+/// site root and site-relative URLs (no base path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub kind: MovedKind,
+    pub source: PathBuf,
+    pub dest: PathBuf,
+    pub prev_url: String,
+    pub url: String,
+    /// The page's sidecar script, which moves with it, as (source, dest).
+    pub sidecar: Option<(PathBuf, PathBuf)>,
+}
+
+/// Something that stops a move. Paths are relative to the site root.
+#[derive(Debug, thiserror::Error)]
+pub enum MoveProblem {
+    #[error("`{}` doesn't exist", slashed(path))]
+    NoSource { path: PathBuf },
+    #[error("`{}` isn't under content/ or static/", slashed(path))]
+    Outside { path: PathBuf },
+    #[error(
+        "`{}` and `{}` aren't both under content/ or both under static/",
+        slashed(from),
+        slashed(to)
+    )]
+    Across { from: PathBuf, to: PathBuf },
+    #[error(
+        "`{}` isn't a page, a folder or a static file; move the page or folder it belongs to",
+        slashed(path)
+    )]
+    NotMovable { path: PathBuf },
+    #[error(
+        "`{}` takes its address from its name, so nothing can move from or onto it",
+        slashed(path)
+    )]
+    FixedName { path: PathBuf },
+    #[error("`{}` is a symbolic link, which `mv` doesn't follow", slashed(path))]
+    Symlink { path: PathBuf },
+    #[error(
+        "`{}` and `{}` are on different filesystems, so they can't be renamed",
+        slashed(from),
+        slashed(to)
+    )]
+    OtherDevice { from: PathBuf, to: PathBuf },
+    #[error("`{}` can't move into itself, at `{}`", slashed(from), slashed(to))]
+    IntoItself { from: PathBuf, to: PathBuf },
+    #[error(
+        "`{}` would replace `{}`, which exists",
+        slashed(path),
+        slashed(existing)
+    )]
+    DestinationExists { path: PathBuf, existing: PathBuf },
+    #[error("the site doesn't load cleanly, so `mv` can't see every link: {0}")]
+    LoadError(Error),
+    #[error("at its new place, {0}")]
+    NewPlace(Error),
+}
+
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The two top folders a move works in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Top {
+    Content,
+    Static,
+}
+
+/// `path` as plain names under content/ or static/, or `None` when it climbs, is absolute, or names neither.
+fn top_of(path: &Path) -> Option<(Top, PathBuf)> {
+    let mut names = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(name) => names.push(name),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let top = match names.first()?.to_str()? {
+        "content" => Top::Content,
+        "static" => Top::Static,
+        _ => return None,
+    };
+    Some((top, names.iter().collect()))
+}
+
+/// Every page, template, static file and content asset a move takes elsewhere, and every problem with it. A problem
+/// anywhere leaves the list to be ignored; it is still filled as far as it can be, so each problem shows at once.
+pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
+    let mut problems: Vec<MoveProblem> = Vec::new();
+    let root = site.root.as_path();
+    let from_top = top_of(&req.from);
+    let to_top = top_of(&req.to);
+    let (Some((from_side, from)), Some((to_side, to))) = (from_top.clone(), to_top.clone()) else {
+        for (path, top) in [(&req.from, &from_top), (&req.to, &to_top)] {
+            if top.is_none() {
+                problems.push(MoveProblem::Outside { path: path.clone() });
+            }
+        }
+        return (Vec::new(), problems);
+    };
+    if from_side != to_side {
+        problems.push(MoveProblem::Across {
+            from: from.clone(),
+            to: to.clone(),
+        });
+    }
+    let from_abs = root.join(&from);
+    let Ok(meta) = fs::symlink_metadata(&from_abs) else {
+        problems.push(MoveProblem::NoSource { path: from });
+        return (Vec::new(), problems);
+    };
+    // Into an existing folder, as `mv(1)` does, unless that folder is the source itself in another case.
+    let into = root.join(&to).is_dir() && !same_path(&to, &from);
+    let dest = match (into, from.file_name()) {
+        (true, Some(name)) => to.join(name),
+        _ => to.clone(),
+    };
+    if from.components().count() < 2 {
+        problems.push(MoveProblem::NotMovable { path: from.clone() });
+    }
+    for fixed in ["content/index.md", "content/404.md"] {
+        for path in [&from, &dest] {
+            if path == Path::new(fixed) {
+                problems.push(MoveProblem::FixedName { path: path.clone() });
+            }
+        }
+    }
+    if meta.is_dir() && dest.starts_with(&from) {
+        problems.push(MoveProblem::IntoItself {
+            from: from.clone(),
+            to: dest.clone(),
+        });
+    }
+    if meta.file_type().is_symlink() {
+        problems.push(MoveProblem::Symlink { path: from.clone() });
+    } else if meta.is_dir() {
+        for entry in walkdir::WalkDir::new(&from_abs).sort_by_file_name() {
+            match entry {
+                Ok(e) if e.path_is_symlink() => problems.push(MoveProblem::Symlink {
+                    path: e
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap_or(e.path())
+                        .to_path_buf(),
+                }),
+                Ok(_) => {}
+                Err(e) => {
+                    let path = e.path().unwrap_or(&from_abs).to_path_buf();
+                    problems.push(MoveProblem::LoadError(Error::new(
+                        path,
+                        std::io::Error::from(e),
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(problem) = other_device(root, &from, &dest) {
+        problems.push(problem);
+    }
+    problems.extend(site.load_errors.iter().cloned().map(MoveProblem::LoadError));
+
+    let files: Vec<PathBuf> = match meta.is_dir() {
+        true => walkdir::WalkDir::new(&from_abs)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect(),
+        false => vec![from_abs.clone()],
+    };
+    let dirs = match from_side {
+        Top::Content if meta.is_dir() => {
+            let content = |p: &Path| p.strip_prefix("content").unwrap_or(p).to_path_buf();
+            Some(load_dirs(root).moved(&content(&from), &content(&dest)))
+        }
+        Top::Content => Some(load_dirs(root)),
+        Top::Static => None,
+    };
+    let mut out = Vec::new();
+    for file in &files {
+        let rel_root = file.strip_prefix(root).unwrap_or(file).to_path_buf();
+        let rest = rel_root.strip_prefix(&from).unwrap_or(Path::new(""));
+        let dest_file = match rest.as_os_str().is_empty() {
+            true => dest.clone(),
+            false => dest.join(rest),
+        };
+        match what_is(site, from_side, file) {
+            Some(What::Page(page)) => {
+                match place_at(site, page, root, &dest_file, from_side, dirs.as_ref()) {
+                    Ok(url) => {
+                        let sidecar = page.sidecar.as_ref().map(|s| {
+                            let src = s.strip_prefix(root).unwrap_or(s).to_path_buf();
+                            let ext = dest_file.with_extension("rhai");
+                            (src, ext)
+                        });
+                        let kind = match page.kind {
+                            PageKind::Markdown => MovedKind::Page,
+                            PageKind::Template { .. } => MovedKind::Template,
+                        };
+                        out.push(Moved {
+                            kind,
+                            source: rel_root,
+                            dest: dest_file,
+                            prev_url: page.route.url.clone(),
+                            url,
+                            sidecar,
+                        });
+                    }
+                    Err(errors) => problems.extend(errors.into_iter().map(MoveProblem::NewPlace)),
+                }
+            }
+            // A content asset belongs to the pages beside it, and moves with their folder.
+            Some(What::File(MovedKind::Asset)) if !meta.is_dir() => {
+                problems.push(MoveProblem::NotMovable { path: rel_root });
+            }
+            Some(What::File(kind)) => {
+                let url = |p: &Path| {
+                    let under = p.components().skip(1).collect::<PathBuf>();
+                    format!("/{}", slashed(&under))
+                };
+                out.push(Moved {
+                    kind,
+                    prev_url: url(&rel_root),
+                    url: url(&dest_file),
+                    source: rel_root,
+                    dest: dest_file,
+                    sidecar: None,
+                });
+            }
+            // A `_dir.toml`, include or script moves with its folder, and is no page or file of its own.
+            None if meta.is_dir() => {}
+            None => problems.push(MoveProblem::NotMovable { path: rel_root }),
+        }
+    }
+
+    // The destination, and each moving sidecar's, mustn't exist.
+    let mut targets: Vec<(PathBuf, PathBuf)> = vec![(from.clone(), dest.clone())];
+    if !meta.is_dir() {
+        targets.extend(out.iter().filter_map(|m| m.sidecar.clone()));
+    }
+    for (source, target) in targets {
+        if let Some(existing) = existing_like(root, &target, &source) {
+            problems.push(MoveProblem::DestinationExists {
+                path: target,
+                existing,
+            });
+        }
+    }
+    (out, problems)
+}
+
+enum What<'a> {
+    Page(&'a Page),
+    File(MovedKind),
+}
+
+/// What the file at `file` (absolute) is to the build, or `None` for a file that isn't moved on its own.
+fn what_is<'a>(site: &'a Site, side: Top, file: &Path) -> Option<What<'a>> {
+    if let Some(page) = site.pages.iter().find(|p| p.source == file) {
+        return Some(What::Page(page));
+    }
+    let (dir, kind) = match side {
+        Top::Content => ("content", MovedKind::Asset),
+        Top::Static => ("static", MovedKind::Static),
+    };
+    let rel = file.strip_prefix(site.root.join(dir)).ok()?;
+    let known = match side {
+        Top::Content => site.content_assets.iter().any(|(a, _)| a == rel),
+        Top::Static => site.static_files.iter().any(|s| s == rel),
+    };
+    known.then_some(What::File(kind))
+}
+
+fn load_dirs(root: &Path) -> DirDefaults {
+    dirs::load(&root.join("content")).0
+}
+
+/// The URL `page` would have at `dest` (relative to the root), routed as the build routes it.
+fn place_at(
+    site: &Site,
+    page: &Page,
+    root: &Path,
+    dest: &Path,
+    side: Top,
+    dirs: Option<&DirDefaults>,
+) -> Result<String, Vec<Error>> {
+    let text = fs::read_to_string(&page.source).map_err(|e| vec![Error::new(&page.source, e)])?;
+    let mut raw = frontmatter::parse_raw(&text).map_err(|e| vec![Error::new(&page.source, e)])?;
+    raw.value.remove(bindings::KEY);
+    let top = match side {
+        Top::Content => "content",
+        Top::Static => "static",
+    };
+    let rel = dest.strip_prefix(top).unwrap_or(dest);
+    let path = root.join(dest);
+    let dirs = dirs.filter(|_| !page.from_static);
+    match route_page(
+        page.kind,
+        &path,
+        rel,
+        &raw.value,
+        dirs,
+        site.config.trailing_slash,
+    ) {
+        Ok(routed) => Ok(routed.placed.route.url),
+        Err(RouteFailure::FrontMatter(e)) => Err(vec![e]),
+        Err(RouteFailure::Place(errors)) => Err(errors),
+    }
+}
+
+/// Whether two root-relative paths name the same file on macOS or Windows.
+fn same_path(a: &Path, b: &Path) -> bool {
+    output_key(a) == output_key(b)
+}
+
+/// The file or folder already at `target` as macOS or Windows would see it, other than `source` itself (a rename that
+/// changes only case is allowed).
+fn existing_like(root: &Path, target: &Path, source: &Path) -> Option<PathBuf> {
+    let parent = target.parent()?;
+    let name = target.file_name()?;
+    let key = output_key(Path::new(name)).into_owned();
+    let entries = fs::read_dir(root.join(parent)).ok()?;
+    let mut names: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| parent.join(e.file_name()))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| output_key(Path::new(n)) == key)
+        })
+        .filter(|p| p != source)
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+#[cfg(unix)]
+fn other_device(root: &Path, from: &Path, dest: &Path) -> Option<MoveProblem> {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| fs::metadata(p).ok().map(|m| m.dev());
+    let from_dev = device(&root.join(from))?;
+    // The nearest folder that exists above the destination is where the rename lands.
+    let to_dev = root.join(dest).ancestors().skip(1).find_map(device)?;
+    (from_dev != to_dev).then(|| MoveProblem::OtherDevice {
+        from: from.to_path_buf(),
+        to: dest.to_path_buf(),
+    })
+}
+
+#[cfg(not(unix))]
+fn other_device(_root: &Path, _from: &Path, _dest: &Path) -> Option<MoveProblem> {
+    None
+}
