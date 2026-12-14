@@ -58,7 +58,7 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
             continue;
         };
         let first = redirects.len();
-        let other_form = other_form(&page.route.url).map(|url| url.to_lowercase());
+        let other_form = other_form(&page.route.url);
         let froms = r.aliases.iter().chain(r.prev.as_ref()).map(|a| &**a);
         for from in froms {
             let file = route_for_address(from).file;
@@ -69,7 +69,7 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
             }
             // Hosts, and `serve`, already send the other form of a page's address to the page. It is compared as
             // written, since `/a.html` shares a file with `/a` but no host sends it to the page at `/a/`.
-            let implicit = other_form.as_deref() == Some(from.to_lowercase().as_str());
+            let implicit = other_form.as_deref() == Some(from);
             redirects.push(Redirect {
                 from,
                 file,
@@ -103,17 +103,24 @@ fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
     }
     // For each redirect file, the pages whose redirects build inside a folder of that name.
     let mut inside: HashMap<&str, BTreeSet<&Path>> = HashMap::new();
+    // An implicit redirect writes no file, so it takes no part in folder clashes.
+    let written = |group: &Vec<&Redirect>| group.iter().any(|r| !r.implicit);
     for (key, group) in &by_file {
-        for name in key_folders(key).filter(|name| by_file.contains_key(*name)) {
-            inside
-                .entry(name)
-                .or_default()
-                .extend(group.iter().map(|r| r.page.source.as_path()));
+        let names = key_folders(key).filter(|name| by_file.get(*name).is_some_and(written));
+        for name in names {
+            inside.entry(name).or_default().extend(
+                group
+                    .iter()
+                    .filter(|r| !r.implicit)
+                    .map(|r| r.page.source.as_path()),
+            );
         }
     }
+    inside.retain(|_, pages| !pages.is_empty());
     let mut errors = Vec::new();
     for (key, mut group) in by_file.iter().map(|(k, g)| (k, g.clone())) {
-        group.sort_by_key(|r| &r.page.source);
+        // Stable, so within a page the written spellings come first, each in `from` order.
+        group.sort_by_key(|r| (&r.page.source, r.implicit));
         let first = group[0];
         // Spellings of one file from one page are one redirect page, not a clash.
         let mut others: Vec<PathBuf> = group[1..]

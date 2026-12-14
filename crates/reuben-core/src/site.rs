@@ -2379,8 +2379,12 @@ fn redirect_clashes(
     }
     // For each redirect, the sources it clashes with.
     let mut named: Vec<BTreeSet<&Path>> = vec![BTreeSet::new(); redirects.len()];
+    // An implicit redirect writes no file, so it clashes only with a page or static file at its own address, which
+    // hosts would serve in place of the page; folders around it are left alone.
     for (i, key) in keys.iter().enumerate() {
-        let above = key_folders(key).filter_map(|name| seen.get(name));
+        let above = key_folders(key)
+            .filter(|_| !redirects[i].implicit)
+            .filter_map(|name| seen.get(name));
         for &(_, source) in seen.get(key.as_ref()).into_iter().chain(above) {
             named[i].insert(source);
         }
@@ -2389,24 +2393,30 @@ fn redirect_clashes(
     for (key, inside) in firsts {
         for name in key_folders(key) {
             for &i in by_key.get(name).into_iter().flatten() {
-                named[i].insert(inside);
+                if !redirects[i].implicit {
+                    named[i].insert(inside);
+                }
             }
         }
     }
     let mut errors = Vec::new();
-    // One page's spellings of one file, such as `/x` and `/x.html`, clash once, named by the first in `from` order.
+    for r in redirects.iter().filter(|r| is_reserved(&r.file)) {
+        errors.push(Error::new(
+            &r.page.source,
+            ErrorKind::ReservedOutputPath(r.file.clone()),
+        ));
+    }
+    // One page's spellings of one file, such as `/x` and `/x.html`, clash once, named by the first in `from` order
+    // that is written, so the error names an address that gets a rule.
+    let mut order: Vec<usize> = (0..redirects.len()).collect();
+    order.sort_by_key(|&i| redirects[i].implicit);
     let mut reported: HashSet<(&Path, &str)> = HashSet::new();
-    for ((r, sources), key) in redirects.iter().zip(named).zip(&keys) {
-        if !reported.insert((r.page.source.as_path(), key)) {
+    for i in order {
+        let r = &redirects[i];
+        if !reported.insert((r.page.source.as_path(), &keys[i])) {
             continue;
         }
-        if is_reserved(&r.file) {
-            errors.push(Error::new(
-                &r.page.source,
-                ErrorKind::ReservedOutputPath(r.file.clone()),
-            ));
-        }
-        errors.extend(sources.into_iter().map(|source| {
+        errors.extend(named[i].iter().map(|source| {
             Error::new(
                 &r.page.source,
                 ErrorKind::RedirectOverPage {

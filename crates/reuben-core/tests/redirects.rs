@@ -773,9 +773,10 @@ fn an_alias_of_its_own_other_form_is_skipped() {
         &fm("aliases: [\"/about\", \"/About\"]", "a"),
     )]);
     build_report(&tmp);
+    // Only the exact other form: a host that tells cases apart doesn't send `/About` to the page.
     assert!(!tmp.path().join("dist/about.html").exists());
-    assert!(!tmp.path().join("dist/About.html").exists());
-    assert!(!tmp.path().join("dist/_redirects").exists());
+    assert!(tmp.path().join("dist/About.html").is_file());
+    assert_eq!(read(&tmp, "_redirects"), "/About /about/ 301\n");
 
     let tmp = site_of(&[
         ("reuben.toml", "trailing_slash = false\n"),
@@ -927,4 +928,87 @@ fn a_redirect_folder_clash_names_every_page_inside_once() {
     let message = errors[0].to_string();
     assert!(message.contains(" and "), "{message}");
     assert!(message.contains("c.md redirect from inside"), "{message}");
+}
+
+#[test]
+fn a_reserved_spelling_is_an_error_beside_another_spelling() {
+    let tmp = site_of(&[(
+        "content/a.md",
+        &fm("aliases: [\"/__Reuben/x/\", \"/__reuben/x/\"]", "a"),
+    )]);
+    let errors = build(&tmp).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e.kind, ErrorKind::ReservedOutputPath(_))),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_implicit_alias_takes_no_part_in_folder_clashes() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("aliases: [\"/a\"]", "a")),
+        ("content/b.md", &fm("aliases: [\"/a.html/x/\"]", "b")),
+        ("static/a.html/y.txt", "y"),
+    ]);
+    build_report(&tmp);
+    assert_eq!(read(&tmp, "_redirects"), "/a.html/x/ /b/ 301\n");
+}
+
+fn over_page(errors: &[Error]) -> Vec<(&str, &Path, &Path)> {
+    errors
+        .iter()
+        .map(|e| match &e.kind {
+            ErrorKind::RedirectOverPage { from, page } => {
+                (from.as_str(), e.path.as_path(), page.as_path())
+            }
+            other => panic!("expected RedirectOverPage, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn an_implicit_alias_over_a_built_file_is_an_error() {
+    // Under no-slash addresses, from an alias.
+    let tmp = site_of(&[
+        ("reuben.toml", "trailing_slash = false\n"),
+        ("content/about.md", &fm("aliases: [\"/about/\"]", "a")),
+        ("static/about/index.html", "<p>s</p>"),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [(from, on, over)] = over_page(&errors)[..] else {
+        panic!("expected one error, got {errors:?}");
+    };
+    assert_eq!(from, "/about/");
+    assert!(on.ends_with("content/about.md"), "{on:?}");
+    assert!(over.ends_with("static/about/index.html"), "{over:?}");
+
+    // From `prev_address`.
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "prev_address = \"/blog/:slug\"\n"),
+        ("content/blog/x.md", &page("x")),
+        ("content/y.md", &fm("address: /blog/x", "y")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [(from, on, page)] = over_page(&errors)[..] else {
+        panic!("expected one error, got {errors:?}");
+    };
+    assert_eq!(from, "/blog/x");
+    assert!(on.ends_with("content/blog/x.md"), "{on:?}");
+    assert!(page.ends_with("content/y.md"), "{page:?}");
+}
+
+#[test]
+fn a_clash_names_the_spelling_that_gets_a_rule() {
+    let tmp = site_of(&[
+        ("content/x.md", &fm("aliases: [\"/x\", \"/x.html\"]", "x")),
+        ("static/x.html", "<p>s</p>"),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [(from, _, page)] = over_page(&errors)[..] else {
+        panic!("expected one error, got {errors:?}");
+    };
+    assert_eq!(from, "/x.html");
+    assert!(page.ends_with("static/x.html"), "{page:?}");
 }
