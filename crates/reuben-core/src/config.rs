@@ -22,6 +22,7 @@ pub struct Config {
     pub css: CssConfig,
     pub markdown: MarkdownConfig,
     pub assets: AssetsConfig,
+    pub redirects: RedirectsConfig,
     /// The accessibility rules that are on for every page, before a page's own switches.
     pub a11y: RuleSet,
     pub sources: BTreeMap<String, PathBuf>,
@@ -86,6 +87,26 @@ impl Default for CssConfig {
     }
 }
 
+/// The `[redirects]` table: how the redirects from pages' `aliases` and `prev_address` are written. With both off,
+/// redirects are still checked.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RedirectsConfig {
+    /// Add a `<from> <to> 301` rule per redirect to `_redirects`, after the site's own rules.
+    pub rules: bool,
+    /// Write an HTML redirect page at each from-address.
+    pub pages: bool,
+}
+
+impl Default for RedirectsConfig {
+    fn default() -> Self {
+        Self {
+            rules: true,
+            pages: true,
+        }
+    }
+}
+
 /// The `[assets]` table: opt-in content-hashed names for static files.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -133,6 +154,8 @@ struct Raw {
     markdown: MarkdownConfig,
     #[serde(default)]
     assets: AssetsConfig,
+    #[serde(default)]
+    redirects: RedirectsConfig,
     #[serde(default)]
     a11y: A11yConfig,
 }
@@ -271,6 +294,7 @@ pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, E
         css: raw.css,
         markdown: raw.markdown,
         assets: raw.assets,
+        redirects: raw.redirects,
         a11y,
         sources: layered.sources,
     })
@@ -408,6 +432,24 @@ mod tests {
             .unwrap();
         let err = load(tmp.path(), None).unwrap_err();
         assert!(err.to_string().contains("titel"), "{err}");
+    }
+
+    #[test]
+    fn redirects_default_on() {
+        let tmp = TempDir::new().unwrap();
+        let c = load(tmp.path(), None).unwrap();
+        assert!(c.redirects.rules && c.redirects.pages);
+        write(&tmp, "reuben.toml", "[redirects]\npages = false\n");
+        let c = load(tmp.path(), None).unwrap();
+        assert!(c.redirects.rules && !c.redirects.pages);
+    }
+
+    #[test]
+    fn unknown_redirects_key_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        write(&tmp, "reuben.toml", "[redirects]\npage = true\n");
+        let err = load(tmp.path(), None).unwrap_err();
+        assert!(err.to_string().contains("page"), "{err}");
     }
 
     fn write(tmp: &TempDir, name: &str, text: &str) {

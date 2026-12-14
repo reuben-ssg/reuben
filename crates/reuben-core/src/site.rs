@@ -30,6 +30,7 @@ use crate::layout::Layouts;
 use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
 use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, prepare_staging};
 use crate::page::{Failed, PreBlock};
+use crate::redirects;
 use crate::route::{Route, route_for_address, route_for_page, route_for_template};
 use crate::scan::{self, ScanCache};
 use crate::script::bindings::{self, ModuleSet};
@@ -73,6 +74,9 @@ pub struct Page {
     /// A date prefix moved the page from the URL 0.6 gave it, [`Page::dated_url`], and neither its own `slug` nor an
     /// `address` is in effect for it. A flag rather than the URL, as every page carries it and few are moved.
     pub dated: bool,
+    /// The addresses that redirect to the page, `None` when it has none and nothing to warn about. Boxed, as nearly
+    /// every page has none.
+    pub redirects: Option<Box<PageRedirects>>,
     /// The file that set each front matter value, keyed by dotted path.
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
@@ -87,6 +91,18 @@ pub struct Page {
     /// The `modules` value of the page's own front matter, if it has one, whose names were resolved against the
     /// site's modules. Kept so a later load can resolve them again before it takes the page.
     pub(crate) own_modules: Option<Box<serde_json::Value>>,
+}
+
+/// A page's previous addresses, from its `aliases` and the `prev_address` in effect for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRedirects {
+    /// The page's own `aliases`, as written, each checked.
+    pub aliases: Box<[Box<str>]>,
+    /// The address `prev_address` gives the page, `None` when its file is the page's own.
+    pub prev: Option<Box<str>>,
+    /// Why `prev_address` gave the page no address, such as a missing `date`; `None` when the page has `aliases`,
+    /// which stand in for it.
+    pub prev_unknown: Option<Box<str>>,
 }
 
 /// Pages of an earlier load that a new load may take in place of reading them again: each one's own files (its
@@ -308,6 +324,8 @@ pub(crate) struct LinkCache {
     base: String,
     /// The source of every page the render merged, in path order.
     sources: Vec<PathBuf>,
+    /// Each redirect's file and the URL of the page it redirects to, sorted by file, which a link to the file names.
+    redirects: Vec<(PathBuf, Box<str>)>,
     /// How many findings those pages had, `link-target` and anchor ones included, without the script findings. They
     /// are sorted and without repeats, so one run per page, in `sources` order, since findings sort by path first;
     /// a list handed back to splice into must be that list, so it must have this many.
@@ -353,7 +371,8 @@ pub(crate) struct KeptOutput {
     /// but stylesheets), in the site's order. A page whose address changed has a new output path, and the entry at
     /// its previous one must not stay.
     pages: Vec<(PathBuf, PathBuf)>,
-    /// Every other key: copied files, stylesheets, the sitemap and `_headers`, which a render works out afresh.
+    /// Every other key: copied files, stylesheets, the sitemap, `_headers`, `_redirects` and redirect pages, which a
+    /// render works out afresh.
     extras: Vec<PathBuf>,
     /// How many pages' entries the render that kept this wrote, for tests.
     #[cfg(test)]
@@ -995,8 +1014,12 @@ impl Site {
 
         // Everything below adds to one list, sorted once at the end, so no stage hides another's errors.
         let mut errors = self.load_errors.clone();
-        let (mut collision_errors, colliding) = self.check_collisions(&pages, opts.drafts);
+        let (redirects, mut redirect_errors) = redirects::collect(&pages);
+        errors.append(&mut redirect_errors);
+        let (mut collision_errors, colliding) =
+            self.check_collisions(&pages, opts.drafts, &redirects);
         errors.append(&mut collision_errors);
+        let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
         let collections = if self.collections_named {
             let (collections, mut collection_errors) =
@@ -1323,6 +1346,13 @@ impl Site {
         } = m;
 
         let mut warnings = Vec::new();
+        // From page data alone, like the sitemap, so an incremental rebuild writes what a clean one does.
+        if !redirects.is_empty() {
+            match self.write_redirects(&redirects, &pages, &statics, &mut output, &mut extras) {
+                Ok(warning) => warnings.extend(warning),
+                Err(e) => errors.push(e),
+            }
+        }
         if self.config.sitemap && !self.user_provides_sitemap(&pages, &statics) {
             if self.config.base_url.starts_with("http://")
                 || self.config.base_url.starts_with("https://")
@@ -1367,18 +1397,42 @@ impl Site {
             }
         }
 
-        // From page data alone, so an incremental rebuild gives the same warnings as a clean one.
+        // From page data and the redirect set alone, so an incremental rebuild gives the same warnings as a clean one.
+        let name = |p: &Page| {
+            let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
+            source.to_string_lossy().replace('\\', "/")
+        };
         for p in &pages {
-            if let Some(dated) = p.dated_url() {
-                let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
-                let stem = p.rel.file_stem().unwrap_or_default().to_string_lossy();
+            let why = p
+                .redirects
+                .as_deref()
+                .and_then(|r| r.prev_unknown.as_deref());
+            if let Some(why) = why {
                 warnings.push(format!(
-                    "{} moved from `{dated}` to `{}`: set `slug: {stem}` to keep the 0.6 address, \
-                     or redirect from it with `aliases`",
-                    source.to_string_lossy().replace('\\', "/"),
-                    p.route.url,
+                    "{} gets no redirect from {why}; give it an `aliases` entry if it had a previous address",
+                    name(p),
                 ));
             }
+        }
+        // A redirect from a dated page's 0.6 address resolves its warning; the files are gathered only when some
+        // page is dated.
+        let mut redirected: Option<HashSet<Cow<'_, str>>> = None;
+        for p in &pages {
+            let Some(dated) = p.dated_url() else {
+                continue;
+            };
+            let redirected = redirected
+                .get_or_insert_with(|| redirects.iter().map(|r| output_key(&r.file)).collect());
+            if redirected.contains(&output_key(&route_for_address(&dated).file)) {
+                continue;
+            }
+            let stem = p.rel.file_stem().unwrap_or_default().to_string_lossy();
+            warnings.push(format!(
+                "{} moved from `{dated}` to `{}`: set `slug: {stem}` to keep the 0.6 address, \
+                 or redirect from it with `aliases` or `prev_address`",
+                name(p),
+                p.route.url,
+            ));
         }
 
         if self.config.assets.headers {
@@ -1492,6 +1546,21 @@ impl Site {
         // A failed build is missing pages, so a link to one would be reported as broken for no fault of the page.
         let check_links = errors.is_empty();
         let base = check::base_path(&self.config.base_url);
+        // Each redirect's file and the URL of the page it redirects to, sorted by file, empty without redirects.
+        let mut redirect_targets: Vec<(PathBuf, Box<str>)> = redirects
+            .iter()
+            .map(|r| {
+                let to = format!("{}{}", base.trim_end_matches('/'), r.page.route.url);
+                (r.file.clone(), to.into_boxed_str())
+            })
+            .collect();
+        redirect_targets.sort();
+        let redirect_to = |key: &str| -> Option<&str> {
+            let at = redirect_targets
+                .binary_search_by(|(file, _)| file.as_path().cmp(Path::new(key)))
+                .ok()?;
+            Some(&redirect_targets[at].1)
+        };
         #[cfg(test)]
         let mut checked = 0;
         #[cfg_attr(not(test), allow(unused_mut))]
@@ -1509,6 +1578,7 @@ impl Site {
                         &base,
                         links,
                         |key| output.files.contains_key(Path::new(key)),
+                        redirect_to,
                     )
                 }
                 _ => Vec::new(),
@@ -1550,6 +1620,7 @@ impl Site {
                         .zip(&order)
                         .all(|(s, &i)| s.as_os_str() == entries[i].page.source.as_os_str())
                     && last.keys.iter().eq(output.files.keys())
+                    && last.redirects == redirect_targets
             });
         let done = session.map(|s| {
             s.done
@@ -1624,6 +1695,7 @@ impl Site {
                 keys,
                 base,
                 sources,
+                redirects: redirect_targets,
                 len: page_findings.len(),
                 #[cfg(test)]
                 checked,
@@ -1871,6 +1943,90 @@ impl Site {
                 .is_some_and(|dir| dirs::under_broken(&self.broken_dirs, dir))
     }
 
+    /// Adds a redirect page at each redirect's file, with `[redirects] pages`, and the rules to `_redirects` after the
+    /// site's own, with `rules`; every key goes into `extras`. Returns the warning for more rules than Cloudflare reads,
+    /// or the error for a `_redirects` that a template builds or that can't be read.
+    fn write_redirects(
+        &self,
+        redirects: &[redirects::Redirect],
+        pages: &[&Page],
+        statics: &[(PathBuf, PathBuf)],
+        output: &mut Output,
+        extras: &mut Vec<PathBuf>,
+    ) -> Result<Option<String>, Error> {
+        let base = check::base_path(&self.config.base_url);
+        if self.config.redirects.pages {
+            let prefix = base.trim_end_matches('/');
+            let absolute = self.config.base_url.starts_with("http://")
+                || self.config.base_url.starts_with("https://");
+            // Each file once, though a page may name it in two spellings, such as `/x` and `/x.html`.
+            let mut written: HashSet<Cow<'_, str>> = HashSet::new();
+            for r in redirects {
+                // A redirect over a real output is already an error, and isn't written over it.
+                if output.files.contains_key(&r.file) || !written.insert(output_key(&r.file)) {
+                    continue;
+                }
+                let url = assets::percent_encode(&r.page.route.url);
+                let href = format!("{prefix}{url}");
+                let canonical = match absolute {
+                    true => url_for(&self.config.base_url, &url),
+                    false => href.clone(),
+                };
+                let title = match r.page.front_matter.title.as_str() {
+                    "" => r.page.route.url.as_str(),
+                    title => title,
+                };
+                let html = redirects::page_html(title, &href, &canonical);
+                extras.push(r.file.clone());
+                output
+                    .files
+                    .insert(r.file.clone(), OutputFile::Bytes(html.into_bytes().into()));
+            }
+        }
+        if !self.config.redirects.rules {
+            return Ok(None);
+        }
+        let key = Path::new("_redirects");
+        if let Some(template) = pages.iter().find(|p| p.route.file == key) {
+            return Err(Error::new(
+                &template.source,
+                ErrorKind::Config(
+                    "builds `_redirects` from a template, so the rules for pages' `aliases` and `prev_address` \
+                     can't be added to it; make it a plain static file, or set `[redirects] rules = false`"
+                        .into(),
+                ),
+            ));
+        }
+        let existing = match statics.iter().find(|(rel, _)| rel == key) {
+            Some((_, src)) => Some(fs::read_to_string(src).map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidData => Error::new(
+                    src,
+                    ErrorKind::Config(
+                        "isn't UTF-8, so the rules for pages' `aliases` and `prev_address` can't be added to it; \
+                         save it as UTF-8, or set `[redirects] rules = false`"
+                            .into(),
+                    ),
+                ),
+                _ => Error::new(src, e),
+            })?),
+            None => None,
+        };
+        let (text, count) = redirects::rules_text(&base, redirects, existing.as_deref());
+        extras.push(key.to_path_buf());
+        output.files.insert(
+            key.to_path_buf(),
+            OutputFile::Bytes(text.into_bytes().into()),
+        );
+        Ok((count > redirects::CLOUDFLARE_RULES).then(|| {
+            format!(
+                "_redirects has {count} rules, but Cloudflare Pages reads at most {},{:03}; \
+                 Netlify reads them all, or set `[redirects] rules = false` and serve them some other way",
+                redirects::CLOUDFLARE_RULES / 1000,
+                redirects::CLOUDFLARE_RULES % 1000,
+            )
+        }))
+    }
+
     /// A page or copied file that already writes `sitemap.xml` (any case) takes the place of the generated one.
     fn user_provides_sitemap(&self, pages: &[&Page], statics: &[(PathBuf, PathBuf)]) -> bool {
         let is_sitemap = |p: &Path| p.to_string_lossy().eq_ignore_ascii_case("sitemap.xml");
@@ -2110,9 +2266,15 @@ impl Site {
         theme.chain(site).chain(assets).collect()
     }
 
-    /// Fails if two sources (pages or static files) would write the same output file. Also returns the colliding
-    /// output paths, lowercased.
-    fn check_collisions(&self, pages: &[&Page], drafts: bool) -> (Vec<Error>, HashSet<String>) {
+    /// Fails if two sources (pages or static files) would write the same output file, or if a redirect's file is one
+    /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths, lowercased; a
+    /// redirect never joins them, as it is simply not written.
+    fn check_collisions(
+        &self,
+        pages: &[&Page],
+        drafts: bool,
+        redirects: &[redirects::Redirect],
+    ) -> (Vec<Error>, HashSet<String>) {
         let statics = self.static_sources(drafts);
         let sources = pages
             .iter()
@@ -2130,23 +2292,13 @@ impl Site {
         let mut errors = Vec::new();
         let mut colliding = HashSet::new();
         for (file, source) in sources {
-            if file
-                .components()
-                .next()
-                .is_some_and(|c| c.as_os_str() == "__reuben")
-            {
+            if is_reserved(file) {
                 errors.push(Error::new(
                     source,
                     ErrorKind::ReservedOutputPath(file.to_path_buf()),
                 ));
             }
-            let key = match file.to_string_lossy() {
-                Cow::Borrowed(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
-                    Cow::Borrowed(s)
-                }
-                text => Cow::Owned(text.to_lowercase()),
-            };
-            match seen.entry(key) {
+            match seen.entry(output_key(file)) {
                 hash_map::Entry::Occupied(first) => {
                     repeats
                         .entry(first.key().clone())
@@ -2183,14 +2335,7 @@ impl Site {
         // A file can't share a name with a folder holding another output.
         let mut clashes: HashMap<&str, (&Path, &Path, BTreeSet<&Path>)> = HashMap::new();
         for &(ref key, inside) in &firsts {
-            // Each folder above the key, as the text before one of its separators: slicing the key is cheaper than
-            // `Path::ancestors`, which parses the path again for every step.
-            let folders = key
-                .char_indices()
-                .filter(|&(_, c)| std::path::is_separator(c))
-                .map(|(i, _)| &key[..i])
-                .filter(|name| !name.is_empty());
-            for name in folders {
+            for name in key_folders(key) {
                 if let Some((owned, &(file, source))) = seen.get_key_value(name) {
                     clashes
                         .entry(owned.as_ref())
@@ -2213,8 +2358,79 @@ impl Site {
                 },
             )
         }));
+        if !redirects.is_empty() {
+            errors.extend(redirect_clashes(redirects, &seen, &firsts));
+        }
         (errors, colliding)
     }
+}
+
+/// The errors for redirects whose file is one a page or static file builds, or shares a name with a folder holding
+/// one, or is inside the `__reuben/` folder. `seen` and `firsts` are `check_collisions`'s.
+fn redirect_clashes(
+    redirects: &[redirects::Redirect],
+    seen: &HashMap<Cow<'_, str>, (&Path, &Path)>,
+    firsts: &[(Cow<'_, str>, &Path)],
+) -> Vec<Error> {
+    let keys: Vec<Cow<'_, str>> = redirects.iter().map(|r| output_key(&r.file)).collect();
+    let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, key) in keys.iter().enumerate() {
+        by_key.entry(key).or_default().push(i);
+    }
+    // For each redirect, the sources it clashes with.
+    let mut named: Vec<BTreeSet<&Path>> = vec![BTreeSet::new(); redirects.len()];
+    // An implicit redirect writes no file, so it clashes only with a page or static file at its own address, which
+    // hosts would serve in place of the page; folders around it are left alone.
+    for (i, key) in keys.iter().enumerate() {
+        let above = key_folders(key)
+            .filter(|_| !redirects[i].implicit)
+            .filter_map(|name| seen.get(name));
+        for &(_, source) in seen.get(key.as_ref()).into_iter().chain(above) {
+            named[i].insert(source);
+        }
+    }
+    // A redirect's file can also be a folder holding a page or static file.
+    for (key, inside) in firsts {
+        for name in key_folders(key) {
+            for &i in by_key.get(name).into_iter().flatten() {
+                if !redirects[i].implicit {
+                    named[i].insert(inside);
+                }
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    // An implicit redirect writes no file; its page's own reserved file is reported already.
+    for r in redirects
+        .iter()
+        .filter(|r| !r.implicit && is_reserved(&r.file))
+    {
+        errors.push(Error::new(
+            &r.page.source,
+            ErrorKind::ReservedOutputPath(r.file.clone()),
+        ));
+    }
+    // One page's spellings of one file, such as `/x` and `/x.html`, clash once, named by the first in `from` order
+    // that is written, so the error names an address that gets a rule.
+    let mut order: Vec<usize> = (0..redirects.len()).collect();
+    order.sort_by_key(|&i| redirects[i].implicit);
+    let mut reported: HashSet<(&Path, &str)> = HashSet::new();
+    for i in order {
+        let r = &redirects[i];
+        if !reported.insert((r.page.source.as_path(), &keys[i])) {
+            continue;
+        }
+        errors.extend(named[i].iter().map(|source| {
+            Error::new(
+                &r.page.source,
+                ErrorKind::RedirectOverPage {
+                    from: r.from.to_string(),
+                    page: source.to_path_buf(),
+                },
+            )
+        }));
+    }
+    errors
 }
 
 impl Site {
@@ -2794,6 +3010,10 @@ fn load_page_from(
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         merged.value.insert("title".into(), name.into());
     }
+    // `aliases` can only be the page's own, as a `_dir.toml` can't set them.
+    let own_aliases = raw.value.get("aliases");
+    // Cloned rather than removed, which would reorder the page's other fields.
+    let prev_address = merged.value.get("prev_address").cloned();
     let (front_matter, rules, modules) =
         match (frontmatter::from_value(merged.value), rules, modules) {
             (Ok(front_matter), Ok(rules), Ok(modules)) => (front_matter, rules, modules),
@@ -2812,12 +3032,21 @@ fn load_page_from(
         };
     let mut front_matter = front_matter;
     let mut sources = merged.sources;
-    let Placed { route, slug, dated } = place(
+    let Placed {
+        route,
+        slug,
+        dated,
+        redirects,
+    } = place(
         kind,
         path,
         rel,
         &mut front_matter,
         &mut sources,
+        RedirectFields {
+            aliases: own_aliases,
+            prev_address: prev_address.as_ref(),
+        },
         trailing_slash,
     )
     .map_err(|errors| LoadFailure {
@@ -2837,6 +3066,7 @@ fn load_page_from(
         route,
         slug,
         dated,
+        redirects,
         front_matter_sources: sources,
         draft_excluded: false,
         pre_block: None,
@@ -2846,21 +3076,32 @@ fn load_page_from(
     })
 }
 
-/// Where a page is written, the slug it shows, and whether its date prefix moved it from its 0.6 URL.
+/// Where a page is written, the slug it shows, whether its date prefix moved it from its 0.6 URL, and the addresses
+/// that redirect to it.
 struct Placed {
     route: Route,
     slug: String,
     dated: bool,
+    redirects: Option<Box<PageRedirects>>,
 }
 
-/// Routes a page by its `address`, `slug` and date prefix. A date prefix fills in a missing `date`, and the page is
-/// recorded as its source. Every problem with the slug or address is returned.
+/// A page's redirect fields, read before its front matter is typed: its own `aliases`, and the `prev_address` in
+/// effect for it, whose file is in the page's sources.
+struct RedirectFields<'a> {
+    aliases: Option<&'a serde_json::Value>,
+    prev_address: Option<&'a serde_json::Value>,
+}
+
+/// Routes a page by its `address`, `slug` and date prefix, and reads the addresses that redirect to it. A date prefix
+/// fills in a missing `date`, and the page is recorded as its source. Every problem with the slug, address, `aliases`
+/// or `prev_address` is returned; a `prev_address` that can't give this page an address is noted, not an error.
 fn place(
     kind: PageKind,
     path: &Path,
     rel: &Path,
     fm: &mut FrontMatter,
     sources: &mut BTreeMap<String, PathBuf>,
+    asked: RedirectFields,
     trailing_slash: bool,
 ) -> Result<Placed, Vec<Error>> {
     let fail = |message: String| Error::new(path, ErrorKind::Address(message));
@@ -2873,11 +3114,67 @@ fn place(
     let stem = rel
         .file_stem()
         .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-    let is_index = matches!(kind, PageKind::Markdown) && stem == "index";
-    let is_404 = matches!(kind, PageKind::Markdown) && rel == Path::new("404.md");
+    let is_template = matches!(kind, PageKind::Template { .. });
+    let is_index = !is_template && stem == "index";
+    let is_404 = !is_template && rel == Path::new("404.md");
 
-    if matches!(kind, PageKind::Template { .. }) || is_404 {
-        let mut errors = Vec::new();
+    let mut errors = Vec::new();
+    // Only a page a browser shows can be redirected to.
+    let html_page = !is_template || rel.extension().is_some_and(|e| e == "html");
+    let aliases: Box<[Box<str>]> = match asked.aliases {
+        Some(_) if !html_page => {
+            let name = rel.file_name().unwrap_or_default().to_string_lossy();
+            errors.push(fail(format!(
+                "`aliases` apply to Markdown pages and `.html` templates, so `{name}` can't set them"
+            )));
+            Box::default()
+        }
+        value => read_aliases(value).unwrap_or_else(|messages| {
+            errors.extend(messages.into_iter().map(fail));
+            Box::default()
+        }),
+    };
+    // `prev_address` follows `address`: an `index.md` honours only its own, and templates and `404.md` ignore an
+    // inherited one and can't set their own.
+    let prev_from = asked
+        .prev_address
+        .and_then(|_| sources.get("prev_address"))
+        .cloned();
+    let own_prev = prev_from.as_deref() == Some(path);
+    let prev_pattern = match (asked.prev_address, prev_from.as_deref()) {
+        (Some(_), Some(_)) if own_prev && (is_template || is_404) => {
+            errors.push(fail(if is_404 {
+                "`404.md` is always served at `/404.html`, so it can't set `prev_address`"
+                    .to_string()
+            } else {
+                "`prev_address` applies to Markdown pages only; a template keeps its path"
+                    .to_string()
+            }));
+            None
+        }
+        (Some(_), Some(_)) if !own_prev && (is_template || is_404 || is_index) => None,
+        (None | Some(serde_json::Value::Null), _) | (_, None) => None,
+        (Some(serde_json::Value::String(written)), Some(from)) => match Pattern::parse(written) {
+            Ok(pattern) => Some((pattern, written.as_str(), from)),
+            Err(e) if own_prev => {
+                errors.push(fail(e));
+                None
+            }
+            Err(e) => {
+                errors.push(fail(format!(
+                    "{e} (the `prev_address` `{written}` is set in {})",
+                    from.display()
+                )));
+                None
+            }
+        },
+        (Some(_), Some(_)) => {
+            errors.push(fail("`prev_address` must be a string".to_string()));
+            None
+        }
+    };
+
+    if is_template || is_404 {
         if own_address {
             errors.push(fail(if is_404 {
                 "`404.md` is always served at `/404.html`, so it can't set `address`".to_string()
@@ -2904,6 +3201,7 @@ fn place(
             route,
             slug,
             dated: false,
+            redirects: page_redirects(aliases, None, None),
         });
     }
 
@@ -2927,36 +3225,39 @@ fn place(
     if (fm.slug.is_some() || !is_index)
         && let Err(e) = check_slug(&slug)
     {
-        return Err(vec![fail(e)]);
+        errors.push(fail(e));
+        return Err(errors);
     }
     if is_index && own_address && rel == Path::new("index.md") {
-        return Err(vec![fail(
+        errors.push(fail(
             "the home page is always served at `/`, so it can't set `address`".to_string(),
-        )]);
+        ));
+        return Err(errors);
     }
+    let facts = Facts {
+        slug: &slug,
+        filename: &filename,
+        title: &fm.title,
+        date: fm.date.as_deref(),
+        rel_dir: rel.parent().unwrap_or(Path::new("")),
+        categories: fm.extra.get("categories"),
+    };
     let address = address_from
         .as_deref()
         .filter(|_| !is_index || own_address)
         .zip(fm.address.as_deref());
     let route = match address {
         Some((from, written)) => {
-            let facts = Facts {
-                slug: &slug,
-                filename: &filename,
-                title: &fm.title,
-                date: fm.date.as_deref(),
-                rel_dir: rel.parent().unwrap_or(Path::new("")),
-                categories: fm.extra.get("categories"),
-            };
             let expanded = Pattern::parse(written).and_then(|p| p.expand(&facts));
             match expanded {
                 Ok(a) => route_for_address(&a),
-                Err(e) if from == path => return Err(vec![fail(e)]),
                 Err(e) => {
-                    return Err(vec![fail(format!(
-                        "{e} (the address `{written}` is set in {})",
-                        from.display()
-                    ))]);
+                    errors.push(fail(if from == path {
+                        e
+                    } else {
+                        format!("{e} (the address `{written}` is set in {})", from.display())
+                    }));
+                    return Err(errors);
                 }
             }
         }
@@ -2965,22 +3266,145 @@ fn place(
     };
     // A page with neither keeps its 0.6 path unchecked.
     let moved = address.is_some() || fm.slug.is_some();
-    if moved
-        && let Some(bad) = route.file.components().find_map(|c| match c {
-            Component::Normal(s) => {
-                let s = s.to_string_lossy();
-                s.contains(['\\', ':']).then(|| s.into_owned())
-            }
-            other => Some(other.as_os_str().to_string_lossy().into_owned()),
-        })
-    {
-        return Err(vec![fail(format!(
-            "the address builds to `{}`, and `{bad}` isn't a plain folder or file name (no `\\` or `:`)",
-            route.file.display()
-        ))]);
+    if moved && let Err(e) = check_file_names(&route.file) {
+        errors.push(fail(e));
     }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let (prev, prev_unknown) = match prev_pattern {
+        None => (None, None),
+        Some((pattern, written, from)) => {
+            let prev = pattern.expand(&facts).and_then(|a| {
+                let file = route_for_address(&a).file;
+                check_file_names(&file).map(|()| (a, file))
+            });
+            match prev {
+                Ok((_, file)) if same_file(&file, &route.file) => (None, None),
+                Ok((a, _)) => (Some(a.into_boxed_str()), None),
+                Err(e) => {
+                    // Named from the site root, as the warning it becomes names the page: `prev_address` is only
+                    // honoured on Markdown pages, which sit at `<root>/content/<rel>`.
+                    let set_in = if own_prev {
+                        String::new()
+                    } else {
+                        let root = path.ancestors().nth(rel.components().count() + 1);
+                        let from = root.and_then(|r| from.strip_prefix(r).ok()).unwrap_or(from);
+                        format!(" (set in {})", from.to_string_lossy().replace('\\', "/"))
+                    };
+                    // The expansion's reason names "the address", which here is the `prev_address` pattern.
+                    let e = e.replacen("the address ", "the pattern ", 1);
+                    let why = format!("`prev_address` `{written}`{set_in}: {e}");
+                    (None, Some(why.into_boxed_str()))
+                }
+            }
+        }
+    };
     let dated = prefix.is_some() && fm.slug.is_none() && address.is_none();
-    Ok(Placed { route, slug, dated })
+    Ok(Placed {
+        route,
+        slug,
+        dated,
+        redirects: page_redirects(aliases, prev, prev_unknown),
+    })
+}
+
+/// A page's own `aliases`, each checked; every problem is returned.
+fn read_aliases(value: Option<&serde_json::Value>) -> Result<Box<[Box<str>]>, Vec<String>> {
+    let not_a_list = || vec!["`aliases` must be a list of addresses".to_string()];
+    let items = match value {
+        None | Some(serde_json::Value::Null) => return Ok(Box::default()),
+        Some(serde_json::Value::Array(items)) => items,
+        Some(_) => return Err(not_a_list()),
+    };
+    let mut aliases = Vec::with_capacity(items.len());
+    let mut errors = Vec::new();
+    for item in items {
+        match item.as_str() {
+            Some(alias) => match crate::redirects::check_alias(alias) {
+                Ok(()) => aliases.push(Box::from(alias)),
+                Err(e) => errors.push(e),
+            },
+            None => errors.extend(not_a_list()),
+        }
+    }
+    if errors.is_empty() {
+        Ok(aliases.into_boxed_slice())
+    } else {
+        Err(errors)
+    }
+}
+
+/// The page's redirects, or `None` when there are none and nothing to note.
+fn page_redirects(
+    aliases: Box<[Box<str>]>,
+    prev: Option<Box<str>>,
+    prev_unknown: Option<Box<str>>,
+) -> Option<Box<PageRedirects>> {
+    // Its own aliases stand in for a previous address `prev_address` couldn't give.
+    let prev_unknown = prev_unknown.filter(|_| aliases.is_empty());
+    (!aliases.is_empty() || prev.is_some() || prev_unknown.is_some()).then(|| {
+        Box::new(PageRedirects {
+            aliases,
+            prev,
+            prev_unknown,
+        })
+    })
+}
+
+/// Whether an output file is in the `__reuben/` folder, which the dev server keeps.
+fn is_reserved(file: &Path) -> bool {
+    file.components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "__reuben")
+}
+
+/// An output file's key for telling files apart: its path, lower-cased, since on macOS and Windows `Notes/` and
+/// `notes/` are the same directory.
+pub(crate) fn output_key(file: &Path) -> Cow<'_, str> {
+    match file.to_string_lossy() {
+        Cow::Borrowed(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => {
+            Cow::Borrowed(s)
+        }
+        text => Cow::Owned(text.to_lowercase()),
+    }
+}
+
+/// Each folder above an [`output_key`], as the text before one of its separators: slicing the key is cheaper than
+/// `Path::ancestors`, which parses the path again for every step.
+pub(crate) fn key_folders(key: &str) -> impl Iterator<Item = &str> {
+    key.char_indices()
+        .filter(|&(_, c)| std::path::is_separator(c))
+        .map(|(i, _)| &key[..i])
+        .filter(|name| !name.is_empty())
+}
+
+/// Whether two output files are the same file on a case-insensitive filesystem.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    let lower = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    lower(a) == lower(b)
+}
+
+/// Every folder and file name in an output path is a plain name, which no `\` or `:` is in.
+pub(crate) fn check_file_names(file: &Path) -> Result<(), String> {
+    let bad = file.components().find_map(|c| match c {
+        Component::Normal(s) => {
+            let s = s.to_string_lossy();
+            s.contains(['\\', ':']).then(|| s.into_owned())
+        }
+        other => Some(other.as_os_str().to_string_lossy().into_owned()),
+    });
+    match bad {
+        None => Ok(()),
+        Some(bad) => Err(format!(
+            "the address builds to `{}`, and `{bad}` isn't a plain folder or file name (no `\\` or `:`)",
+            file.display()
+        )),
+    }
 }
 
 /// A page's 0.6 slug: the last segment of its URL.
@@ -3152,6 +3576,7 @@ mod tests {
             route: route_for_template(Path::new("side.css"), true),
             slug: "side.css".into(),
             dated: false,
+            redirects: None,
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
             pre_block: None,
@@ -3612,7 +4037,7 @@ mod tests {
             page.route.file = route.into();
         }
         let pages: Vec<&Page> = site.pages.iter().collect();
-        let (errors, colliding) = site.check_collisions(&pages, false);
+        let (errors, colliding) = site.check_collisions(&pages, false, &[]);
         let mut colliding: Vec<String> = colliding.into_iter().collect();
         colliding.sort();
         assert_eq!(

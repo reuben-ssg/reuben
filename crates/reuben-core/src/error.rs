@@ -72,6 +72,15 @@ pub enum ErrorKind {
     OutputCollision { others: Vec<PathBuf>, file: PathBuf },
     #[error("builds to the file {}, but {} inside a folder of that name", file.display(), inside_phrase(inside))]
     OutputFolderCollision { file: PathBuf, inside: Vec<PathBuf> },
+    #[error("redirects from `{from}`, which {} also redirect{} from", list_paths(others), if others.len() == 1 { "s" } else { "" })]
+    RedirectConflict { from: String, others: Vec<PathBuf> },
+    #[error(
+        "redirects from `{from}`, but {} from inside a folder of that name",
+        redirect_inside_phrase(inside)
+    )]
+    RedirectFolderConflict { from: String, inside: Vec<PathBuf> },
+    #[error("redirects from `{from}`, but {} builds to that file or to a folder clashing with it", page.display())]
+    RedirectOverPage { from: String, page: PathBuf },
     #[error("builds to {}, but `__reuben/` is reserved for the dev server", .0.display())]
     ReservedOutputPath(PathBuf),
     #[error(
@@ -85,6 +94,15 @@ fn inside_phrase(sources: &[PathBuf]) -> String {
     match names.as_slice() {
         [one] => format!("{one} writes"),
         [rest @ .., last] => format!("{} and {last} write", rest.join(", ")),
+        [] => String::new(),
+    }
+}
+
+fn redirect_inside_phrase(sources: &[PathBuf]) -> String {
+    let names: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+    match names.as_slice() {
+        [one] => format!("{one} redirects"),
+        [rest @ .., last] => format!("{} and {last} redirect", rest.join(", ")),
         [] => String::new(),
     }
 }
@@ -139,6 +157,18 @@ impl Clone for ErrorKind {
             Self::OutputFolderCollision { file, inside } => Self::OutputFolderCollision {
                 file: file.clone(),
                 inside: inside.clone(),
+            },
+            Self::RedirectConflict { from, others } => Self::RedirectConflict {
+                from: from.clone(),
+                others: others.clone(),
+            },
+            Self::RedirectFolderConflict { from, inside } => Self::RedirectFolderConflict {
+                from: from.clone(),
+                inside: inside.clone(),
+            },
+            Self::RedirectOverPage { from, page } => Self::RedirectOverPage {
+                from: from.clone(),
+                page: page.clone(),
             },
             Self::ReservedOutputPath(p) => Self::ReservedOutputPath(p.clone()),
             Self::UnsafeOutputDir => Self::UnsafeOutputDir,

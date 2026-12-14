@@ -438,7 +438,8 @@ fn a_moved_dated_page_warns_until_resolved() {
         warnings,
         [
             "content/blog/2024-05-01-hello.md moved from `/blog/2024-05-01-hello/` to `/blog/hello/`: \
-             set `slug: 2024-05-01-hello` to keep the 0.6 address, or redirect from it with `aliases`"
+             set `slug: 2024-05-01-hello` to keep the 0.6 address, \
+             or redirect from it with `aliases` or `prev_address`"
         ]
     );
 
@@ -450,6 +451,31 @@ fn a_moved_dated_page_warns_until_resolved() {
         ("content/blog/2024-05-01-hello.md", &page("hi")),
     ]);
     assert!(warnings_of(&tmp).is_empty());
+}
+
+#[test]
+fn a_redirect_from_the_0_6_address_resolves_the_dated_warning() {
+    let hello = "content/blog/2024-05-01-hello.md";
+    let tmp = site_of(&[(hello, &fm("aliases: [\"/blog/2024-05-01-hello/\"]", "hi"))]);
+    assert!(warnings_of(&tmp).is_empty());
+
+    let tmp = site_of(&[
+        (
+            "content/blog/_dir.toml",
+            "prev_address = \"/blog/:year-:month-:day-:slug/\"\n",
+        ),
+        (hello, &page("hi")),
+    ]);
+    assert!(warnings_of(&tmp).is_empty());
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/blog/2024-05-01-hello/ /blog/hello/ 301\n"
+    );
+
+    let tmp = site_of(&[(hello, &fm("aliases: [\"/somewhere/\"]", "hi"))]);
+    let warnings = warnings_of(&tmp);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("prev_address"), "{warnings:?}");
 }
 
 #[test]

@@ -242,14 +242,16 @@ pub fn base_path(base_url: &str) -> String {
 }
 
 /// A `link-target` finding for each of a page's links that no built file answers.
-/// `page_url` is the page's URL without the base path; `built_exists` says whether an output file exists.
-pub fn unbuilt_links(
+/// `page_url` is the page's URL without the base path; `built_exists` says whether an output file exists, and
+/// `redirected` gives the URL of the page an output file redirects to, which a link should name instead.
+pub fn unbuilt_links<'r>(
     source: &Path,
     built: &Path,
     page_url: &str,
     base_path: &str,
     links: &[LocalLink],
     built_exists: impl Fn(&str) -> bool,
+    redirected: impl Fn(&str) -> Option<&'r str>,
 ) -> Vec<Finding> {
     let full_url = format!("{}{page_url}", base_path.trim_end_matches('/'));
     links
@@ -260,10 +262,25 @@ pub fn unbuilt_links(
             else {
                 return None;
             };
-            if exact.iter().any(|k| built_exists(k)) {
+            let through = |to: &str| {
+                let kind = match link.kind {
+                    LinkKind::Anchor => "links to",
+                    LinkKind::Resource => "references",
+                };
+                format!(
+                    "{kind} `{}`, which redirects to `{to}`; link to the page",
+                    link.href
+                )
+            };
+            // A redirect is checked before what's built, since a redirect page may be built at the same file. A link to
+            // the other form of a redirect's address names the redirect too, as following it ends up there.
+            let message = if let Some(to) = exact.iter().find_map(|k| redirected(k)) {
+                through(to)
+            } else if exact.iter().any(|k| built_exists(k)) {
                 return None;
-            }
-            let message = if other.iter().any(|k| built_exists(k)) {
+            } else if let Some(to) = other.iter().find_map(|k| redirected(k)) {
+                through(to)
+            } else if other.iter().any(|k| built_exists(k)) {
                 other_form_message(&link.href)
             } else {
                 match link.kind {
@@ -750,6 +767,47 @@ mod tests {
                 at: at(4, None),
             }]
         );
+    }
+
+    #[test]
+    fn links_to_a_redirect_name_its_page() {
+        let link = |href: &str| LocalLink {
+            href: href.into(),
+            line: 1,
+            kind: LinkKind::Anchor,
+        };
+        let links = [
+            link("/2019/hello.html"),
+            link("/2019/hello.html#top"),
+            link("/blog/hello/"),
+            link("/2019/hello"),
+            LocalLink {
+                href: "/2019/hello.html".into(),
+                line: 2,
+                kind: LinkKind::Resource,
+            },
+        ];
+        let built = ["2019/hello.html", "blog/hello/index.html", "index.html"];
+        let found = unbuilt_links(
+            Path::new("content/index.md"),
+            Path::new("index.html"),
+            "/",
+            "/",
+            &links,
+            |key| built.contains(&key),
+            |key| (key == "2019/hello.html").then_some("/blog/hello/"),
+        );
+        let messages: Vec<&str> = found.iter().map(|f| f.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "links to `/2019/hello.html`, which redirects to `/blog/hello/`; link to the page",
+                "links to `/2019/hello.html#top`, which redirects to `/blog/hello/`; link to the page",
+                "links to `/2019/hello`, which redirects to `/blog/hello/`; link to the page",
+                "references `/2019/hello.html`, which redirects to `/blog/hello/`; link to the page",
+            ]
+        );
+        assert!(found.iter().all(|f| f.rule == Rule::LinkTarget));
     }
 
     #[test]

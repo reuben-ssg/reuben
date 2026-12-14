@@ -240,6 +240,11 @@ impl Pattern {
             .any(|p| matches!(p, Part::Token(Token::Year | Token::Month | Token::Day)))
     }
 
+    /// Whether the pattern is one exact address, with no `:token`.
+    pub(crate) fn is_exact(&self) -> bool {
+        self.parts.iter().all(|p| matches!(p, Part::Literal(_)))
+    }
+
     pub(crate) fn expand(&self, facts: &Facts) -> Result<String, String> {
         let mut out = String::new();
         for part in &self.parts {
@@ -444,6 +449,13 @@ mod tests {
         assert!(Pattern::parse("/a:1/").is_ok());
         assert!(Pattern::parse("/:year/").unwrap().needs_date());
         assert!(!Pattern::parse("/:slug/").unwrap().needs_date());
+    }
+
+    #[test]
+    fn exact_patterns_have_no_tokens() {
+        assert!(Pattern::parse("/a/b.html").unwrap().is_exact());
+        assert!(Pattern::parse("/a:1/").unwrap().is_exact());
+        assert!(!Pattern::parse("/a/:slug/").unwrap().is_exact());
     }
 
     #[test]

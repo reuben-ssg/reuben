@@ -114,18 +114,28 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
             ),
         ));
     }
+    if value.contains_key("aliases") {
+        return Err(Error::new(
+            path,
+            ErrorKind::Address(
+                "`aliases` redirect to one page, so they can't be set in `_dir.toml`".to_string(),
+            ),
+        ));
+    }
     // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
-    match value.get("address") {
-        None => {}
-        Some(Value::String(s)) => {
-            crate::address::Pattern::parse(s)
-                .map_err(|e| Error::new(path, ErrorKind::Address(e)))?;
-        }
-        Some(_) => {
-            return Err(Error::new(
-                path,
-                ErrorKind::Address("`address` must be a string".to_string()),
-            ));
+    for key in ["address", "prev_address"] {
+        match value.get(key) {
+            None => {}
+            Some(Value::String(s)) => {
+                crate::address::Pattern::parse(s)
+                    .map_err(|e| Error::new(path, ErrorKind::Address(e)))?;
+            }
+            Some(_) => {
+                return Err(Error::new(
+                    path,
+                    ErrorKind::Address(format!("`{key}` must be a string")),
+                ));
+            }
         }
     }
     Ok(FolderFile {
@@ -268,6 +278,26 @@ mod tests {
         assert!(dirs.folder_broken(Path::new("a")));
         assert!(dirs.folder_broken(Path::new("b")));
         assert!(!dirs.folder_broken(Path::new("c")));
+    }
+
+    #[test]
+    fn redirect_keys_are_checked() {
+        let tmp = site(&[
+            ("a/_dir.toml", "aliases = [\"/a/\"]\n"),
+            ("b/_dir.toml", "prev_address = \"/b/:nope/\"\n"),
+            ("c/_dir.toml", "prev_address = 3\n"),
+            ("d/_dir.toml", "prev_address = \"/d/:slug.html\"\n"),
+        ]);
+        let (dirs, errors) = load(tmp.path());
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].to_string().contains("aliases"), "{}", errors[0]);
+        assert!(errors[1].to_string().contains(":nope"), "{}", errors[1]);
+        assert!(
+            errors[2].to_string().contains("`prev_address`"),
+            "{}",
+            errors[2]
+        );
+        assert!(!dirs.folder_broken(Path::new("d")));
     }
 
     #[test]

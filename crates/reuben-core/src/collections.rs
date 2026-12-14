@@ -283,6 +283,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             dated: false,
+            redirects: None,
             front_matter_sources: Default::default(),
             draft_excluded: false,
             pre_block: None,
@@ -312,6 +313,7 @@ mod tests {
             css: Default::default(),
             markdown: Default::default(),
             assets: Default::default(),
+            redirects: Default::default(),
             a11y: reuben_a11y::RuleSet::all(),
             sources: Default::default(),
         }

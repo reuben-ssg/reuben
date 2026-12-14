@@ -226,6 +226,11 @@ impl Harness {
         }
     }
 
+    /// A file of the last reference build, which every rebuild is checked against, if it wrote one.
+    fn built(&self, rel: &str) -> Option<String> {
+        fs::read_to_string(self.root.parent().unwrap().join("out-ref").join(rel)).ok()
+    }
+
     fn pages(&self) -> usize {
         let site = Site::load(&self.root).unwrap();
         site.pages
@@ -550,7 +555,7 @@ impl Harness {
         let pages = self.markdown();
         let page = rng.pick(&pages).clone();
         let text = self.read(&page);
-        match rng.below(19) {
+        match rng.below(20) {
             0 => {
                 self.write(&page, &format!("{text}\nMore text {n}.\n"));
                 format!("append to {page}")
@@ -681,6 +686,20 @@ impl Harness {
                 };
                 self.write(&page, &new);
                 format!("set or clear the slug of {page}")
+            }
+            18 => {
+                // A few addresses shared across pages, so aliases sometimes clash with each other or with a page.
+                let new = if text.contains("aliases:") {
+                    text.lines()
+                        .filter(|l| !l.starts_with("aliases:"))
+                        .map(|l| format!("{l}\n"))
+                        .collect()
+                } else {
+                    let to = ["/a0/", "/a1/", "/blog/one/"][n % 3];
+                    text.replacen("---\n", &format!("---\naliases: [\"{to}\"]\n"), 1)
+                };
+                self.write(&page, &new);
+                format!("set or clear the aliases of {page}")
             }
             _ => {
                 if page.ends_with("index.md") {
@@ -1197,4 +1216,153 @@ fn toggling_trailing_slash_rebuilds_every_page() {
     h.rebuild();
     assert!(h.has_output("about/index.html"));
     assert!(!h.has_output("about.html"));
+}
+
+// ----- redirects -----
+
+const REDIRECTS_TOML: &str = "title = \"S\"\n";
+
+fn aliased(aliases: &str) -> String {
+    format!("---\ntitle: Hello\naliases: [{aliases}]\n---\nHi.\n")
+}
+
+#[test]
+fn adding_and_removing_an_alias_updates_rules_and_pages() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", REDIRECTS_TOML),
+        ("static/_redirects", "/a /b 302"),
+        ("content/index.md", &page("Home", "Home.\n")),
+        ("content/blog/hello.md", &page("Hello", "Hi.\n")),
+    ]);
+    assert_eq!(h.built("_redirects").as_deref(), Some("/a /b 302"));
+    h.write("content/blog/hello.md", &aliased("\"/2019/hello.html\""));
+    h.rebuild();
+    assert!(h.built("2019/hello.html").is_some());
+    assert_eq!(
+        h.built("_redirects").as_deref(),
+        Some("/a /b 302\n/2019/hello.html /blog/hello/ 301\n")
+    );
+    h.write("content/blog/hello.md", &page("Hello", "Hi.\n"));
+    h.rebuild();
+    assert!(h.built("2019/hello.html").is_none());
+    assert_eq!(h.built("_redirects").as_deref(), Some("/a /b 302"));
+}
+
+#[test]
+fn editing_prev_address_redirects_every_page_beneath() {
+    let mut h = Harness::new(&[
+        ("content/index.md", &page("Home", "Home.\n")),
+        ("content/blog/one.md", &page("One", "One.\n")),
+        ("content/blog/two.md", &page("Two", "Two.\n")),
+    ]);
+    h.write(
+        "content/blog/_dir.toml",
+        "prev_address = \"/posts/:slug/\"\n",
+    );
+    h.rebuild();
+    assert!(h.built("posts/one/index.html").is_some());
+    assert!(h.built("posts/two/index.html").is_some());
+    h.write(
+        "content/blog/_dir.toml",
+        "prev_address = \"/p/:slug.html\"\n",
+    );
+    h.rebuild();
+    assert!(h.built("posts/one/index.html").is_none());
+    assert!(h.built("p/two.html").is_some());
+    h.remove("content/blog/_dir.toml");
+    h.rebuild();
+    assert!(h.built("p/two.html").is_none());
+    assert!(h.built("_redirects").is_none());
+}
+
+#[test]
+fn moving_a_redirect_target_updates_its_page() {
+    let mut h = Harness::new(&[
+        ("content/index.md", &page("Home", "Home.\n")),
+        ("content/blog/hello.md", &aliased("\"/2019/hello.html\"")),
+    ]);
+    h.edit(
+        "content/blog/hello.md",
+        "title: Hello\n",
+        "title: Hello\nslug: hi\n",
+    );
+    h.rebuild();
+    let moved = h.built("2019/hello.html").unwrap();
+    assert!(moved.contains("url=/blog/hi/"), "{moved}");
+    assert_eq!(
+        h.built("_redirects").as_deref(),
+        Some("/2019/hello.html /blog/hi/ 301\n")
+    );
+}
+
+#[test]
+fn a_clash_comes_and_goes() {
+    let mut h = Harness::new(&[
+        ("content/a.md", &page("A", "A.\n")),
+        ("content/b.md", &page("B", "B.\n")),
+    ]);
+    h.write("content/a.md", &aliased("\"/b/\""));
+    h.rebuild();
+    assert!(
+        h.built("a/index.html").is_none(),
+        "the clash fails the build"
+    );
+    h.rename("content/b.md", "content/c.md");
+    h.rebuild();
+    assert!(h.built("b/index.html").unwrap().contains("url=/a/"));
+}
+
+#[test]
+fn dating_a_page_clears_its_prev_address_warning() {
+    let mut h = Harness::new(&[
+        (
+            "content/blog/_dir.toml",
+            "prev_address = \"/:year/:slug/\"\n",
+        ),
+        ("content/blog/x.md", &page("X", "X.\n")),
+    ]);
+    h.edit(
+        "content/blog/x.md",
+        "title: X\n",
+        "title: X\ndate: 2024-05-01\n",
+    );
+    h.rebuild();
+    assert!(h.built("2024/x/index.html").is_some());
+    h.edit("content/blog/x.md", "date: 2024-05-01\n", "");
+    h.rebuild();
+    assert!(h.built("2024/x/index.html").is_none());
+}
+
+#[test]
+fn an_alias_resolves_the_dated_warning() {
+    let mut h = Harness::new(&[("content/blog/2024-05-01-hello.md", &page("Hello", "Hi.\n"))]);
+    h.write(
+        "content/blog/2024-05-01-hello.md",
+        &aliased("\"/blog/2024-05-01-hello/\""),
+    );
+    h.rebuild();
+    h.write(
+        "content/blog/2024-05-01-hello.md",
+        &aliased("\"/somewhere/\""),
+    );
+    h.rebuild();
+}
+
+#[test]
+fn toggling_redirect_outputs() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", REDIRECTS_TOML),
+        ("content/blog/hello.md", &aliased("\"/2019/hello.html\"")),
+    ]);
+    h.write("reuben.toml", "title = \"S\"\n[redirects]\nrules = false\n");
+    h.rebuild();
+    assert!(h.built("_redirects").is_none());
+    assert!(h.built("2019/hello.html").is_some());
+    h.write("reuben.toml", "title = \"S\"\n[redirects]\npages = false\n");
+    h.rebuild();
+    assert!(h.built("_redirects").is_some());
+    assert!(h.built("2019/hello.html").is_none());
+    h.write("reuben.toml", REDIRECTS_TOML);
+    h.rebuild();
+    assert!(h.built("2019/hello.html").is_some());
 }

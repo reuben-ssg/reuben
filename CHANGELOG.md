@@ -13,12 +13,26 @@ A bad pattern in a `_dir.toml` is one error naming that file, and a page that ca
 `slug` in front matter replaces the last segment of a page's address and is what `page.slug` shows; it is front matter only, so `slug` in a `_dir.toml` is an error.
 A `slug` or `address` can't hold `\`, `?` or `#`, and no folder or file name in the resulting path can hold `\` or `:`.
 A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` to `2024-05-01`, unless front matter sets one, and its slug to `hello`, so it is served at `/blog/hello/`; only a real calendar date at the very start counts.
+`aliases` in a page's front matter lists the previous addresses that redirect to it, such as `["/2019/hello.html", "/posts/hello/"]`; each is one exact site-relative address with no `:token`, and Markdown pages and `.html` templates can set them, but a `_dir.toml` can't.
+`prev_address` sets a pattern, in the same syntax as `address`, for the address each Markdown page had before, in a `_dir.toml` or a page's own front matter.
+Set beside `address`, as in `address = "/:year/:month/:slug/"` with `prev_address = "/:year/:month/:day/:slug.html"`, it moves a folder to new addresses in one step, keeping each page reachable from its previous one.
+A previous address or an alias that is the page's own, or the other form of it such as `/about` for `/about/`, is skipped silently, since hosts already send that form to the page.
+Another page building that form, or redirecting from it, is still an error.
+A page that `prev_address` can't give an address, such as one without a `date` under `:year`, gets no redirect and a warning in every build naming the page, the pattern and why, until it is given an `aliases` entry of its own.
+A from-address that is a built page or static file, or that two pages claim, is an error naming both, whether it is an alias or comes from `prev_address`.
+Each redirect is written two ways, under a new `[redirects]` table whose `rules` and `pages` are both on by default.
+With `rules`, a `<from> <to> 301` rule per redirect, one for each spelling of an address such as `/x` and `/x.html`, goes into `_redirects`, sorted by from-address, after the site's own `static/_redirects`, which is kept byte for byte so its rules win.
+A `_redirects` built from a template can't take the rules, so it is an error while there are some; make it a plain static file or set `rules = false`.
+More than 2,000 rules, Cloudflare Pages' limit, is a warning, since Netlify reads them all.
+With `pages`, each from-address gets a small HTML redirect page with a refresh, a canonical link and `noindex`, using no layout and left out of the sitemap, the checks and the page count.
+When `base_url` has a path, such as `https://x.github.io/repo/`, it prefixes both sides of each rule and the redirect page's links, and addresses with spaces or non-ASCII are percent-encoded; redirects don't need a `base_url`.
 
 ### Changed scripting
 
 `slug` and `address` are no longer free-form extra front matter fields (breaking): a site that used `slug` as a field of its own now gets it used as the page's slug, which moves the page, and `address` sets the page's address.
 A site that kept something else in `address`, a street address say, now gets an error on every such page (breaking); rename the field.
 Scripts can no longer read it as `page.address`, so read it under its new name.
+`aliases` and `prev_address` are no longer free-form extra front matter fields either (breaking): scripts can't read them as `page.aliases` or `page.prev_address`, and a site that kept something else under either name now gets them read as redirects; rename the field.
 
 A `.rhai` file directly in `includes/` is now a script include instead of an error, so `include("table.rhai")` works without a subfolder.
 An include's missing parameter is now reported when the read runs instead of before the include runs, so a read guarded by `"x" in include` or on a branch not taken is fine, and a local variable named `include` is no longer checked.
@@ -31,7 +45,8 @@ A function given `include`, as in `m::f(include)`, keeps the check, so a read of
 
 `reuben serve` serves `hello.html` at `/hello` and redirects the other form (`/hello/` to `/hello`, and `/docs` to `/docs/` for `docs/index.html`), and live reload follows pages at either address.
 A page whose file name starts with a date, such as `blog/2024-05-01-hello.md`, moves from `/blog/2024-05-01-hello/` to `/blog/hello/` (breaking); set `slug: 2024-05-01-hello` to keep its address.
-Each such page gets a build warning naming its 0.6 and new address and both fixes, that `slug` or a redirect from the previous address with `aliases`; the warning is removed before 1.0.
+Each such page gets a build warning naming its 0.6 and new address and both fixes, that `slug` or a redirect from the previous address with `aliases` or `prev_address`; the warning is removed before 1.0.
+A redirect from the 0.6 address, by an alias or a `prev_address` such as `/blog/:year-:month-:day-:slug/`, resolves the warning as `slug` does.
 `serve` now tries `git` again after it fails, and notices changes to `shallow`, `info/grafts` and `refs/replace`, so sitemap dates follow them.
 The `serve` summary line names the files, as in `3 warnings in 2 files (1 new, 2 fixed)`.
 Repeated include headings on a page now number from `-1`, as a page's own repeated headings do, so the second copy of `## Usage` is `#usage-1` where it was `#usage-2`; links to those anchors need updating.
@@ -44,6 +59,7 @@ An output collision is now one error per output file naming every page or static
 A page written to a file while another output is written inside a folder of the same name, such as `/x.html` beside `/x.html/`, is now an error.
 A plain link using the other form of a page, such as `/about` for a page served at `/about/`, is now a `link-target` warning; it used to pass silently.
 Link checks also resolve pages written as `.html` files under `trailing_slash = false`.
+A link to an address that redirects, from a page's `aliases` or `prev_address`, is a `link-target` warning naming the page it redirects to, whether or not `[redirects] pages` writes a page there, so the site's own links skip the hop; a link to the address's other form, such as `/posts/hello` for `/posts/hello/`, is one too.
 
 ### Performance
 
@@ -68,6 +84,10 @@ Criterion reports no significant change on the `build` benchmark at any size or 
 `reuben serve` on the 10,000-page site reports medians of 203 ms to 207 ms for a one-page edit across runs, against 201 ms to 205 ms, within the spread of the edits; it holds 247 MB after four edits, as the commit before does, and 201 MB after its first build, against 199 MB.
 The same 5,000-page site with `trailing_slash = false` builds in the same time and peaks 2.4 MB higher, for the warnings its slash-form links now get.
 The machine was busier than usual during this run, so differences under about 5% are within its noise.
+
+Redirects, measured the same way against the commit before them, for a site that uses none of their features: `reuben build` on a 5,000-page site takes 0.99 s and 87.4 MB at its peak, against 0.97 s and 87.4 MB (medians of five runs), within the spread of 0.93 s to 1.05 s across both.
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
+`reuben serve` on the 10,000-page site reports a median of 210 ms for a one-page edit, against 216.5 ms, within the spread of twelve edits each; it holds 200.7 MB after its first build either way, and 247.4 MB after four edits, against 246.8 MB (medians of three runs).
 
 ### Fixed
 
@@ -99,6 +119,10 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `script::IncludedHeading` gained a `scope` field, the byte range of the include copy whose `#fragment` links are renamed with the heading.
 `reuben_a11y::LinkKeys::Candidates` is a struct variant with `exact` and `other` key lists in place of a tuple of keys (breaking).
 `FrontMatter` gained `slug` and `address` fields and `site::Page` gained `slug` and `dated_url` fields, so struct literals no longer compile; `error::ErrorKind` gained an `Address` variant.
+`site::Page` gained a `redirects` field, an `Option<Box<site::PageRedirects>>` holding the page's checked `aliases`, the address `prev_address` gives it as `prev`, and as `prev_unknown` why `prev_address` gave none.
+`error::ErrorKind` gained `RedirectConflict`, `RedirectFolderConflict` and `RedirectOverPage`.
+`check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to (breaking).
+`Config` gained a `redirects` field, a `config::RedirectsConfig` with `rules` and `pages`, so struct literals no longer compile.
 
 ## 0.6.0 (2026-12-07)
 
