@@ -16,7 +16,7 @@ use crate::site::{
     Page, PageKind, RouteFailure, Site, content_walk_loads, is_junk, is_static_sidecar, output_key,
     route_page,
 };
-use crate::{check, config, html, links};
+use crate::{check, config, links, splice};
 
 /// A move, with both paths relative to the site root, such as `content/a.md` to `content/blog/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,8 +122,12 @@ pub enum MoveProblem {
     NewPlace(Error),
 }
 
+/// `path` with `/` between its parts. Only on Windows is `\\` a separator; elsewhere it's part of a name.
 fn slashed(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    #[cfg(windows)]
+    return path.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    path.to_string_lossy().into_owned()
 }
 
 /// The two top folders a move works in.
@@ -610,12 +614,16 @@ fn url_dir(url: &str) -> Vec<String> {
 }
 
 /// `new` (a decoded path) as a destination: each segment keeps the bytes it was written with in `written` when its
-/// decoded name is unchanged, and new names are percent-encoded.
-fn write_path(written: &str, reusable: bool, new: &str) -> String {
+/// decoded name is unchanged, and new names are percent-encoded. In an HTML value (`html`), a written segment is read
+/// with its entities decoded.
+fn write_path(written: &str, reusable: bool, html: bool, new: &str) -> String {
     let kept: HashMap<String, &str> = match reusable {
         true => written
             .split('/')
-            .map(|w| (links::percent_decode(w), w))
+            .map(|w| match html {
+                true => (links::percent_decode(&splice::unescape(w)), w),
+                false => (links::percent_decode(w), w),
+            })
             .collect(),
         false => HashMap::new(),
     };
@@ -626,6 +634,55 @@ fn write_path(written: &str, reusable: bool, new: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// `path` (absolute, decoded) with `.` and `..` applied, never above `/`, ending in `/` when it names a folder, as the
+/// link checker reads it.
+fn normalized(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut is_dir = path.ends_with('/');
+    for segment in path.split('/') {
+        match segment {
+            "" => {}
+            "." => is_dir = true,
+            ".." => {
+                segments.pop();
+                is_dir = true;
+            }
+            other => {
+                segments.push(other);
+                is_dir = path.ends_with('/');
+            }
+        }
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if is_dir && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+/// What the site path `url` (normalized) reaches in `found`, in each form the link checker accepts: the URL itself, its
+/// `index.html`, or its `.html`. Gives the URL the same form reaches afterwards.
+fn find_form(url: &str, found: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let forms: &[&str] = match url.ends_with('/') {
+        true => &["", "index.html"],
+        false => &["", ".html", "/index.html"],
+    };
+    forms.iter().find_map(|suffix| {
+        let to = found(&format!("{url}{suffix}"))?;
+        Some(to.strip_suffix(suffix).map_or(to.clone(), str::to_string))
+    })
+}
+
+/// The relative path from the folder `from` to the site path `to`, keeping its trailing `/`.
+fn relative_url(from: &[String], to: &str) -> String {
+    let segs = joined(&[], to).unwrap_or_default();
+    let mut rel = relative(from, &segs);
+    if to.ends_with('/') && !segs.is_empty() {
+        rel.push('/');
+    }
+    if rel.is_empty() { "./".into() } else { rel }
 }
 
 /// The base path of `base_url` under every config the site has: `reuben.toml` and each `reuben.<env>.toml`, longest
@@ -677,7 +734,7 @@ fn link_files(site: &Site) -> Vec<(PathBuf, Shape, Option<&Page>)> {
             .map(|e| rel(e.path()))
             .collect::<Vec<_>>()
     };
-    let ext = |p: &Path, e: &str| p.extension().is_some_and(|x| x == e);
+    let ext = |p: &Path, e: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
     for path in walk("includes") {
         if ext(&path, "md") {
             files.push((path, Shape::Include, None));
@@ -792,7 +849,14 @@ pub fn link_edits(
                 continue;
             }
             if span.has_block() {
-                if pages_move {
+                // A block in a Markdown link, or anywhere in a page that moves, may make a link the move changes.
+                let counts = (markdown
+                    && matches!(
+                        span.kind,
+                        DestKind::Inline | DestKind::Image | DestKind::Reference
+                    ))
+                    || (page.is_some() && new_url.contains_key(path.as_path()));
+                if pages_move && counts {
                     problems.push(MoveProblem::Placeholder {
                         path: path.clone(),
                         line: line_of(span.range.start),
@@ -800,12 +864,26 @@ pub fn link_edits(
                 }
                 continue;
             }
-            let written = &text[span.range.clone()];
-            let url_path = &span.url[..span.url.find(['?', '#']).unwrap_or(span.url.len())];
-            // Bytes can be kept only where the destination is written as its URL, with no escapes or entities.
-            let reusable = written == url_path;
             let html = span.kind == DestKind::HtmlAttr;
-            let new_text = match links::parse_source_link(&span.url) {
+            let mut range = span.range.clone();
+            if html {
+                // A browser ignores spaces and control characters around the value.
+                let ignored = |c: char| c == ' ' || c.is_ascii_control();
+                let value = &text[range.clone()];
+                range.start += value.len() - value.trim_start_matches(ignored).len();
+                range.end -= value.len() - value.trim_end_matches(ignored).len();
+                range.end = range.end.max(range.start);
+            }
+            let written = &text[range.clone()];
+            // An HTML value is the written bytes with entities decoded.
+            let url = match html {
+                true => splice::unescape(written),
+                false => span.url.clone(),
+            };
+            let url_path = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+            // In Markdown, bytes can be kept only where the destination is written as its URL, with no escapes.
+            let reusable = html || written == url_path;
+            let new_text = match links::parse_source_link(&url) {
                 // Source links: in Markdown, and in raw HTML only with `@/`; relative ones only in pages.
                 Some(Ok(link))
                     if markdown
@@ -832,7 +910,10 @@ pub fn link_edits(
                             continue;
                         }
                         let rest = written.strip_prefix("@/").unwrap_or(written);
-                        format!("@/{}", write_path(rest, reusable, &target_segs.join("/")))
+                        format!(
+                            "@/{}",
+                            write_path(rest, reusable, html, &target_segs.join("/"))
+                        )
                     } else {
                         let Some(rel) = &content_rel else {
                             continue;
@@ -844,7 +925,7 @@ pub fn link_edits(
                         if joined(&dir_after, &link.path).as_ref() == Some(&target_segs) {
                             continue;
                         }
-                        write_path(written, reusable, &relative(&dir_after, &target_segs))
+                        write_path(written, reusable, html, &relative(&dir_after, &target_segs))
                     }
                 }
                 Some(_) => continue,
@@ -858,18 +939,21 @@ pub fn link_edits(
                     match url_path.strip_prefix('/') {
                         // Root-relative, under one of the site's base paths.
                         Some(_) => {
-                            let Some((base, site_path)) = bases.iter().find_map(|b| {
+                            // Each base path the link could be under, until one reaches a moved file.
+                            let Some((base, to)) = bases.iter().find_map(|b| {
                                 let rest = url_path.strip_prefix(b.as_str())?;
-                                Some((b, format!("/{rest}")))
+                                let site_path =
+                                    normalized(&links::percent_decode(&format!("/{rest}")));
+                                let to = find_form(&site_path, |u| file_moves.get(u).cloned())?;
+                                Some((b, to))
                             }) else {
                                 continue;
                             };
-                            let Some(to) = file_moves.get(&links::percent_decode(&site_path))
-                            else {
-                                continue;
-                            };
                             let written_rest = written.get(base.len()..).unwrap_or("");
-                            format!("{base}{}", write_path(written_rest, reusable, &to[1..]))
+                            format!(
+                                "{base}{}",
+                                write_path(written_rest, reusable, html, &to[1..])
+                            )
                         }
                         // Relative to the page's URL, in a page only.
                         None => {
@@ -877,35 +961,42 @@ pub fn link_edits(
                                 continue;
                             };
                             let decoded = links::percent_decode(url_path);
-                            let dir = url_dir(&page.route.url);
-                            let Some(target) = joined(&dir, &decoded) else {
-                                continue;
+                            let in_dir = |page_url: &str| {
+                                let dir = &page_url[..page_url.rfind('/').map_or(0, |i| i + 1)];
+                                normalized(&format!("{dir}{decoded}"))
                             };
-                            let target_url = format!("/{}", target.join("/"));
-                            let to = match file_moves.get(&target_url) {
-                                Some(to) => to.clone(),
-                                None if known.contains(&target_url) => target_url,
-                                None => continue,
+                            let Some(to) = find_form(&in_dir(&page.route.url), |u| {
+                                file_moves
+                                    .get(u)
+                                    .cloned()
+                                    .or_else(|| known.contains(u).then(|| u.to_string()))
+                            }) else {
+                                continue;
                             };
                             let page_url = new_url
                                 .get(path.as_path())
                                 .copied()
                                 .unwrap_or(&page.route.url);
-                            let dir_after = url_dir(page_url);
-                            let to_segs = joined(&[], &to).unwrap_or_default();
-                            if joined(&dir_after, &decoded).as_ref() == Some(&to_segs) {
+                            if in_dir(page_url) == to {
                                 continue;
                             }
-                            write_path(written, reusable, &relative(&dir_after, &to_segs))
+                            write_path(
+                                written,
+                                reusable,
+                                html,
+                                &relative_url(&url_dir(page_url), &to),
+                            )
                         }
                     }
                 }
             };
-            let new_text = match html {
-                true => html::escape_attr(&new_text).into_owned(),
-                false => new_text,
-            };
             if new_text != written {
+                // The change covers the whole value, keeping the spaces around it.
+                let new_text = format!(
+                    "{}{new_text}{}",
+                    &text[span.range.start..range.start],
+                    &text[range.end..span.range.end]
+                );
                 changes.push((span.range.clone(), new_text));
             }
         }

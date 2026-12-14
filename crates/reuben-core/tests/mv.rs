@@ -800,3 +800,129 @@ fn drafts_and_templates_are_rewritten_and_a_theme_is_not() {
         ],
     );
 }
+
+#[test]
+fn blocks_only_matter_where_a_page_move_could_change_them() {
+    let tmp = site_of(&[
+        (
+            "layouts/base.html",
+            "<link href=\"{{ site.base_path }}style.css\">{{ page.content }}\n",
+        ),
+        (
+            "static/feed.xml",
+            "---\ntitle: F\n---\n<link href=\"{{ site.base_path }}x\"/>\n",
+        ),
+        (
+            "content/index.md",
+            &fm("<a href=\"{{ page.url }}\">self</a>\n"),
+        ),
+        ("content/a.md", &fm("")),
+    ]);
+    assert!(edited(&tmp, "content/a.md", "content/b.md").1.is_empty());
+    // In the page that moves, a relative link a block makes may stop reaching its target.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("<a href=\"{{ x }}\">x</a>\n")),
+    ]);
+    let (_, problems) = edited(&tmp, "content/a.md", "content/b.md");
+    assert_eq!(kinds(&problems), ["Placeholder"], "{problems:?}");
+}
+
+#[test]
+fn file_links_in_every_form_the_checker_reads() {
+    let tmp = site_of(&[
+        ("reuben.prod.toml", "base_url = \"https://x.io/blog/\"\n"),
+        (
+            "content/index.md",
+            &fm(
+                "![p](/blog/pic.png) [f](/files/) [g](/files) [n](/notes) <img src=\" /files/a.png \">\n",
+            ),
+        ),
+        ("content/blog/index.md", &fm("")),
+        ("content/blog/pic.png", "png"),
+        (
+            "content/docs/index.md",
+            &fm("[ab](about/) [up](../../../files/a.png)\n"),
+        ),
+        ("content/docs/about.html", "---\ntitle: A\n---\n<p>a</p>\n"),
+        ("static/files/index.html", "<p>i</p>"),
+        ("static/files/a.png", "png"),
+        ("static/notes.html", "<p>n</p>"),
+        ("static/R&D/x.png", "png"),
+        (
+            "includes/n.MD",
+            "![a](/files/a.png) <img src=\"/R&amp;D/x.png\">\n",
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/blog", "content/news");
+    expect(
+        &files,
+        &[(
+            "content/index.md",
+            &fm(
+                "![p](/news/pic.png) [f](/files/) [g](/files) [n](/notes) <img src=\" /files/a.png \">\n",
+            ),
+        )],
+    );
+    let files = ok_edits(&tmp, "static/files", "static/media");
+    expect(
+        &files,
+        &[
+            (
+                "content/docs/index.md",
+                &fm("[ab](about/) [up](../media/a.png)\n"),
+            ),
+            (
+                "content/index.md",
+                &fm(
+                    "![p](/blog/pic.png) [f](/media/) [g](/media) [n](/notes) <img src=\" /media/a.png \">\n",
+                ),
+            ),
+            (
+                "includes/n.MD",
+                "![a](/media/a.png) <img src=\"/R&amp;D/x.png\">\n",
+            ),
+        ],
+    );
+    let files = ok_edits(&tmp, "static/notes.html", "static/memo.html");
+    expect(
+        &files,
+        &[(
+            "content/index.md",
+            &fm(
+                "![p](/blog/pic.png) [f](/files/) [g](/files) [n](/memo) <img src=\" /files/a.png \">\n",
+            ),
+        )],
+    );
+    let files = ok_edits(&tmp, "static/R&D/x.png", "static/R&D/y.png");
+    expect(
+        &files,
+        &[(
+            "includes/n.MD",
+            "![a](/files/a.png) <img src=\"/R&amp;D/y.png\">\n",
+        )],
+    );
+    let files = ok_edits(&tmp, "content/docs/index.md", "content/guide/index.md");
+    expect(
+        &files,
+        &[(
+            "content/guide/index.md",
+            &fm("[ab](../docs/about/) [up](../../../files/a.png)\n"),
+        )],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backslash_is_part_of_a_name() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[b](/a/b.png) [c](/a%5Cb.png)\n")),
+        ("static/a\\b.png", "png"),
+        ("static/a/b.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "static/a\\b.png", "static/c.png");
+    expect(
+        &files,
+        &[("content/index.md", &fm("[b](/a/b.png) [c](/c.png)\n"))],
+    );
+}
