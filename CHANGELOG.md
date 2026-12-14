@@ -37,6 +37,7 @@ So do source paths and relative include and module names in scripts and blocks, 
 A moved page's previous address mentioned in such a place is a note instead, since its alias keeps it working, and so is a change of folder defaults such as `layout`.
 Every problem is listed in one run, and with any problem nothing changes; `--dry-run` prints the renames, link edits, aliases and notes without making them.
 A file that changed, or a destination that appeared, between planning and moving stops the move before anything is written, and a file reached through a symbolic link is never replaced.
+If a rename fails, the renames and folders made before it are undone, so the site is as it was; if an edited file can't be put in place, every other one still is, and the error names where each waiting file is.
 Paths are relative to the site root, or to the current folder when it is inside the site, or absolute inside the site, and moving into an existing folder works as `mv` does.
 
 ### Changed scripting

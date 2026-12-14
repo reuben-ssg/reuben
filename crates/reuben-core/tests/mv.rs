@@ -1976,3 +1976,57 @@ fn moving_onto_an_index_page_is_one_problem() {
     let plan = planned(&tmp, "content/a.md", "content/index.md");
     assert_eq!(names(&plan.problems), ["FixedName"], "{:?}", plan.problems);
 }
+
+#[test]
+fn strings_in_image_set_are_read_as_urls() {
+    for css in [
+        ".b{background:image-set(\"../img/x.png\" 1x, \"../img/z.png\" 2x)}\n",
+        ".b{background:-webkit-image-set('../img/x.png' 1x)}\n",
+        ".b{background:IMAGE-SET(url(../img/x.png) 1x)}\n",
+    ] {
+        let tmp = site_of(&[
+            ("content/index.md", &fm("")),
+            ("static/css/site.css", css),
+            ("static/img/x.png", "png"),
+            ("static/img/z.png", "png"),
+        ]);
+        let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+        assert_eq!(
+            names(&plan.problems),
+            ["StaticReference"],
+            "{css}: {:?}",
+            plan.problems
+        );
+    }
+    // A string after the set is text again.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "static/css/site.css",
+            ".b{background:image-set(\"../img/z.png\" 1x)}.c{content:\"../img/x.png\"}\n",
+        ),
+        ("static/img/x.png", "png"),
+        ("static/img/z.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+#[test]
+fn a_stylesheet_with_non_ascii_text_is_read() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "static/css/site.css",
+            ".a::before{content:\"→\"}/* é€ */.b{background:url(../img/x.png)}€€€\n",
+        ),
+        ("static/img/x.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert_eq!(
+        names(&plan.problems),
+        ["StaticReference"],
+        "{:?}",
+        plan.problems
+    );
+}

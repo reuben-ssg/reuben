@@ -2139,21 +2139,63 @@ fn css_references(site: &Site, renames: &[(PathBuf, PathBuf)]) -> Vec<MoveProble
 }
 
 /// Each `url(…)` value and `@import "…"` name in a stylesheet, outside comments, with where it starts.
+/// The index of the `)` closing a parenthesis opened just before `from`, skipping strings, or the text's end.
+fn paren_end(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 1;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'"' | b'\'') => {
+                i = text[i + 1..]
+                    .find(char::from(q))
+                    .map_or(bytes.len(), |e| i + 1 + e);
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Whether `bytes` starts with `prefix`, ignoring ASCII case.
+fn starts_ascii(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 fn css_urls(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    // Where the `image-set(` being read ends; a string inside it is a URL.
+    let mut set_end = 0;
     while i < bytes.len() {
-        // A string's text is no `url(`.
+        // A string's text is no `url(`, except in `image-set(`.
         if let Some(&q @ (b'"' | b'\'')) = bytes.get(i)
             && !text[..i]
                 .trim_end()
                 .to_ascii_lowercase()
                 .ends_with("@import")
         {
-            i = text[i + 1..]
+            let end = text[i + 1..]
                 .find(char::from(q))
-                .map_or(bytes.len(), |e| i + 1 + e + 1);
+                .map_or(bytes.len(), |e| i + 1 + e);
+            if i < set_end {
+                out.push((i + 1, text[i + 1..end].trim()));
+            }
+            i = end + 1;
+            continue;
+        }
+        if starts_ascii(&bytes[i..], b"image-set(") {
+            set_end = paren_end(text, i + 10);
+            i += 10;
             continue;
         }
         if bytes[i..].starts_with(b"/*") {
@@ -2163,9 +2205,9 @@ fn css_urls(text: &str) -> Vec<(usize, &str)> {
             continue;
         }
         let rest = &text[i..];
-        let value_at = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+        let value_at = if starts_ascii(&bytes[i..], b"url(") {
             Some(i + 4)
-        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("@import") {
+        } else if starts_ascii(&bytes[i..], b"@import") {
             let after = i + 7 + (text[i + 7..].len() - text[i + 7..].trim_start().len());
             match bytes.get(after) {
                 Some(b'"' | b'\'') => Some(after),
@@ -2199,8 +2241,8 @@ fn css_urls(text: &str) -> Vec<(usize, &str)> {
     out
 }
 
-/// Why applying a plan failed. Only [`ApplyError::Rename`] and [`ApplyError::Place`] leave anything changed, and they
-/// say what was done.
+/// Why applying a plan failed. Only [`ApplyError::Place`], and an [`ApplyError::Rename`] whose undoing failed, leave
+/// anything changed, and they say what.
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
     #[error("the move has problems, so nothing was changed")]
@@ -2222,43 +2264,91 @@ pub enum ApplyError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// A rename failed. The renames before it and the folders made for them are undone; `left` and `folders` are
+    /// what couldn't be, and `staged` says the edited files are still in [`STAGE`], as they are while any rename is left.
     #[error(
         "renaming `{}` to `{}` failed: {source}; {}",
         slashed(from),
         slashed(to),
-        done_so_far(done, stage)
+        not_undone(left, folders, *staged)
     )]
     Rename {
         from: PathBuf,
         to: PathBuf,
         source: std::io::Error,
-        done: Vec<(PathBuf, PathBuf)>,
-        stage: PathBuf,
+        left: Vec<(PathBuf, PathBuf)>,
+        folders: Vec<PathBuf>,
+        staged: bool,
     },
+    /// Every rename was done, but some edited files couldn't be put in place: each is `(file, staged, error)`, with
+    /// its edited text left at `staged`. Every other edited file is in place.
     #[error(
-        "putting the edited `{}` in place failed: {source}; every rename was done, and the edited files not yet in place are in `{}`",
-        slashed(path),
-        slashed(stage)
+        "every rename was done, but putting these edited files in place failed: {}; each waits in the stage as named: {}",
+        failed.iter().map(|(f, _, e)| format!("`{}` ({e})", slashed(f))).collect::<Vec<_>>().join(", "),
+        failed.iter().map(|(f, s, _)| format!("`{}` is `{}`", slashed(s), slashed(f))).collect::<Vec<_>>().join(", ")
     )]
     Place {
-        path: PathBuf,
-        source: std::io::Error,
-        stage: PathBuf,
+        failed: Vec<(PathBuf, PathBuf, std::io::Error)>,
     },
 }
 
-fn done_so_far(done: &[(PathBuf, PathBuf)], stage: &Path) -> String {
-    match done {
-        [] => "nothing was changed".into(),
-        done => format!(
-            "renamed so far: {}; the edited files are in `{}`",
-            done.iter()
-                .map(|(f, t)| format!("`{}` to `{}`", slashed(f), slashed(t)))
-                .collect::<Vec<_>>()
-                .join(", "),
-            slashed(stage)
-        ),
+/// The end of a `Rename` error: what is left of the move, or that nothing is.
+fn not_undone(left: &[(PathBuf, PathBuf)], folders: &[PathBuf], staged: bool) -> String {
+    if left.is_empty() && folders.is_empty() {
+        return "nothing was changed".into();
     }
+    let mut parts = Vec::new();
+    if !left.is_empty() {
+        parts.push(format!(
+            "couldn't undo the renames before it: {}",
+            left.iter()
+                .map(|(f, t)| format!("`{}` is still at `{}`", slashed(f), slashed(t)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !folders.is_empty() {
+        parts.push(format!(
+            "folders made for the move: {}",
+            folders
+                .iter()
+                .map(|f| format!("`{}`", slashed(f)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if staged {
+        parts.push(format!("the edited files are in `{STAGE}`"));
+    }
+    parts.join("; ")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps of `apply` that fail, for tests: `rename <n>`, `undo <n>` and `place <n>`.
+    static FAULTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn with_faults<T>(steps: &[&str], f: impl FnOnce() -> T) -> T {
+    FAULTS.with(|x| *x.borrow_mut() = steps.iter().map(|s| s.to_string()).collect());
+    let out = f();
+    FAULTS.with(|x| x.borrow_mut().clear());
+    out
+}
+
+/// Fails a step a test asked to fail; otherwise nothing.
+fn fault(step: impl FnOnce() -> String) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let step = step();
+        if FAULTS.with(|x| x.borrow().contains(&step)) {
+            return Err(std::io::Error::other("injected fault"));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = step;
+    Ok(())
 }
 
 /// The folder under the site root where `apply` writes edited files before anything is renamed.
@@ -2345,38 +2435,183 @@ impl MovePlan {
             }
         }
         let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for (from, to) in &self.renames {
+        // The folders made for the renames, each before the folders inside it.
+        let mut made: Vec<PathBuf> = Vec::new();
+        for (n, (from, to)) in self.renames.iter().enumerate() {
             let renamed = (|| {
-                if let Some(parent) = root.join(to).parent() {
-                    fs::create_dir_all(parent)?;
+                let mut missing = Vec::new();
+                let mut dir = to.parent();
+                while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+                    if fs::symlink_metadata(root.join(d)).is_ok() {
+                        break;
+                    }
+                    missing.push(d.to_path_buf());
+                    dir = d.parent();
                 }
+                for d in missing.into_iter().rev() {
+                    fs::create_dir(root.join(&d))?;
+                    made.push(d);
+                }
+                fault(|| format!("rename {n}"))?;
                 fs::rename(root.join(from), root.join(to))
             })();
             if let Err(source) = renamed {
-                // Before the first rename the stage is all there is to undo.
-                if done.is_empty() {
+                // Undo, latest first, so the site is as it was.
+                let left: Vec<(PathBuf, PathBuf)> = done
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(i, (from, to))| {
+                        fault(|| format!("undo {i}"))
+                            .and_then(|()| fs::rename(root.join(to), root.join(from)))
+                            .is_err()
+                    })
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                let folders: Vec<PathBuf> = made
+                    .iter()
+                    .rev()
+                    .filter(|d| fs::remove_dir(root.join(d)).is_err())
+                    .cloned()
+                    .collect();
+                // The staged edits are needed only while a rename is left.
+                let staged = !left.is_empty();
+                if !staged {
                     let _ = fs::remove_dir_all(&stage);
                 }
                 return Err(ApplyError::Rename {
                     from: from.clone(),
                     to: to.clone(),
                     source,
-                    done,
-                    stage: stage_rel,
+                    left,
+                    folders,
+                    staged,
                 });
             }
             done.push((from.clone(), to.clone()));
         }
-        for (staged, file) in staged {
-            if let Err(source) = fs::rename(&staged, root.join(file)) {
-                return Err(ApplyError::Place {
-                    path: file.to_path_buf(),
-                    source,
-                    stage: stage_rel,
-                });
+        // Each file that can be placed is, so one failure leaves no other link unrewritten.
+        let mut failed = Vec::new();
+        for (n, (staged, file)) in staged.into_iter().enumerate() {
+            let placed =
+                fault(|| format!("place {n}")).and_then(|()| fs::rename(&staged, root.join(file)));
+            if let Err(e) = placed {
+                let rel = staged.strip_prefix(root).unwrap_or(&staged).to_path_buf();
+                failed.push((file.to_path_buf(), rel, e));
             }
+        }
+        if !failed.is_empty() {
+            return Err(ApplyError::Place { failed });
         }
         let _ = fs::remove_dir(&stage);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_fs::TempDir;
+    use assert_fs::prelude::*;
+
+    fn site_of(files: &[(&str, &str)]) -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        for (path, text) in files {
+            tmp.child(path).write_str(text).unwrap();
+        }
+        tmp
+    }
+
+    fn planned(tmp: &TempDir, from: &str, to: &str) -> MovePlan {
+        let site = Site::load(tmp.path()).unwrap();
+        let req = MoveRequest {
+            from: from.into(),
+            to: to.into(),
+        };
+        let plan = plan(&site, &req);
+        assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+        plan
+    }
+
+    fn read(tmp: &TempDir, path: &str) -> Option<String> {
+        fs::read_to_string(tmp.path().join(path)).ok()
+    }
+
+    const FM: &str = "---\ntitle: T\n---\n";
+
+    fn page_with_sidecar() -> TempDir {
+        site_of(&[
+            ("content/index.md", &format!("{FM}[a](@/a.md)\n")),
+            ("content/a.md", FM),
+            ("content/a.rhai", "fn f() { 1 }\n"),
+        ])
+    }
+
+    #[test]
+    fn a_failed_rename_undoes_the_renames_and_folders_before_it() {
+        let tmp = page_with_sidecar();
+        let plan = planned(&tmp, "content/a.md", "content/blog/deep/a.md");
+        assert_eq!(plan.renames.len(), 2);
+        let err = with_faults(&["rename 1"], || plan.apply(tmp.path())).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("nothing was changed"), "{message}");
+        assert_eq!(read(&tmp, "content/a.md").as_deref(), Some(FM));
+        assert!(read(&tmp, "content/a.rhai").is_some());
+        assert!(!tmp.path().join("content/blog").exists());
+        assert!(!tmp.path().join(STAGE).exists());
+        assert_eq!(
+            read(&tmp, "content/index.md").unwrap(),
+            format!("{FM}[a](@/a.md)\n")
+        );
+    }
+
+    #[test]
+    fn a_rename_that_cant_be_undone_names_what_is_left() {
+        let tmp = page_with_sidecar();
+        let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+        let err = with_faults(&["rename 1", "undo 0"], || plan.apply(tmp.path())).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("`content/a.md` is still at `content/blog/a.md`"),
+            "{message}"
+        );
+        assert!(message.contains("`content/blog`"), "{message}");
+        assert!(message.contains(STAGE), "{message}");
+        assert!(tmp.path().join(STAGE).exists());
+    }
+
+    #[test]
+    fn a_failed_placement_still_places_the_rest() {
+        let tmp = site_of(&[
+            ("content/index.md", &format!("{FM}[a](@/a.md)\n")),
+            ("content/b.md", &format!("{FM}[a](@/a.md)\n")),
+            ("content/a.md", FM),
+        ]);
+        let plan = planned(&tmp, "content/a.md", "content/c.md");
+        let err = with_faults(&["place 0"], || plan.apply(tmp.path())).unwrap_err();
+        let message = err.to_string();
+        let ApplyError::Place { failed, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(failed.len(), 1, "{message}");
+        let (file, staged, _) = &failed[0];
+        assert!(
+            message.contains(&format!("`{}` is `{}`", slashed(staged), slashed(file))),
+            "{message}"
+        );
+        // The file that failed waits in the stage; every other one is in place.
+        assert!(tmp.path().join(staged).exists());
+        for linker in ["content/index.md", "content/b.md"] {
+            let want = if slashed(file) == linker {
+                "@/a.md"
+            } else {
+                "@/c.md"
+            };
+            assert!(read(&tmp, linker).unwrap().contains(want), "{linker}");
+        }
+        assert_eq!(
+            slashed(file) == "content/c.md",
+            !read(&tmp, "content/c.md").unwrap().contains("aliases")
+        );
     }
 }
