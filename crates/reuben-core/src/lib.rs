@@ -22,6 +22,7 @@ pub mod incremental;
 pub(crate) mod lastmod;
 pub mod layout;
 pub mod links;
+pub(crate) mod linkspan;
 pub mod locate;
 pub mod markdown;
 pub mod math;
