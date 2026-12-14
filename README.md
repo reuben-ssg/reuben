@@ -7,7 +7,7 @@ Reuben is a static site generator written in Rust.
 It's built on rye: [Rhai](https://rhai.rs) scripting runs inside your Markdown at build time, with access to collections and page data.
 Shared functions live in Rhai modules that a folder's `_dir.toml` binds by name, and an include sees only the values passed to it, plus `site` and `data`, so every variable a page uses can be traced back to where it was passed in.
 
-Reuben is in early development: `reuben new`, `build`, `serve`, `check` and `explain` work today, but anything may still change.
+Reuben is in early development: `reuben new`, `build`, `serve`, `check`, `explain` and `mv` work today, but anything may still change.
 
 ## Install
 
@@ -158,6 +158,17 @@ reuben explain /blog/x/
 ```
 
 It exits 1 if loading the site found errors, after printing them.
+
+### `reuben mv`
+
+`reuben mv <from> <to>` moves a page, a folder or a static file and rewrites every link to it, and a moved page keeps its previous address in its `aliases`.
+
+```bash
+reuben mv content/notes/hello.md content/blog/hello.md
+reuben mv content/docs content/guide --dry-run
+```
+
+It lists every problem that would break the site, such as a script naming the page by its path, and then changes nothing; `--dry-run` prints the plan without making it.
 
 ## Linking to pages
 

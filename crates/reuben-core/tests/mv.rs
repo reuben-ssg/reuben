@@ -1,0 +1,2032 @@
+use std::path::{Path, PathBuf};
+
+use assert_fs::TempDir;
+use assert_fs::prelude::*;
+use reuben_core::mv::{
+    ApplyError, MovePlan, MoveProblem, MoveRequest, Moved, MovedKind, moved, plan,
+};
+use reuben_core::site::{BuildOptions, LoadOptions, Site};
+
+fn site_of(files: &[(&str, &str)]) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+fn page(front: &str) -> String {
+    format!("---\ntitle: T\n{front}\n---\nbody\n")
+}
+
+fn request(from: &str, to: &str) -> MoveRequest {
+    MoveRequest {
+        from: PathBuf::from(from),
+        to: PathBuf::from(to),
+    }
+}
+
+fn run(tmp: &TempDir, from: &str, to: &str) -> (Vec<Moved>, Vec<MoveProblem>) {
+    let site = Site::load(tmp.path()).unwrap();
+    moved(&site, &request(from, to))
+}
+
+fn ok(tmp: &TempDir, from: &str, to: &str) -> Vec<Moved> {
+    let (moved, problems) = run(tmp, from, to);
+    assert!(problems.is_empty(), "{problems:?}");
+    moved
+}
+
+fn find<'a>(moved: &'a [Moved], source: &str) -> &'a Moved {
+    moved
+        .iter()
+        .find(|m| m.source == Path::new(source))
+        .unwrap_or_else(|| panic!("no {source} in {moved:?}"))
+}
+
+#[test]
+fn moving_a_page_gives_its_new_address() {
+    let tmp = site_of(&[("content/a.md", &page("")), ("content/index.md", &page(""))]);
+    let moved = ok(&tmp, "content/a.md", "content/blog/a.md");
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    let m = &moved[0];
+    assert_eq!(m.kind, MovedKind::Page);
+    assert_eq!(m.dest, Path::new("content/blog/a.md"));
+    assert_eq!(m.prev_url, "/a/");
+    assert_eq!(m.url, "/blog/a/");
+    assert_eq!(m.sidecar, None);
+}
+
+#[test]
+fn a_folder_pattern_applies_at_the_new_folder() {
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "address = \"/:year/:slug/\"\n"),
+        ("content/x/2024-05-01-hi.md", &page("")),
+    ]);
+    let moved = ok(&tmp, "content/x/2024-05-01-hi.md", "content/blog/");
+    let m = &moved[0];
+    assert_eq!(m.dest, Path::new("content/blog/2024-05-01-hi.md"));
+    assert_eq!(
+        (m.prev_url.as_str(), m.url.as_str()),
+        ("/x/hi/", "/2024/hi/")
+    );
+}
+
+#[test]
+fn a_move_that_keeps_the_address_says_so() {
+    let tmp = site_of(&[("content/a.md", &page("address: /fixed/"))]);
+    let m = &ok(&tmp, "content/a.md", "content/deep/er/b.md")[0];
+    assert_eq!(m.prev_url, "/fixed/");
+    assert_eq!(m.url, "/fixed/");
+}
+
+#[test]
+fn moving_a_folder_moves_each_page_with_its_dir_toml() {
+    let tmp = site_of(&[
+        ("content/docs/_dir.toml", "address = \"/d/:slug/\"\n"),
+        ("content/docs/index.md", &page("")),
+        ("content/docs/a.md", &page("")),
+        ("content/docs/a.rhai", "fn x() { 1 }\n"),
+        ("content/docs/pic.png", "png"),
+        ("content/guide/_dir.toml", ""),
+    ]);
+    let moved = ok(&tmp, "content/docs", "content/guide/docs");
+    let a = find(&moved, "content/docs/a.md");
+    assert_eq!(a.dest, Path::new("content/guide/docs/a.md"));
+    // The folder's own pattern moves with it.
+    assert_eq!((a.prev_url.as_str(), a.url.as_str()), ("/d/a/", "/d/a/"));
+    assert_eq!(
+        a.sidecar,
+        Some((
+            PathBuf::from("content/docs/a.rhai"),
+            PathBuf::from("content/guide/docs/a.rhai")
+        ))
+    );
+    let index = find(&moved, "content/docs/index.md");
+    assert_eq!(
+        (index.prev_url.as_str(), index.url.as_str()),
+        ("/docs/", "/guide/docs/")
+    );
+    let pic = find(&moved, "content/docs/pic.png");
+    assert_eq!(pic.kind, MovedKind::Asset);
+    assert_eq!(
+        (pic.prev_url.as_str(), pic.url.as_str()),
+        ("/docs/pic.png", "/guide/docs/pic.png")
+    );
+    assert_eq!(moved.len(), 3, "{moved:?}");
+}
+
+#[test]
+fn into_an_existing_folder_and_onto_a_new_name() {
+    let tmp = site_of(&[
+        ("content/a.md", &page("")),
+        ("content/docs/b.md", &page("")),
+        ("content/guide/c.md", &page("")),
+    ]);
+    assert_eq!(
+        ok(&tmp, "content/a.md", "content/guide")[0].dest,
+        Path::new("content/guide/a.md")
+    );
+    assert_eq!(ok(&tmp, "content/a.md", "content/b.md")[0].url, "/b/");
+    let moved = ok(&tmp, "content/docs", "content/guide/");
+    assert_eq!(moved[0].dest, Path::new("content/guide/docs/b.md"));
+    let moved = ok(&tmp, "content/docs", "content/manual/");
+    assert_eq!(moved[0].dest, Path::new("content/manual/b.md"));
+}
+
+#[test]
+fn trailing_slash_false_and_index_pages() {
+    let tmp = site_of(&[
+        ("reuben.toml", "trailing_slash = false\n"),
+        ("content/a.md", &page("")),
+    ]);
+    assert_eq!(ok(&tmp, "content/a.md", "content/b/a.md")[0].url, "/b/a");
+
+    let tmp = site_of(&[("content/docs/index.md", &page(""))]);
+    let m = &ok(&tmp, "content/docs/index.md", "content/guide/index.md")[0];
+    assert_eq!((m.prev_url.as_str(), m.url.as_str()), ("/docs/", "/guide/"));
+}
+
+#[test]
+fn drafts_and_static_files_move_too() {
+    let tmp = site_of(&[
+        ("content/d.md", &page("draft: true")),
+        ("static/img/a.png", "png"),
+        ("static/feed.xml", "---\ntitle: F\n---\n<feed/>\n"),
+    ]);
+    assert_eq!(ok(&tmp, "content/d.md", "content/e.md")[0].url, "/e/");
+    let m = &ok(&tmp, "static/img/a.png", "static/pics/a.png")[0];
+    assert_eq!(m.kind, MovedKind::Static);
+    assert_eq!(
+        (m.prev_url.as_str(), m.url.as_str()),
+        ("/img/a.png", "/pics/a.png")
+    );
+    let m = &ok(&tmp, "static/feed.xml", "static/rss.xml")[0];
+    assert_eq!(m.kind, MovedKind::Template);
+    assert_eq!(m.url, "/rss.xml");
+}
+
+#[test]
+fn a_case_only_rename_is_allowed() {
+    let tmp = site_of(&[("content/about.md", &page(""))]);
+    let m = &ok(&tmp, "content/about.md", "content/About.md")[0];
+    assert_eq!(m.dest, Path::new("content/About.md"));
+}
+
+fn kinds(problems: &[MoveProblem]) -> Vec<String> {
+    problems
+        .iter()
+        .map(|p| {
+            format!("{p:?}")
+                .split([' ', '(', '{'])
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn each_problem_is_named() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/404.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/a.rhai", "fn x() { 1 }\n"),
+        ("content/b.md", &page("")),
+        ("content/z.rhai", "fn y() { 1 }\n"),
+        ("content/docs/_dir.toml", ""),
+        ("content/docs/_card.md", "card\n"),
+        ("content/docs/pic.png", "png"),
+        ("content/docs/c.md", &page("")),
+        ("static/x.txt", "x"),
+    ]);
+    let cases = [
+        ("content/missing.md", "content/x.md", "NoSource"),
+        ("content/a.md", "elsewhere/a.md", "Outside"),
+        ("content/a.md", "static/a.md", "Across"),
+        ("content/docs/_dir.toml", "content/_dir.toml", "NotMovable"),
+        ("content/docs/_card.md", "content/_card.md", "NotMovable"),
+        ("content/a.rhai", "content/y.rhai", "NotMovable"),
+        ("content/docs/pic.png", "content/pic.png", "NotMovable"),
+        ("content/index.md", "content/home.md", "FixedName"),
+        (
+            "content/a.md",
+            "content/404.md",
+            "FixedName DestinationExists",
+        ),
+        ("content/docs", "content/docs/inner", "IntoItself"),
+        ("content/a.md", "content/docs/c.md", "DestinationExists"),
+        ("content/a.md", "content/B.md", "DestinationExists"),
+        ("content/a.md", "content/docs/../b.md", "Outside"),
+    ];
+    for (from, to, kind) in cases {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems).join(" "),
+            kind,
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+    // The sidecar's destination counts too: `a.rhai` would land on `z.rhai`.
+    let (_, problems) = run(&tmp, "content/a.md", "content/Z.md");
+    assert_eq!(kinds(&problems), ["DestinationExists"], "{problems:?}");
+}
+
+#[test]
+fn every_problem_is_listed_in_one_run() {
+    let tmp = site_of(&[("content/index.md", &page(""))]);
+    let (_, problems) = run(&tmp, "content/index.md", "static/index.md");
+    assert_eq!(kinds(&problems), ["Across", "FixedName"], "{problems:?}");
+}
+
+#[test]
+fn a_site_with_load_errors_is_refused() {
+    let tmp = site_of(&[
+        ("content/a.md", &page("")),
+        ("content/bad.md", "---\ntitle: [\n---\nx\n"),
+    ]);
+    let (_, problems) = run(&tmp, "content/a.md", "content/b.md");
+    assert_eq!(kinds(&problems), ["LoadError"], "{problems:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_are_refused() {
+    let tmp = site_of(&[
+        ("content/a.md", &page("")),
+        ("content/docs/b.md", &page("")),
+    ]);
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/a.md"),
+        tmp.path().join("content/docs/link.md"),
+    )
+    .unwrap();
+    let (_, problems) = run(&tmp, "content/docs", "content/guide");
+    assert_eq!(kinds(&problems), ["Symlink"], "{problems:?}");
+}
+
+#[test]
+fn a_destination_that_changes_what_the_file_is_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/t.html", &page("")),
+        ("content/t.css", &page("")),
+        ("content/docs/c.md", &page("")),
+        ("static/feed.xml", "---\ntitle: F\n---\nfeed\n"),
+        ("static/x.txt", "x"),
+        ("static/a.css", "a {}"),
+        ("static/_p.css", "p {}"),
+        ("static/s.rhai", "a published script"),
+        ("static/dots/y.txt", "y"),
+    ]);
+    for (from, to) in [
+        ("content/a.md", "content/b"),
+        ("content/a.md", "content/b.txt"),
+        ("content/a.md", "content/b.html"),
+        ("content/a.md", "content/_a.md"),
+        ("content/a.md", "content/.hidden/a.md"),
+        ("content/a.md", "content/a.md~"),
+        ("content/a.md", "content/a.rhai"),
+        ("content/t.html", "content/t.md"),
+        ("content/docs", "content/.trash"),
+        ("static/feed.xml", "static/feed.md"),
+        ("static/x.txt", "static/.DS_Store"),
+        // Only `md` in lower case is Markdown, as the build reads it.
+        ("content/a.md", "content/b.MD"),
+        ("content/t.html", "content/t.MD"),
+        ("content/a.md", "content/_a.css"),
+        // A `_` stylesheet is a partial, imported and never written out.
+        ("content/t.css", "content/_t.css"),
+        ("static/a.css", "static/_a.css"),
+        ("static/_p.css", "static/p.css"),
+        // A script beside a static template is its sidecar.
+        ("static/x.txt", "static/feed.rhai"),
+    ] {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems),
+            ["ChangesKind"],
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+    // A static file needs no particular extension.
+    ok(&tmp, "static/x.txt", "static/x.html");
+    ok(&tmp, "static/x.txt", "static/.well-known/x.txt");
+    ok(&tmp, "static/dots", "static/.dots");
+    // A script that is no template's sidecar is a static file like any other.
+    ok(&tmp, "static/s.rhai", "static/t.rhai");
+    ok(&tmp, "static/x.txt", "static/notes.rhai");
+    // A content asset alone isn't movable, whatever its new name.
+    let tmp = site_of(&[("content/index.md", &page("")), ("content/note.txt", "n")]);
+    let (_, problems) = run(&tmp, "content/note.txt", "content/note.md");
+    assert_eq!(
+        kinds(&problems),
+        ["NotMovable", "ChangesKind"],
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_static_templates_sidecar_moves_with_it_and_not_alone() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("static/css/side.css", "---\ntitle: S\n---\nbody {}\n"),
+        ("static/css/side.rhai", "fn x() { 1 }\n"),
+    ]);
+    let (_, problems) = run(&tmp, "static/css/side.rhai", "static/css/other.rhai");
+    assert_eq!(kinds(&problems), ["NotMovable"], "{problems:?}");
+    let moved = ok(&tmp, "static/css", "static/styles");
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    let m = find(&moved, "static/css/side.css");
+    assert_eq!(m.kind, MovedKind::Template);
+    assert_eq!(
+        m.sidecar,
+        Some((
+            PathBuf::from("static/css/side.rhai"),
+            PathBuf::from("static/styles/side.rhai")
+        ))
+    );
+}
+
+#[test]
+fn a_stray_script_at_a_templates_destination_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("static/feed.xml", "---\ntitle: F\n---\nfeed\n"),
+        ("static/other.css", "---\ntitle: O\n---\na {}\n"),
+        ("static/other.rhai", "fn x() { 1 }\n"),
+    ]);
+    let (_, problems) = run(&tmp, "static/feed.xml", "static/other.xml");
+    assert_eq!(kinds(&problems), ["DestinationExists"], "{problems:?}");
+}
+
+#[test]
+fn a_stray_script_at_the_destination_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/docs/c.md", &page("")),
+        ("content/docs/c.rhai", "fn x() { 1 }\n"),
+        ("content/stray/B.RHAI", "fn y() { 1 }\n"),
+    ]);
+    let (_, problems) = run(&tmp, "content/a.md", "content/stray/b.md");
+    assert_eq!(kinds(&problems), ["DestinationExists"], "{problems:?}");
+}
+
+#[test]
+fn where_the_destination_cant_be() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/note.txt", "x"),
+        ("content/docs/c.md", &page("")),
+    ]);
+    let cases = [
+        ("content/a.md", "content/a.md", "SamePlace"),
+        ("content/a.md", "content/./a.md", "SamePlace"),
+        ("content/a.md", "content/note.txt/a.md", "ParentIsAFile"),
+        ("content/docs", "content/Docs/inner", "IntoItself"),
+        ("content/index.md", "elsewhere/x.md", "Outside FixedName"),
+        ("content/index.md", "content/", "FixedName SamePlace"),
+        ("content/a.md", "static/note.txt/a.md", "Across"),
+        (
+            "content/missing.md",
+            "content/index.md",
+            "NoSource FixedName",
+        ),
+        ("content", "content/x", "NotMovable IntoItself"),
+        ("static", "static/x", "NoSource"),
+    ];
+    for (from, to, kind) in cases {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems).join(" "),
+            kind,
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+    // A folder renamed only in case is allowed.
+    let moved = ok(&tmp, "content/docs", "content/Docs");
+    assert_eq!(find(&moved, "content/docs/c.md").url, "/Docs/c/");
+}
+
+#[test]
+fn load_errors_are_listed_beside_an_early_problem() {
+    let tmp = site_of(&[
+        ("content/a.md", &page("")),
+        ("content/bad.md", "---\ntitle: [\n---\nx\n"),
+    ]);
+    for (from, to, kind) in [
+        ("content/missing.md", "content/b.md", "NoSource LoadError"),
+        ("content/a.md", "elsewhere/a.md", "Outside LoadError"),
+        ("content/a.md", "static/a.md", "Across LoadError"),
+    ] {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems).join(" "),
+            kind,
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_and_destination_folder_patterns_apply() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/docs/_dir.toml", "address = \"/manual/:slug/\"\n"),
+        (
+            "content/docs/deep/_dir.toml",
+            "address = \"/deep/:slug/\"\n",
+        ),
+        ("content/docs/deep/d.md", &page("")),
+        ("content/docs/c.md", &page("")),
+        ("content/notes/_dir.toml", "address = \"/n/:slug/\"\n"),
+        ("content/a.md", &page("")),
+    ]);
+    let moved = ok(&tmp, "content/docs", "content/guide");
+    assert_eq!(find(&moved, "content/docs/c.md").url, "/manual/c/");
+    assert_eq!(find(&moved, "content/docs/deep/d.md").url, "/deep/d/");
+    let moved = ok(&tmp, "content/a.md", "content/notes/a.md");
+    assert_eq!(moved[0].url, "/n/a/");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_source_or_destination_folder_is_refused() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/real/b.md", &page("")),
+    ]);
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/a.md"),
+        tmp.path().join("content/l.md"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/real"),
+        tmp.path().join("content/linked"),
+    )
+    .unwrap();
+    let (_, problems) = run(&tmp, "content/l.md", "content/m.md");
+    assert!(
+        kinds(&problems).contains(&"Symlink".to_string()),
+        "{problems:?}"
+    );
+    let (_, problems) = run(&tmp, "content/a.md", "content/linked/a.md");
+    assert_eq!(kinds(&problems), ["Symlink"], "{problems:?}");
+}
+
+// Task 4: links to what moved.
+
+use std::collections::BTreeMap;
+
+use reuben_core::mv::{destination, link_edits};
+
+fn fm(body: &str) -> String {
+    format!("---\ntitle: T\n---\n{body}")
+}
+
+/// Every file the move edits, by its path after the move, with its whole text after the edits, and the problems.
+fn edited(tmp: &TempDir, from: &str, to: &str) -> (BTreeMap<String, String>, Vec<MoveProblem>) {
+    let site = Site::load(tmp.path()).unwrap();
+    let req = request(from, to);
+    let (moved, problems) = moved(&site, &req);
+    assert!(problems.is_empty(), "{problems:?}");
+    let dest = destination(&site, &req).unwrap();
+    let (edits, problems) = link_edits(&site, &moved, &req.from, &dest);
+    let mut by_file: BTreeMap<String, (String, Vec<_>)> = BTreeMap::new();
+    for e in edits {
+        let key = e.file.to_string_lossy().replace('\\', "/");
+        let entry = by_file.entry(key).or_insert_with(|| {
+            (
+                std::fs::read_to_string(tmp.path().join(&e.source)).unwrap(),
+                Vec::new(),
+            )
+        });
+        entry.1.push((e.range, e.text));
+    }
+    let files = by_file
+        .into_iter()
+        .map(|(file, (mut text, mut changes))| {
+            changes.sort_by_key(|c| std::cmp::Reverse(c.0.start));
+            for (range, new) in changes {
+                text.replace_range(range, &new);
+            }
+            (file, text)
+        })
+        .collect();
+    (files, problems)
+}
+
+fn ok_edits(tmp: &TempDir, from: &str, to: &str) -> BTreeMap<String, String> {
+    let (files, problems) = edited(tmp, from, to);
+    assert!(problems.is_empty(), "{problems:?}");
+    files
+}
+
+fn expect(files: &BTreeMap<String, String>, want: &[(&str, &str)]) {
+    let want: BTreeMap<String, String> = want
+        .iter()
+        .map(|(f, t)| (f.to_string(), t.to_string()))
+        .collect();
+    assert_eq!(*files, want);
+}
+
+#[test]
+fn source_links_to_a_moved_page_follow_it() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("no links\n")),
+        (
+            "content/b.md",
+            &fm("[x](@/a.md) [y](@/a.md#top) [z](a.md) [q](a.md?v=1)\n"),
+        ),
+        (
+            "content/docs/c.md",
+            &fm("[w](../a.md) and [r]\n\n[r]: ../a.md\n"),
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/blog/a.md");
+    expect(
+        &files,
+        &[
+            (
+                "content/b.md",
+                &fm("[x](@/blog/a.md) [y](@/blog/a.md#top) [z](blog/a.md) [q](blog/a.md?v=1)\n"),
+            ),
+            (
+                "content/docs/c.md",
+                &fm("[w](../blog/a.md) and [r]\n\n[r]: ../blog/a.md\n"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_moved_pages_own_relative_links_are_kept_right() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/a.md",
+            &fm("[s](b.md) [self](a.md#x) [r](@/b.md) <a href=\"b.md\">raw</a>\n"),
+        ),
+        ("content/b.md", &fm("")),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/blog/z.md");
+    expect(
+        &files,
+        &[(
+            "content/blog/z.md",
+            &fm("[s](../b.md) [self](z.md#x) [r](@/b.md) <a href=\"b.md\">raw</a>\n"),
+        )],
+    );
+}
+
+#[test]
+fn a_moved_folder_keeps_its_inner_links_and_fixes_rooted_ones() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/docs/a.md",
+            &fm("[b](b.md) [r](@/docs/b.md) [o](../other.md)\n"),
+        ),
+        ("content/docs/b.md", &fm("")),
+        ("content/docs/_card.md", "[a](@/docs/a.md)\n"),
+        (
+            "content/other.md",
+            &fm("[a](@/docs/a.md) [rel](docs/b.md) [x](@/docs/missing.md)\n"),
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/docs", "content/guide");
+    expect(
+        &files,
+        &[
+            ("content/guide/_card.md", "[a](@/guide/a.md)\n"),
+            (
+                "content/guide/a.md",
+                &fm("[b](b.md) [r](@/guide/b.md) [o](../other.md)\n"),
+            ),
+            (
+                "content/other.md",
+                &fm("[a](@/guide/a.md) [rel](guide/b.md) [x](@/docs/missing.md)\n"),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn includes_are_rewritten_too() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "includes/note.md",
+            "See [a](@/a.md) and <a href=\"@/a.md#t\">this</a>.\n",
+        ),
+        ("content/_card.md", "[a](@/a.md)\n"),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/b.md");
+    expect(
+        &files,
+        &[
+            ("content/_card.md", "[a](@/b.md)\n"),
+            (
+                "includes/note.md",
+                "See [a](@/b.md) and <a href=\"@/b.md#t\">this</a>.\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn links_to_a_moved_static_file_under_every_base_path() {
+    let tmp = site_of(&[
+        ("reuben.toml", "base_url = \"https://x.github.io/repo/\"\n"),
+        (
+            "reuben.prod.toml",
+            "base_url = \"https://example.org/site/\"\n",
+        ),
+        ("static/img/a.png", "png"),
+        (
+            "content/index.md",
+            &fm(
+                "![a](/img/a.png) ![r](img/a.png) ![b](/repo/img/a.png) ![p](/site/img/a.png?v=2)\n",
+            ),
+        ),
+        (
+            "content/docs/p.md",
+            &fm("![u](../img/a.png) <img src=\"/img/a.png\"> ![o](/img/other.png)\n"),
+        ),
+        ("includes/n.md", "![a](/img/a.png)\n"),
+        (
+            "layouts/base.html",
+            "<html><img src=\"/repo/img/a.png\" alt=\"\">{{ page.content }}</html>\n",
+        ),
+    ]);
+    let files = ok_edits(&tmp, "static/img/a.png", "static/pics/b.png");
+    expect(
+        &files,
+        &[
+            (
+                "content/docs/p.md",
+                &fm("![u](../img/a.png) <img src=\"/pics/b.png\"> ![o](/img/other.png)\n"),
+            ),
+            (
+                "content/index.md",
+                &fm(
+                    "![a](/pics/b.png) ![r](pics/b.png) ![b](/repo/pics/b.png) ![p](/site/pics/b.png?v=2)\n",
+                ),
+            ),
+            ("includes/n.md", "![a](/pics/b.png)\n"),
+            (
+                "layouts/base.html",
+                "<html><img src=\"/repo/pics/b.png\" alt=\"\">{{ page.content }}</html>\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_content_asset_beside_a_moved_page_is_still_reached() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/index.md", &fm("![p](pic.png)\n")),
+        ("content/blog/pic.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "content/blog/index.md", "content/news/index.md");
+    expect(
+        &files,
+        &[("content/news/index.md", &fm("![p](../blog/pic.png)\n"))],
+    );
+}
+
+#[test]
+fn new_names_are_encoded_and_unchanged_ones_keep_their_bytes() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            &fm("[a](/my%7Edir/a.png) [b](</my%7Edir/a.png>) <img src='/my%7Edir/a.png'>\n"),
+        ),
+        ("static/my~dir/a.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "static/my~dir/a.png", "static/my~dir/a b.png");
+    expect(
+        &files,
+        &[(
+            "content/index.md",
+            &fm(
+                "[a](/my%7Edir/a%20b.png) [b](</my%7Edir/a%20b.png>) <img src='/my%7Edir/a%20b.png'>\n",
+            ),
+        )],
+    );
+}
+
+#[test]
+fn links_that_need_no_change_are_left_alone() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "content/x.md",
+            &fm("[n](@/blog/a.md) <a href=\"a.md\">raw</a> [e](https://e.org/a.md) [h](#a)\n"),
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/a.md", "content/blog/a.md");
+    expect(&files, &[]);
+}
+
+#[test]
+fn a_destination_holding_a_block_stops_a_page_move() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "content/x.md",
+            &fm("{% let base = \"@/\"; %}\n\n[x]({{ base }}a.md)\n"),
+        ),
+    ]);
+    let (_, problems) = edited(&tmp, "content/a.md", "content/b.md");
+    assert_eq!(kinds(&problems), ["Placeholder"], "{problems:?}");
+    assert!(
+        problems[0].to_string().contains("content/x.md:6"),
+        "{}",
+        problems[0]
+    );
+    // A static move leaves a link that a block makes as it is.
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            &fm("{% let base = \"/\"; %}\n\n![x]({{ base }}a.png)\n"),
+        ),
+        ("static/a.png", "png"),
+    ]);
+    let (_, problems) = edited(&tmp, "static/a.png", "static/b.png");
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn drafts_and_templates_are_rewritten_and_a_theme_is_not() {
+    let tmp = site_of(&[
+        ("reuben.toml", "theme = \"t\"\n"),
+        (
+            "t/layouts/page.html",
+            "<img src=\"/img/a.png\">{{ page.content }}\n",
+        ),
+        ("content/index.md", &fm("")),
+        (
+            "content/d.md",
+            "---\ntitle: D\ndraft: true\n---\n![a](/img/a.png)\n",
+        ),
+        (
+            "static/feed.xml",
+            "---\ntitle: F\n---\n<link href=\"/img/a.png\"/>{{ page.title }}\n",
+        ),
+        ("static/img/a.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "static/img/a.png", "static/img/b.png");
+    expect(
+        &files,
+        &[
+            (
+                "content/d.md",
+                "---\ntitle: D\ndraft: true\n---\n![a](/img/b.png)\n",
+            ),
+            (
+                "static/feed.xml",
+                "---\ntitle: F\n---\n<link href=\"/img/b.png\"/>{{ page.title }}\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn blocks_only_matter_where_a_page_move_could_change_them() {
+    let tmp = site_of(&[
+        (
+            "layouts/base.html",
+            "<link href=\"{{ site.base_path }}style.css\">{{ page.content }}\n",
+        ),
+        (
+            "static/feed.xml",
+            "---\ntitle: F\n---\n<link href=\"{{ site.base_path }}x\"/>\n",
+        ),
+        (
+            "content/index.md",
+            &fm("<a href=\"{{ page.url }}\">self</a>\n"),
+        ),
+        ("content/a.md", &fm("")),
+    ]);
+    assert!(edited(&tmp, "content/a.md", "content/b.md").1.is_empty());
+    // In the page that moves, a relative link a block makes may stop reaching its target.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("<a href=\"{{ x }}\">x</a>\n")),
+    ]);
+    let (_, problems) = edited(&tmp, "content/a.md", "content/b.md");
+    assert_eq!(kinds(&problems), ["Placeholder"], "{problems:?}");
+}
+
+#[test]
+fn file_links_in_every_form_the_checker_reads() {
+    let tmp = site_of(&[
+        ("reuben.prod.toml", "base_url = \"https://x.io/blog/\"\n"),
+        (
+            "content/index.md",
+            &fm(
+                "![p](/blog/pic.png) [f](/files/) [g](/files) [n](/notes) <img src=\" /files/a.png \">\n",
+            ),
+        ),
+        ("content/blog/index.md", &fm("")),
+        ("content/blog/pic.png", "png"),
+        (
+            "content/docs/index.md",
+            &fm("[ab](about/) [up](../../../files/a.png)\n"),
+        ),
+        ("content/docs/about.html", "---\ntitle: A\n---\n<p>a</p>\n"),
+        ("static/files/index.html", "<p>i</p>"),
+        ("static/files/a.png", "png"),
+        ("static/notes.html", "<p>n</p>"),
+        ("static/R&D/x.png", "png"),
+        (
+            "includes/n.MD",
+            "![a](/files/a.png) <img src=\"/R&amp;D/x.png\">\n",
+        ),
+    ]);
+    let files = ok_edits(&tmp, "content/blog", "content/news");
+    expect(
+        &files,
+        &[(
+            "content/index.md",
+            &fm(
+                "![p](/news/pic.png) [f](/files/) [g](/files) [n](/notes) <img src=\" /files/a.png \">\n",
+            ),
+        )],
+    );
+    let files = ok_edits(&tmp, "static/files", "static/media");
+    expect(
+        &files,
+        &[
+            (
+                "content/docs/index.md",
+                &fm("[ab](about/) [up](../media/a.png)\n"),
+            ),
+            (
+                "content/index.md",
+                &fm(
+                    "![p](/blog/pic.png) [f](/media/) [g](/media) [n](/notes) <img src=\" /media/a.png \">\n",
+                ),
+            ),
+            (
+                "includes/n.MD",
+                "![a](/media/a.png) <img src=\"/R&amp;D/x.png\">\n",
+            ),
+        ],
+    );
+    let files = ok_edits(&tmp, "static/notes.html", "static/memo.html");
+    expect(
+        &files,
+        &[(
+            "content/index.md",
+            &fm(
+                "![p](/blog/pic.png) [f](/files/) [g](/files) [n](/memo) <img src=\" /files/a.png \">\n",
+            ),
+        )],
+    );
+    let files = ok_edits(&tmp, "static/R&D/x.png", "static/R&D/y.png");
+    expect(
+        &files,
+        &[(
+            "includes/n.MD",
+            "![a](/files/a.png) <img src=\"/R&amp;D/y.png\">\n",
+        )],
+    );
+    let files = ok_edits(&tmp, "content/docs/index.md", "content/guide/index.md");
+    expect(
+        &files,
+        &[(
+            "content/guide/index.md",
+            &fm("[ab](../docs/about/) [up](../../../files/a.png)\n"),
+        )],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backslash_is_part_of_a_name() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[b](/a/b.png) [c](/a%5Cb.png)\n")),
+        ("static/a\\b.png", "png"),
+        ("static/a/b.png", "png"),
+    ]);
+    let files = ok_edits(&tmp, "static/a\\b.png", "static/c.png");
+    expect(
+        &files,
+        &[("content/index.md", &fm("[b](/a/b.png) [c](/c.png)\n"))],
+    );
+}
+
+// Task 6: the whole plan.
+
+fn planned(tmp: &TempDir, from: &str, to: &str) -> MovePlan {
+    let site = Site::load(tmp.path()).unwrap();
+    plan(&site, &request(from, to))
+}
+
+fn names(problems: &[MoveProblem]) -> Vec<String> {
+    let mut out: Vec<String> = problems
+        .iter()
+        .map(|p| {
+            format!("{p:?}")
+                .split([' ', '(', '{'])
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Each file the plan edits, as it reads after its edits, keyed by its path after the move.
+fn after_edits(tmp: &TempDir, plan: &MovePlan) -> std::collections::BTreeMap<String, String> {
+    let mut by_file: std::collections::BTreeMap<String, (String, Vec<_>)> = Default::default();
+    for e in &plan.edits {
+        let entry = by_file
+            .entry(e.file.to_string_lossy().into_owned())
+            .or_insert_with(|| {
+                (
+                    std::fs::read_to_string(tmp.path().join(&e.source)).unwrap(),
+                    Vec::new(),
+                )
+            });
+        entry.1.push((e.range.clone(), e.text.clone()));
+    }
+    by_file
+        .into_iter()
+        .map(|(file, (mut text, mut changes))| {
+            changes
+                .sort_by_key(|c: &(std::ops::Range<usize>, String)| std::cmp::Reverse(c.0.start));
+            for (range, new) in changes {
+                text.replace_range(range, &new);
+            }
+            (file, text)
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_move_plans_its_renames_links_and_alias() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        ("content/a.md", "---\ntitle: A\n---\nbody\n"),
+        ("content/a.rhai", "fn f() { 1 }\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(
+        plan.renames,
+        [
+            (
+                PathBuf::from("content/a.md"),
+                PathBuf::from("content/blog/a.md")
+            ),
+            (
+                PathBuf::from("content/a.rhai"),
+                PathBuf::from("content/blog/a.rhai")
+            ),
+        ]
+    );
+    assert_eq!(
+        plan.aliases,
+        [(PathBuf::from("content/blog/a.md"), vec!["/a/".to_string()])]
+    );
+    let files = after_edits(&tmp, &plan);
+    assert_eq!(files["content/index.md"], fm("[a](@/blog/a.md)\n"));
+    assert_eq!(
+        files["content/blog/a.md"],
+        "---\ntitle: A\naliases: [\"/a/\"]\n---\nbody\n"
+    );
+}
+
+#[test]
+fn a_folder_move_is_one_rename_and_aliases_each_page() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/docs/index.md", &fm("")),
+        ("content/docs/b.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/docs", "content/guide");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(
+        plan.renames,
+        [(
+            PathBuf::from("content/docs"),
+            PathBuf::from("content/guide")
+        )]
+    );
+    assert_eq!(
+        plan.aliases,
+        [
+            (
+                PathBuf::from("content/guide/b.md"),
+                vec!["/docs/b/".to_string()]
+            ),
+            (
+                PathBuf::from("content/guide/index.md"),
+                vec!["/docs/".to_string()]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_rename_that_keeps_the_address_adds_no_alias() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", "---\ntitle: A\naddress: /x/\n---\n"),
+        ("static/f.txt", "f"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    assert!(
+        plan.problems.is_empty() && plan.aliases.is_empty(),
+        "{plan:?}"
+    );
+    // Nothing under static/ gets an alias.
+    let plan = planned(&tmp, "static/f.txt", "static/g.txt");
+    assert!(
+        plan.problems.is_empty() && plan.aliases.is_empty(),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn a_lost_prev_address_is_kept_as_an_alias() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/posts/_dir.toml",
+            "prev_address = \"/archive/:slug/\"\n",
+        ),
+        ("content/posts/a.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/posts/a.md", "content/notes/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(
+        plan.aliases,
+        [(
+            PathBuf::from("content/notes/a.md"),
+            vec!["/posts/a/".to_string(), "/archive/a/".to_string()]
+        )]
+    );
+}
+
+#[test]
+fn an_alias_the_build_would_refuse_is_a_problem() {
+    let tmp = site_of(&[("content/index.md", &fm("")), ("content/a:b.md", &fm(""))]);
+    let plan = planned(&tmp, "content/a:b.md", "content/ab.md");
+    assert_eq!(names(&plan.problems), ["BadAlias"], "{:?}", plan.problems);
+    // Front matter that can't take the alias safely is a problem too.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/a.md",
+            "+++\ntitle = \"A\"\naliases = [\n  \"/q/\", # kept\n]\n+++\n",
+        ),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["FrontMatter"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn the_moved_site_must_not_collide() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        ("content/c.md", "---\ntitle: C\naddress: /x/\n---\n"),
+        ("content/d.md", "---\ntitle: D\naliases: [/y/]\n---\n"),
+        ("content/e.md", "---\ntitle: E\naddress: /z\n---\n"),
+        ("content/z.md", &fm("")),
+    ]);
+    for to in ["content/x.md", "content/y.md"] {
+        let plan = planned(&tmp, "content/a.md", to);
+        assert_eq!(
+            names(&plan.problems),
+            ["WouldCollide"],
+            "{to}: {:?}",
+            plan.problems
+        );
+    }
+    // The alias `/z/` that z.md would leave is the other form of e.md's `/z`.
+    let plan = planned(&tmp, "content/z.md", "content/w.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["WouldCollide"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn a_linked_page_mustnt_move_into_a_draft_folder() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        ("content/a.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+        ("content/wip/b.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/wip/a.md");
+    assert_eq!(names(&plan.problems), ["Draft"], "{:?}", plan.problems);
+    match &plan.problems[0] {
+        MoveProblem::Draft { page, linked_from } => {
+            assert_eq!(page, Path::new("content/a.md"));
+            assert_eq!(linked_from, &[PathBuf::from("content/index.md")]);
+        }
+        p => panic!("{p:?}"),
+    }
+    // Out of one is fine, and so is a page nothing links to.
+    assert!(
+        planned(&tmp, "content/wip/b.md", "content/b.md")
+            .problems
+            .is_empty()
+    );
+}
+
+#[test]
+fn different_folder_defaults_are_a_note() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        ("content/blog/_dir.toml", "layout = \"post\"\n"),
+        ("layouts/post.html", "{{ page.content }}"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.file == Path::new("content/blog/a.md") && n.text.contains("layout")),
+        "{:?}",
+        plan.notes
+    );
+}
+
+#[test]
+fn every_problem_is_listed_at_once() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        (
+            "content/a.md",
+            "+++\ntitle = \"A\"\naliases = [\n  \"/q/\", # kept\n]\n+++\n",
+        ),
+        ("content/c.md", "---\ntitle: C\naddress: /wip/a/\n---\n"),
+        ("content/wip/_dir.toml", "draft = true\n"),
+        ("content/wip/b.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/wip/a.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["Draft", "FrontMatter", "WouldCollide"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn source_paths_mv_cant_rewrite_stop_the_move() {
+    let base = [
+        ("content/index.md", fm("")),
+        ("content/a.md", fm("")),
+        ("content/_card.md", "card\n".to_string()),
+        ("content/blog/p.md", fm("")),
+    ];
+    let with = |extra: &[(&str, &str)]| {
+        let mut files: Vec<(&str, &str)> = base.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        files.extend_from_slice(extra);
+        site_of(&files)
+    };
+    // (extra files, from, to, the problem)
+    type Case<'a> = (&'a [(&'a str, &'a str)], &'a str, &'a str, &'a str);
+    let cases: &[Case] = &[
+        (
+            &[(
+                "layouts/default.html",
+                "<a href=\"{{ url_for(\"@/a.md\") }}\">a</a>{{ page.content }}",
+            )],
+            "content/a.md",
+            "content/b.md",
+            "SourceReference",
+        ),
+        (
+            &[(
+                "content/blog/q.md",
+                "---\ntitle: Q\n---\n{{ markdown(\"[x](@/a.md)\") }}\n",
+            )],
+            "content/a.md",
+            "content/b.md",
+            "SourceReference",
+        ),
+        (
+            &[(
+                "content/blog/q.md",
+                "---\ntitle: Q\n---\n{{ markdown(\"[x](../a.md)\") }}\n",
+            )],
+            "content/a.md",
+            "content/b.md",
+            "SourceReference",
+        ),
+        (
+            &[("modules/m.rhai", "fn f() { url_for(\"@/a.md\") }\n")],
+            "content/a.md",
+            "content/b.md",
+            "SourceReference",
+        ),
+        (
+            &[(
+                "content/c.md",
+                "---\ntitle: C\n---\n{{ include(\"./_card.md\") }}\n",
+            )],
+            "content/c.md",
+            "content/blog/c.md",
+            "RelativeName",
+        ),
+        (
+            &[
+                ("content/c.md", &fm("")),
+                ("content/c.rhai", "import \"../modules/x\" as x;\n"),
+                ("modules/x.rhai", "fn y() { 1 }\n"),
+            ],
+            "content/c.md",
+            "content/blog/c.md",
+            "RelativeName",
+        ),
+        (
+            &[
+                (
+                    "content/c.md",
+                    "---\ntitle: C\nmodules: [\"./c2.rhai\"]\n---\nc\n",
+                ),
+                ("content/c2.rhai", "fn y() { 1 }\n"),
+            ],
+            "content/c.md",
+            "content/blog/c.md",
+            "RelativeName",
+        ),
+        (
+            &[
+                ("content/docs/_x.md", "x\n"),
+                ("content/docs/index.md", &fm("")),
+                (
+                    "content/blog/r.md",
+                    "---\ntitle: R\n---\n{{ include(\"../docs/_x.md\") }}\n",
+                ),
+            ],
+            "content/docs",
+            "content/guide",
+            "RelativeName",
+        ),
+    ];
+    for (extra, from, to, want) in cases {
+        let tmp = with(extra);
+        let plan = planned(&tmp, from, to);
+        assert_eq!(
+            names(&plan.problems),
+            [*want],
+            "{extra:?}: {:?}",
+            plan.problems
+        );
+    }
+    // Relative names inside what moves together still reach the same files.
+    let tmp = with(&[
+        ("content/docs/_x.md", "x\n"),
+        (
+            "content/docs/index.md",
+            "---\ntitle: D\n---\n{{ include(\"./_x.md\") }}\n",
+        ),
+    ]);
+    assert!(
+        planned(&tmp, "content/docs", "content/guide")
+            .problems
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_static_files_url_mv_cant_rewrite_stops_the_move() {
+    for (path, text) in [
+        ("modules/m.rhai", "fn f() { \"/img/a.png\" }\n"),
+        ("static/site.css", "body { background: url(/img/a.png); }\n"),
+        (
+            "static/_headers",
+            "/img/a.png\n  Cache-Control: max-age=60\n",
+        ),
+        ("data/x.toml", "pic = \"/img/a.png\"\n"),
+    ] {
+        let tmp = site_of(&[
+            ("content/index.md", &fm("")),
+            ("static/img/a.png", "png"),
+            (path, text),
+        ]);
+        let plan = planned(&tmp, "static/img/a.png", "static/img/b.png");
+        assert_eq!(
+            names(&plan.problems),
+            ["StaticReference"],
+            "{path}: {:?}",
+            plan.problems
+        );
+    }
+}
+
+#[test]
+fn a_pages_url_mv_cant_rewrite_is_a_note() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ \"/a/\" }} and [b](/blog/a/)\n\n<a href=\"/a/\">a</a>\n",
+        ),
+        ("content/a.md", &fm("")),
+        ("data/x.toml", "link = \"/a/\"\nother = \"/blog/a/\"\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    let mut notes: Vec<(String, usize)> = plan
+        .notes
+        .iter()
+        .map(|n| (n.file.to_string_lossy().into_owned(), n.line))
+        .collect();
+    notes.sort();
+    assert_eq!(
+        notes,
+        [
+            ("content/index.md".to_string(), 4),
+            ("content/index.md".to_string(), 6),
+            ("data/x.toml".to_string(), 1)
+        ],
+        "{:?}",
+        plan.notes
+    );
+}
+
+#[test]
+fn links_the_plan_rewrites_are_no_mentions() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            &fm("![a](/img/a.png) <img src=\"/img/a.png\">\n"),
+        ),
+        (
+            "layouts/default.html",
+            "<link href=\"/img/a.png\">{{ page.content }}",
+        ),
+        ("static/img/a.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/img/a.png", "static/img/b.png");
+    assert!(
+        plan.problems.is_empty() && plan.notes.is_empty(),
+        "{plan:?}"
+    );
+    assert_eq!(plan.edits.len(), 3, "{:?}", plan.edits);
+}
+
+// The Task 6 review's cases.
+
+#[test]
+fn drafts_are_worked_out_again_for_every_page() {
+    // A drafted index.md moved over pages that stay drafts them.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[b](@/new/b.md)\n")),
+        ("content/prev/index.md", "---\ntitle: P\ndraft: true\n---\n"),
+        ("content/new/b.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/prev/index.md", "content/new/index.md");
+    assert_eq!(names(&plan.problems), ["Draft"], "{:?}", plan.problems);
+    // A page that leaves a draft folder can't link to the drafts it leaves.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+        ("content/wip/a.md", &fm("[b](@/wip/b.md)\n")),
+        ("content/wip/b.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/wip/a.md", "content/a.md");
+    assert_eq!(names(&plan.problems), ["Draft"], "{:?}", plan.problems);
+    // Into a folder under a drafted index.md, as a page or a folder.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md) [d](@/docs/x.md)\n")),
+        ("content/a.md", &fm("")),
+        ("content/docs/x.md", &fm("")),
+        ("content/wip/index.md", "---\ntitle: W\ndraft: true\n---\n"),
+    ]);
+    for (from, to) in [
+        ("content/a.md", "content/wip/a.md"),
+        ("content/docs", "content/wip/docs"),
+    ] {
+        let plan = planned(&tmp, from, to);
+        assert_eq!(
+            names(&plan.problems),
+            ["Draft"],
+            "{from}: {:?}",
+            plan.problems
+        );
+    }
+}
+
+#[test]
+fn a_mention_of_a_page_that_becomes_a_draft_is_a_problem() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](/a/)\n")),
+        ("content/a.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/wip/a.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["StaticReference"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn names_inside_interpolations_are_read() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/_card.md", "card\n"),
+        (
+            "content/c.md",
+            "---\ntitle: C\n---\n{{ `${include(\"./_card.md\")}` }}\n",
+        ),
+    ]);
+    let plan = planned(&tmp, "content/c.md", "content/blog/c.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["RelativeName"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn relative_stylesheet_urls_are_checked() {
+    let files = [
+        ("content/index.md", fm("")),
+        (
+            "static/css/site.css",
+            "body { background: url(../img/a.png); }\n@import \"part.css\";\na { b: url(gone.png) url(data:x) }\n".to_string(),
+        ),
+        ("static/css/part.css", "p {}\n".to_string()),
+        ("static/img/a.png", "png".to_string()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let tmp = site_of(&files);
+    for (from, to, count) in [
+        ("static/img/a.png", "static/img/b.png", 1),
+        ("static/css/site.css", "static/site.css", 2),
+        ("static/css/part.css", "static/part.css", 1),
+    ] {
+        let plan = planned(&tmp, from, to);
+        assert_eq!(
+            names(&plan.problems),
+            vec!["StaticReference"; count],
+            "{from}: {:?}",
+            plan.problems
+        );
+    }
+    // Moved together, they still reach each other.
+    let plan = planned(&tmp, "static/css", "static/styles");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+#[test]
+fn a_bare_md_literal_isnt_a_link() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/index.md", &fm("")),
+        (
+            "content/blog/p.md",
+            "---\ntitle: P\n---\n{% if page.file == \"index.md\" { } %}\n",
+        ),
+    ]);
+    let plan = planned(&tmp, "content/blog/p.md", "content/other/p.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+#[test]
+fn different_folder_modules_are_a_note() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        ("content/blog/_dir.toml", "modules = [\"shop\"]\n"),
+        ("modules/shop.rhai", "fn price() { 1 }\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert!(
+        plan.notes.iter().any(|n| n.text.contains("modules")),
+        "{:?}",
+        plan.notes
+    );
+}
+
+#[test]
+fn a_collision_the_drafts_build_has_already_isnt_new() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+        ("content/wip/a.md", "---\ntitle: A\naddress: /x/\n---\n"),
+        ("content/x.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/wip/a.md", "content/wip/b.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+#[test]
+fn templates_get_aliases_only_as_html_pages() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/t.html", "---\ntitle: T\n---\n<p>t</p>\n"),
+        ("content/f.xml", "---\ntitle: F\n---\n<f/>\n"),
+        ("content/a.md", "---\ntitle: A\naliases: [/a/]\n---\n"),
+    ]);
+    let plan = planned(&tmp, "content/t.html", "content/u.html");
+    assert_eq!(
+        plan.aliases,
+        [(PathBuf::from("content/u.html"), vec!["/t/".to_string()])]
+    );
+    let plan = planned(&tmp, "content/f.xml", "content/g.xml");
+    assert!(plan.aliases.is_empty(), "{plan:?}");
+    // An alias already listed isn't added again.
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    assert!(
+        plan.aliases.is_empty() && plan.problems.is_empty(),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn folder_modules_and_sidecar_links_are_resolved_where_written() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/shop/_dir.toml", "modules = [\"../disc.rhai\"]\n"),
+        ("content/disc.rhai", "fn d() { 1 }\n"),
+        ("content/shop/a.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/shop", "content/store/shop");
+    assert_eq!(
+        names(&plan.problems),
+        ["RelativeName"],
+        "{:?}",
+        plan.problems
+    );
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/b.md", &fm("")),
+        ("content/a.md", &fm("")),
+        ("content/a.rhai", "fn link() { markdown(\"[b](b.md)\") }\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["SourceReference"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn mentions_under_base_paths_of_sources_and_of_assets() {
+    let tmp = site_of(&[
+        ("reuben.prod.toml", "base_url = \"https://x.io/blog/\"\n"),
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        ("data/x.toml", "a = \"/blog/a/\"\nsrc = \"content/a.md\"\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    let mut lines: Vec<usize> = plan
+        .notes
+        .iter()
+        .filter(|n| n.file == Path::new("data/x.toml"))
+        .map(|n| n.line)
+        .collect();
+    lines.sort();
+    assert_eq!(lines, [1, 2], "{:?}", plan.notes);
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/docs/index.md", &fm("")),
+        ("content/docs/pic.png", "png"),
+        ("data/x.toml", "pic = \"/docs/pic.png\"\n"),
+    ]);
+    let plan = planned(&tmp, "content/docs", "content/guide");
+    assert_eq!(
+        names(&plan.problems),
+        ["StaticReference"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn a_draft_link_the_site_has_already_isnt_new() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[w](@/wip/b.md)\n")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+        ("content/wip/b.md", &fm("")),
+        ("content/a.md", &fm("")),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/c.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+// Task 7: applying a plan.
+
+/// Every file under `root` with its bytes and, on Unix, its mode, in path order.
+fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>, u32)> {
+    let mut out: Vec<(PathBuf, Vec<u8>, u32)> = walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            let rel = e.path().strip_prefix(root).unwrap().to_path_buf();
+            (rel, std::fs::read(e.path()).unwrap(), mode(e.path()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn mode(_: &Path) -> u32 {
+    0
+}
+
+#[test]
+fn a_plan_with_problems_is_never_applied() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        ("content/a.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/wip/a.md");
+    assert!(!plan.problems.is_empty());
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::HasProblems)
+    ));
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn what_changed_or_an_earlier_stage_stops_the_apply() {
+    let files = [
+        ("content/index.md", fm("[a](@/a.md)\n")),
+        ("content/b.md", fm("[a](@/a.md)\n")),
+        ("content/a.md", fm("")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    // A file the plan edits is gone by the time it's applied.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    std::fs::remove_file(tmp.path().join("content/index.md")).unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Changed { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+    assert!(!tmp.path().join(".reuben-mv").exists());
+    // A stage left by an earlier run is never reused or removed.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    tmp.child(".reuben-mv").write_str("mine").unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::StageExists)
+    ));
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn applying_moves_edits_and_keeps_permissions() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("[a](@/a.md)\n")),
+        ("content/a.md", &fm("[i](@/index.md)\n")),
+        ("content/a.rhai", "fn f() { 1 }\n"),
+    ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(tmp.path().join("content/index.md"), perms).unwrap();
+    }
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    plan.apply(tmp.path()).unwrap();
+    let read = |p: &str| std::fs::read_to_string(tmp.path().join(p)).unwrap();
+    assert_eq!(read("content/index.md"), fm("[a](@/blog/a.md)\n"));
+    assert_eq!(
+        read("content/blog/a.md"),
+        "---\ntitle: T\naliases: [\"/a/\"]\n---\n[i](@/index.md)\n"
+    );
+    assert_eq!(read("content/blog/a.rhai"), "fn f() { 1 }\n");
+    assert!(!tmp.path().join("content/a.md").exists());
+    assert!(!tmp.path().join(".reuben-mv").exists());
+    #[cfg(unix)]
+    assert_eq!(mode(&tmp.path().join("content/index.md")) & 0o777, 0o640);
+}
+
+/// Every file `site` builds, keyed by its output path.
+fn built(root: &Path, out: &str) -> std::collections::BTreeMap<String, String> {
+    let out = root.parent().unwrap().join(out);
+    Site::load_and_build(
+        root,
+        &LoadOptions::default(),
+        &BuildOptions {
+            drafts: false,
+            out: out.clone(),
+            jobs: Some(1),
+        },
+    )
+    .unwrap_or_else(|f| panic!("{:?}", f.errors));
+    walkdir::WalkDir::new(&out)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .map(|e| {
+            let rel = e
+                .path()
+                .strip_prefix(&out)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (
+                rel,
+                String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).into_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_moved_site_builds_the_same_site_at_the_new_addresses() {
+    for (from, to) in [
+        ("content/a.md", "content/notes/a.md"),
+        ("content/docs", "content/guide"),
+    ] {
+        let outer = TempDir::new().unwrap();
+        let site = outer.child("site");
+        for (path, text) in [
+            (
+                "content/index.md",
+                fm("[a](@/a.md) [b](@/docs/b.md) [c](docs/index.md)\n\n![p](/img/p.png)\n"),
+            ),
+            ("content/a.md", fm("[b](docs/b.md) [home](@/index.md)\n")),
+            ("content/docs/index.md", fm("[b](b.md) [a](../a.md)\n")),
+            (
+                "content/docs/b.md",
+                fm("[up](index.md) [a](@/a.md) <a href=\"@/a.md\">raw</a>\n"),
+            ),
+            ("static/img/p.png", "png".to_string()),
+            (
+                "layouts/default.html",
+                "<main>{{ page.content }}</main>\n".to_string(),
+            ),
+        ] {
+            site.child(path).write_str(&text).unwrap();
+        }
+        let before = built(site.path(), "before");
+        let loaded = Site::load(site.path()).unwrap();
+        let (moved, _) = moved(&loaded, &request(from, to));
+        let plan = plan(&loaded, &request(from, to));
+        assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+        plan.apply(site.path()).unwrap();
+        let after = built(site.path(), "after");
+        let file_of = |url: &str| format!("{}index.html", &url[1..]);
+        let urls: Vec<(String, String)> = moved
+            .iter()
+            .filter(|m| m.kind == MovedKind::Page)
+            .map(|m| (m.prev_url.clone(), m.url.clone()))
+            .collect();
+        for (path, text) in &before {
+            if path == "sitemap.xml" || path == "_redirects" {
+                continue;
+            }
+            let new_path = urls
+                .iter()
+                .find(|(prev, _)| file_of(prev) == *path)
+                .map_or(path.clone(), |(_, url)| file_of(url));
+            let got = after
+                .get(&new_path)
+                .unwrap_or_else(|| panic!("{from}: no {new_path} in {:?}", after.keys()));
+            // Each moved URL put back, whole URLs only.
+            let mut back = got.clone();
+            for (prev, url) in &urls {
+                for attr in ["href", "src"] {
+                    back =
+                        back.replace(&format!("{attr}=\"{url}\""), &format!("{attr}=\"{prev}\""));
+                }
+            }
+            assert_eq!(&back, text, "{from}: {path}");
+        }
+        // The only new files are the redirect pages at each previous address, and the sitemap and redirects.
+        for path in after.keys() {
+            let expected = before.contains_key(path)
+                || urls
+                    .iter()
+                    .any(|(prev, url)| *path == file_of(url) || *path == file_of(prev))
+                || path == "sitemap.xml"
+                || path == "_redirects";
+            assert!(expected, "{from}: unexpected {path}");
+        }
+    }
+}
+
+// The final review's cases.
+
+#[test]
+fn apply_refuses_what_changed_since_the_plan() {
+    let files = [
+        ("content/index.md", fm("[a](@/a.md) [c](@/c.md)\n")),
+        ("content/a.md", fm("")),
+        ("content/c.md", fm("")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    // A destination that appeared.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    tmp.child("content/b.md").write_str("precious").unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Changed { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+    // A file the plan edits, changed.
+    let tmp = site_of(&files);
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    tmp.child("content/index.md")
+        .write_str(&fm("[x](@/c.md) [a](@/a.md)\n"))
+        .unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Changed { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+    assert!(!tmp.path().join(".reuben-mv").exists());
+    // A source that's gone: a sidecar, which nothing edits.
+    let tmp = site_of(&files);
+    tmp.child("content/c.rhai")
+        .write_str("fn f() { 1 }\n")
+        .unwrap();
+    let plan = planned(&tmp, "content/c.md", "content/d.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    std::fs::remove_file(tmp.path().join("content/c.rhai")).unwrap();
+    let before = tree(tmp.path());
+    assert!(matches!(
+        plan.apply(tmp.path()),
+        Err(ApplyError::Changed { .. })
+    ));
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn an_include_linking_to_a_new_draft_stops_the_move() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            "---\ntitle: T\n---\n{{ include(\"note.md\") }}\n",
+        ),
+        ("includes/note.md", "[a](@/a.md)\n"),
+        ("content/a.md", &fm("")),
+        ("content/wip/_dir.toml", "draft = true\n"),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/wip/a.md");
+    assert_eq!(names(&plan.problems), ["Draft"], "{:?}", plan.problems);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_layouts_are_read_and_never_replaced() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &fm("")),
+        (
+            "shared/page.html",
+            "<img src=\"/img/x.png\">{{ url_for(\"@/a.md\") }}{{ page.content }}",
+        ),
+        ("static/img/x.png", "png"),
+    ]);
+    std::fs::create_dir_all(tmp.path().join("layouts")).unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("shared/page.html"),
+        tmp.path().join("layouts/default.html"),
+    )
+    .unwrap();
+    let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["SourceReference"],
+        "{:?}",
+        plan.problems
+    );
+    // The link would be rewritten through the symbolic link, which `mv` doesn't follow.
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert_eq!(names(&plan.problems), ["Symlink"], "{:?}", plan.problems);
+}
+
+#[test]
+fn urls_in_stylesheet_strings_are_skipped() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "static/css/site.css",
+            ".b{content:\"url(\";background:url(../img/x.png)}\n",
+        ),
+        ("static/img/x.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert_eq!(
+        names(&plan.problems),
+        ["StaticReference"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn moving_onto_an_index_page_is_one_problem() {
+    let tmp = site_of(&[("content/index.md", &fm("")), ("content/a.md", &fm(""))]);
+    let plan = planned(&tmp, "content/a.md", "content/index.md");
+    assert_eq!(names(&plan.problems), ["FixedName"], "{:?}", plan.problems);
+}
+
+#[test]
+fn strings_in_image_set_are_read_as_urls() {
+    for css in [
+        ".b{background:image-set(\"../img/x.png\" 1x, \"../img/z.png\" 2x)}\n",
+        ".b{background:-webkit-image-set('../img/x.png' 1x)}\n",
+        ".b{background:IMAGE-SET(url(../img/x.png) 1x)}\n",
+    ] {
+        let tmp = site_of(&[
+            ("content/index.md", &fm("")),
+            ("static/css/site.css", css),
+            ("static/img/x.png", "png"),
+            ("static/img/z.png", "png"),
+        ]);
+        let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+        assert_eq!(
+            names(&plan.problems),
+            ["StaticReference"],
+            "{css}: {:?}",
+            plan.problems
+        );
+    }
+    // A string after the set is text again.
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "static/css/site.css",
+            ".b{background:image-set(\"../img/z.png\" 1x)}.c{content:\"../img/x.png\"}\n",
+        ),
+        ("static/img/x.png", "png"),
+        ("static/img/z.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+}
+
+#[test]
+fn a_stylesheet_with_non_ascii_text_is_read() {
+    let tmp = site_of(&[
+        ("content/index.md", &fm("")),
+        (
+            "static/css/site.css",
+            ".a::before{content:\"→\"}/* é€ */.b{background:url(../img/x.png)}€€€\n",
+        ),
+        ("static/img/x.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/img/x.png", "static/img/y.png");
+    assert_eq!(
+        names(&plan.problems),
+        ["StaticReference"],
+        "{:?}",
+        plan.problems
+    );
+}

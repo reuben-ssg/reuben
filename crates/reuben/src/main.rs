@@ -138,6 +138,21 @@ enum Command {
         #[arg(long)]
         env: Option<String>,
     },
+    /// Move a page, a folder or a static file, rewriting every link to it and keeping its previous address.
+    #[command(visible_alias = "move")]
+    Mv {
+        /// What to move, under `content/` or `static/`: relative to the site root, or to the current folder when
+        /// that's inside the site.
+        from: PathBuf,
+        /// Where it goes: a new path, or an existing folder to move it into.
+        to: PathBuf,
+        /// Site root, containing `content/` and optionally `static/`.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Print what would change, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print stylesheets that go with build output.
     #[command(subcommand)]
     Css(CssCommand),
@@ -199,6 +214,12 @@ fn main() -> ExitCode {
         } => check(&root, drafts, env, resolve(jobs), fail_on_warning),
         Command::Explain { page, root, env } => explain(&page, &root, env),
         Command::New { path, npm } => new_site(&path, npm),
+        Command::Mv {
+            from,
+            to,
+            root,
+            dry_run,
+        } => move_files(&from, &to, &root, dry_run),
         Command::Css(CssCommand::Highlight { theme }) => match highlight::theme_css(&theme) {
             Ok(css) => {
                 print!("{css}");
@@ -342,6 +363,172 @@ fn explain(page: &str, root: &Path, env: Option<String>) -> ExitCode {
         }
         Err(errors) => {
             print_errors(&errors, root);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `path` with `/` between its parts on every platform.
+fn slashed(path: &Path) -> String {
+    #[cfg(windows)]
+    return path.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    path.to_string_lossy().into_owned()
+}
+
+/// `from` and `to` relative to the site root: as given, or from the current folder when it's inside the site and
+/// `from` names something there.
+fn site_paths(root: &Path, from: &Path, to: &Path) -> (PathBuf, PathBuf) {
+    // Absolute paths inside the site are read from its root.
+    if from.is_absolute() || to.is_absolute() {
+        let roots: Vec<PathBuf> = [std::path::absolute(root).ok(), root.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let inside = |p: &Path| {
+            if !p.is_absolute() {
+                return Some(p.to_path_buf());
+            }
+            let p = lexical(p);
+            roots
+                .iter()
+                .find_map(|r| p.strip_prefix(r).ok().map(Path::to_path_buf))
+        };
+        if let (Some(f), Some(t)) = (inside(from), inside(to)) {
+            return (f, t);
+        }
+    }
+    let as_given = (from.to_path_buf(), to.to_path_buf());
+    let (Ok(root), Ok(cwd)) = (root.canonicalize(), std::env::current_dir()) else {
+        return as_given;
+    };
+    let Ok(cwd) = cwd.canonicalize() else {
+        return as_given;
+    };
+    let Ok(under) = cwd.strip_prefix(&root) else {
+        return as_given;
+    };
+    if under.as_os_str().is_empty() || !cwd.join(from).exists() {
+        return as_given;
+    }
+    // Lexically, so `..` stays inside what the user typed.
+    let join = |p: &Path| {
+        let mut out = under.to_path_buf();
+        for c in p.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    (join(from), join(to))
+}
+
+/// `p` with `.` and `..` worked out from its text alone.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A problem's text with the site root left off its paths.
+fn without_root(text: &str, root: &Path) -> String {
+    let mut out = text.to_string();
+    let roots = [Some(root.to_path_buf()), root.canonicalize().ok()];
+    for r in roots.into_iter().flatten() {
+        let prefix = format!("{}{}", r.display(), std::path::MAIN_SEPARATOR);
+        for lead in ["`", " ", "("] {
+            out = out.replace(&format!("{lead}{prefix}"), lead);
+        }
+        if let Some(rest) = out.strip_prefix(&prefix) {
+            out = rest.to_string();
+        }
+    }
+    out
+}
+
+/// `reuben mv`: plans the move, prints it, and makes it unless it's a dry run or has problems.
+fn move_files(from: &Path, to: &Path, root: &Path, dry_run: bool) -> ExitCode {
+    use reuben_core::mv::{MoveRequest, plan};
+    let site = match Site::load_with(root, &LoadOptions::default()) {
+        Ok(site) => site,
+        Err(errors) => {
+            print_errors(&errors, root);
+            eprintln!("{}", error_summary(&errors));
+            return ExitCode::FAILURE;
+        }
+    };
+    let (from, to) = site_paths(root, from, to);
+    let plan = plan(&site, &MoveRequest { from, to });
+    if !plan.problems.is_empty() {
+        for p in &plan.problems {
+            eprintln!("error: {}", without_root(&p.to_string(), root));
+        }
+        eprintln!(
+            "{}; nothing was moved",
+            plural(plan.problems.len(), "error", "errors")
+        );
+        return ExitCode::FAILURE;
+    }
+    let mut out = String::new();
+    for (from, to) in &plan.renames {
+        out.push_str(&format!("moved {} -> {}\n", slashed(from), slashed(to)));
+    }
+    // Link edits, by file and line; an alias is an insertion, listed with the aliases.
+    let mut texts: HashMap<&Path, String> = HashMap::new();
+    let mut edits: Vec<_> = plan.edits.iter().filter(|e| !e.range.is_empty()).collect();
+    edits.sort_by(|a, b| (&a.source, a.range.start).cmp(&(&b.source, b.range.start)));
+    for e in edits {
+        let text = texts
+            .entry(e.source.as_path())
+            .or_insert_with(|| std::fs::read_to_string(root.join(&e.source)).unwrap_or_default());
+        let line = text
+            .get(..e.range.start)
+            .map_or(0, |t| t.matches('\n').count() + 1);
+        let prev = text.get(e.range.clone()).unwrap_or("");
+        out.push_str(&format!(
+            "{}:{line}: {prev} -> {}\n",
+            slashed(&e.source),
+            e.text
+        ));
+    }
+    for (page, aliases) in &plan.aliases {
+        for alias in aliases {
+            out.push_str(&format!("alias {alias} added to {}\n", slashed(page)));
+        }
+    }
+    for n in &plan.notes {
+        out.push_str(&format!(
+            "note: {}:{}: {}\n",
+            slashed(&n.file),
+            n.line,
+            n.text
+        ));
+    }
+    if dry_run {
+        out.push_str("dry run: nothing was changed\n");
+        print!("{out}");
+        return ExitCode::SUCCESS;
+    }
+    match plan.apply(root) {
+        Ok(()) => {
+            print!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
             ExitCode::FAILURE
         }
     }

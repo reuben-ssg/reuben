@@ -77,7 +77,7 @@ pub struct Resolved {
     pub suffix: String,
 }
 
-fn has_scheme(s: &str) -> bool {
+pub(crate) fn has_scheme(s: &str) -> bool {
     let mut chars = s.chars();
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return false;
@@ -92,7 +92,7 @@ fn has_scheme(s: &str) -> bool {
     false
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -532,13 +532,14 @@ fn source_attr_values(html: &str) -> Vec<Range<usize>> {
 
 /// The byte range of each `href` or `src` attribute value in `html` that `keep` accepts.
 /// Only text inside a start tag counts, so prose that quotes an attribute is left alone.
-fn attr_values(html: &str, keep: fn(&str) -> bool) -> Vec<Range<usize>> {
+pub(crate) fn attr_values(html: &str, keep: fn(&str) -> bool) -> Vec<Range<usize>> {
     let bytes = html.as_bytes();
     let end = bytes.len();
     let blank = |b: u8| b.is_ascii_whitespace();
     let mut found = Vec::new();
     let mut i = 0;
-    while let Some(at) = html[i..].find('<') {
+    // A tag left open at the end steps `i` past it.
+    while let Some(at) = html.get(i..).and_then(|rest| rest.find('<')) {
         i += at + 1;
         if html[i..].starts_with("!--") {
             i = html[i..].find("-->").map_or(end, |e| i + e + 3);
