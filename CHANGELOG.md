@@ -16,10 +16,10 @@ A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` t
 `aliases` in a page's front matter lists the previous addresses that redirect to it, such as `["/2019/hello.html", "/posts/hello/"]`; each is one exact site-relative address with no `:token`, and Markdown pages and `.html` templates can set them, but a `_dir.toml` can't.
 `prev_address` sets a pattern, in the same syntax as `address`, for the address each Markdown page had before, in a `_dir.toml` or a page's own front matter.
 Set beside `address`, as in `address = "/:year/:month/:slug/"` with `prev_address = "/:year/:month/:day/:slug.html"`, it moves a folder to new addresses in one step, keeping each page reachable from its previous one.
-A previous address or an alias that is the page's own, or the other form of it such as `/about` for `/about/`, is skipped silently, since hosts already send that form to the page.
+A previous address or an alias that is exactly the page's own, or the other form of it such as `/about` for `/about/`, is skipped silently, since hosts already send that form to the page.
 Another page building that form, or redirecting from it, is still an error.
 A redirect from another page's other form, such as `/about` while that page is at `/about/`, is an error naming the page, since hosts send that address to it.
-An alias that is the page's own file only as macOS and Windows read it, such as `/ABOUT/` or `/about./` for `/about/`, gets no redirect and a warning, since its redirect page would replace the page there.
+An alias or previous address that is the page's own file only as macOS or Windows reads it, such as `/ABOUT/` (both) or `/about./` (Windows) for `/about/`, gets no redirect and a warning, since its redirect page would replace the page there.
 A page that `prev_address` can't give an address, such as one without a `date` under `:year`, gets no redirect and a warning in every build naming the page, the pattern and why, until it is given an `aliases` entry of its own.
 A from-address that is a built page or static file, or that two pages claim, is an error naming both, whether it is an alias or comes from `prev_address`.
 Each redirect is written two ways, under a new `[redirects]` table whose `rules` and `pages` are both on by default.
@@ -95,6 +95,7 @@ Criterion reports no significant change on the `build` benchmark at any size or 
 
 A page, static file or redirect under `__Reuben/` or any other case of the dev server's `__reuben/` folder is now an error too, since on macOS and Windows it is the same folder.
 Output names that differ only by trailing dots or spaces, such as `notes./` and `notes/`, now collide as they do on Windows, which drops them, and `__reuben./` is reserved like `__reuben/`.
+An address or alias with a folder or file name of only dots or spaces, which Windows can't create, is now an error.
 The `shadowed-function` warning now also catches a method-style function that uses `this`, such as `fn len() { this.len() }`, which replaces the built-in `len` for method calls.
 A failing include is no longer reported for pages under a broken `_dir.toml`, whose own errors are already hidden, so the `_dir.toml` error stands alone.
 A sidecar function is now hidden from blocks only when it has the name and number of parameters of one of Reuben's helpers, so `fn escape(text, quote)` is callable from a block while `fn escape(text)` still is not.

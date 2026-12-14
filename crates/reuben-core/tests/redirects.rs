@@ -100,17 +100,20 @@ fn prev_address_gives_each_page_its_previous_address() {
 
 #[test]
 fn prev_address_equal_to_the_address_is_dropped() {
-    for prev in ["/blog/:slug/", "/Blog/:slug/"] {
-        let tmp = site_of(&[
-            (
-                "content/blog/_dir.toml",
-                &format!("address = \"/blog/:slug/\"\nprev_address = \"{prev}\"\n"),
-            ),
-            ("content/blog/hello.md", &page("hello")),
-        ]);
-        let site = load(&tmp);
-        assert_eq!(redirects(&site, "blog/hello.md"), None, "{prev}");
-    }
+    let dir = |prev: &str| format!("address = \"/blog/:slug/\"\nprev_address = \"{prev}\"\n");
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", &dir("/blog/:slug/")),
+        ("content/blog/hello.md", &page("hello")),
+    ]);
+    assert_eq!(redirects(&load(&tmp), "blog/hello.md"), None);
+    // Another case is kept on the page, so the build can warn that it gets no redirect.
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", &dir("/Blog/:slug/")),
+        ("content/blog/hello.md", &page("hello")),
+    ]);
+    let site = load(&tmp);
+    let r = redirects(&site, "blog/hello.md").expect("redirects");
+    assert_eq!(r.prev.as_deref(), Some("/Blog/hello/"));
 }
 
 #[test]
@@ -1084,21 +1087,66 @@ fn an_alias_that_is_its_own_page_in_another_case_warns() {
     let tmp = site_of(&[(
         "content/about.md",
         &fm(
-            "aliases: [\"/ABOUT/\", \"/about./\", \"/about/index.html\"]",
+            "aliases: [\"/ABOUT/\", \"/ABOUT/\", \"/about./\", \"/about/index.html\"]",
             "a",
         ),
     )]);
     let report = build_report(&tmp);
-    let warning = |from: &str| {
+    let warning = |from: &str, differs: &str, there: &str| {
         format!(
-            "content/about.md gets no redirect from `{from}`, which names its own file on macOS and Windows, \
-             where case and trailing dots are ignored, though its address is `/about/`: a host that tells the two \
-             apart serves nothing there; remove it, or give the page an address of its own"
+            "content/about.md gets no redirect from `{from}`, which differs from its address `/about/` {differs}, \
+             so {there} it is the page's own file: a host that tells the two apart serves nothing there; remove it, \
+             or give the page an address of its own"
         )
     };
-    assert_eq!(report.warnings, [warning("/ABOUT/"), warning("/about./")]);
+    assert_eq!(
+        report.warnings,
+        [
+            warning("/ABOUT/", "only by case", "on macOS and Windows"),
+            warning(
+                "/about./",
+                "only by case, trailing dots or spaces",
+                "on Windows"
+            ),
+        ]
+    );
     assert!(!tmp.path().join("dist/_redirects").exists());
     assert!(!tmp.path().join("dist/about./index.html").exists());
+}
+
+#[test]
+fn a_prev_address_that_is_each_page_in_another_case_warns() {
+    let tmp = site_of(&[
+        (
+            "content/blog/_dir.toml",
+            "prev_address = \"/Blog/:slug/\"\n",
+        ),
+        ("content/blog/x.md", &page("x")),
+    ]);
+    let report = build_report(&tmp);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].starts_with(
+            "content/blog/x.md gets no redirect from `/Blog/x/`, which differs from its address `/blog/x/` only by case"
+        ),
+        "{:?}",
+        report.warnings
+    );
+    assert!(!tmp.path().join("dist/_redirects").exists());
+}
+
+#[test]
+fn a_name_of_only_dots_or_spaces_is_an_error() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("aliases: [\"/ /x/\"]", "a")),
+        ("content/b.md", &fm("address: \"/.../\"", "b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for e in errors.iter() {
+        let message = e.to_string();
+        assert!(message.contains("only dots or spaces"), "{message}");
+    }
 }
 
 #[test]

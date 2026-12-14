@@ -1049,8 +1049,7 @@ impl Site {
         let stager = stage.map(|dir| Stage::new(dir.to_path_buf()));
         let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
         let ids_now = |page: &Page| {
-            !colliding.is_empty()
-                && colliding.contains(&page.route.file.to_string_lossy().to_lowercase())
+            !colliding.is_empty() && colliding.contains(output_key(&page.route.file).as_ref())
         };
         // Writes a rendered page except CSS to the stage, if there is one, keeping none of its text. In a session it
         // also returns the hash of what it wrote, for the next cached build to compare with. A fresh page's text comes
@@ -1412,19 +1411,31 @@ impl Site {
                     name(p),
                 ));
             }
-            // A previous address that is the page's own file only as macOS and Windows read it gets no redirect: its page would replace the
-            // page on macOS and Windows, and a rule could send the page to itself on a host that ignores case.
+            // An alias or previous address that is the page's own file only as macOS or Windows reads it gets no
+            // redirect: its page would replace the page there, and a rule could send the page to itself on a host
+            // that ignores case.
+            let mut named: Vec<&str> = Vec::new();
             for from in r.aliases.iter().chain(r.prev.as_ref()) {
                 let file = route_for_address(from).file;
-                if file != p.route.file && same_file(&file, &p.route.file) {
-                    warnings.push(format!(
-                        "{} gets no redirect from `{from}`, which names its own file on macOS and Windows, \
-                         where case and trailing dots are ignored, though its address is `{}`: a host that tells \
-                         the two apart serves nothing there; remove it, or give the page an address of its own",
-                        name(p),
-                        p.route.url,
-                    ));
+                if file == p.route.file
+                    || !same_file(&file, &p.route.file)
+                    || named.contains(&&**from)
+                {
+                    continue;
                 }
+                named.push(from);
+                let lower = |f: &Path| f.to_string_lossy().to_lowercase();
+                let (differs, there) = match lower(&file) == lower(&p.route.file) {
+                    true => ("only by case", "on macOS and Windows"),
+                    false => ("only by case, trailing dots or spaces", "on Windows"),
+                };
+                warnings.push(format!(
+                    "{} gets no redirect from `{from}`, which differs from its address `{}` {differs}, so {there} \
+                     it is the page's own file: a host that tells the two apart serves nothing there; remove it, \
+                     or give the page an address of its own",
+                    name(p),
+                    p.route.url,
+                ));
             }
         }
         // A redirect from a dated page's 0.6 address resolves its warning; the files are gathered only when some
@@ -2280,8 +2291,8 @@ impl Site {
     }
 
     /// Fails if two sources (pages or static files) would write the same output file, or if a redirect's file is one
-    /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths, lowercased; a
-    /// redirect never joins them, as it is simply not written.
+    /// of theirs or clashes with one as a file or folder. Also returns the colliding output paths as their
+    /// [`output_key`]s; a redirect never joins them, as it is simply not written.
     fn check_collisions(
         &self,
         pages: &[&Page],
@@ -3295,7 +3306,9 @@ fn place(
                 check_file_names(&file).map(|()| (a, file))
             });
             match prev {
-                Ok((_, file)) if same_file(&file, &route.file) => (None, None),
+                // Only the exact file is dropped quietly; a variant of it in case or trailing dots is kept, gets
+                // no redirect from `redirects::collect`, and is named by a warning.
+                Ok((_, file)) if file == route.file => (None, None),
                 Ok((a, _)) => (Some(a.into_boxed_str()), None),
                 Err(e) => {
                     // Named from the site root, as the warning it becomes names the page: `prev_address` is only
@@ -3437,6 +3450,19 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Every folder and file name in an output path is a plain name, which no `\` or `:` is in.
 pub(crate) fn check_file_names(file: &Path) -> Result<(), String> {
+    let empty = file.components().find_map(|c| match c {
+        Component::Normal(s) => {
+            let s = s.to_string_lossy();
+            windows_name(&s).is_empty().then(|| s.into_owned())
+        }
+        _ => None,
+    });
+    if let Some(name) = empty {
+        return Err(format!(
+            "the address builds to `{}`, and `{name}` is only dots or spaces, which Windows can't use as a name",
+            file.display()
+        ));
+    }
     let bad = file.components().find_map(|c| match c {
         Component::Normal(s) => {
             let s = s.to_string_lossy();
@@ -4769,5 +4795,28 @@ mod tests {
                 .any(|m| m.contains("Variable not found: global::collections")),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn output_keys_read_names_as_windows_does() {
+        let key = |p: &str| output_key(Path::new(p)).into_owned();
+        assert!(matches!(
+            output_key(Path::new("a/b.html")),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(output_key(Path::new("a..html")), Cow::Borrowed(_)));
+        assert_eq!(key("Notes/A.html"), "notes/a.html");
+        assert_eq!(key("notes./index.html"), "notes/index.html");
+        assert_eq!(key("notes /x. ."), "notes/x");
+        assert_eq!(key("Été./x.html"), "été/x.html");
+        assert_eq!(
+            key("a\\b./c"),
+            if cfg!(windows) { "a\\b\\c" } else { "a\\b/c" }
+        );
+        assert!(same_file(
+            Path::new("x./index.html"),
+            Path::new("X/index.html")
+        ));
+        assert!(!same_file(Path::new("x.html"), Path::new("x/index.html")));
     }
 }
