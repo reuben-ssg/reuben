@@ -1019,6 +1019,7 @@ impl Site {
         let (mut collision_errors, colliding) =
             self.check_collisions(&pages, opts.drafts, &redirects);
         errors.append(&mut collision_errors);
+        let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
         let collections = if self.collections_named {
             let (collections, mut collection_errors) =
@@ -2393,7 +2394,12 @@ fn redirect_clashes(
         }
     }
     let mut errors = Vec::new();
-    for (r, sources) in redirects.iter().zip(named) {
+    // One page's spellings of one file, such as `/x` and `/x.html`, clash once, named by the first in `from` order.
+    let mut reported: HashSet<(&Path, &str)> = HashSet::new();
+    for ((r, sources), key) in redirects.iter().zip(named).zip(&keys) {
+        if !reported.insert((r.page.source.as_path(), key)) {
+            continue;
+        }
         if is_reserved(&r.file) {
             errors.push(Error::new(
                 &r.page.source,

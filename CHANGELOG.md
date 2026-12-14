@@ -17,6 +17,7 @@ A date-prefixed file name such as `2024-05-01-hello.md` sets the page's `date` t
 `prev_address` sets a pattern, in the same syntax as `address`, for the address each Markdown page had before, in a `_dir.toml` or a page's own front matter.
 Set beside `address`, as in `address = "/:year/:month/:slug/"` with `prev_address = "/:year/:month/:day/:slug.html"`, it moves a folder to new addresses in one step, keeping each page reachable from its previous one.
 A previous address or an alias that is the page's own, or the other form of it such as `/about` for `/about/`, is skipped silently, since hosts already send that form to the page.
+Another page building that form, or redirecting from it, is still an error.
 A page that `prev_address` can't give an address, such as one without a `date` under `:year`, gets no redirect and a warning in every build naming the page, the pattern and why, until it is given an `aliases` entry of its own.
 A from-address that is a built page or static file, or that two pages claim, is an error naming both, whether it is an alias or comes from `prev_address`.
 Each redirect is written two ways, under a new `[redirects]` table whose `rules` and `pages` are both on by default.

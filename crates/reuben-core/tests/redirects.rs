@@ -815,3 +815,116 @@ fn two_spellings_of_one_file_give_a_rule_each() {
         assert_eq!(tmp.path().join("dist/x.html").is_file(), pages);
     }
 }
+
+#[test]
+fn an_alias_of_its_own_other_form_still_clashes() {
+    // Another page builds the file, so hosts don't send `/about` to the page at `/about/`.
+    let tmp = site_of(&[
+        ("content/about.md", &fm("aliases: [\"/about\"]", "a")),
+        ("content/b.md", &fm("address: /about", "b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectOverPage { from, page },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectOverPage, got {errors:?}");
+    };
+    assert!(path.ends_with("content/about.md"), "{path:?}");
+    assert_eq!(from, "/about");
+    assert!(page.ends_with("content/b.md"), "{page:?}");
+
+    // Another page redirects from it.
+    let tmp = site_of(&[
+        ("content/about.md", &fm("aliases: [\"/about\"]", "a")),
+        ("content/c.md", &fm("aliases: [\"/about\"]", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectConflict { from, others },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectConflict, got {errors:?}");
+    };
+    assert!(path.ends_with("content/about.md"), "{path:?}");
+    assert_eq!(from, "/about");
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert!(others[0].ends_with("content/c.md"), "{others:?}");
+}
+
+#[test]
+fn spellings_of_one_file_from_two_pages_conflict() {
+    let tmp = site_of(&[
+        ("content/a.md", &fm("aliases: [\"/x\"]", "a")),
+        ("content/b.md", &fm("aliases: [\"/x.html\"]", "b")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectConflict { others, .. },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectConflict, got {errors:?}");
+    };
+    assert!(path.ends_with("content/a.md"), "{path:?}");
+    assert!(others[0].ends_with("content/b.md"), "{others:?}");
+}
+
+#[test]
+fn spellings_of_one_file_over_a_page_are_one_error() {
+    let tmp = site_of(&[
+        ("content/x.md", &fm("address: /x", "x")),
+        (
+            "content/c.md",
+            &fm("aliases: [\"/x\", \"/x.html\", \"/X\"]", "c"),
+        ),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectOverPage { from, page },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectOverPage, got {errors:?}");
+    };
+    assert!(path.ends_with("content/c.md"), "{path:?}");
+    assert_eq!(from, "/X");
+    assert!(page.ends_with("content/x.md"), "{page:?}");
+}
+
+#[test]
+fn a_redirect_folder_clash_names_every_page_inside_once() {
+    let tmp = site_of(&[
+        (
+            "content/a.md",
+            &fm("aliases: [\"/a.html\", \"/A.html\"]", "a"),
+        ),
+        ("content/b.md", &fm("aliases: [\"/a.html/x/\"]", "b")),
+        ("content/c.md", &fm("aliases: [\"/a.html/y/\"]", "c")),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            kind: ErrorKind::RedirectFolderConflict { inside, .. },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectFolderConflict, got {errors:?}");
+    };
+    assert!(path.ends_with("content/a.md"), "{path:?}");
+    assert_eq!(inside.len(), 2, "{inside:?}");
+    let message = errors[0].to_string();
+    assert!(message.contains(" and "), "{message}");
+    assert!(message.contains("c.md redirect from inside"), "{message}");
+}

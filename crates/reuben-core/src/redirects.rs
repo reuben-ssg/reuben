@@ -36,11 +36,21 @@ pub(crate) struct Redirect<'a> {
     /// The file `from` is served from, with the platform's separators like a page's own file.
     pub file: PathBuf,
     pub page: &'a Page,
+    /// The other form of the page's own address, which hosts already send to the page: it is checked for clashes
+    /// like any redirect, then dropped by `written`, so it gets no rule and no page.
+    pub implicit: bool,
 }
 
-/// Every page's aliases then its `prev`, except those whose file is the page's own or that of its address's other
-/// form, merged per page and address as written and sorted by `from`; and an error for each file that two pages
-/// redirect from. Two spellings of one file, such as `/x` and `/x.html`, are a redirect each, so each gets its rule.
+/// The redirects that are written out, leaving the implicit ones that only took part in the clash checks.
+pub(crate) fn written(mut redirects: Vec<Redirect<'_>>) -> Vec<Redirect<'_>> {
+    redirects.retain(|r| !r.implicit);
+    redirects
+}
+
+/// Every page's aliases then its `prev`, except those whose file is the page's own, merged per page and address as
+/// written and sorted by `from`; and an error for each file that two pages redirect from. Two spellings of one file,
+/// such as `/x` and `/x.html`, are a redirect each, so each gets its rule. The other form of the page's own address
+/// is kept as `implicit`, so a clash over it is still an error.
 pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>) {
     let mut redirects: Vec<Redirect<'a>> = Vec::new();
     for &page in pages {
@@ -52,14 +62,20 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
         let froms = r.aliases.iter().chain(r.prev.as_ref()).map(|a| &**a);
         for from in froms {
             let file = route_for_address(from).file;
-            // Hosts, and `serve`, already send the other form of a page's address to the page. It is compared as
-            // written, since `/a.html` shares a file with `/a` but no host sends it to the page at `/a/`.
-            let own = same_file(&file, &page.route.file)
-                || other_form.as_deref() == Some(from.to_lowercase().as_str());
-            if own || redirects[first..].iter().any(|p| p.from == from) {
+            if same_file(&file, &page.route.file)
+                || redirects[first..].iter().any(|p| p.from == from)
+            {
                 continue;
             }
-            redirects.push(Redirect { from, file, page });
+            // Hosts, and `serve`, already send the other form of a page's address to the page. It is compared as
+            // written, since `/a.html` shares a file with `/a` but no host sends it to the page at `/a/`.
+            let implicit = other_form.as_deref() == Some(from.to_lowercase().as_str());
+            redirects.push(Redirect {
+                from,
+                file,
+                page,
+                implicit,
+            });
         }
     }
     redirects.sort_by(|a, b| a.from.cmp(b.from));
@@ -131,6 +147,8 @@ fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
 
 /// The most static rules Cloudflare Pages reads from `_redirects`; Netlify reads more, so more is only a warning.
 pub(crate) const CLOUDFLARE_RULES: usize = 2000;
+// The warning writes it with a thousands comma, as `{},{:03}`.
+const _: () = assert!(CLOUDFLARE_RULES >= 1000 && CLOUDFLARE_RULES < 1_000_000);
 
 /// The `_redirects` text and how many rules it holds: `existing` first, byte for byte, with a `\n` added only if it
 /// doesn't end with one, then a `<from> <to> 301` rule per redirect in from-address order, each address percent-encoded
@@ -141,11 +159,8 @@ pub(crate) fn rules_text(
     existing: Option<&str>,
 ) -> (String, usize) {
     let base = base_path.trim_end_matches('/');
-    // `collect` sorts already, so this only sorts a list that comes some other way.
     let mut sorted: Vec<&Redirect> = redirects.iter().collect();
-    if !sorted.is_sorted_by(|a, b| a.from <= b.from) {
-        sorted.sort_by(|a, b| a.from.cmp(b.from));
-    }
+    sorted.sort_by(|a, b| a.from.cmp(b.from));
     let mut out = String::new();
     let mut count = redirects.len();
     if let Some(text) = existing.filter(|t| !t.is_empty()) {
