@@ -292,7 +292,7 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
         false => fixed_names(&[&from, &dest], problems),
     }
     // A config file names what it includes by path, and `mv` doesn't rewrite config files.
-    for file in &site.config.files {
+    for file in &config_files(site) {
         let rel = file.strip_prefix(root).unwrap_or(file);
         if rel.starts_with(&from) {
             problems.push(MoveProblem::ConfigFile {
@@ -837,24 +837,45 @@ fn relative_url(from: &[String], to: &str) -> String {
 /// first, so `/repo/` is tried before `/`.
 fn base_paths(site: &Site) -> Vec<String> {
     let mut bases = vec![check::base_path(&site.config.base_url)];
-    if let Ok(entries) = fs::read_dir(&site.root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(env) = name
-                .strip_prefix("reuben.")
-                .and_then(|n| n.strip_suffix(".toml"))
-            else {
-                continue;
-            };
-            if let Ok(config) = config::load(&site.root, &[env.to_string()]) {
-                bases.push(check::base_path(&config.base_url));
-            }
+    for env in env_names(site) {
+        if let Ok(config) = config::load(&site.root, &[env]) {
+            bases.push(check::base_path(&config.base_url));
         }
     }
     bases.push("/".into());
     bases.sort_by_key(|b| std::cmp::Reverse(b.len()));
     bases.dedup();
     bases
+}
+
+/// The `<name>` of each `reuben.<name>.toml` at the site's top.
+fn env_names(site: &Site) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(&site.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let env = name.strip_prefix("reuben.")?.strip_suffix(".toml")?;
+            Some(env.to_string())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every config file a build reads, with or without an environment: `reuben.toml`'s and each environment's
+/// includes. An environment that fails to load still names the files it read.
+fn config_files(site: &Site) -> Vec<PathBuf> {
+    let mut files = site.config.files.clone();
+    for env in env_names(site) {
+        for file in config::load_traced(&site.root, &[env], false).1.files {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    files
 }
 
 /// Every file with links in it that `mv` rewrites, as (path relative to the root, how to read it, its page).
@@ -1796,7 +1817,7 @@ fn mentions(
         files.extend(configs);
     }
     // Included config files may live anywhere in the site.
-    for file in &site.config.files {
+    for file in &config_files(site) {
         let rel = file.strip_prefix(root).unwrap_or(file).to_path_buf();
         if !files.contains(&rel) {
             files.push(rel);

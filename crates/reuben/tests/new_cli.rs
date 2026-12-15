@@ -230,8 +230,9 @@ fn new_writes_exactly_these_files() {
          # Write a sitemap.xml listing every page.\n\
          # sitemap = true\n\
          \n\
-         # Paths the build never reads, relative to the site; setting this replaces the default, which skips dot files in content/.\n\
-         # ignore = [\"content/**/.*\", \"content/drafts\"]\n\
+         # Paths the build never reads, relative to the site; this is the default, which skips dot files in content/.\n\
+         # Setting it replaces the default, so keep \"content/**/.*\" when you add a path such as \"content/drafts\".\n\
+         # ignore = [\"content/**/.*\"]\n\
          \n\
          # Highlight fenced code blocks at build time; the colours come from a stylesheet made with `reuben css highlight`.\n\
          # [markdown]\n\

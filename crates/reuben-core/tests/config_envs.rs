@@ -86,7 +86,16 @@ fn bad_environment_names_are_errors() {
             .collect();
         assert_eq!(messages.len(), 1, "{name}: {messages:#?}");
         assert!(messages[0].contains("environment name"), "{messages:#?}");
+        assert!(messages[0].contains("--env"), "{messages:#?}");
     }
+}
+
+#[test]
+fn a_bad_environment_name_is_blamed_on_the_site_not_reuben_toml() {
+    let tmp = site(&[]);
+    let errs = errors(&tmp, &["../x"]);
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert_eq!(errs[0].path, tmp.path(), "{errs:#?}");
 }
 
 #[test]

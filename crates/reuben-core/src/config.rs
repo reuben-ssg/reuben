@@ -1,7 +1,7 @@
 //! Site configuration from `reuben.toml`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use reuben_a11y::{Rule, RuleSet};
 use serde_json::{Map, Value};
@@ -234,10 +234,11 @@ fn load_from(
     let mut chain = Vec::new();
     merge_file(reader, &mut layered, root, &path, &mut chain);
     for env in envs {
+        // Named on the command line, not in a file, so it's blamed on the site.
         if let Err(message) = env_name(env) {
             reader
                 .errors
-                .push(Error::new(&path, ErrorKind::Config(message)));
+                .push(Error::new(root, ErrorKind::Config(message)));
             continue;
         }
         let file = root.join(format!("reuben.{env}.toml"));
@@ -270,6 +271,25 @@ fn load_from(
     }
 }
 
+/// `path` under `root` as given, when it leads inside the site by another path (a full path to a theme in the site),
+/// so `ignore` and the names in errors treat it as the site's own.
+fn under_root(root: &Path, path: PathBuf) -> PathBuf {
+    let plain = path.strip_prefix(root).is_ok_and(|rel| {
+        rel.components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    });
+    if plain {
+        return path;
+    }
+    let (Ok(real_root), Ok(real)) = (root.canonicalize(), path.canonicalize()) else {
+        return path;
+    };
+    match real.strip_prefix(&real_root) {
+        Ok(rel) => root.join(rel),
+        Err(_) => path,
+    }
+}
+
 /// The merged layers, checked and turned into a [`Config`].
 fn finish(
     root: &Path,
@@ -282,7 +302,7 @@ fn finish(
     let path = path.to_path_buf();
     let mut errors = Vec::new();
     let raw = sections(&layered, &source_paths, &path, &mut errors);
-    let theme = raw.theme.map(|t| root.join(t));
+    let theme = raw.theme.map(|t| under_root(root, root.join(t)));
     if let Some(theme) = &theme
         && !theme.is_dir()
     {
@@ -482,7 +502,7 @@ fn blame_at(layered: &Layered, key: &str) -> Option<PathBuf> {
 fn env_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
         return Err(format!(
-            "`{name}` isn't an environment name: it names `reuben.<name>.toml`, so it can't be empty, start with `.` or hold `/` or `\\`"
+            "`--env {name}`: `{name}` isn't an environment name: it names `reuben.<name>.toml`, so it can't be empty, start with `.` or hold `/` or `\\`"
         ));
     }
     Ok(())

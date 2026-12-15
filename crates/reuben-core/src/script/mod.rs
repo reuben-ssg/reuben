@@ -392,6 +392,7 @@ impl ScriptEngine {
         includes.copy_site_scope(&self.includes);
         self.includes = Arc::new(includes);
         include::register(&mut self.engine, self.includes.clone());
+        helpers::register_load_data(&mut self.engine, &roots.site, roots.ignore.clone());
         let mut errors = Vec::new();
         let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())

@@ -200,6 +200,64 @@ fn a_theme_inside_the_site_is_matched() {
     assert!(tmp.path().join("dist/y.txt").is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_theme_inside_the_site_named_by_another_path_is_matched() {
+    let outer = TempDir::new().unwrap();
+    let real = outer.path().join("site");
+    fs::create_dir_all(real.join("content")).unwrap();
+    fs::create_dir_all(real.join("theme/static")).unwrap();
+    // The theme by its full path, and the site through a link, so neither path starts with the other.
+    let theme = real.join("theme").canonicalize().unwrap();
+    fs::write(
+        real.join("reuben.toml"),
+        format!(
+            "theme = {:?}\nignore = [\"theme/static/x.txt\"]\n",
+            theme.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(real.join("content/index.md"), page("home")).unwrap();
+    fs::write(real.join("theme/static/x.txt"), "x").unwrap();
+    let root = outer.path().join("link");
+    std::os::unix::fs::symlink(&real, &root).unwrap();
+    build(&root).unwrap();
+    assert!(!root.join("dist/x.txt").exists());
+}
+
+#[test]
+fn a_theme_named_through_the_parent_folder_is_matched() {
+    let outer = TempDir::new().unwrap();
+    let root = outer.path().join("site");
+    fs::create_dir_all(root.join("content")).unwrap();
+    fs::create_dir_all(root.join("theme/static")).unwrap();
+    fs::write(
+        root.join("reuben.toml"),
+        "theme = \"../site/theme\"\nignore = [\"theme/static/x.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(root.join("content/index.md"), page("home")).unwrap();
+    fs::write(root.join("theme/static/x.txt"), "x").unwrap();
+    build(&root).unwrap();
+    assert!(!root.join("dist/x.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_theme_folder_is_matched_by_its_own_name() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "theme = \"theme\"\nignore = [\"theme/static/x.txt\"]\n",
+        ),
+        ("content/index.md", &page("home")),
+        ("vendor/t/static/x.txt", "x"),
+    ]);
+    std::os::unix::fs::symlink(tmp.path().join("vendor/t"), tmp.path().join("theme")).unwrap();
+    build(tmp.path()).unwrap();
+    assert!(!tmp.path().join("dist/x.txt").exists());
+}
+
 #[test]
 fn an_ignored_css_import_is_an_error() {
     let tmp = site(&[
@@ -247,4 +305,74 @@ fn a_build_skips_editor_temp_files() {
     ] {
         assert!(!dist.join(skipped).exists(), "{skipped}");
     }
+}
+
+#[test]
+fn load_data_of_an_ignored_or_temp_file_is_an_error_naming_why() {
+    let tmp = site(&[
+        ("reuben.toml", ""),
+        (
+            "content/a.md",
+            &page("{{ load_data(\"content/.notes/x.json\").v }}"),
+        ),
+        ("content/b.md", &page("{{ load_data(\"./data/x.tmp\").v }}")),
+        ("content/.notes/x.json", "{\"v\":\"SECRET\"}"),
+        ("data/x.tmp", "{\"v\":\"TEMP\"}"),
+    ]);
+    let err = build(tmp.path()).unwrap_err();
+    assert!(
+        err.contains("content/.notes/x.json") && err.contains("content/**/.*"),
+        "{err}"
+    );
+    assert!(err.contains("x.tmp") && err.contains("temp file"), "{err}");
+}
+
+#[test]
+fn load_data_of_a_kept_file_still_reads_it() {
+    let tmp = site(&[
+        ("reuben.toml", "ignore = [\"content/drafts\"]\n"),
+        ("content/index.md", &page("hi")),
+        ("content/.notes/x.json", "{\"v\":\"KEPT\"}"),
+        (
+            "layouts/default.html",
+            "{{ content }} {{ load_data(\"content/.notes/x.json\").v }}\n",
+        ),
+    ]);
+    build(tmp.path()).unwrap();
+    let out = fs::read_to_string(tmp.path().join("dist/index.html")).unwrap();
+    assert!(out.contains("KEPT"), "{out}");
+}
+
+#[test]
+fn load_data_of_a_missing_ignored_file_names_the_glob() {
+    let tmp = site(&[
+        ("reuben.toml", ""),
+        (
+            "content/a.md",
+            &page("{{ load_data(\"content/.notes/gone.json\").v }}"),
+        ),
+    ]);
+    let err = build(tmp.path()).unwrap_err();
+    assert!(err.contains("content/**/.*"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn load_data_through_a_link_into_an_ignored_folder_is_an_error() {
+    let tmp = site(&[
+        ("reuben.toml", ""),
+        (
+            "content/a.md",
+            &page("{{ load_data(\"data/link/x.json\").v }}"),
+        ),
+        ("content/.notes/x.json", "{\"v\":\"SECRET\"}"),
+    ]);
+    fs::create_dir_all(tmp.path().join("data")).unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/.notes"),
+        tmp.path().join("data/link"),
+    )
+    .unwrap();
+    let err = build(tmp.path()).unwrap_err();
+    assert!(err.contains("content/**/.*"), "{err}");
 }

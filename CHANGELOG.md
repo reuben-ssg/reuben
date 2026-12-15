@@ -51,8 +51,8 @@ An environment file, and any file a glob includes, can hold `include` globs of i
 
 `ignore` in `reuben.toml` lists globs of site paths that no build, check or `serve` reads, such as `ignore = ["content/drafts", "static/**/*.psd"]`; a folder it matches is skipped whole, and a trailing `/` or leading `./` is allowed.
 `*` matches within one name and `**` across folders, and setting `ignore` replaces the default, `["content/**/.*"]`, which skips dot files and folders under `content/` as before.
-An ignored layout, include or module counts as missing, so the theme's is used; a link to an ignored page is broken, and a CSS `@import` of an ignored file is an error.
-`reuben mv` refuses a move from or to an ignored path, a folder move that would ignore or stop ignoring a file inside it, and a move of a config file another config file includes, and finds mentions of what moves in every config file the site reads.
+An ignored layout, include or module counts as missing, so the theme's is used; a link to an ignored page is broken, and a CSS `@import` or `load_data()` of an ignored file is an error.
+`reuben mv` refuses a move from or to an ignored path, a folder move that would ignore or stop ignoring a file inside it, and a move of a config file another config file includes, and finds mentions of what moves in every config file the site reads, each environment's included.
 `reuben explain` of an ignored file says so and names the glob.
 
 ### Changed scripting
@@ -93,6 +93,7 @@ A link to an address that redirects, from a page's `aliases` or `prev_address`, 
 
 Dot files and folders in `data/`, `layouts/`, `includes/` and `modules/` are now read (breaking): only the default `ignore` glob, `content/**/.*`, skips dot paths; add `"data/**/.*"` and the like to `ignore` to skip them as before.
 Builds now skip editor temp files, `.#*`, `.goutputstream-*`, `*.kate-swp`, `*.swx` and `*.tmp`, as they skipped `*.swp` and `*~` (breaking for a site that publishes a `.tmp` file), and `serve` drops exactly those rather than every dot file.
+`load_data()` of an ignored path, which by default is any dot path under `content/`, or of an editor temp file is now an error naming why (breaking), where it read the file but `serve` missed its edits.
 
 A table whose only key is `include`, such as `x = { include = "a" }` in `[params]`, now includes that file (breaking); add a second key, or rename it, to keep it as a plain value.
 `include` at the top level of a config file is still a list of globs; a string there, in any config file, is now an error that points to include tables.
@@ -175,7 +176,7 @@ The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of 
 `config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
 `Config` gained `source_paths`, each included key's path inside its file, `files`, every config file read, and `ignore`, an `ignore::Ignore`, so struct literals no longer compile.
 `data::load` and `layout::find_layout` take the site's `Ignore`, `Layouts::new` takes it too, and `dirs::load` takes the site root and the `Ignore` in place of the `content/` folder (breaking).
-`mv::MoveProblem` gained `Ignored` and `ConfigFile`, and `ErrorKind` gained `Ignored`.
+`ErrorKind` gained `Ignored`.
 
 ## 0.6.0 (2026-12-07)
 

@@ -2100,6 +2100,42 @@ fn moving_an_included_config_file_is_refused() {
 }
 
 #[test]
+fn moving_a_config_file_only_an_environment_includes_is_refused() {
+    let tmp = site_of(&[
+        ("reuben.toml", ""),
+        (
+            "reuben.prod.toml",
+            "[params]\nn = { include = \"content/sec/nav.toml\" }\n",
+        ),
+        ("content/index.md", &page("")),
+        ("content/sec/a.md", &page("")),
+        ("content/sec/nav.toml", "a = 1\n"),
+    ]);
+    let (_, problems) = run(&tmp, "content/sec", "content/sec2");
+    assert!(
+        problems
+            .iter()
+            .any(|p| format!("{p:?}").starts_with("ConfigFile")
+                && p.to_string().contains("content/sec/nav.toml")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_mention_in_a_file_only_an_environment_includes_is_found() {
+    let tmp = site_of(&[
+        ("reuben.toml", ""),
+        ("reuben.prod.toml", "include = [\"conf/*.toml\"]\n"),
+        ("conf/links.toml", "[params]\nlogo = \"/logo.png\"\n"),
+        ("content/index.md", &page("")),
+        ("static/logo.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/logo.png", "static/img/logo.png");
+    let all = format!("{:?} {:?}", plan.problems, plan.notes);
+    assert!(all.contains("conf/links.toml"), "{all}");
+}
+
+#[test]
 fn a_mention_in_an_included_config_file_is_found() {
     let tmp = site_of(&[
         ("reuben.toml", "include = [\"conf/*.toml\"]\n"),

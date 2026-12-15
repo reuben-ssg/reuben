@@ -117,6 +117,9 @@ Add `--cached` to build from that folder and update it, which renders only what 
 Add `--clean` to delete `.reuben-cache/` and the output folder first.
 `--cached` can't be combined with `--clean`.
 
+A build skips editor temp files, and the paths that `ignore` in `reuben.toml` lists as globs, such as `ignore = ["content/**/.*", "content/drafts"]`.
+Setting `ignore` replaces its default, `["content/**/.*"]`, which skips dot files and folders under `content/`.
+
 ### `reuben serve`
 
 `reuben serve` builds the site in memory, serves it on `127.0.0.1`, rebuilds when a file changes and reloads the browser.
