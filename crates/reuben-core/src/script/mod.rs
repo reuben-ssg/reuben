@@ -348,6 +348,7 @@ impl ScriptEngine {
         let roots = Roots {
             site: site_root.to_path_buf(),
             theme: None,
+            ignore: Default::default(),
         };
         let modules = modules::ModuleRegistry::new(roots.clone(), include_files.clone());
         engine.set_module_resolver(modules.clone());
@@ -399,7 +400,12 @@ impl ScriptEngine {
         let mut names = std::collections::BTreeSet::new();
         for dir in &dirs {
             let (files, failed) = list_rhai_tree(dir);
-            names.extend(files);
+            names.extend(files.into_iter().filter(|rel| {
+                roots
+                    .ignore
+                    .ignores_at(&roots.site, &dir.join(rel))
+                    .is_none()
+            }));
             for e in failed {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     errors.push(Error::new(dir, e));
@@ -822,6 +828,7 @@ mod tests {
         Roots {
             site: dir.to_path_buf(),
             theme: None,
+            ignore: Default::default(),
         }
     }
 
@@ -890,6 +897,7 @@ mod tests {
         let roots = Roots {
             site: fixture(site),
             theme: theme.map(fixture),
+            ignore: Default::default(),
         };
         let mut engine = ScriptEngine::new(&roots.site);
         engine.load_modules(&roots).unwrap();

@@ -9,6 +9,7 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::error::{Error, ErrorKind};
+use crate::ignore::Ignore;
 use crate::merge::{Layered, toml_to_json};
 use crate::script::modules::watch_failed_modules;
 use crate::script::{FailedData, ScriptEngine};
@@ -31,20 +32,23 @@ enum Claim {
 /// A file that fails is reported and its key left out; the rest still load. A script that fails after importing a
 /// module that failed at load is reported too, and its key holds a value that a page reading it fails on without an
 /// error of its own, since the script's and the module's errors explain it.
-pub fn load(root: &Path, engine: &ScriptEngine, site: &Map) -> (SiteData, Vec<Error>) {
+pub fn load(
+    root: &Path,
+    engine: &ScriptEngine,
+    site: &Map,
+    ignore: &Ignore,
+) -> (SiteData, Vec<Error>) {
     let dir = root.join("data");
-    if !dir.is_dir() {
+    if !dir.is_dir() || ignore.ignores_at(root, &dir).is_some() {
         return (SiteData::default(), Vec::new());
     }
     let mut errors = Vec::new();
     let mut files = Vec::new();
-    // Hidden folders are pruned whole, so nothing inside them is read.
-    let visible =
-        |e: &walkdir::DirEntry| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.');
+    // Ignored folders are pruned whole, so nothing inside them is read.
     for entry in WalkDir::new(&dir)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(visible)
+        .filter_entry(ignore.keeps(root))
     {
         match entry {
             Ok(e) if e.file_type().is_file() && !is_junk(e.path()) => files.push(e.into_path()),
@@ -217,7 +221,12 @@ mod tests {
     use assert_fs::prelude::*;
 
     fn load_in(dir: &TempDir) -> Result<SiteData, Vec<Error>> {
-        match load(dir.path(), &ScriptEngine::new(dir.path()), &Map::new()) {
+        match load(
+            dir.path(),
+            &ScriptEngine::new(dir.path()),
+            &Map::new(),
+            &Ignore::default(),
+        ) {
             (data, errors) if errors.is_empty() => Ok(data),
             (_, errors) => Err(errors),
         }

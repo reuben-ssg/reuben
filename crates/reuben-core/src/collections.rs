@@ -318,6 +318,7 @@ mod tests {
             sources: Default::default(),
             source_paths: Default::default(),
             files: Vec::new(),
+            ignore: Default::default(),
         }
     }
 

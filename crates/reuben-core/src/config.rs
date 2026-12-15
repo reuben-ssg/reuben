@@ -32,6 +32,8 @@ pub struct Config {
     pub source_paths: BTreeMap<String, String>,
     /// Every config file read, in the order they were read.
     pub files: Vec<PathBuf>,
+    /// The `ignore` globs: site paths no build reads.
+    pub ignore: crate::ignore::Ignore,
 }
 
 /// The `[markdown]` table: every byte Reuben adds beyond the Markdown's own HTML is opt-in, except the accessibility
@@ -164,6 +166,7 @@ struct Raw {
     redirects: RedirectsConfig,
     #[serde(default)]
     a11y: A11yConfig,
+    ignore: Option<Vec<String>>,
 }
 
 fn read_layer(path: &Path) -> Result<Option<Map<String, Value>>, Error> {
@@ -339,6 +342,18 @@ fn finish(
             .unwrap_or(&path);
         errors.push(Error::new(blamed, ErrorKind::Config(problems.join("; "))));
     }
+    let ignore = match &raw.ignore {
+        None => crate::ignore::Ignore::default(),
+        Some(globs) => crate::ignore::Ignore::new(globs).unwrap_or_else(|problems| {
+            let blamed = blame_at(&layered, "ignore").unwrap_or_else(|| path.clone());
+            errors.extend(
+                problems
+                    .into_iter()
+                    .map(|p| Error::new(&blamed, ErrorKind::Config(p))),
+            );
+            crate::ignore::Ignore::default()
+        }),
+    };
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -358,10 +373,11 @@ fn finish(
         sources: layered.sources,
         source_paths,
         files,
+        ignore,
     })
 }
 
-const SECTIONS: [&str; 12] = [
+const SECTIONS: [&str; 13] = [
     "title",
     "base_url",
     "theme",
@@ -374,6 +390,7 @@ const SECTIONS: [&str; 12] = [
     "assets",
     "redirects",
     "a11y",
+    "ignore",
 ];
 
 /// The merged config as a [`Raw`], each top-level section checked on its own so one bad section hides no other; a

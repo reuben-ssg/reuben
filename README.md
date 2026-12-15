@@ -169,6 +169,7 @@ reuben mv content/docs content/guide --dry-run
 ```
 
 It lists every problem that would break the site, such as a script naming the page by its path, and then changes nothing; `--dry-run` prints the plan without making it.
+It reads `reuben.toml` without any environment, so an `ignore` set only in a `reuben.<name>.toml` doesn't apply to it.
 
 ## Linking to pages
 

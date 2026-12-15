@@ -419,6 +419,42 @@ fn serve_ignores_editor_swap_files() {
 }
 
 #[test]
+fn serve_ignores_edits_under_an_ignored_folder_and_temp_files_in_static() {
+    let tmp = site("Hello");
+    tmp.child("reuben.toml")
+        .write_str("ignore = [\"content/wip\"]\n")
+        .unwrap();
+    tmp.child("content/wip").create_dir_all().unwrap();
+    tmp.child("static").create_dir_all().unwrap();
+    let serve = start(tmp.path());
+    tmp.child("content/wip/a.md").write_str(&page("W")).unwrap();
+    tmp.child("static/.#a.css").write_str("lock").unwrap();
+    tmp.child("static/a.css.kate-swp")
+        .write_str("swap")
+        .unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        serve.stdout.try_recv().is_err(),
+        "an ignored or temp file caused a rebuild"
+    );
+}
+
+#[test]
+fn serve_rebuilds_on_a_static_dot_file_edit() {
+    let tmp = site("Hello");
+    tmp.child("static").create_dir_all().unwrap();
+    let serve = start(tmp.path());
+    tmp.child("static/.htaccess")
+        .write_str("Options -Indexes\n")
+        .unwrap();
+    wait_rebuilt(&serve);
+    assert_eq!(
+        get(serve.port, "/.htaccess").map(|(_, b)| b),
+        Some("Options -Indexes\n".to_string())
+    );
+}
+
+#[test]
 fn serve_keeps_last_good_output_on_error() {
     let tmp = site("Hello\n");
     let serve = start(tmp.path());

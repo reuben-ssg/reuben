@@ -1169,14 +1169,20 @@ impl Looked {
     }
 }
 
-/// Every file under the site's and the theme's `layouts/`, `includes/` and `modules/`.
+/// Every file under the site's and the theme's `layouts/`, `includes/` and `modules/` that `ignore` passes over.
 fn code_files(site: &Site) -> BTreeSet<PathBuf> {
     let roots = std::iter::once(site.root.as_path()).chain(site.config.theme.as_deref());
+    let ignore = &site.config.ignore;
     let mut files = BTreeSet::new();
     for root in roots {
         for folder in ["layouts", "includes", "modules"] {
-            for entry in walkdir::WalkDir::new(root.join(folder))
+            let top = root.join(folder);
+            if ignore.ignores_at(&site.root, &top).is_some() {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(top)
                 .into_iter()
+                .filter_entry(ignore.keeps(&site.root))
                 .flatten()
             {
                 files.insert(entry.into_path());

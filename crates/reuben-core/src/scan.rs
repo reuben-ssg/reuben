@@ -413,14 +413,17 @@ fn groups(site: &Site) -> Vec<Group<'_>> {
         .filter(|p| !p.from_static && p.source.starts_with(&content))
         .map(Group::Page)
         .collect();
-    // Hidden folders are pruned whole, as the content and data walks prune them.
-    let visible =
-        |e: &walkdir::DirEntry| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.');
+    // Ignored folders are pruned whole, as the content and data walks prune them.
+    let ignore = &site.config.ignore;
     for dir in CODE_DIRS {
-        let files = walkdir::WalkDir::new(site.root.join(dir))
+        let top = site.root.join(dir);
+        if ignore.ignores_at(&site.root, &top).is_some() {
+            continue;
+        }
+        let files = walkdir::WalkDir::new(top)
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(visible)
+            .filter_entry(ignore.keeps(&site.root))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_code(e.path()) && !is_junk(e.path()))
             .map(|e| Group::File(e.into_path()));
@@ -1211,10 +1214,14 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_layouts_reads_do_not_warn() {
+    fn an_ignored_layouts_reads_do_not_warn() {
         let tmp = site_dir(&[
             (
-                "layouts/.old/default.html",
+                "reuben.toml",
+                "ignore = [\"layouts/**/.*\", \"includes/**/.*\"]\n",
+            ),
+            (
+                "layouts/.prev/default.html",
                 "<main>{{ page.desc }}</main>\n",
             ),
             ("layouts/.draft.html", "<main>{{ page.desc }}</main>\n"),

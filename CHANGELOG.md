@@ -49,6 +49,12 @@ A cycle of includes is an error naming the whole chain, and an error from an inc
 `reuben serve` rebuilds when any config file a load read changes, and when an include target that doesn't exist yet appears, even while the config is broken.
 An environment file, and any file a glob includes, can hold `include` globs of its own, whose matches merge right after it.
 
+`ignore` in `reuben.toml` lists globs of site paths that no build, check or `serve` reads, such as `ignore = ["content/drafts", "static/**/*.psd"]`; a folder it matches is skipped whole.
+`*` matches within one name and `**` across folders, and setting `ignore` replaces the default, `["content/**/.*"]`, which skips dot files and folders under `content/` as before.
+An ignored layout, include or module counts as missing, so the theme's is used; a link to an ignored page is broken, and a CSS `@import` of an ignored file is an error.
+`reuben mv` refuses a move from or to an ignored path, or of a config file another config file includes, and finds mentions of what moves in every config file the site reads.
+`reuben explain` of an ignored file says so and names the glob.
+
 ### Changed scripting
 
 `slug` and `address` are no longer free-form extra front matter fields (breaking): a site that used `slug` as a field of its own now gets it used as the page's slug, which moves the page, and `address` sets the page's address.
@@ -84,6 +90,9 @@ Link checks also resolve pages written as `.html` files under `trailing_slash = 
 A link to an address that redirects, from a page's `aliases` or `prev_address`, is a `link-target` warning naming the page it redirects to, whether or not `[redirects] pages` writes a page there, so the site's own links skip the hop; a link to the address's other form, such as `/posts/hello` for `/posts/hello/`, is one too.
 
 ### Changed config
+
+Dot files and folders in `data/`, `layouts/`, `includes/` and `modules/` are now read (breaking): only the default `ignore` glob, `content/**/.*`, skips dot paths; add `"data/**/.*"` and the like to `ignore` to skip them as before.
+`serve` now drops editor temp files by name (`.#*`, `.goutputstream-*`, `*.kate-swp`, `*.tmp`, as well as `*.swp`, `*.swx` and `*~`) rather than every dot file, and builds also skip `.#*` and `*.swx` files.
 
 A table whose only key is `include`, such as `x = { include = "a" }` in `[params]`, now includes that file (breaking); add a second key, or rename it, to keep it as a plain value.
 `include` at the top level of a config file is still a list of globs; a string there, in any config file, is now an error that points to include tables.
@@ -121,6 +130,9 @@ Criterion reports no significant change on the `build` benchmark at any size or 
 `reuben serve` on the 10,000-page site reports a median of 210 ms for a one-page edit, against 216.5 ms, within the spread of twelve edits each; it holds 200.7 MB after its first build either way, and 247.4 MB after four edits, against 246.8 MB (medians of three runs).
 
 ### Fixed
+
+`reuben serve` rebuilds when a dot file under `static/`, such as `.htaccess`, changes, where it waited for another edit.
+A `_dir.toml` inside a dot folder under `content/` is no longer read, so a broken one there no longer fails the build.
 
 Raw HTML that ends inside a tag, such as `<a href="x.md` with no closing quote, no longer makes the build panic.
 A page, static file or redirect under `__Reuben/` or any other case of the dev server's `__reuben/` folder is now an error too, since on macOS and Windows it is the same folder.
@@ -161,7 +173,9 @@ The new `enable` field in 0.6.0 already broke struct literals.
 The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of renames, edits, aliases, notes and problems, and makes it with `MovePlan::apply`.
 `config::load`, `config::load_with` and `config::load_traced` take the environments as `&[String]` and `site::LoadOptions` has `envs: Vec<String>` in place of `env` (breaking).
 `config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
-`Config` gained `source_paths`, each included key's path inside its file, and `files`, every config file read, so struct literals no longer compile.
+`Config` gained `source_paths`, each included key's path inside its file, `files`, every config file read, and `ignore`, an `ignore::Ignore`, so struct literals no longer compile.
+`data::load` and `layout::find_layout` take the site's `Ignore`, `Layouts::new` takes it too, and `dirs::load` takes the site root and the `Ignore` in place of the `content/` folder (breaking).
+`mv::MoveProblem` gained `Ignored` and `ConfigFile`, and `ErrorKind` gained `Ignored`.
 
 ## 0.6.0 (2026-12-07)
 

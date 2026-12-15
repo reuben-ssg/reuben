@@ -11,6 +11,7 @@ use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 use crate::config::Config;
+use crate::ignore::Ignore;
 
 /// Site folders whose whole tree is watched.
 const WATCHED_DIRS: [&str; 6] = [
@@ -167,12 +168,18 @@ pub fn debounce(
     })
 }
 
-/// Editor droppings: hidden files, backups and swap files.
+/// Editor temp files: backups, swap files, lock files and atomic-save temps. Only the watcher drops them, so a
+/// build never changes because of this list.
 fn is_noise(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| {
-        let n = n.to_string_lossy();
-        n.starts_with('.') || n.ends_with('~') || n.ends_with(".swp") || n.ends_with(".swx")
-    })
+    crate::site::is_junk(path)
+        || path.file_name().is_some_and(|n| {
+            let n = n.to_string_lossy();
+            n.starts_with(".#")
+                || n.starts_with(".goutputstream-")
+                || [".swp", ".swx", ".kate-swp", ".tmp", "~"]
+                    .iter()
+                    .any(|end| n.ends_with(end))
+        })
 }
 
 /// What the event handler needs to know, shared with the watcher that updates it.
@@ -191,11 +198,17 @@ struct State {
     dirty: HashSet<PathBuf>,
     /// A site folder was created since the last sync.
     new_dir: bool,
+    /// The last good config's `ignore`, else the default: an ignored path never wakes `serve`.
+    ignore: Ignore,
 }
 
 impl State {
     fn accepts(&self, path: &Path) -> bool {
-        if is_noise(path) && !self.files.contains(path) {
+        // A config file watched by name always counts, whatever its name or `ignore` says.
+        if self.files.contains(path) {
+            return true;
+        }
+        if is_noise(path) || self.ignore.ignores_at(&self.root, path).is_some() {
             return false;
         }
         // `serve` writes the cache itself, and its files must never start another rebuild.
@@ -299,6 +312,7 @@ impl Watcher {
         };
         if let Some(config) = config {
             self.config_paths = watch_paths(&self.root, config);
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).ignore = config.ignore.clone();
         } else if new_dir {
             // A broken config keeps the previous paths, but a site folder created meanwhile still needs watching.
             for dir in WATCHED_DIRS {
@@ -832,6 +846,52 @@ mod tests {
             include_mode(root, Path::new("/a/b/site/conf"), false, true),
             RecursiveMode::NonRecursive
         );
+    }
+
+    #[test]
+    fn editor_temp_files_and_ignored_paths_never_wake_serve() {
+        let root = PathBuf::from("/site");
+        let mut state = State {
+            root: root.clone(),
+            ..State::default()
+        };
+        for noise in [
+            "static/.#a.css",
+            "static/.goutputstream-X1",
+            "static/a.css.kate-swp",
+            "static/a.tmp",
+            "static/.a.css.swx",
+        ] {
+            assert!(!state.accepts(&root.join(noise)), "{noise}");
+        }
+        // A dot file outside content/ is a site file now, so its edit rebuilds.
+        assert!(state.accepts(&root.join("static/.htaccess")));
+        state.ignore = Ignore::new(&["static/private".to_string()]).unwrap();
+        assert!(!state.accepts(&root.join("static/private/x.txt")));
+        assert!(
+            state.accepts(&root.join("content/.x.md")),
+            "the default no longer applies"
+        );
+        // A config file watched by name counts even when `ignore` matches it.
+        state.files.insert(root.join("static/private/conf.toml"));
+        assert!(state.accepts(&root.join("static/private/conf.toml")));
+    }
+
+    #[test]
+    fn a_synced_config_sets_the_ignore_the_watcher_uses() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("reuben.toml")
+            .write_str("ignore = [\"content/wip\"]\n")
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = config::load(&root, &[]).unwrap();
+        let (mut watcher, _events) = Watcher::new(&root).unwrap();
+        watcher.sync(Some(&cfg), &[]);
+        // A broken config keeps the last good one.
+        watcher.sync(None, &[]);
+        let state = watcher.state.lock().unwrap();
+        assert!(!state.accepts(&root.join("content/wip/a.md")));
+        assert!(state.accepts(&root.join("content/.a.md")));
     }
 
     #[test]

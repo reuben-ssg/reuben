@@ -1290,6 +1290,7 @@ mod tests {
         let roots = Roots {
             site: dir.path().to_path_buf(),
             theme: None,
+            ignore: Default::default(),
         };
         let mut engine = ScriptEngine::new(dir.path());
         engine.load_modules(&roots).unwrap();
@@ -1482,6 +1483,7 @@ mod tests {
         let roots = Roots {
             site: dir.path().to_path_buf(),
             theme: None,
+            ignore: Default::default(),
         };
         let mut engine = ScriptEngine::new(dir.path());
         engine.load_modules(&roots).unwrap();

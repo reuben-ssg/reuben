@@ -718,6 +718,7 @@ mod tests {
             Roots {
                 site: dir.path().to_path_buf(),
                 theme: None,
+                ignore: Default::default(),
             },
             IncludeFiles::default(),
         );

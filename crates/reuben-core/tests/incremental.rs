@@ -320,6 +320,34 @@ fn a_config_edit_renders_everything() {
 }
 
 #[test]
+fn changing_ignore_matches_a_clean_build() {
+    let mut h = Harness::new(&sites::blog());
+    let all = h.pages();
+    h.write("content/wip/x.md", &page("X", "x"));
+    h.rebuild();
+    assert!(h.built("wip/x/index.html").is_some());
+    h.edit(
+        "reuben.toml",
+        "title = \"Blog\"",
+        "title = \"Blog\"\nignore = [\"content/wip\"]",
+    );
+    assert_eq!(
+        h.rebuild().rendered,
+        all,
+        "a config edit renders everything"
+    );
+    assert!(h.built("wip/x/index.html").is_none());
+    // A page added under the ignored folder changes nothing.
+    h.write("content/wip/y.md", &page("Y", "y"));
+    assert_eq!(h.rebuild().rendered, 0);
+    assert!(h.built("wip/y/index.html").is_none());
+    // Dropping the glob brings both back.
+    h.edit("reuben.toml", "\nignore = [\"content/wip\"]", "");
+    h.rebuild();
+    assert!(h.built("wip/y/index.html").is_some());
+}
+
+#[test]
 fn a_failed_page_renders_again_until_it_succeeds() {
     let mut h = Harness::new(&sites::blog());
     h.edit("content/about.md", "About us.", "About {{ nope() }}.");

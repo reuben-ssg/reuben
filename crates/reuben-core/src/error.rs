@@ -64,6 +64,8 @@ pub enum ErrorKind {
         "no page matches `{0}`: give a path like content/blog/x.md, a path under content/ like blog/x.md, or a URL like /blog/x/"
     )]
     PageNotFound(String),
+    #[error("`{path}` is ignored by `ignore` (`{glob}`), so the build never reads it")]
+    Ignored { path: String, glob: String },
     #[error("internal error: a block placeholder was left in the rendered page")]
     UnsplicedPlaceholder,
     #[error("file is not valid UTF-8")]
@@ -150,6 +152,10 @@ impl Clone for ErrorKind {
             Self::LayoutNotFound(s) => Self::LayoutNotFound(s.clone()),
             Self::InvalidLayoutName(s) => Self::InvalidLayoutName(s.clone()),
             Self::PageNotFound(s) => Self::PageNotFound(s.clone()),
+            Self::Ignored { path, glob } => Self::Ignored {
+                path: path.clone(),
+                glob: glob.clone(),
+            },
             Self::UnsplicedPlaceholder => Self::UnsplicedPlaceholder,
             Self::NotUtf8 => Self::NotUtf8,
             Self::OutputCollision { others, file } => Self::OutputCollision {

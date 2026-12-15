@@ -637,3 +637,26 @@ fn a_sidecar_function_with_a_helper_name_but_other_arity_is_listed() {
     let ex = explain(&tmp, "a.md");
     assert_eq!(entry(&ex, "escape/2").value, "(text, quote)");
 }
+
+#[test]
+fn explaining_an_ignored_file_names_the_glob() {
+    let tmp = site(&[
+        ("reuben.toml", "ignore = [\"content/wip\"]\n"),
+        ("content/index.md", "---\ntitle: H\n---\nH\n"),
+        ("content/wip/a.md", "---\ntitle: A\n---\nA\n"),
+        ("content/.b.md", "---\ntitle: B\n---\nB\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    for (query, glob) in [
+        ("wip/a.md", "content/wip"),
+        ("content/wip/a.md", "content/wip"),
+    ] {
+        let errors = site.explain(query).unwrap_err();
+        assert!(
+            matches!(&errors[0].kind, ErrorKind::Ignored { glob: g, .. } if g == glob),
+            "{query}: {errors:?}"
+        );
+    }
+    // The default no longer applies once `ignore` is set, so `.b.md` is a page.
+    assert!(site.explain(".b.md").is_ok());
+}

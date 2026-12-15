@@ -111,7 +111,11 @@ impl Site {
                 // A sidecar that fails fails the render too, with the same error, so only a good one goes on.
                 Ok(scope) => {
                     self.sidecar_entries(found, &scope, &mut texts, &mut entries);
-                    let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
+                    let layouts = Layouts::new(
+                        &self.root,
+                        self.config.theme.as_deref(),
+                        &self.config.ignore,
+                    );
                     if let Err(e) = self.render_page(found, &scopes, &assets, &layouts)
                         && !self.in_broken_dir(found)
                     {
@@ -144,6 +148,20 @@ impl Site {
     fn not_found(&self, query: &str) -> Vec<Error> {
         let query = Path::new(query.strip_prefix("./").unwrap_or(query));
         let candidates = [self.root.join(query), self.root.join("content").join(query)];
+        // An ignored file is no page because `ignore` says so, which the error names.
+        if let Some(glob) = candidates
+            .iter()
+            .filter(|c| c.exists())
+            .find_map(|c| self.config.ignore.ignores_at(&self.root, c))
+        {
+            return vec![Error::new(
+                &self.root,
+                ErrorKind::Ignored {
+                    path: query.display().to_string(),
+                    glob: glob.to_string(),
+                },
+            )];
+        }
         let broken: Vec<Error> = self
             .load_errors
             .iter()
