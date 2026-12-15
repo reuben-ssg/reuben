@@ -23,7 +23,7 @@ use crate::output::OutputIndex;
 use crate::site::{Kept, Rendered};
 
 const MAGIC: &[u8; 8] = b"REUBENC1";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const STATE: &str = "state";
 /// The header's length and the checksum.
 const TRAILER: usize = 16;
@@ -36,18 +36,19 @@ pub(crate) struct Header {
     pub version: String,
     /// The site root as the session was given it, since every path in the cache is under it as given.
     pub root: PathBuf,
-    pub env: Option<String>,
+    /// The environments, in the order they were given.
+    pub envs: Vec<String>,
     pub drafts: bool,
     pub config: u64,
 }
 
 impl Header {
-    pub fn new(root: &Path, env: Option<String>, drafts: bool, config: u64) -> Self {
+    pub fn new(root: &Path, envs: Vec<String>, drafts: bool, config: u64) -> Self {
         Self {
             format: FORMAT,
             version: env!("CARGO_PKG_VERSION").to_string(),
             root: root.to_path_buf(),
-            env,
+            envs,
             drafts,
             config,
         }

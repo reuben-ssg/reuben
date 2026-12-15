@@ -45,6 +45,8 @@ As a list item, the file's table becomes the item, or a file holding only `items
 Paths are relative to the file that holds the table and must stay inside the site; included files can include others, and can hold `include` globs of their own, whose matches merge into them.
 A cycle of includes is an error naming the whole chain, and an error from an included file, such as an unknown key, names that file.
 `reuben explain` shows a key an included file set at its line in that file.
+`--env` can be given more than once, on `build`, `serve`, `check` and `explain`, to merge several `reuben.<name>.toml` files over `reuben.toml`, in the order given.
+An environment file, and any file a glob includes, can hold `include` globs of its own, whose matches merge right after it; globs with `..`, absolute globs and matches through a link out of the site are errors.
 
 ### Changed scripting
 
@@ -83,8 +85,10 @@ A link to an address that redirects, from a page's `aliases` or `prev_address`, 
 ### Changed config
 
 A table whose only key is `include`, such as `x = { include = "a" }` in `[params]`, now includes that file (breaking); add a second key, or rename it, to keep it as a plain value.
-`include` at the top level of a config file is still a list of globs; a string there is now an error that points to include tables.
-Every config error is now reported in one run, where loading stopped at the first, and an error about `theme` or `params` names the file that set it.
+`include` at the top level of a config file is still a list of globs; a string there, in any config file, is now an error that points to include tables.
+Every config error is now reported in one run, where loading stopped at the first: each unknown key, each section with a mistyped value, each bad include and each missing environment.
+An error about a mistyped value, `theme` or `params` names the file that set it.
+`--env` naming a file that doesn't exist is now an error (breaking), where it was ignored, and an environment name can't be empty, start with `.` or hold `/` or `\`.
 
 ### Performance
 
@@ -153,6 +157,7 @@ The new `enable` field in 0.6.0 already broke struct literals.
 `check::unbuilt_links` takes a `redirected` function, after `built_exists`, giving the URL of the page an output file redirects to (breaking).
 `Config` gained a `redirects` field, a `config::RedirectsConfig` with `rules` and `pages`, so struct literals no longer compile.
 The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of renames, edits, aliases, notes and problems, and makes it with `MovePlan::apply`.
+`config::load`, `config::load_with` and `config::load_traced` take the environments as `&[String]` and `site::LoadOptions` has `envs: Vec<String>` in place of `env` (breaking).
 `config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
 `Config` gained `source_paths`, each included key's path inside its file, and `files`, every config file read, so struct literals no longer compile.
 

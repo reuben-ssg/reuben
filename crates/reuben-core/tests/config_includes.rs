@@ -27,11 +27,11 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 fn loaded(tmp: &TempDir) -> Config {
-    load(tmp.path(), None).unwrap_or_else(|e| panic!("{e:?}"))
+    load(tmp.path(), &[]).unwrap_or_else(|e| panic!("{e:?}"))
 }
 
 fn errors(tmp: &TempDir) -> Vec<Error> {
-    load(tmp.path(), None).expect_err("the config should fail")
+    load(tmp.path(), &[]).expect_err("the config should fail")
 }
 
 fn one_error(tmp: &TempDir) -> (String, String) {
@@ -180,7 +180,7 @@ fn bad_include_tables_are_all_reported_with_the_file_holding_each() {
             .unwrap();
     }
     outer.child("outside.toml").write_str("v = 1\n").unwrap();
-    let errors = load(&outer.path().join("site"), None).expect_err("the config should fail");
+    let errors = load(&outer.path().join("site"), &[]).expect_err("the config should fail");
     let messages: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
     assert_eq!(errors.len(), 4, "{messages:#?}");
     assert!(
@@ -277,7 +277,7 @@ fn an_overlays_include_deep_merges_with_the_base_table() {
         ),
         ("eu-menu.toml", "docs = \"/eu/docs/\"\n"),
     ]);
-    let c = load(tmp.path(), Some("eu")).unwrap();
+    let c = load(tmp.path(), &["eu".into()]).unwrap();
     assert_eq!(c.params["menu"]["home"].as_str(), Some("/"));
     assert_eq!(c.params["menu"]["docs"].as_str(), Some("/eu/docs/"));
     assert!(c.sources["params.menu.home"].ends_with("reuben.toml"));
@@ -330,7 +330,7 @@ fn the_trace_lists_files_read_and_targets_missing_even_on_failure() {
         ),
         ("a.toml", "v = 1\n"),
     ]);
-    let (loaded, trace) = reuben_core::config::load_traced(tmp.path(), None, false);
+    let (loaded, trace) = reuben_core::config::load_traced(tmp.path(), &[], false);
     assert!(loaded.is_err());
     assert!(trace.files.iter().any(|f| f.ends_with("reuben.toml")));
     assert!(trace.files.iter().any(|f| f.ends_with("a.toml")));
@@ -356,6 +356,203 @@ fn every_config_error_is_reported_at_once() {
         messages.iter().any(|m| m.contains("titel")),
         "{messages:#?}"
     );
+    assert!(
+        messages.iter().any(|m| m.contains("assets.keep")),
+        "{messages:#?}"
+    );
+    assert_eq!(errors.len(), 3, "{messages:#?}");
+}
+
+#[test]
+fn every_unknown_key_and_bad_section_is_reported() {
+    let tmp = site(&[(
+        "reuben.toml",
+        "titel = 1
+sitmap = true
+trailing_slash = \"yes\"
+[css]
+minfy = true
+",
+    )]);
+    let messages: Vec<String> = errors(&tmp).iter().map(|e| e.to_string()).collect();
+    for key in ["titel", "sitmap", "trailing_slash", "minfy"] {
+        assert!(
+            messages.iter().any(|m| m.contains(key)),
+            "{key}: {messages:#?}"
+        );
+    }
+    assert_eq!(messages.len(), 4, "{messages:#?}");
+}
+
+#[test]
+fn a_type_error_from_an_included_file_blames_that_file() {
+    for (text, file, included) in [
+        (
+            "[collections]\nblog = { include = \"b.toml\" }\n",
+            "b.toml",
+            "sort = 3\n",
+        ),
+        (
+            "css = { include = \"c.toml\" }\n",
+            "c.toml",
+            "minify = \"yes\"\n",
+        ),
+    ] {
+        let tmp = site(&[("reuben.toml", text), (file, included)]);
+        let (path, message) = one_error(&tmp);
+        assert!(path.ends_with(file), "{path}: {message}");
+    }
+}
+
+#[test]
+fn a_type_error_blames_the_file_that_set_the_key_among_several() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[collections.a]\nsort = \"date\"\n[collections.b]\ninclude = \"b.toml\"\n",
+        ),
+        ("b.toml", "sort = 3\n"),
+    ]);
+    let (path, message) = one_error(&tmp);
+    assert!(path.ends_with("b.toml"), "{path}: {message}");
+}
+
+#[test]
+fn a_cycle_of_three_is_reported_on_its_first_file() {
+    let tmp = site(&[
+        ("reuben.toml", "[params]\nx = { include = \"a.toml\" }\n"),
+        ("a.toml", "y = { include = \"b.toml\" }\n"),
+        ("b.toml", "z = { include = \"c.toml\" }\n"),
+        ("c.toml", "w = { include = \"a.toml\" }\n"),
+    ]);
+    let (path, message) = one_error(&tmp);
+    assert!(path.ends_with("/a.toml"), "{path}: {message}");
+    assert!(
+        message.contains("a.toml -> b.toml -> c.toml -> a.toml"),
+        "{message}"
+    );
+    assert!(!message.contains("params."), "{message}");
+}
+
+#[test]
+fn an_error_inside_an_included_file_names_its_own_key_once() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[params]\nx = { include = \"a.toml\" }\ny = { include = \"a.toml\" }\n",
+        ),
+        ("a.toml", "[deep]\nk = { include = \"nope.toml\" }\n"),
+    ]);
+    let (path, message) = one_error(&tmp);
+    assert!(path.ends_with("a.toml"), "{path}");
+    assert!(message.contains("`deep.k`"), "{message}");
+    assert!(!message.contains("params"), "{message}");
+}
+
+#[test]
+fn a_parse_error_in_an_included_file_says_where_it_was_included() {
+    for (target, file) in [("bad.toml", "bad.toml"), ("", "")] {
+        let tmp = site(&[
+            (
+                "reuben.toml",
+                &format!("[params]\nm = {{ include = \"{target}\" }}\n"),
+            ),
+            ("bad.toml", "x = \n"),
+        ]);
+        let (path, message) = one_error(&tmp);
+        assert!(path.ends_with(file), "{path}");
+        assert!(message.contains("`params.m` in `reuben.toml`"), "{message}");
+    }
+}
+
+#[test]
+fn the_trace_keeps_files_that_fail_to_parse() {
+    for (files, want) in [
+        (
+            vec![
+                ("reuben.toml", "[params]\nm = { include = \"bad.toml\" }\n"),
+                ("bad.toml", "x = \n"),
+            ],
+            vec!["reuben.toml", "bad.toml"],
+        ),
+        (vec![("reuben.toml", "x = \n")], vec!["reuben.toml"]),
+    ] {
+        let tmp = site(&files);
+        let (loaded, trace) = reuben_core::config::load_traced(tmp.path(), &[], false);
+        assert!(loaded.is_err());
+        for f in want {
+            assert!(trace.files.iter().any(|p| p.ends_with(f)), "{f}: {trace:?}");
+        }
+    }
+}
+
+#[test]
+fn the_trace_lists_files_in_merge_order_on_success() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "include = [\"conf/*.toml\"]\n[params]\nm = { include = \"m.toml\" }\n",
+        ),
+        ("m.toml", "v = 1\n"),
+        ("conf/1.toml", "title = \"T\"\n"),
+    ]);
+    let (loaded, trace) = reuben_core::config::load_traced(tmp.path(), &[], false);
+    let config = loaded.unwrap_or_else(|e| panic!("{e:?}"));
+    let names: Vec<String> = trace
+        .files
+        .iter()
+        .map(|f| {
+            f.strip_prefix(tmp.path())
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert_eq!(names, ["reuben.toml", "m.toml", "conf/1.toml"]);
+    assert_eq!(config.files, trace.files);
+    assert!(trace.missing.is_empty());
+}
+
+#[test]
+fn an_included_path_is_stored_without_dot_parts() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[params]\na = { include = \"config/../shared/m.toml\" }\nb = { include = \"./shared/m.toml\" }\n",
+        ),
+        ("config/keep", ""),
+        ("shared/m.toml", "v = 1\n"),
+    ]);
+    let config = loaded(&tmp);
+    let shared = tmp.path().join("shared/m.toml");
+    assert_eq!(config.sources["params.a.v"], shared);
+    assert_eq!(
+        config.files.iter().filter(|f| **f == shared).count(),
+        1,
+        "{:?}",
+        config.files
+    );
+}
+
+#[test]
+fn a_string_top_level_include_in_an_included_file_points_to_include_tables() {
+    let tmp = site(&[
+        ("reuben.toml", "[params]\nm = { include = \"m.toml\" }\n"),
+        ("m.toml", "include = \"x.toml\"\n"),
+    ]);
+    let (path, message) = one_error(&tmp);
+    assert!(path.ends_with("m.toml"), "{path}");
+    assert!(message.contains("{ include = \"menu.toml\" }"), "{message}");
+}
+
+#[test]
+fn an_empty_included_file_is_an_empty_table() {
+    let tmp = site(&[
+        ("reuben.toml", "[params]\nm = { include = \"m.toml\" }\n"),
+        ("m.toml", ""),
+    ]);
+    let config = loaded(&tmp);
+    assert_eq!(config.params["m"], toml::Value::Table(Default::default()));
 }
 
 #[test]

@@ -180,10 +180,11 @@ fn read_layer(path: &Path) -> Result<Option<Map<String, Value>>, Error> {
     }
 }
 
-/// Merges `reuben.toml`, its `include` globs, then `reuben.<env>.toml`, as `build` and `serve` read it.
-/// A missing `reuben.toml` or env file is fine; unknown keys in the merged result are errors so typos surface.
-pub fn load(root: &Path, env: Option<&str>) -> Result<Config, Vec<Error>> {
-    load_with(root, env, false)
+/// Merges `reuben.toml` and its `include` globs, then each `reuben.<env>.toml` and its globs in order, as `build`
+/// and `serve` read it. A missing `reuben.toml` is fine, a missing env file an error; unknown keys in the merged
+/// result are errors so typos surface.
+pub fn load(root: &Path, envs: &[String]) -> Result<Config, Vec<Error>> {
+    load_with(root, envs, false)
 }
 
 /// The script rules, which read every script on the site a second time, so only `reuben check` runs them unless the
@@ -192,8 +193,8 @@ pub const LINT_RULES: [Rule; 2] = [Rule::MissingField, Rule::ShadowedFunction];
 
 /// [`load`], with `lint` saying whether this is `reuben check`, which turns the [`LINT_RULES`] on unless the site
 /// disables them. `build` and `serve` leave them off unless the site lists them in `a11y.enable`.
-pub fn load_with(root: &Path, env: Option<&str>, lint: bool) -> Result<Config, Vec<Error>> {
-    load_traced(root, env, lint).0
+pub fn load_with(root: &Path, envs: &[String], lint: bool) -> Result<Config, Vec<Error>> {
+    load_traced(root, envs, lint).0
 }
 
 /// The config files a load read, and the include targets it looked for and didn't find, whether or not the load
@@ -207,11 +208,11 @@ pub struct Trace {
 /// [`load_with`], with the [`Trace`] of what it read.
 pub fn load_traced(
     root: &Path,
-    env: Option<&str>,
+    envs: &[String],
     lint: bool,
 ) -> (Result<Config, Vec<Error>>, Trace) {
     let mut reader = Reader::new(root);
-    let loaded = load_from(&mut reader, root, env, lint);
+    let loaded = load_from(&mut reader, root, envs, lint);
     let trace = Trace {
         files: reader.files,
         missing: reader.missing,
@@ -222,39 +223,37 @@ pub fn load_traced(
 fn load_from(
     reader: &mut Reader,
     root: &Path,
-    env: Option<&str>,
+    envs: &[String],
     lint: bool,
 ) -> Result<Config, Vec<Error>> {
     let path = root.join("reuben.toml");
     let mut layered = Layered::default();
-    let mut includes = Vec::new();
-
-    if let Some(mut base) = reader.read(&path)? {
-        if let Some(globs) = base.remove("include") {
-            includes = serde_json::from_value::<Vec<String>>(globs).map_err(|e| {
-                vec![Error::new(
-                    &path,
-                    ErrorKind::Config(format!(
-                        "`include` at the top level must be a list of globs: {e}; to include a file as a value, use a table such as `menu = {{ include = \"menu.toml\" }}`"
-                    )),
-                )]
-            })?;
+    let mut chain = Vec::new();
+    merge_file(reader, &mut layered, root, &path, &mut chain);
+    for env in envs {
+        if let Err(message) = env_name(env) {
+            reader
+                .errors
+                .push(Error::new(&path, ErrorKind::Config(message)));
+            continue;
         }
-        reader.merge(&mut layered, base, &path);
-    }
-
-    for pattern in &includes {
-        for file in expand_glob(root, pattern, &path).map_err(|e| vec![e])? {
-            merge_layer(reader, &mut layered, &file)?;
+        let file = root.join(format!("reuben.{env}.toml"));
+        if !file.is_file() {
+            reader.errors.push(Error::new(
+                &file,
+                ErrorKind::Config(format!(
+                    "there is no `reuben.{env}.toml` for `--env {env}`; create it, or check the name"
+                )),
+            ));
+            continue;
         }
+        merge_file(reader, &mut layered, root, &file, &mut chain);
     }
-    if let Some(env) = env {
-        merge_layer(
-            reader,
-            &mut layered,
-            &root.join(format!("reuben.{env}.toml")),
-        )?;
-    }
+    // A file included at two keys reports its own problems once.
+    let mut seen = std::collections::HashSet::new();
+    reader
+        .errors
+        .retain(|e| seen.insert((e.path.clone(), e.kind.to_string())));
     let source_paths = reader.source_paths(&layered);
     let files = reader.files.clone();
     match finish(root, &path, layered, source_paths, files, lint) {
@@ -279,18 +278,7 @@ fn finish(
 ) -> Result<Config, Vec<Error>> {
     let path = path.to_path_buf();
     let mut errors = Vec::new();
-    let raw: Raw = serde_json::from_value(Value::Object(layered.value.clone())).map_err(|e| {
-        let mistyped = layered
-            .value
-            .get("trailing_slash")
-            .is_some_and(|v| !v.is_boolean())
-            .then(|| layered.sources.get("trailing_slash").cloned())
-            .flatten();
-        let blamed = blame(&layered, &e.to_string())
-            .or(mistyped)
-            .unwrap_or_else(|| path.clone());
-        vec![Error::new(blamed, ErrorKind::Config(e.to_string()))]
-    })?;
+    let raw = sections(&layered, &path, &mut errors);
     let theme = raw.theme.map(|t| root.join(t));
     if let Some(theme) = &theme
         && !theme.is_dir()
@@ -373,49 +361,169 @@ fn finish(
     })
 }
 
-/// Finds the file that set the key an "unknown field" error names, at the top level or inside any table, including a collection's.
-fn blame(layered: &Layered, message: &str) -> Option<PathBuf> {
-    let key = message.strip_prefix("unknown field `")?.split('`').next()?;
-    let dotted = if layered.value.contains_key(key) {
-        key.to_string()
-    } else {
-        nested_path(&layered.value, key)?
+const SECTIONS: [&str; 12] = [
+    "title",
+    "base_url",
+    "theme",
+    "params",
+    "collections",
+    "sitemap",
+    "trailing_slash",
+    "css",
+    "markdown",
+    "assets",
+    "redirects",
+    "a11y",
+];
+
+/// The merged config as a [`Raw`], each top-level section checked on its own so one bad section hides no other; a
+/// section with an error is left at its default.
+fn sections(layered: &Layered, path: &Path, errors: &mut Vec<Error>) -> Raw {
+    let blamed = |key: &str| blame_at(layered, key).unwrap_or_else(|| path.to_path_buf());
+    let expected = SECTIONS.map(|s| format!("`{s}`")).join(", ");
+    let mut parsed = Map::new();
+    for (name, value) in &layered.value {
+        if !SECTIONS.contains(&name.as_str()) {
+            errors.push(Error::new(
+                blamed(name),
+                ErrorKind::Config(format!(
+                    "unknown field `{name}`, expected one of {expected}"
+                )),
+            ));
+            continue;
+        }
+        if let Err(e) = probe(&[name.as_str()], value) {
+            let at = narrow(vec![name.clone()], value);
+            errors.push(Error::new(
+                blamed(&at.join(".")),
+                ErrorKind::Config(format!("`{name}`: {e}")),
+            ));
+            continue;
+        }
+        parsed.insert(name.clone(), value.clone());
+    }
+    serde_json::from_value(Value::Object(parsed)).expect("each section parsed on its own")
+}
+
+/// Deserializes `value` as if it were the only thing set in the config, at `at`.
+fn probe(at: &[&str], value: &Value) -> Result<Raw, serde_json::Error> {
+    let mut nested = value.clone();
+    for key in at.iter().rev() {
+        let mut map = Map::new();
+        map.insert((*key).to_string(), nested);
+        nested = Value::Object(map);
+    }
+    serde_json::from_value(nested)
+}
+
+/// The deepest key under `at` that fails on its own, so its error blames the file that set it.
+fn narrow(at: Vec<String>, value: &Value) -> Vec<String> {
+    let Value::Object(map) = value else {
+        return at;
     };
-    let nested = format!("{dotted}.");
-    layered
+    for (key, child) in map {
+        let mut deeper = at.clone();
+        deeper.push(key.clone());
+        let keys: Vec<&str> = deeper.iter().map(String::as_str).collect();
+        if probe(&keys, child).is_err() {
+            return narrow(deeper, child);
+        }
+    }
+    at
+}
+
+/// The file that set `key`, or everything under it when that is a single file.
+fn blame_at(layered: &Layered, key: &str) -> Option<PathBuf> {
+    let nested = format!("{key}.");
+    let mut files = layered
         .sources
         .iter()
-        .find(|(k, _)| **k == dotted || k.starts_with(&nested))
-        .map(|(_, file)| file.clone())
+        .filter(|(k, _)| **k == key || k.starts_with(&nested))
+        .map(|(_, file)| file);
+    let first = files.next()?;
+    files.all(|f| f == first).then(|| first.clone())
 }
 
-fn nested_path(value: &Map<String, Value>, key: &str) -> Option<String> {
-    for (table, body) in value {
-        let Some(body) = body.as_object() else {
-            continue;
-        };
-        if table == "collections" {
-            if let Some((name, _)) = body.iter().find(|(_, t)| t.get(key).is_some()) {
-                return Some(format!("collections.{name}.{key}"));
-            }
-        } else if table != "params" && body.contains_key(key) {
-            return Some(format!("{table}.{key}"));
-        }
-    }
-    None
-}
-
-fn merge_layer(reader: &mut Reader, layered: &mut Layered, file: &Path) -> Result<(), Vec<Error>> {
-    if let Some(layer) = reader.read(file)? {
-        if layer.contains_key("include") {
-            return Err(vec![Error::new(
-                file,
-                ErrorKind::Config("`include` is only allowed in `reuben.toml`".into()),
-            )]);
-        }
-        reader.merge(layered, layer, file);
+/// `--env`'s value names a file beside `reuben.toml`, so it can't be a path.
+fn env_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+        return Err(format!(
+            "`{name}` isn't an environment name: it names `reuben.<name>.toml`, so it can't be empty, start with `.` or hold `/` or `\\`"
+        ));
     }
     Ok(())
+}
+
+/// Merges one layer, then the files its top-level `include` globs match, each followed by its own, depth first.
+/// `chain` holds the layers being merged, so a file that includes itself is a cycle.
+fn merge_file(
+    reader: &mut Reader,
+    layered: &mut Layered,
+    root: &Path,
+    file: &Path,
+    chain: &mut Vec<PathBuf>,
+) {
+    let canonical = reader.canonical(file);
+    if chain.contains(&canonical) {
+        let message = reader.cycle(chain, &canonical);
+        reader
+            .errors
+            .push(Error::new(file, ErrorKind::Config(message)));
+        return;
+    }
+    let mut layer = match reader.read(file) {
+        Ok(Some(layer)) => layer,
+        Ok(None) => return,
+        Err(mut errors) => {
+            reader.errors.append(&mut errors);
+            return;
+        }
+    };
+    let globs = match layer.remove("include") {
+        None => Vec::new(),
+        Some(globs) => serde_json::from_value::<Vec<String>>(globs).unwrap_or_else(|e| {
+            reader.errors.push(Error::new(
+                file,
+                ErrorKind::Config(format!("{TOP_INCLUDE}: {e}; {INCLUDE_HINT}")),
+            ));
+            Vec::new()
+        }),
+    };
+    reader.merge(layered, layer, file);
+    chain.push(canonical);
+    for pattern in &globs {
+        match expand_glob(root, pattern, file) {
+            Ok(files) => {
+                for f in files {
+                    merge_file(reader, layered, root, &f, chain);
+                }
+            }
+            Err(e) => reader.errors.push(e),
+        }
+    }
+    chain.pop();
+}
+
+const TOP_INCLUDE: &str = "`include` at the top level must be a list of globs";
+const INCLUDE_HINT: &str =
+    "to include a file as a value, use a table such as `menu = { include = \"menu.toml\" }`";
+
+/// `path` with its `.` and `..` parts resolved by name, so one file reached two ways is one path.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
 }
 
 /// Each leaf of an expanded value: its dotted path in the config, the file that set it, and its path in that file.
@@ -425,6 +533,8 @@ type Leaves = Vec<(String, PathBuf, String)>;
 /// from.
 struct Reader {
     root: PathBuf,
+    /// The root as the caller gave it, for the paths errors and the trace name.
+    given: PathBuf,
     files: Vec<PathBuf>,
     /// Include targets looked for and not found, for the watcher.
     missing: Vec<PathBuf>,
@@ -439,6 +549,7 @@ impl Reader {
     fn new(root: &Path) -> Self {
         Reader {
             root: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+            given: root.to_path_buf(),
             files: Vec::new(),
             missing: Vec::new(),
             errors: Vec::new(),
@@ -450,10 +561,13 @@ impl Reader {
     /// One layer, its include tables expanded; a missing file is `None`, and an unreadable one an error. Problems
     /// inside the layer are kept in `errors`, leaving the rest of it to merge.
     fn read(&mut self, path: &Path) -> Result<Option<Map<String, Value>>, Vec<Error>> {
+        if path.exists() {
+            // Kept even when it doesn't parse, so `serve` watches the file to fix.
+            self.files.push(path.to_path_buf());
+        }
         let Some(layer) = read_layer(path).map_err(|e| vec![e])? else {
             return Ok(None);
         };
-        self.files.push(path.to_path_buf());
         let mut chain = vec![self.canonical(path)];
         let (map, leaves) = self.expand_map(layer, path, "", "", &mut chain);
         self.leaves = leaves;
@@ -518,7 +632,7 @@ impl Reader {
         match value {
             Value::Object(map) => match include_of(&map) {
                 Some(Ok(target)) => {
-                    let (map, leaves) = self.include(file, key, &target, chain)?;
+                    let (map, leaves) = self.include(file, key, in_file, &target, chain)?;
                     let leaves = if map.is_empty() {
                         // An empty included table is a leaf of the file that holds it.
                         leaf()
@@ -531,7 +645,7 @@ impl Reader {
                     self.errors.push(Error::new(
                         file,
                         ErrorKind::Config(format!(
-                            "`{key}`: an include table's `include` is a file path, such as `{{ include = \"menu.toml\" }}`"
+                            "`{in_file}`: an include table's `include` is a file path, such as `{{ include = \"menu.toml\" }}`"
                         )),
                     ));
                     None
@@ -559,13 +673,15 @@ impl Reader {
                         }
                         continue;
                     };
-                    let Some((mut table, _)) = self.include(file, key, &target, chain) else {
+                    let Some((mut table, _)) = self.include(file, key, in_file, &target, chain)
+                    else {
                         continue;
                     };
                     match table.remove("items") {
                         Some(Value::Array(spliced)) if table.is_empty() => out.extend(spliced),
                         Some(_) => {
-                            let named = file.parent().unwrap_or(Path::new("")).join(&target);
+                            let named =
+                                normalize(&file.parent().unwrap_or(Path::new("")).join(&target));
                             self.errors.push(Error::new(
                                 named,
                                 ErrorKind::Config(
@@ -588,89 +704,88 @@ impl Reader {
         &mut self,
         file: &Path,
         key: &str,
+        in_file: &str,
         target: &str,
         chain: &mut Vec<PathBuf>,
     ) -> Option<(Map<String, Value>, Leaves)> {
-        let named = file.parent().unwrap_or(Path::new("")).join(target);
+        let named = normalize(&file.parent().unwrap_or(Path::new("")).join(target));
         let Ok(canonical) = named.canonicalize() else {
             self.missing.push(named);
             return self.fail(
                 file,
-                format!("`{key}`: the included `{target}` doesn't exist"),
+                format!("`{in_file}`: the included `{target}` doesn't exist"),
             );
         };
         if !canonical.starts_with(&self.root) {
             return self.fail(
                 file,
-                format!("`{key}`: the included `{target}` is outside the site"),
+                format!("`{in_file}`: the included `{target}` is outside the site"),
             );
         }
-        self.load_value(file, &named, canonical, key, chain)
+        let at = format!("`{in_file}` in `{}`", self.shown(file));
+        self.load_value(&at, &named, canonical, key, chain)
     }
 
-    /// Reads `named` as a value at `key`, merging the files its own `include` globs match into it.
+    /// Reads `named` as a value at `key`, merging the files its own `include` globs match into it. `at` says where
+    /// it was included, for errors in the file itself.
     fn load_value(
         &mut self,
-        holder: &Path,
+        at: &str,
         named: &Path,
         canonical: PathBuf,
         key: &str,
         chain: &mut Vec<PathBuf>,
     ) -> Option<(Map<String, Value>, Leaves)> {
         if chain.contains(&canonical) {
-            let mut names: Vec<String> = chain.iter().map(|p| self.shown(p)).collect();
-            names.push(self.shown(&canonical));
-            // The chain starts at the first file that repeats, so it reads as the cycle itself.
-            let first = names
-                .iter()
-                .position(|n| *n == self.shown(&canonical))
-                .unwrap_or(0);
-            let cycle = names[first..].join(" -> ");
-            return self.fail(holder, format!("`{key}`: includes form a cycle: {cycle}"));
+            let cycle = self.cycle(chain, &canonical);
+            let first = self.given.join(self.shown(&canonical));
+            return self.fail(&first, cycle);
+        }
+        if named.exists() && !self.files.iter().any(|f| f == named) {
+            // Kept even when it doesn't parse, so `serve` watches the file to fix.
+            self.files.push(named.to_path_buf());
         }
         let mut table = match read_layer(named) {
             Ok(Some(table)) => table,
             Ok(None) => {
                 self.missing.push(named.to_path_buf());
+                let shown = self.shown(named);
                 return self.fail(
-                    holder,
-                    format!(
-                        "`{key}`: the included `{}` doesn't exist",
-                        self.shown(named)
-                    ),
+                    named,
+                    format!("included as {at}, but `{shown}` doesn't exist"),
                 );
             }
             Err(e) => {
-                self.errors.push(e);
-                return None;
+                let why = match e.kind {
+                    ErrorKind::Config(why) => why,
+                    kind => kind.to_string(),
+                };
+                return self.fail(named, format!("included as {at}: {why}"));
             }
         };
-        self.files.push(named.to_path_buf());
         let globs = match table.remove("include") {
             None => Vec::new(),
             Some(globs) => match serde_json::from_value::<Vec<String>>(globs) {
                 Ok(globs) => globs,
                 Err(e) => {
-                    return self.fail(
-                        named,
-                        format!("`include` at the top level must be a list of globs: {e}"),
-                    );
+                    return self.fail(named, format!("{}: {e}; {INCLUDE_HINT}", TOP_INCLUDE));
                 }
             },
         };
         chain.push(canonical);
         let mut parts = vec![self.expand_map(table, named, key, "", chain)];
         for pattern in &globs {
-            let matched = match expand_glob(&self.root.clone(), pattern, named) {
+            let matched = match expand_glob(&self.given.clone(), pattern, named) {
                 Ok(m) => m,
                 Err(e) => {
                     self.errors.push(e);
                     continue;
                 }
             };
+            let at = format!("a match of `{pattern}` in `{}`", self.shown(named));
             for m in matched {
                 let c = self.canonical(&m);
-                if let Some(part) = self.load_value(named, &m, c, key, chain) {
+                if let Some(part) = self.load_value(&at, &m, c, key, chain) {
                     parts.push(part);
                 }
             }
@@ -700,6 +815,18 @@ impl Reader {
             }
         }
         Some((merged.value, leaves))
+    }
+
+    /// The message for `again` closing a cycle in `chain`, starting at its first time there, so it reads as the
+    /// cycle itself.
+    fn cycle(&self, chain: &[PathBuf], again: &Path) -> String {
+        let first = chain.iter().position(|p| p == again).unwrap_or(0);
+        let names: Vec<String> = chain[first..]
+            .iter()
+            .chain(std::iter::once(&again.to_path_buf()))
+            .map(|p| self.shown(p))
+            .collect();
+        format!("includes form a cycle: {}", names.join(" -> "))
     }
 
     fn fail<T>(&mut self, path: &Path, message: String) -> Option<T> {
@@ -745,6 +872,19 @@ fn join_key(prefix: &str, key: &str) -> String {
 /// Matches are sorted by path so merge order doesn't depend on the filesystem.
 fn expand_glob(root: &Path, pattern: &str, config: &Path) -> Result<Vec<PathBuf>, Error> {
     let bad = |msg: String| Error::new(config, ErrorKind::Config(msg));
+    if Path::new(pattern)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(bad(format!(
+            "the include glob `{pattern}` has a `..`; globs are relative to the site root and stay inside it"
+        )));
+    }
+    if Path::new(pattern).is_absolute() {
+        return Err(bad(format!(
+            "the include glob `{pattern}` is absolute; globs are relative to the site root"
+        )));
+    }
     // Only the user's pattern is a glob; the root may contain `[` or `*`.
     let full = format!(
         "{}/{pattern}",
@@ -752,12 +892,21 @@ fn expand_glob(root: &Path, pattern: &str, config: &Path) -> Result<Vec<PathBuf>
     );
     let paths =
         glob::glob(&full).map_err(|e| bad(format!("invalid include glob `{pattern}`: {e}")))?;
+    let inside = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut files = Vec::new();
     for entry in paths {
         let file = entry.map_err(|e| bad(format!("reading include `{pattern}`: {e}")))?;
-        if file.is_file() {
-            files.push(file);
+        if !file.is_file() {
+            continue;
         }
+        // A link can lead a match out of the site.
+        if !file.canonicalize().is_ok_and(|c| c.starts_with(&inside)) {
+            return Err(bad(format!(
+                "the include glob `{pattern}` matches `{}`, which is outside the site",
+                file.display()
+            )));
+        }
+        files.push(file);
     }
     files.sort();
     Ok(files)
@@ -772,7 +921,7 @@ mod tests {
     #[test]
     fn css_config_defaults_and_validation() {
         let tmp = TempDir::new().unwrap();
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert_eq!(c.css, CssConfig::default());
         assert!(c.css.minify && c.css.bundle);
         assert_eq!(c.css.targets, "defaults");
@@ -780,27 +929,27 @@ mod tests {
         tmp.child("reuben.toml")
             .write_str("[css]\nminify = false\ntargets = \"last 2 versions\"\n")
             .unwrap();
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert!(!c.css.minify && c.css.bundle);
         assert_eq!(c.css.targets, "last 2 versions");
 
         tmp.child("reuben.toml")
             .write_str("[css]\ntargets = \"not a query ###\"\n")
             .unwrap();
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.toml"), "{err}");
         assert!(err.to_string().contains("targets"), "{err}");
 
         tmp.child("reuben.toml")
             .write_str("[css]\nminfy = true\n")
             .unwrap();
-        assert!(load(tmp.path(), None).is_err());
+        assert!(load(tmp.path(), &[]).is_err());
     }
 
     #[test]
     fn missing_file_gives_defaults() {
         let tmp = TempDir::new().unwrap();
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert_eq!(c.title, "");
         assert_eq!(c.base_url, "/");
         assert_eq!(c.theme, None);
@@ -814,7 +963,7 @@ mod tests {
         tmp.child("reuben.toml")
             .write_str("title = \"T\"\nbase_url = \"/x/\"\ntheme = \"themes/a\"\n[params]\nk = 1\n")
             .unwrap();
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert_eq!(c.title, "T");
         assert_eq!(c.base_url, "/x/");
         assert_eq!(c.theme, Some(tmp.path().join("themes/a")));
@@ -827,17 +976,17 @@ mod tests {
         tmp.child("reuben.toml")
             .write_str("titel = \"x\"\n")
             .unwrap();
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(err.to_string().contains("titel"), "{err}");
     }
 
     #[test]
     fn redirects_default_on() {
         let tmp = TempDir::new().unwrap();
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert!(c.redirects.rules && c.redirects.pages);
         write(&tmp, "reuben.toml", "[redirects]\npages = false\n");
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert!(c.redirects.rules && !c.redirects.pages);
     }
 
@@ -845,7 +994,7 @@ mod tests {
     fn unknown_redirects_key_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[redirects]\npage = true\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(err.to_string().contains("page"), "{err}");
     }
 
@@ -863,7 +1012,7 @@ mod tests {
         );
         write(&tmp, "config/1.toml", "[params]\na = 2\nb = 1\n");
         write(&tmp, "config/2.toml", "[params]\nb = 2\n");
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert_eq!(c.params["a"].as_integer(), Some(2));
         assert_eq!(c.params["b"].as_integer(), Some(2));
         assert!(c.sources["params.a"].ends_with("config/1.toml"));
@@ -880,26 +1029,10 @@ mod tests {
             "base_url = \"https://x.dev/\"\n",
         );
         assert_eq!(
-            load(tmp.path(), Some("production")).unwrap().base_url,
+            load(tmp.path(), &["production".into()]).unwrap().base_url,
             "https://x.dev/"
         );
-        assert_eq!(load(tmp.path(), None).unwrap().base_url, "/");
-    }
-
-    #[test]
-    fn missing_env_file_is_fine() {
-        let tmp = TempDir::new().unwrap();
-        write(&tmp, "reuben.toml", "title = \"A\"\n");
-        assert!(load(tmp.path(), Some("staging")).is_ok());
-    }
-
-    #[test]
-    fn include_in_included_file_is_an_error() {
-        let tmp = TempDir::new().unwrap();
-        write(&tmp, "reuben.toml", "include = [\"config/*.toml\"]\n");
-        write(&tmp, "config/1.toml", "include = [\"other/*.toml\"]\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
-        assert!(err.path.ends_with("config/1.toml"), "{err}");
+        assert_eq!(load(tmp.path(), &[]).unwrap().base_url, "/");
     }
 
     #[test]
@@ -910,7 +1043,7 @@ mod tests {
             "reuben.toml",
             "[collections.writing-guide]\nname = \"guide\"\nlayout = \"doc\"\nsort = \"-date\"\n",
         );
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         let g = &c.collections["writing-guide"];
         assert_eq!(g.name.as_deref(), Some("guide"));
         assert_eq!(g.layout.as_deref(), Some("doc"));
@@ -921,7 +1054,7 @@ mod tests {
     fn unknown_collection_key_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[collections.blog]\nsrot = \"date\"\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(err.to_string().contains("srot"), "{err}");
     }
 
@@ -936,7 +1069,7 @@ mod tests {
         root.child("config/1.toml")
             .write_str("[params]\na = 1\n")
             .unwrap();
-        let c = load(root.path(), None).unwrap();
+        let c = load(root.path(), &[]).unwrap();
         assert_eq!(c.params["a"].as_integer(), Some(1));
     }
 
@@ -945,7 +1078,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "include = [\"config/*.toml\"]\n");
         write(&tmp, "config/1.toml", "titel = \"x\"\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(err.path.ends_with("config/1.toml"), "{err}");
         assert!(err.to_string().contains("titel"), "{err}");
     }
@@ -959,7 +1092,9 @@ mod tests {
             "reuben.production.toml",
             "[collections.blog]\nsrot = \"date\"\n",
         );
-        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
+        let err = load(tmp.path(), &["production".into()])
+            .unwrap_err()
+            .remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         assert!(err.to_string().contains("srot"), "{err}");
     }
@@ -967,17 +1102,17 @@ mod tests {
     #[test]
     fn sitemap_defaults_off() {
         let tmp = TempDir::new().unwrap();
-        assert!(!load(tmp.path(), None).unwrap().sitemap);
+        assert!(!load(tmp.path(), &[]).unwrap().sitemap);
         write(&tmp, "reuben.toml", "sitemap = true\n");
-        assert!(load(tmp.path(), None).unwrap().sitemap);
+        assert!(load(tmp.path(), &[]).unwrap().sitemap);
     }
 
     #[test]
     fn trailing_slash_defaults_on() {
         let tmp = TempDir::new().unwrap();
-        assert!(load(tmp.path(), None).unwrap().trailing_slash);
+        assert!(load(tmp.path(), &[]).unwrap().trailing_slash);
         write(&tmp, "reuben.toml", "trailing_slash = false\n");
-        assert!(!load(tmp.path(), None).unwrap().trailing_slash);
+        assert!(!load(tmp.path(), &[]).unwrap().trailing_slash);
     }
 
     #[test]
@@ -985,7 +1120,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
         write(&tmp, "reuben.prod.toml", "trailing_slash = \"no\"\n");
-        let err = load(tmp.path(), Some("prod")).unwrap_err().remove(0);
+        let err = load(tmp.path(), &["prod".into()]).unwrap_err().remove(0);
         assert!(err.path.ends_with("reuben.prod.toml"), "{err}");
     }
 
@@ -993,7 +1128,7 @@ mod tests {
     fn markdown_defaults() {
         let tmp = TempDir::new().unwrap();
         assert_eq!(
-            load(tmp.path(), None).unwrap().markdown,
+            load(tmp.path(), &[]).unwrap().markdown,
             MarkdownConfig {
                 highlight: false,
                 math: false,
@@ -1012,7 +1147,7 @@ mod tests {
             "[markdown]\nhighlight = true\nmath = true\nfootnote_backlinks = false\nfocusable_scroll = false\n",
         );
         assert_eq!(
-            load(tmp.path(), None).unwrap().markdown,
+            load(tmp.path(), &[]).unwrap().markdown,
             MarkdownConfig {
                 highlight: true,
                 math: true,
@@ -1026,7 +1161,7 @@ mod tests {
     fn markdown_unknown_key_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[markdown]\nmaths = true\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(matches!(err.kind, ErrorKind::Config(_)), "{err}");
         assert!(err.path.ends_with("reuben.toml"), "{err}");
         assert!(err.to_string().contains("maths"), "{err}");
@@ -1037,7 +1172,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
         write(&tmp, "reuben.production.toml", "[markdown]\nmaths = true\n");
-        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
+        let err = load(tmp.path(), &["production".into()])
+            .unwrap_err()
+            .remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         assert!(err.to_string().contains("maths"), "{err}");
     }
@@ -1047,14 +1184,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "include = [\"config/*.toml\"]\n");
         write(&tmp, "config/1.toml", "[markdown]\nmaths = true\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(err.path.ends_with("config/1.toml"), "{err}");
     }
 
     #[test]
     fn assets_defaults_off() {
         let tmp = TempDir::new().unwrap();
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert!(!c.assets.hash && !c.assets.headers && c.assets.keep.is_empty());
         assert!(c.assets.keep_patterns().is_empty());
     }
@@ -1067,7 +1204,7 @@ mod tests {
             "reuben.toml",
             "[assets]\nhash = true\nheaders = true\nkeep = [\"favicon.*\"]\n",
         );
-        let c = load(tmp.path(), None).unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
         assert!(c.assets.hash && c.assets.headers);
         assert_eq!(c.assets.keep_patterns().len(), 1);
         assert!(c.assets.keep_patterns()[0].matches("favicon.ico"));
@@ -1077,7 +1214,7 @@ mod tests {
     fn assets_headers_without_hash_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[assets]\nheaders = true\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(matches!(err.kind, ErrorKind::Config(_)), "{err}");
         assert!(
             err.to_string()
@@ -1094,7 +1231,7 @@ mod tests {
             "reuben.toml",
             "[css]\nbundle = false\n[assets]\nhash = true\n",
         );
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(
             err.to_string()
                 .contains("`hash = true` needs `[css] bundle = true`"),
@@ -1106,7 +1243,7 @@ mod tests {
     fn assets_bad_keep_glob_is_an_error() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "[assets]\nkeep = [\"[x\"]\n");
-        let err = load(tmp.path(), None).unwrap_err().remove(0);
+        let err = load(tmp.path(), &[]).unwrap_err().remove(0);
         assert!(err.to_string().contains("[x"), "{err}");
     }
 
@@ -1118,7 +1255,7 @@ mod tests {
             "reuben.toml",
             "[assets]\nheaders = true\nkeep = [\"[x\"]\n",
         );
-        let text = load(tmp.path(), None).unwrap_err().remove(0).to_string();
+        let text = load(tmp.path(), &[]).unwrap_err().remove(0).to_string();
         assert!(
             text.contains("`headers = true` needs `hash = true`"),
             "{text}"
@@ -1131,10 +1268,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
         write(&tmp, "reuben.production.toml", "[css]\ntargts = []\n");
-        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
+        let err = load(tmp.path(), &["production".into()])
+            .unwrap_err()
+            .remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         write(&tmp, "reuben.production.toml", "[a11y]\ndisabel = []\n");
-        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
+        let err = load(tmp.path(), &["production".into()])
+            .unwrap_err()
+            .remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
     }
 
@@ -1147,7 +1288,9 @@ mod tests {
             "reuben.production.toml",
             "[a11y]\nenable = [\"missing-field\", \"nope\"]\n",
         );
-        let err = load(tmp.path(), Some("production")).unwrap_err().remove(0);
+        let err = load(tmp.path(), &["production".into()])
+            .unwrap_err()
+            .remove(0);
         assert!(err.path.ends_with("reuben.production.toml"), "{err}");
         assert!(
             err.to_string()
@@ -1161,8 +1304,8 @@ mod tests {
     fn script_rule_defaults_depend_on_lint() {
         let tmp = TempDir::new().unwrap();
         write(&tmp, "reuben.toml", "title = \"A\"\n");
-        let build = load(tmp.path(), None).unwrap().a11y;
-        let check = load_with(tmp.path(), None, true).unwrap().a11y;
+        let build = load(tmp.path(), &[]).unwrap().a11y;
+        let check = load_with(tmp.path(), &[], true).unwrap().a11y;
         for rule in LINT_RULES {
             assert!(!build.is_on(rule), "{rule:?}");
             assert!(check.is_on(rule), "{rule:?}");
@@ -1179,7 +1322,7 @@ mod tests {
                 "reuben.toml",
                 &format!("[a11y]\nenable = [\"{id}\"]\n"),
             );
-            let enabled = load(tmp.path(), None).unwrap().a11y;
+            let enabled = load(tmp.path(), &[]).unwrap().a11y;
             for other in LINT_RULES {
                 assert_eq!(
                     enabled.is_on(other),
@@ -1194,8 +1337,8 @@ mod tests {
                 "reuben.toml",
                 &format!("[a11y]\nenable = [\"{id}\"]\ndisable = [\"{id}\"]\n"),
             );
-            assert!(!load(tmp.path(), None).unwrap().a11y.is_on(rule), "{id}");
-            let checked = load_with(tmp.path(), None, true).unwrap().a11y;
+            assert!(!load(tmp.path(), &[]).unwrap().a11y.is_on(rule), "{id}");
+            let checked = load_with(tmp.path(), &[], true).unwrap().a11y;
             assert!(!checked.is_on(rule), "{id}");
         }
     }

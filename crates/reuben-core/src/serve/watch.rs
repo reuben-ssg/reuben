@@ -50,11 +50,11 @@ fn is_env_config(name: &str) -> bool {
         .is_some_and(|rest| rest.len() > ".toml".len() && rest.ends_with(".toml"))
 }
 
-/// The `include` globs of `reuben.toml` and the `env` overlay, read as plain TOML so they are found
-/// even when the full config does not load.
-fn include_patterns(root: &Path, env: Option<&str>) -> Vec<String> {
+/// The `include` globs of `reuben.toml` and each active environment's overlay, read as plain TOML so they are
+/// found even when the full config does not load.
+fn include_patterns(root: &Path, envs: &[String]) -> Vec<String> {
     let mut files = vec![root.join("reuben.toml")];
-    files.extend(env.map(|e| root.join(format!("reuben.{e}.toml"))));
+    files.extend(envs.iter().map(|e| root.join(format!("reuben.{e}.toml"))));
     let mut patterns = Vec::new();
     for file in files {
         let Ok(text) = std::fs::read_to_string(file) else {
@@ -292,7 +292,7 @@ impl Watcher {
 
     /// Brings the OS watches in line with the site. `config` is `None` when the config failed to load, in
     /// which case the previous set stays and only the `include` globs are re-read.
-    pub fn sync(&mut self, config: Option<&Config>, env: Option<&str>) -> Synced {
+    pub fn sync(&mut self, config: Option<&Config>, envs: &[String]) -> Synced {
         let (dirty, new_dir) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (mem::take(&mut state.dirty), mem::take(&mut state.new_dir))
@@ -352,7 +352,7 @@ impl Watcher {
         }
 
         let mut globs = Vec::new();
-        for pattern in include_patterns(&self.root, env) {
+        for pattern in include_patterns(&self.root, envs) {
             if let Ok(glob) = glob::Pattern::new(&pattern) {
                 globs.push(glob);
             }
@@ -615,16 +615,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         tmp.child("content").create_dir_all().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let cfg = config::load(&root, None).unwrap();
+        let cfg = config::load(&root, &[]).unwrap();
         let (mut watcher, _events) = Watcher::new(&root).unwrap();
-        watcher.sync(Some(&cfg), None);
+        watcher.sync(Some(&cfg), &[]);
         tmp.child("modules").create_dir_all().unwrap();
-        assert!(
-            !watcher.sync(None, None).changed,
-            "no create event seen yet"
-        );
+        assert!(!watcher.sync(None, &[]).changed, "no create event seen yet");
         watcher.state.lock().unwrap().new_dir = true;
-        let synced = watcher.sync(None, None);
+        let synced = watcher.sync(None, &[]);
         assert!(synced.changed, "new modules folder");
         assert!(watcher.watched.contains_key(&root.join("modules")));
     }
@@ -634,12 +631,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         tmp.child("content").create_dir_all().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let cfg = config::load(&root, None).unwrap();
+        let cfg = config::load(&root, &[]).unwrap();
         let (mut watcher, _events) = Watcher::new(&root).unwrap();
-        assert!(watcher.sync(Some(&cfg), None).changed, "first sync");
-        assert!(!watcher.sync(Some(&cfg), None).changed, "nothing new");
+        assert!(watcher.sync(Some(&cfg), &[]).changed, "first sync");
+        assert!(!watcher.sync(Some(&cfg), &[]).changed, "nothing new");
         tmp.child("data").create_dir_all().unwrap();
-        let synced = watcher.sync(Some(&cfg), None);
+        let synced = watcher.sync(Some(&cfg), &[]);
         assert!(synced.changed, "new data folder");
         assert!(synced.problems.is_empty(), "{:?}", synced.problems);
     }
@@ -659,7 +656,7 @@ mod tests {
         tmp.child("includes").create_dir_all().unwrap();
         tmp.child("modules").create_dir_all().unwrap();
         tmp.child("layouts").create_dir_all().unwrap();
-        let cfg = config::load(tmp.path(), None).unwrap();
+        let cfg = config::load(tmp.path(), &[]).unwrap();
         let paths = watch_paths(tmp.path(), &cfg);
         for want in [
             "content",
@@ -695,10 +692,10 @@ mod tests {
             .write_str("include = [\"b/*.toml\"]\n")
             .unwrap();
         assert_eq!(
-            include_patterns(tmp.path(), Some("prod")),
+            include_patterns(tmp.path(), &["prod".into()]),
             ["a/*.toml", "b/*.toml"]
         );
-        assert!(include_patterns(tmp.path(), None).len() == 1);
+        assert!(include_patterns(tmp.path(), &[]).len() == 1);
     }
 
     #[test]
@@ -767,9 +764,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         tmp.child("content/a.md").write_str("# A\n").unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let cfg = config::load(&root, None).unwrap();
+        let cfg = config::load(&root, &[]).unwrap();
         let (mut watcher, events) = Watcher::new(&root).unwrap();
-        watcher.sync(Some(&cfg), None);
+        watcher.sync(Some(&cfg), &[]);
         let page = root.join("content/a.md");
 
         type Save = fn(&Path);

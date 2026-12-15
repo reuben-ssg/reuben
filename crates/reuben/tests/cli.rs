@@ -66,11 +66,58 @@ fn script_error_shows_snippet() {
 #[test]
 fn build_accepts_env_flag() {
     let tmp = fixture("basic");
+    tmp.child("reuben.production.toml")
+        .write_str("title = \"Prod\"\n")
+        .unwrap();
     reuben()
         .args(["build", "--env", "production", "--root"])
         .arg(tmp.path())
         .assert()
         .success();
+}
+
+#[test]
+fn every_command_merges_repeated_envs_in_order() {
+    let tmp = fixture("basic");
+    tmp.child("reuben.a.toml")
+        .write_str("title = \"From A\"\n")
+        .unwrap();
+    tmp.child("reuben.b.toml")
+        .write_str("title = \"From B\"\n")
+        .unwrap();
+    for cmd in ["build", "check"] {
+        reuben()
+            .args([cmd, "--env", "a", "--env", "b", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success();
+    }
+    reuben()
+        .args(["explain", "index.md", "--env", "a", "--env", "b", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .stdout(predicates::str::is_match(r#"site\.title +"From B" +reuben\.b\.toml:1"#).unwrap());
+}
+
+#[test]
+fn every_missing_env_is_reported() {
+    let tmp = fixture("basic");
+    for cmd in [
+        &["build"][..],
+        &["check"],
+        &["serve"],
+        &["explain", "index.md"],
+    ] {
+        reuben()
+            .args(cmd)
+            .args(["--env", "nope", "--env", "gone", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("reuben.nope.toml"))
+            .stderr(predicates::str::contains("reuben.gone.toml"));
+    }
 }
 
 #[test]

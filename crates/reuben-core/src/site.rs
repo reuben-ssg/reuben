@@ -196,8 +196,8 @@ pub struct Site {
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
-    /// Merges `reuben.<env>.toml` over the base config when it exists.
-    pub env: Option<String>,
+    /// Each `reuben.<env>.toml` to merge over the base config, in order; each must exist.
+    pub envs: Vec<String>,
     /// The load is `reuben check`'s, which turns the script rules, [`crate::config::LINT_RULES`], on unless the site
     /// disables them. Otherwise each is on only when the site lists it in `a11y.enable`.
     pub lint: bool,
@@ -525,7 +525,7 @@ impl Site {
         let mut pages = Vec::new();
         let mut outcome = LoadOutcome::default();
 
-        let config = config::load_with(root, opts.env.as_deref(), opts.lint)?;
+        let config = config::load_with(root, &opts.envs, opts.lint)?;
         let mut engine = ScriptEngine::new(root);
         engine.set_base_url(&config.base_url);
         engine.set_markdown(&config.markdown);

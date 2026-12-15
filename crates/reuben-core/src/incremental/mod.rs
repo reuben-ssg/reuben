@@ -346,7 +346,7 @@ impl Incremental {
     fn header(&self, config: u64) -> cache::Header {
         cache::Header::new(
             &self.root,
-            self.load.env.clone(),
+            self.load.envs.clone(),
             self.render.drafts,
             config,
         )

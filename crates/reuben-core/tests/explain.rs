@@ -52,7 +52,7 @@ fn four_layers_show_the_winner() {
     let site = Site::load_with(
         tmp.path(),
         &LoadOptions {
-            env: Some("production".into()),
+            envs: vec!["production".into()],
             ..Default::default()
         },
     )

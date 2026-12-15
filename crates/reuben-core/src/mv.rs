@@ -811,7 +811,7 @@ fn base_paths(site: &Site) -> Vec<String> {
             else {
                 continue;
             };
-            if let Ok(config) = config::load(&site.root, Some(env)) {
+            if let Ok(config) = config::load(&site.root, &[env.to_string()]) {
                 bases.push(check::base_path(&config.base_url));
             }
         }
