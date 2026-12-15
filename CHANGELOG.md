@@ -102,6 +102,15 @@ Redirects, measured the same way against the commit before them, for a site that
 Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
 `reuben serve` on the 10,000-page site reports a median of 210 ms for a one-page edit, against 216.5 ms, within the spread of twelve edits each; it holds 200.7 MB after its first build either way, and 247.4 MB after four edits, against 246.8 MB (medians of three runs).
 
+The checks for output names that are one file on macOS or Windows, and the redirect fixes beside them, measured the same way against the commit before them: `reuben build` on a 5,000-page site takes 0.97 s and 87.6 MB at its peak, against 0.98 s and 87.1 MB (medians of five runs), within the spread of 0.94 s to 1.11 s across both; the peak is about 0.5 MB higher in every run.
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
+`reuben serve` on the 10,000-page site reports a median of 219 ms for a one-page edit, against 203 ms, but the same build reported 205 ms in the run straight after, so the difference is within this machine's noise between runs; it holds 200.9 MB after its first build, against 200.7 MB, and 246.2 MB after four edits, against 247.2 MB (medians of three runs).
+
+`reuben mv`, measured the same way against the commit before it, for a site that doesn't run it: `reuben build` on a 5,000-page site takes 1.07 s and 87.9 MB at its peak, against 1.00 s and 87.5 MB (medians of five runs), within the spread of 0.93 s to 1.10 s across both.
+Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
+`reuben serve` on the 10,000-page site reports a median of 216.5 ms for a one-page edit, against 205 ms, within the spread of twelve edits each; it holds 200.9 MB after its first build either way, and 246.5 MB after four edits, against 246.4 MB (medians of three runs).
+Background services kept the machine busier than usual during both runs, so `serve` edit times varied by about 15 ms between runs of the same build.
+
 ### Fixed
 
 Raw HTML that ends inside a tag, such as `<a href="x.md` with no closing quote, no longer makes the build panic.
