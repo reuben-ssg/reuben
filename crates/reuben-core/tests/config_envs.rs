@@ -195,3 +195,29 @@ fn a_bad_include_in_the_base_is_reported_beside_a_broken_environment() {
         "{errors:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_glob_merges_its_matches_inside_the_site_beside_one_outside() {
+    let outer = TempDir::new().unwrap();
+    outer
+        .child("away/x.toml")
+        .write_str("sitemap = true\n")
+        .unwrap();
+    let root = outer.path().join("site");
+    for (path, text) in [
+        ("reuben.toml", "include = [\"c/*.toml\"]\n"),
+        ("c/a.toml", "title = \"Inside\"\n"),
+    ] {
+        outer.child("site").child(path).write_str(text).unwrap();
+    }
+    std::os::unix::fs::symlink(outer.path().join("away/x.toml"), root.join("c/b.toml")).unwrap();
+    let errors = load(&root, &[]).expect_err("the config should fail");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    // The match inside the site is still read.
+    let (_, trace) = reuben_core::config::load_traced(&root, &[], false);
+    assert!(
+        trace.files.iter().any(|f| f.ends_with("c/a.toml")),
+        "{trace:?}"
+    );
+}

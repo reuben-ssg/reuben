@@ -737,10 +737,13 @@ mod tests {
     fn the_globs_of_glob_included_files_and_every_environment_are_watched() {
         let tmp = TempDir::new().unwrap();
         tmp.child("reuben.toml")
-            .write_str("include = [\"conf/*.toml\"]\n")
+            .write_str("include = [\"conf/*.toml\"]\n[params]\nm = { include = \"m.toml\" }\n")
             .unwrap();
         tmp.child("conf/1.toml")
             .write_str("include = [\"deeper/*.toml\"]\n")
+            .unwrap();
+        tmp.child("m.toml")
+            .write_str("include = [\"menus/*.toml\"]\n")
             .unwrap();
         tmp.child("reuben.a.toml").write_str("").unwrap();
         tmp.child("reuben.b.toml")
@@ -752,7 +755,14 @@ mod tests {
         let (mut watcher, _events) = Watcher::new(&root).unwrap();
         watcher.sync(Some(&cfg), &envs);
         let state = watcher.state.lock().unwrap();
-        for new in ["deeper/x.toml", "bee/x.toml", "deeper", "bee"] {
+        for new in [
+            "deeper/x.toml",
+            "bee/x.toml",
+            "menus/x.toml",
+            "deeper",
+            "bee",
+            "menus",
+        ] {
             assert!(state.accepts(&root.join(new)), "{new}");
         }
     }

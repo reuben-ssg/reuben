@@ -278,7 +278,7 @@ fn finish(
 ) -> Result<Config, Vec<Error>> {
     let path = path.to_path_buf();
     let mut errors = Vec::new();
-    let raw = sections(&layered, &path, &mut errors);
+    let raw = sections(&layered, &source_paths, &path, &mut errors);
     let theme = raw.theme.map(|t| root.join(t));
     if let Some(theme) = &theme
         && !theme.is_dir()
@@ -378,7 +378,12 @@ const SECTIONS: [&str; 12] = [
 
 /// The merged config as a [`Raw`], each top-level section checked on its own so one bad section hides no other; a
 /// section with an error is left at its default.
-fn sections(layered: &Layered, path: &Path, errors: &mut Vec<Error>) -> Raw {
+fn sections(
+    layered: &Layered,
+    source_paths: &BTreeMap<String, String>,
+    path: &Path,
+    errors: &mut Vec<Error>,
+) -> Raw {
     let blamed = |key: &str| blame_at(layered, key).unwrap_or_else(|| path.to_path_buf());
     let expected = SECTIONS.map(|s| format!("`{s}`")).join(", ");
     let mut parsed = Map::new();
@@ -393,11 +398,15 @@ fn sections(layered: &Layered, path: &Path, errors: &mut Vec<Error>) -> Raw {
             continue;
         }
         if let Err(e) = probe(&[name.as_str()], value) {
-            let at = narrow(vec![name.clone()], value);
-            errors.push(Error::new(
-                blamed(&at.join(".")),
-                ErrorKind::Config(format!("`{name}`: {e}")),
-            ));
+            for (at, e) in failures(vec![name.clone()], value, e) {
+                let key = at.join(".");
+                // Named as the blamed file writes it, which differs for a key an include table supplied.
+                let shown = source_paths.get(&key).unwrap_or(&key);
+                errors.push(Error::new(
+                    blamed(&key),
+                    ErrorKind::Config(format!("`{shown}`: {e}")),
+                ));
+            }
             continue;
         }
         parsed.insert(name.clone(), value.clone());
@@ -416,20 +425,28 @@ fn probe(at: &[&str], value: &Value) -> Result<Raw, serde_json::Error> {
     serde_json::from_value(nested)
 }
 
-/// The deepest key under `at` that fails on its own, so its error blames the file that set it.
-fn narrow(at: Vec<String>, value: &Value) -> Vec<String> {
-    let Value::Object(map) = value else {
-        return at;
-    };
-    for (key, child) in map {
-        let mut deeper = at.clone();
-        deeper.push(key.clone());
-        let keys: Vec<&str> = deeper.iter().map(String::as_str).collect();
-        if probe(&keys, child).is_err() {
-            return narrow(deeper, child);
+/// Each deepest key under `at` that fails on its own, with its error, so each error blames the file that set it;
+/// `at` itself, with `error`, when no key under it fails alone.
+fn failures(
+    at: Vec<String>,
+    value: &Value,
+    error: serde_json::Error,
+) -> Vec<(Vec<String>, serde_json::Error)> {
+    let mut found = Vec::new();
+    if let Value::Object(map) = value {
+        for (key, child) in map {
+            let mut deeper = at.clone();
+            deeper.push(key.clone());
+            let keys: Vec<&str> = deeper.iter().map(String::as_str).collect();
+            if let Err(e) = probe(&keys, child) {
+                found.extend(failures(deeper, child, e));
+            }
         }
     }
-    at
+    if found.is_empty() {
+        found.push((at, error));
+    }
+    found
 }
 
 /// The file that set `key`, or everything under it when that is a single file.
@@ -471,7 +488,7 @@ fn merge_file(
             .push(Error::new(file, ErrorKind::Config(message)));
         return;
     }
-    let mut layer = match reader.read(file) {
+    let mut layer = match reader.read(file, chain) {
         Ok(Some(layer)) => layer,
         Ok(None) => return,
         Err(mut errors) => {
@@ -492,13 +509,10 @@ fn merge_file(
     reader.merge(layered, layer, file);
     chain.push(canonical);
     for pattern in &globs {
-        match expand_glob(root, pattern, file) {
-            Ok(files) => {
-                for f in files {
-                    merge_file(reader, layered, root, &f, chain);
-                }
-            }
-            Err(e) => reader.errors.push(e),
+        let (files, mut errors) = expand_glob(root, pattern, file);
+        reader.errors.append(&mut errors);
+        for f in files {
+            merge_file(reader, layered, root, &f, chain);
         }
     }
     chain.pop();
@@ -543,6 +557,8 @@ struct Reader {
     leaves: Leaves,
     /// Included leaves' paths inside their files, by config path, as of the last merge.
     paths: BTreeMap<String, String>,
+    /// Included files that couldn't be read, by canonical path.
+    failed: std::collections::HashSet<PathBuf>,
 }
 
 impl Reader {
@@ -555,20 +571,24 @@ impl Reader {
             errors: Vec::new(),
             leaves: Vec::new(),
             paths: BTreeMap::new(),
+            failed: std::collections::HashSet::new(),
         }
     }
 
     /// One layer, its include tables expanded; a missing file is `None`, and an unreadable one an error. Problems
     /// inside the layer are kept in `errors`, leaving the rest of it to merge.
-    fn read(&mut self, path: &Path) -> Result<Option<Map<String, Value>>, Vec<Error>> {
-        if path.exists() {
-            // Kept even when it doesn't parse, so `serve` watches the file to fix.
-            self.files.push(path.to_path_buf());
-        }
+    fn read(
+        &mut self,
+        path: &Path,
+        layers: &[PathBuf],
+    ) -> Result<Option<Map<String, Value>>, Vec<Error>> {
+        self.note(path);
         let Some(layer) = read_layer(path).map_err(|e| vec![e])? else {
             return Ok(None);
         };
-        let mut chain = vec![self.canonical(path)];
+        // The layers being merged, so a value include back to one of them reads as the whole cycle.
+        let mut chain = layers.to_vec();
+        chain.push(self.canonical(path));
         let (map, leaves) = self.expand_map(layer, path, "", "", &mut chain);
         self.leaves = leaves;
         Ok(Some(map))
@@ -741,12 +761,11 @@ impl Reader {
             let first = self.given.join(self.shown(&canonical));
             return self.fail(&first, cycle);
         }
-        if named.exists() && !self.files.iter().any(|f| f == named) {
-            // Kept even when it doesn't parse, so `serve` watches the file to fix.
-            self.files.push(named.to_path_buf());
-        }
+        self.note(named);
         let mut table = match read_layer(named) {
             Ok(Some(table)) => table,
+            // A file included at several keys reports its own failure once, where it was first included.
+            Ok(None) | Err(_) if !self.failed.insert(canonical.clone()) => return None,
             Ok(None) => {
                 self.missing.push(named.to_path_buf());
                 let shown = self.shown(named);
@@ -775,13 +794,8 @@ impl Reader {
         chain.push(canonical);
         let mut parts = vec![self.expand_map(table, named, key, "", chain)];
         for pattern in &globs {
-            let matched = match expand_glob(&self.given.clone(), pattern, named) {
-                Ok(m) => m,
-                Err(e) => {
-                    self.errors.push(e);
-                    continue;
-                }
-            };
+            let (matched, mut errors) = expand_glob(&self.given.clone(), pattern, named);
+            self.errors.append(&mut errors);
             let at = format!("a match of `{pattern}` in `{}`", self.shown(named));
             for m in matched {
                 let c = self.canonical(&m);
@@ -829,6 +843,13 @@ impl Reader {
         format!("includes form a cycle: {}", names.join(" -> "))
     }
 
+    /// Keeps `path` in the trace, once, even when it doesn't parse, so `serve` watches the file to fix.
+    fn note(&mut self, path: &Path) {
+        if path.exists() && !self.files.iter().any(|f| f == path) {
+            self.files.push(path.to_path_buf());
+        }
+    }
+
     fn fail<T>(&mut self, path: &Path, message: String) -> Option<T> {
         self.errors
             .push(Error::new(path, ErrorKind::Config(message)));
@@ -869,8 +890,20 @@ fn join_key(prefix: &str, key: &str) -> String {
     }
 }
 
-/// Matches are sorted by path so merge order doesn't depend on the filesystem.
-fn expand_glob(root: &Path, pattern: &str, config: &Path) -> Result<Vec<PathBuf>, Error> {
+/// Matches are sorted by path so merge order doesn't depend on the filesystem. A match outside the site is an
+/// error, and the matches inside it still merge.
+fn expand_glob(root: &Path, pattern: &str, config: &Path) -> (Vec<PathBuf>, Vec<Error>) {
+    match glob_matches(root, pattern, config) {
+        Ok(found) => found,
+        Err(e) => (Vec::new(), vec![e]),
+    }
+}
+
+fn glob_matches(
+    root: &Path,
+    pattern: &str,
+    config: &Path,
+) -> Result<(Vec<PathBuf>, Vec<Error>), Error> {
     let bad = |msg: String| Error::new(config, ErrorKind::Config(msg));
     if Path::new(pattern)
         .components()
@@ -894,6 +927,7 @@ fn expand_glob(root: &Path, pattern: &str, config: &Path) -> Result<Vec<PathBuf>
         glob::glob(&full).map_err(|e| bad(format!("invalid include glob `{pattern}`: {e}")))?;
     let inside = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut files = Vec::new();
+    let mut errors = Vec::new();
     for entry in paths {
         let file = entry.map_err(|e| bad(format!("reading include `{pattern}`: {e}")))?;
         if !file.is_file() {
@@ -901,15 +935,16 @@ fn expand_glob(root: &Path, pattern: &str, config: &Path) -> Result<Vec<PathBuf>
         }
         // A link can lead a match out of the site.
         if !file.canonicalize().is_ok_and(|c| c.starts_with(&inside)) {
-            return Err(bad(format!(
+            errors.push(bad(format!(
                 "the include glob `{pattern}` matches `{}`, which is outside the site",
                 file.display()
             )));
+            continue;
         }
         files.push(file);
     }
     files.sort();
-    Ok(files)
+    Ok((files, errors))
 }
 
 #[cfg(test)]

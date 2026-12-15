@@ -47,7 +47,7 @@ A cycle of includes is an error naming the whole chain, and an error from an inc
 `reuben explain` shows a key an included file set at its line in that file.
 `--env` can be given more than once, on `build`, `serve`, `check` and `explain`, to merge several `reuben.<name>.toml` files over `reuben.toml`, in the order given.
 `reuben serve` rebuilds when any config file a load read changes, and when an include target that doesn't exist yet appears, even while the config is broken.
-An environment file, and any file a glob includes, can hold `include` globs of its own, whose matches merge right after it; globs with `..`, absolute globs and matches through a link out of the site are errors.
+An environment file, and any file a glob includes, can hold `include` globs of its own, whose matches merge right after it.
 
 ### Changed scripting
 
@@ -87,8 +87,9 @@ A link to an address that redirects, from a page's `aliases` or `prev_address`, 
 
 A table whose only key is `include`, such as `x = { include = "a" }` in `[params]`, now includes that file (breaking); add a second key, or rename it, to keep it as a plain value.
 `include` at the top level of a config file is still a list of globs; a string there, in any config file, is now an error that points to include tables.
-Every config error is now reported in one run, where loading stopped at the first: each unknown key, each section with a mistyped value, each bad include and each missing environment.
-An error about a mistyped value, `theme` or `params` names the file that set it.
+Every config error is now reported in one run, where loading stopped at the first: each unknown key, each mistyped value, each bad include and each missing environment.
+An `include` glob with a `..` part or an absolute path is now an error (breaking), as is a match that leads out of the site through a link; list the files inside the site instead.
+An error about a mistyped value, `theme` or `params` names the file that set it, and the key as that file writes it.
 `--env` naming a file that doesn't exist is now an error (breaking), where it was ignored, and an environment name can't be empty, start with `.` or hold `/` or `\`.
 
 ### Performance

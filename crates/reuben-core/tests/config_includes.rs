@@ -575,3 +575,90 @@ fn a_failed_include_adds_no_type_error_of_its_own() {
         assert!(message.contains(says), "{message}");
     }
 }
+
+#[test]
+fn every_bad_key_in_a_section_is_reported_on_the_file_that_set_it() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "include = [\"c/*.toml\"]\n[css]\nfoo = 1\nbar = 2\n[collections.a]\nsort = 1\n[collections.b]\nlayot = \"x\"\n",
+        ),
+        ("c/a.toml", "[css]\nminify = \"yes\"\n"),
+    ]);
+    let errors = errors(&tmp);
+    let found: Vec<(String, String)> = errors
+        .iter()
+        .map(|e| (e.path.to_string_lossy().replace('\\', "/"), e.to_string()))
+        .collect();
+    assert_eq!(found.len(), 5, "{found:#?}");
+    for (key, file) in [
+        ("css.foo", "reuben.toml"),
+        ("css.bar", "reuben.toml"),
+        ("collections.a.sort", "reuben.toml"),
+        ("collections.b.layot", "reuben.toml"),
+        ("css.minify", "c/a.toml"),
+    ] {
+        assert!(
+            found
+                .iter()
+                .any(|(p, m)| p.ends_with(file) && m.contains(&format!("`{key}`"))),
+            "{key} on {file}: {found:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_type_error_in_an_included_file_names_the_key_as_that_file_writes_it() {
+    let tmp = site(&[
+        ("reuben.toml", "css = { include = \"c.toml\" }\n"),
+        ("c.toml", "bundle = \"no\"\n"),
+    ]);
+    let (path, message) = one_error(&tmp);
+    assert!(path.ends_with("c.toml"), "{path}");
+    assert!(message.contains("`bundle`"), "{message}");
+}
+
+#[test]
+fn a_broken_file_included_at_two_keys_is_reported_once() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[params]\nx = { include = \"a.toml\" }\ny = { include = \"a.toml\" }\n",
+        ),
+        ("a.toml", "v = \n"),
+    ]);
+    let (path, _) = one_error(&tmp);
+    assert!(path.ends_with("a.toml"), "{path}");
+}
+
+#[test]
+fn a_cycle_through_a_value_include_starts_at_the_first_layer() {
+    let tmp = site(&[
+        ("reuben.toml", "include = [\"a.toml\"]\n"),
+        ("a.toml", "[params]\nx = { include = \"reuben.toml\" }\n"),
+    ]);
+    let (path, message) = one_error(&tmp);
+    assert!(path.ends_with("reuben.toml"), "{path}: {message}");
+    assert!(
+        message.contains("reuben.toml -> a.toml -> reuben.toml"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_file_reached_twice_is_traced_once() {
+    let tmp = site(&[
+        ("reuben.toml", "include = [\"a.toml\", \"b.toml\"]\n"),
+        ("a.toml", "include = [\"c.toml\"]\n"),
+        ("b.toml", "include = [\"c.toml\"]\n"),
+        ("c.toml", "title = \"C\"\n"),
+    ]);
+    let config = loaded(&tmp);
+    let c = tmp.path().join("c.toml");
+    assert_eq!(
+        config.files.iter().filter(|f| **f == c).count(),
+        1,
+        "{:?}",
+        config.files
+    );
+}
