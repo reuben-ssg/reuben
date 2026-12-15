@@ -18,7 +18,7 @@ const WATCHED_DIRS: [&str; 6] = [
 ];
 
 /// Existing paths a change to which should rebuild the site: the site folders, the theme folder,
-/// `reuben.toml`, `reuben.<env>.toml` and the files `include` pulled in.
+/// `reuben.toml`, `reuben.<env>.toml` and every config file the load read.
 pub fn watch_paths(root: &Path, config: &Config) -> Vec<PathBuf> {
     let mut paths = BTreeSet::new();
     for dir in WATCHED_DIRS {
@@ -34,6 +34,7 @@ pub fn watch_paths(root: &Path, config: &Config) -> Vec<PathBuf> {
         }
     }
     paths.extend(config.sources.values().cloned());
+    paths.extend(config.files.iter().cloned());
     paths.into_iter().filter(|p| p.exists()).collect()
 }
 
@@ -50,11 +51,9 @@ fn is_env_config(name: &str) -> bool {
         .is_some_and(|rest| rest.len() > ".toml".len() && rest.ends_with(".toml"))
 }
 
-/// The `include` globs of `reuben.toml` and each active environment's overlay, read as plain TOML so they are
-/// found even when the full config does not load.
-fn include_patterns(root: &Path, envs: &[String]) -> Vec<String> {
-    let mut files = vec![root.join("reuben.toml")];
-    files.extend(envs.iter().map(|e| root.join(format!("reuben.{e}.toml"))));
+/// The top-level `include` globs of every config file in `files`, read as plain TOML so they are found even when
+/// the full config does not load. Globs are relative to the site root, whichever file holds them.
+fn include_patterns(files: &[PathBuf]) -> Vec<String> {
     let mut patterns = Vec::new();
     for file in files {
         let Ok(text) = std::fs::read_to_string(file) else {
@@ -291,7 +290,8 @@ impl Watcher {
     }
 
     /// Brings the OS watches in line with the site. `config` is `None` when the config failed to load, in
-    /// which case the previous set stays and only the `include` globs are re-read.
+    /// which case the previous set stays. Either way the config files are traced afresh, so every file the
+    /// config reads, every include target it looked for and missed, and every `include` glob is watched.
     pub fn sync(&mut self, config: Option<&Config>, envs: &[String]) -> Synced {
         let (dirty, new_dir) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -351,8 +351,27 @@ impl Watcher {
             }
         }
 
+        // Reading the config files again costs little, and holds even when the load failed.
+        let (_, trace) = crate::config::load_traced(&self.root, envs, false);
+        for path in trace.files.iter().chain(&trace.missing) {
+            let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let Ok(rel) = path.strip_prefix(&self.root) else {
+                continue;
+            };
+            if let Some(first) = rel.components().next() {
+                names.insert(self.root.join(first));
+            }
+            // A file is watched through its folder, or the nearest folder that exists, so it is seen appearing.
+            let mut dir = path.clone();
+            while dir.pop() && !dir.is_dir() && dir != self.root {}
+            if let Ok(dir) = dir.canonicalize() {
+                add(dir, RecursiveMode::NonRecursive);
+            }
+            files.insert(path);
+        }
+
         let mut globs = Vec::new();
-        for pattern in include_patterns(&self.root, envs) {
+        for pattern in include_patterns(&trace.files) {
             if let Ok(glob) = glob::Pattern::new(&pattern) {
                 globs.push(glob);
             }
@@ -675,6 +694,70 @@ mod tests {
     }
 
     #[test]
+    fn every_file_the_config_reads_is_watched_through_its_folder() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("reuben.toml")
+            .write_str("[params]\nm = { include = \"menus/m.toml\" }\n")
+            .unwrap();
+        // An empty file sets no key, so only the trace names it.
+        tmp.child("menus/m.toml").write_str("").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = config::load(&root, &[]).unwrap();
+        assert!(watch_paths(&root, &cfg).contains(&root.join("menus/m.toml")));
+        let (mut watcher, _events) = Watcher::new(&root).unwrap();
+        watcher.sync(Some(&cfg), &[]);
+        assert!(watcher.watched.contains_key(&root.join("menus")));
+        let state = watcher.state.lock().unwrap();
+        assert!(state.accepts(&root.join("menus/m.toml")));
+        assert!(state.accepts(&root.join("menus")));
+    }
+
+    #[test]
+    fn a_broken_config_watches_what_it_watched_and_the_targets_it_missed() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("content").create_dir_all().unwrap();
+        tmp.child("reuben.toml").write_str("").unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cfg = config::load(&root, &[]).unwrap();
+        let (mut watcher, _events) = Watcher::new(&root).unwrap();
+        watcher.sync(Some(&cfg), &[]);
+        tmp.child("reuben.toml")
+            .write_str("[params]\nm = { include = \"later/deep/m.toml\" }\n")
+            .unwrap();
+        assert!(config::load(&root, &[]).is_err());
+        watcher.sync(None, &[]);
+        assert!(watcher.watched.contains_key(&root.join("content")));
+        let state = watcher.state.lock().unwrap();
+        // The missing folder is seen appearing at the root, and its file once the folder is watched.
+        assert!(state.accepts(&root.join("later")));
+        assert!(state.files.contains(&root.join("later/deep/m.toml")));
+    }
+
+    #[test]
+    fn the_globs_of_glob_included_files_and_every_environment_are_watched() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("reuben.toml")
+            .write_str("include = [\"conf/*.toml\"]\n")
+            .unwrap();
+        tmp.child("conf/1.toml")
+            .write_str("include = [\"deeper/*.toml\"]\n")
+            .unwrap();
+        tmp.child("reuben.a.toml").write_str("").unwrap();
+        tmp.child("reuben.b.toml")
+            .write_str("include = [\"bee/*.toml\"]\n")
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let envs = ["a".to_string(), "b".to_string()];
+        let cfg = config::load(&root, &envs).unwrap();
+        let (mut watcher, _events) = Watcher::new(&root).unwrap();
+        watcher.sync(Some(&cfg), &envs);
+        let state = watcher.state.lock().unwrap();
+        for new in ["deeper/x.toml", "bee/x.toml", "deeper", "bee"] {
+            assert!(state.accepts(&root.join(new)), "{new}");
+        }
+    }
+
+    #[test]
     fn include_base_is_the_literal_folder() {
         assert_eq!(include_base("conf/*.toml"), (PathBuf::from("conf"), false));
         assert_eq!(include_base("*.toml"), (PathBuf::new(), false));
@@ -691,11 +774,10 @@ mod tests {
         tmp.child("reuben.prod.toml")
             .write_str("include = [\"b/*.toml\"]\n")
             .unwrap();
-        assert_eq!(
-            include_patterns(tmp.path(), &["prod".into()]),
-            ["a/*.toml", "b/*.toml"]
-        );
-        assert!(include_patterns(tmp.path(), &[]).len() == 1);
+        let (_, prod) = config::load_traced(tmp.path(), &["prod".into()], false);
+        assert_eq!(include_patterns(&prod.files), ["a/*.toml", "b/*.toml"]);
+        let (_, base) = config::load_traced(tmp.path(), &[], false);
+        assert!(include_patterns(&base.files).len() == 1);
     }
 
     #[test]

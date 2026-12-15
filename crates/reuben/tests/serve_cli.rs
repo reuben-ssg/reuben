@@ -317,6 +317,86 @@ fn serve_notices_an_include_dir_created_later() {
 }
 
 #[test]
+fn serve_rebuilds_when_an_included_file_changes() {
+    let tmp = site("M={{ site.params.menu.name }}");
+    tmp.child("reuben.toml")
+        .write_str("[params]\nmenu = { include = \"menus/main.toml\" }\n")
+        .unwrap();
+    tmp.child("menus/main.toml")
+        .write_str("name = \"First\"\n")
+        .unwrap();
+    let serve = start(tmp.path());
+    assert!(body_contains(serve.port, "M=First"));
+    tmp.child("menus/main.toml")
+        .write_str("name = \"Second\"\n")
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || body_contains(
+            serve.port, "M=Second"
+        )),
+        "{}",
+        serve_stderr(&serve)
+    );
+}
+
+#[test]
+fn serve_rebuilds_when_a_missing_include_target_appears() {
+    let tmp = site("M={{ site.params.menu.name }}");
+    tmp.child("reuben.toml")
+        .write_str("[params]\nmenu = { include = \"menus/main.toml\" }\n")
+        .unwrap();
+    tmp.child("menus/main.toml")
+        .write_str("name = \"First\"\n")
+        .unwrap();
+    let serve = start(tmp.path());
+    // Point the include at a file in a folder that doesn't exist yet; the load fails.
+    tmp.child("reuben.toml")
+        .write_str("[params]\nmenu = { include = \"later/next.toml\" }\n")
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || stderr_contains(
+            &serve,
+            "later/next.toml"
+        )),
+        "the missing include was not reported: {}",
+        serve_stderr(&serve)
+    );
+    // The watches follow the trace before the error prints, so the folder created next is seen.
+    tmp.child("later/next.toml")
+        .write_str("name = \"Later\"\n")
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || body_contains(
+            serve.port, "M=Later"
+        )),
+        "{}",
+        serve_stderr(&serve)
+    );
+}
+
+#[test]
+fn serve_watches_the_globs_of_every_environment() {
+    let tmp = site("T={{ site.title }}");
+    tmp.child("reuben.a.toml")
+        .write_str("include = [\"a/*.toml\"]\n")
+        .unwrap();
+    tmp.child("reuben.b.toml")
+        .write_str("include = [\"b/*.toml\"]\n")
+        .unwrap();
+    let serve = start_with(tmp.path(), &["--env", "a", "--env", "b"]);
+    tmp.child("b/x.toml")
+        .write_str("title = \"From B\"\n")
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || body_contains(
+            serve.port, "T=From B"
+        )),
+        "{}",
+        serve_stderr(&serve)
+    );
+}
+
+#[test]
 fn serve_ignores_editor_swap_files() {
     let tmp = site("Hello");
     let serve = start(tmp.path());

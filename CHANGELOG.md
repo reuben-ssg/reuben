@@ -46,6 +46,7 @@ Paths are relative to the file that holds the table and must stay inside the sit
 A cycle of includes is an error naming the whole chain, and an error from an included file, such as an unknown key, names that file.
 `reuben explain` shows a key an included file set at its line in that file.
 `--env` can be given more than once, on `build`, `serve`, `check` and `explain`, to merge several `reuben.<name>.toml` files over `reuben.toml`, in the order given.
+`reuben serve` rebuilds when any config file a load read changes, and when an include target that doesn't exist yet appears, even while the config is broken.
 An environment file, and any file a glob includes, can hold `include` globs of its own, whose matches merge right after it; globs with `..`, absolute globs and matches through a link out of the site are errors.
 
 ### Changed scripting
