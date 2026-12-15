@@ -2722,6 +2722,8 @@ struct Listing {
     rhai_lower: HashSet<PathBuf>,
     /// Folders the walk can't vouch for: they hold a symlink, a file with a non-ASCII name, or something unreadable.
     ask: HashSet<PathBuf>,
+    /// The site root and its `ignore`, so a probe never finds a sidecar the walk passed over.
+    ignore: Option<(PathBuf, Ignore)>,
 }
 
 impl Listing {
@@ -2739,6 +2741,13 @@ impl Listing {
             || self
                 .rhai_lower
                 .contains(&dir.join(name.to_ascii_lowercase()));
+        if self
+            .ignore
+            .as_ref()
+            .is_some_and(|(root, ignore)| ignore.ignores_at(root, &candidate).is_some())
+        {
+            return None;
+        }
         #[cfg(test)]
         if ask {
             SIDECAR_PROBES.lock().unwrap().push(candidate.clone());
@@ -2768,7 +2777,10 @@ fn walk(
     #[cfg(test)]
     WALKS.lock().unwrap().push(dir.to_path_buf());
     let mut files = Vec::new();
-    let mut listing = Listing::default();
+    let mut listing = Listing {
+        ignore: Some((root.to_path_buf(), ignore.clone())),
+        ..Listing::default()
+    };
     if ignore.ignores_at(root, dir).is_some() {
         return (files, listing);
     }
@@ -3702,9 +3714,10 @@ pub(crate) fn is_junk(rel: &Path) -> bool {
         n == ".DS_Store"
             || n == "Thumbs.db"
             || n.starts_with(".#")
-            || n.ends_with(".swp")
-            || n.ends_with(".swx")
-            || n.ends_with('~')
+            || n.starts_with(".goutputstream-")
+            || [".swp", ".swx", ".kate-swp", ".tmp", "~"]
+                .iter()
+                .any(|end| n.ends_with(end))
     })
 }
 

@@ -35,19 +35,28 @@ impl Ignore {
     pub fn new(globs: &[String]) -> Result<Ignore, Vec<String>> {
         let mut compiled = Vec::new();
         let mut problems = Vec::new();
-        for g in globs {
-            if g.starts_with('/') || g.starts_with('\\') {
+        for written in globs {
+            // `content/wip/` and `./content/wip` name the folder `content/wip`.
+            let g = written
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string();
+            if g.is_empty() {
                 problems.push(format!(
-                    "ignore: `{g}` starts with `/`; globs are relative to the site root"
+                    "ignore: `{written}` names no path; write a glob relative to the site root"
+                ));
+            } else if g.starts_with('/') || g.starts_with('\\') {
+                problems.push(format!(
+                    "ignore: `{written}` starts with `/`; globs are relative to the site root"
                 ));
             } else if g.split(['/', '\\']).any(|part| part == "..") {
                 problems.push(format!(
-                    "ignore: `{g}` has a `..`; globs stay inside the site"
+                    "ignore: `{written}` has a `..`; globs stay inside the site"
                 ));
             } else {
-                match glob::Pattern::new(g) {
-                    Ok(p) => compiled.push((g.clone(), p)),
-                    Err(e) => problems.push(format!("ignore: invalid glob `{g}`: {e}")),
+                match glob::Pattern::new(&g) {
+                    Ok(p) => compiled.push((g, p)),
+                    Err(e) => problems.push(format!("ignore: invalid glob `{written}`: {e}")),
                 }
             }
         }
@@ -93,13 +102,15 @@ impl Ignore {
     }
 
     /// A `filter_entry` test for a walk under `root`: it passes over each entry `ignore` matches, and so prunes a
-    /// matched folder whole. The walk's own top is kept; check it with [`Ignore::ignores_at`].
+    /// matched folder whole. The walk's own top is tested with the folders above it, so an ignored top yields nothing.
     pub fn keeps<'a>(&'a self, root: &'a Path) -> impl Fn(&walkdir::DirEntry) -> bool + 'a {
         move |e| {
-            e.depth() == 0
-                || e.path()
-                    .strip_prefix(root)
-                    .map_or(true, |rel| self.matches(rel).is_none())
+            e.path()
+                .strip_prefix(root)
+                .map_or(true, |rel| match e.depth() {
+                    0 => self.ignores(rel).is_none(),
+                    _ => self.matches(rel).is_none(),
+                })
         }
     }
 
@@ -168,6 +179,16 @@ mod tests {
         assert!(i.ignores(Path::new("content/a/b.md")).is_none());
         assert!(i.ignores(Path::new("static/.well-known/x")).is_none());
         assert!(i.ignores(Path::new("data/.x.toml")).is_none());
+    }
+
+    #[test]
+    fn a_trailing_slash_or_leading_dot_slash_names_the_folder() {
+        let i = ignore(&["content/wip/", "./static/x"]);
+        assert!(i.ignores(Path::new("content/wip/a.md")).is_some());
+        assert!(i.ignores(Path::new("static/x/y")).is_some());
+        assert_eq!(i.globs().collect::<Vec<_>>(), ["content/wip", "static/x"]);
+        assert!(Ignore::new(&["".to_string()]).is_err());
+        assert!(Ignore::new(&["./".to_string()]).is_err());
     }
 
     #[test]

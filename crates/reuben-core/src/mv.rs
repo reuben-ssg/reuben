@@ -402,6 +402,21 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
             true => dest.clone(),
             false => dest.join(rest),
         };
+        // A file inside a moved folder may be ignored where it is or where it goes, which the build would drop or
+        // newly read; one already reported through a folder above it isn't reported again.
+        if is_dir {
+            for path in [&rel_root, &dest_file] {
+                let covered = problems.iter().any(|p| {
+                    matches!(p, MoveProblem::Ignored { path: seen, .. } if path.starts_with(seen))
+                });
+                if !covered && let Some(glob) = site.config.ignore.ignores(path) {
+                    problems.push(MoveProblem::Ignored {
+                        path: path.clone(),
+                        glob: glob.to_string(),
+                    });
+                }
+            }
+        }
         let what = what_is(site, &by_source, from_side, file);
         if !is_dir
             && let Some(what) = &what

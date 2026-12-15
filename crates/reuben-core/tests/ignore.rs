@@ -211,3 +211,40 @@ fn an_ignored_css_import_is_an_error() {
     let err = build(tmp.path()).unwrap_err();
     assert!(err.contains("ignore"), "{err}");
 }
+
+#[test]
+fn an_ignored_sidecar_is_not_found_in_a_folder_the_walk_cant_vouch_for() {
+    // A non-ASCII name makes the walk ask the filesystem about the folder's sidecars.
+    let tmp = site(&[
+        ("reuben.toml", "ignore = [\"content/a.rhai\"]\n"),
+        ("content/index.md", &page("home")),
+        ("content/a.md", &page("{{ f() }}")),
+        ("content/a.rhai", "fn f() { \"SIDECAR\" }"),
+        ("content/\u{e9}.txt", "e"),
+    ]);
+    let err = build(tmp.path()).unwrap_err();
+    assert!(err.contains("f"), "{err}");
+}
+
+#[test]
+fn a_build_skips_editor_temp_files() {
+    let tmp = site(&[
+        ("content/index.md", &page("home")),
+        ("static/report.tmp", "t"),
+        ("static/.#a.css", "lock"),
+        ("static/a.css.kate-swp", "swap"),
+        ("static/.goutputstream-X1", "g"),
+        ("static/kept.txt", "k"),
+    ]);
+    build(tmp.path()).unwrap();
+    let dist = tmp.path().join("dist");
+    assert!(dist.join("kept.txt").is_file());
+    for skipped in [
+        "report.tmp",
+        ".#a.css",
+        "a.css.kate-swp",
+        ".goutputstream-X1",
+    ] {
+        assert!(!dist.join(skipped).exists(), "{skipped}");
+    }
+}

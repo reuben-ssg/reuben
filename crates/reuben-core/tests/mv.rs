@@ -2111,3 +2111,54 @@ fn a_mention_in_an_included_config_file_is_found() {
     let all = format!("{:?} {:?}", plan.problems, plan.notes);
     assert!(all.contains("conf/links.toml"), "{all}");
 }
+
+#[test]
+fn a_folder_move_that_ignores_or_unignores_a_file_inside_is_refused() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "ignore = [\"content/archive/**/*.md\", \"content/blog/x.md\"]\n",
+        ),
+        ("content/index.md", &page("[a](@/blog/a.md)")),
+        ("content/blog/a.md", &page("")),
+        ("content/blog/x.md", &page("")),
+    ]);
+    let (_, problems) = run(&tmp, "content/blog", "content/archive/blog");
+    let ignored: Vec<String> = problems
+        .iter()
+        .filter(|p| format!("{p:?}").starts_with("Ignored"))
+        .map(|p| p.to_string())
+        .collect();
+    assert!(
+        ignored
+            .iter()
+            .any(|m| m.contains("content/archive/blog/a.md")),
+        "{problems:?}"
+    );
+    let (_, problems) = run(&tmp, "content/blog", "content/posts");
+    assert!(
+        problems
+            .iter()
+            .any(|p| format!("{p:?}").starts_with("Ignored")
+                && p.to_string().contains("content/blog/x.md")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn an_ignored_top_folder_is_not_scanned() {
+    let tmp = site_of(&[
+        ("reuben.toml", "ignore = [\"includes\"]\n"),
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("includes/x.md", "[a](@/a.md) /logo.png"),
+        ("static/logo.png", "png"),
+    ]);
+    ok(&tmp, "static/logo.png", "static/img/logo.png");
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    assert!(
+        plan.edits.iter().all(|e| !e.source.starts_with("includes")),
+        "{:?}",
+        plan.edits
+    );
+}

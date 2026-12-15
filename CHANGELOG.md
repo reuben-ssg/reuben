@@ -49,10 +49,10 @@ A cycle of includes is an error naming the whole chain, and an error from an inc
 `reuben serve` rebuilds when any config file a load read changes, and when an include target that doesn't exist yet appears, even while the config is broken.
 An environment file, and any file a glob includes, can hold `include` globs of its own, whose matches merge right after it.
 
-`ignore` in `reuben.toml` lists globs of site paths that no build, check or `serve` reads, such as `ignore = ["content/drafts", "static/**/*.psd"]`; a folder it matches is skipped whole.
+`ignore` in `reuben.toml` lists globs of site paths that no build, check or `serve` reads, such as `ignore = ["content/drafts", "static/**/*.psd"]`; a folder it matches is skipped whole, and a trailing `/` or leading `./` is allowed.
 `*` matches within one name and `**` across folders, and setting `ignore` replaces the default, `["content/**/.*"]`, which skips dot files and folders under `content/` as before.
 An ignored layout, include or module counts as missing, so the theme's is used; a link to an ignored page is broken, and a CSS `@import` of an ignored file is an error.
-`reuben mv` refuses a move from or to an ignored path, or of a config file another config file includes, and finds mentions of what moves in every config file the site reads.
+`reuben mv` refuses a move from or to an ignored path, a folder move that would ignore or stop ignoring a file inside it, and a move of a config file another config file includes, and finds mentions of what moves in every config file the site reads.
 `reuben explain` of an ignored file says so and names the glob.
 
 ### Changed scripting
@@ -92,7 +92,7 @@ A link to an address that redirects, from a page's `aliases` or `prev_address`, 
 ### Changed config
 
 Dot files and folders in `data/`, `layouts/`, `includes/` and `modules/` are now read (breaking): only the default `ignore` glob, `content/**/.*`, skips dot paths; add `"data/**/.*"` and the like to `ignore` to skip them as before.
-`serve` now drops editor temp files by name (`.#*`, `.goutputstream-*`, `*.kate-swp`, `*.tmp`, as well as `*.swp`, `*.swx` and `*~`) rather than every dot file, and builds also skip `.#*` and `*.swx` files.
+Builds now skip editor temp files, `.#*`, `.goutputstream-*`, `*.kate-swp`, `*.swx` and `*.tmp`, as they skipped `*.swp` and `*~` (breaking for a site that publishes a `.tmp` file), and `serve` drops exactly those rather than every dot file.
 
 A table whose only key is `include`, such as `x = { include = "a" }` in `[params]`, now includes that file (breaking); add a second key, or rename it, to keep it as a plain value.
 `include` at the top level of a config file is still a list of globs; a string there, in any config file, is now an error that points to include tables.

@@ -168,18 +168,10 @@ pub fn debounce(
     })
 }
 
-/// Editor temp files: backups, swap files, lock files and atomic-save temps. Only the watcher drops them, so a
-/// build never changes because of this list.
+/// Editor temp files and system droppings, which builds skip too, so dropping their events never leaves `serve`
+/// behind a clean build.
 fn is_noise(path: &Path) -> bool {
     crate::site::is_junk(path)
-        || path.file_name().is_some_and(|n| {
-            let n = n.to_string_lossy();
-            n.starts_with(".#")
-                || n.starts_with(".goutputstream-")
-                || [".swp", ".swx", ".kate-swp", ".tmp", "~"]
-                    .iter()
-                    .any(|end| n.ends_with(end))
-        })
 }
 
 /// What the event handler needs to know, shared with the watcher that updates it.
@@ -206,6 +198,13 @@ impl State {
     fn accepts(&self, path: &Path) -> bool {
         // A config file watched by name always counts, whatever its name or `ignore` says.
         if self.files.contains(path) {
+            return true;
+        }
+        // So does a file an include glob matches, which a clean build reads wherever `ignore` points.
+        if path
+            .strip_prefix(&self.root)
+            .is_ok_and(|rel| self.globs.iter().any(|g| g.matches_path(rel)))
+        {
             return true;
         }
         if is_noise(path) || self.ignore.ignores_at(&self.root, path).is_some() {
@@ -856,6 +855,7 @@ mod tests {
             ..State::default()
         };
         for noise in [
+            "static/report.tmp",
             "static/.#a.css",
             "static/.goutputstream-X1",
             "static/a.css.kate-swp",
@@ -872,6 +872,9 @@ mod tests {
             state.accepts(&root.join("content/.x.md")),
             "the default no longer applies"
         );
+        // A file an include glob matches counts too, since a clean build reads it.
+        state.globs = vec![glob::Pattern::new("static/private/*.toml").unwrap()];
+        assert!(state.accepts(&root.join("static/private/new.toml")));
         // A config file watched by name counts even when `ignore` matches it.
         state.files.insert(root.join("static/private/conf.toml"));
         assert!(state.accepts(&root.join("static/private/conf.toml")));
