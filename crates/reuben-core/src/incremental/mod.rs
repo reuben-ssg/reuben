@@ -37,7 +37,7 @@ use analysis::Unit;
 use changes::{ItemChanges, Look, Prints};
 use graph::Reads;
 use record::Deps;
-use snapshot::{Snapshot, config_print};
+use snapshot::{Snapshot, config_print, defs_print};
 
 /// What one page's last render depended on.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -457,6 +457,7 @@ impl Incremental {
             outputs = p.outputs.take();
             let same = p.snapshot.config == config_hash
                 && p.snapshot.collections_named == site.collections_named
+                && p.snapshot.collections == defs_print(&site.collections)
                 && p.snapshot.code_files == code_files;
             same.then_some(p)
         });

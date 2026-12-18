@@ -70,7 +70,7 @@ Comparing it with `==`, adding to it with `+` or `mixin`, `filter` and `to_json`
 A function given `include`, as in `m::f(include)`, keeps the check, so a read of a parameter the call didn't pass is an error naming the function's file where it gave `()` before; test for an optional one with `"x" in p` or `p.get("x")`.
 
 `page.collections` lists the public name of every collection a page is in, sorted; a front matter field named `collections` is now replaced by it (breaking).
-A collection set up in `[collections]` now always exists in `collections`, with no pages when nothing matches, where a folder of drafts had none.
+A collection set up in `[collections]` now always exists in `collections`, with no pages when nothing matches, where a folder of drafts had none (breaking).
 
 ### Changed output
 
@@ -91,6 +91,7 @@ A page written to a file while another output is written inside a folder of the 
 A plain link using the other form of a page, such as `/about` for a page served at `/about/`, is now a `link-target` warning; it used to pass silently.
 Link checks also resolve pages written as `.html` files under `trailing_slash = false`.
 A link to an address that redirects, from a page's `aliases` or `prev_address`, is a `link-target` warning naming the page it redirects to, whether or not `[redirects] pages` writes a page there, so the site's own links skip the hop; a link to the address's other form, such as `/posts/hello` for `/posts/hello/`, is one too.
+Two collections with one public name are reported naming both, as in "`[collections.a]` and `[collections.b]`" or "the folder `content/blog` and `[collections.writing]`", and a clash between two `[collections]` entries is reported even beside another error in either.
 
 ### Changed config
 
@@ -181,7 +182,7 @@ The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of 
 `config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
 `Config` gained `source_paths`, each included key's path inside its file, `files`, every config file read, and `ignore`, an `ignore::Ignore`, so struct literals no longer compile.
 `config::CollectionConfig` gained `folders`, `exclude` and `filter` (`where` in TOML), so struct literals no longer compile, and `Site` gained `collections`, the resolved `collections::Defs`.
-`site::Page` gained `memberships`, so struct literals no longer compile.
+`site::Page` gained `memberships`, a `collections::Memberships`, so struct literals no longer compile, and `collections::build` takes the site's `collections::Defs` (breaking).
 `data::load` and `layout::find_layout` take the site's `Ignore`, `Layouts::new` takes it too, and `dirs::load` takes the site root and the `Ignore` in place of the `content/` folder (breaking).
 `ErrorKind` gained `Ignored`.
 

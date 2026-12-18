@@ -1,4 +1,5 @@
-//! Collections: each top-level `content/` folder as a sorted list of pages and a tree.
+//! Collections: each top-level `content/` folder, and each set up in `[collections]` over its `folders`, as a sorted
+//! list of pages and a tree.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -294,8 +295,47 @@ impl Defs {
                 configured: true,
             });
         }
+        errors.extend(configured_clashes(root, config));
         (Defs(defs), errors)
     }
+}
+
+/// Two `[collections]` entries with one public name, each pair reported once on the entry that sets `name`. These
+/// are checked whether or not the entries resolve; a clash with an automatic collection depends on its pages, so the
+/// build reports those.
+fn configured_clashes(root: &Path, config: &Config) -> Vec<Error> {
+    let mut first: HashMap<&str, &String> = HashMap::new();
+    let mut errors = Vec::new();
+    for (key, entry) in &config.collections {
+        let name = entry.name.as_deref().unwrap_or(key);
+        let Some(prev) = first.get(name).copied() else {
+            first.insert(name, key);
+            continue;
+        };
+        let at = if entry.name.is_some() { key } else { prev };
+        errors.push(Error::new(
+            config.blame(root, &format!("collections.{at}.name")),
+            clash_message(name, &entry_shown(prev), &entry_shown(key)),
+        ));
+    }
+    errors
+}
+
+fn entry_shown(key: &str) -> String {
+    format!("`[collections.{}]`", crate::config::dotted(&[key]))
+}
+
+fn shown(def: &Def) -> String {
+    match def.configured {
+        true => entry_shown(&def.key),
+        false => format!("the folder `content/{}`", def.key),
+    }
+}
+
+fn clash_message(name: &str, a: &str, b: &str) -> ErrorKind {
+    ErrorKind::Config(format!(
+        "two collections are named \"{name}\": {a} and {b}; give one another `name`"
+    ))
 }
 
 /// The first folder under `content/` when the page is inside one; root-level files belong to no collection.
@@ -367,6 +407,7 @@ pub(crate) fn build_with(
     let mut errors = Vec::new();
     // A page in several collections is one item in each, built once.
     let mut items: HashMap<&Path, Option<Map>> = HashMap::new();
+    let mut seen: HashMap<&str, &Def> = HashMap::new();
     for (def, group) in groups(pages, defs) {
         let mut entries = Vec::with_capacity(group.len());
         for page in group {
@@ -400,9 +441,10 @@ pub(crate) fn build_with(
         sort_array(&mut list, &def.sort);
         let tree = collection_tree(def, &entries);
 
-        if out.contains_key(def.name.as_str()) {
-            errors.push(duplicate_name(&def.name));
+        if let Some(prev) = seen.get(def.name.as_str()) {
+            errors.extend(duplicate_name(prev, def));
         } else {
+            seen.insert(def.name.as_str(), def);
             out.insert(
                 def.name.as_str().into(),
                 Dynamic::from(Collection::new(list, tree_map(&tree))),
@@ -415,7 +457,7 @@ pub(crate) fn build_with(
 /// The errors [`build_with`] reports, without building any item, for a render where no script can read
 /// `collections`.
 pub(crate) fn check(pages: &[&Page], defs: &Defs) -> Vec<Error> {
-    let mut names = std::collections::HashSet::new();
+    let mut seen: HashMap<&str, &Def> = HashMap::new();
     let mut checked = std::collections::HashSet::new();
     let mut errors = Vec::new();
     for (def, group) in groups(pages, defs) {
@@ -424,8 +466,11 @@ pub(crate) fn check(pages: &[&Page], defs: &Defs) -> Vec<Error> {
                 errors.extend(extra_map(page).err());
             }
         }
-        if !names.insert(def.name.as_str()) {
-            errors.push(duplicate_name(&def.name));
+        match seen.get(def.name.as_str()) {
+            Some(prev) => errors.extend(duplicate_name(prev, def)),
+            None => {
+                seen.insert(def.name.as_str(), def);
+            }
         }
     }
     errors
@@ -465,13 +510,15 @@ fn collection_tree(def: &Def, entries: &[(&Path, Map)]) -> TreeNode {
     }
 }
 
-fn duplicate_name(name: &str) -> Error {
-    Error::new(
-        "reuben.toml",
-        ErrorKind::Config(format!(
-            "two collections are named \"{name}\"; rename one under [collections.<folder>]"
-        )),
-    )
+/// A clash between an automatic collection and another, which only the build can see; [`configured_clashes`] reports
+/// those between two entries.
+fn duplicate_name(prev: &Def, def: &Def) -> Option<Error> {
+    (!(prev.configured && def.configured)).then(|| {
+        Error::new(
+            "reuben.toml",
+            clash_message(&def.name, &shown(prev), &shown(def)),
+        )
+    })
 }
 
 struct TreeNode {
@@ -663,11 +710,8 @@ mod tests {
 
     #[test]
     fn check_reports_what_a_build_reports() {
-        let mut config = config();
-        config.collections.insert(
-            "blog".to_string(),
-            crate::config::CollectionConfig::default(),
-        );
+        // `posts` is named "blog", over the automatic collection of `blog/`: a clash only the build can see.
+        let config = config();
         let mut pages = [
             page("posts/a.md", None, "x"),
             page("blog/b.md", None, "x"),
@@ -685,7 +729,9 @@ mod tests {
         assert_eq!(messages(&checked), messages(&built));
         assert_eq!(checked.len(), 1, "{checked:?}");
         assert!(
-            checked[0].to_string().contains("named \"blog\""),
+            checked[0]
+                .to_string()
+                .contains("named \"blog\": the folder `content/blog` and `[collections.posts]`"),
             "{checked:?}"
         );
     }

@@ -1537,3 +1537,43 @@ fn creating_a_missing_folder_of_a_collection_matches_a_clean_build() {
     h.edit("content/about.md", "About.", "About us.");
     h.rebuild();
 }
+
+#[test]
+fn clearing_a_missing_folder_without_a_member_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.edit(
+        "content/blog/a.md",
+        "---\nA\n",
+        "---\n[{{ page.collections }}]\n",
+    );
+    h.rebuild();
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    // A folder holding only a file the build copies, then only a draft: neither joins `writing`.
+    h.write("content/notes/pic.txt", "pic");
+    h.rebuild();
+    h.remove("content/notes/pic.txt");
+    h.rebuild();
+    h.write("content/notes/n.md", "---\ntitle: N\ndraft: true\n---\nN\n");
+    h.rebuild();
+}
+
+#[test]
+fn removing_a_folder_of_a_collection_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.write("content/notes/pic.txt", "pic");
+    h.rebuild();
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    h.remove("content/notes/pic.txt");
+    fs::remove_dir(h.path("content/notes")).unwrap();
+    h.rebuild();
+}

@@ -369,7 +369,8 @@ pub(crate) fn item_hashes(
 
 /// Compares the items of the pages in `candidates` (sources that changed, appeared or disappeared) between the `old`
 /// snapshot and the `new` load. Every other page's item is the same in both, since an item comes only from the
-/// page's own files and the config, and a config change re-renders everything anyway.
+/// page's own files, the config and the collection definitions, and a change to either of those re-renders
+/// everything anyway.
 pub fn item_changes(
     old: &Snapshot,
     new: &Site,
@@ -393,15 +394,16 @@ pub fn item_changes(
             (Some(_), None) | (None, Some(_)) => out.membership = true,
             (Some(a), Some(b)) => {
                 let keys: BTreeSet<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
+                let mut changed = BTreeSet::new();
                 for key in keys {
                     match (a.get(key), b.get(key)) {
                         (Some(x), Some(y)) if !hash_changed(*x, *y) => {}
                         (Some(_), Some(_)) => {
-                            out.fields.insert(key.to_string());
+                            changed.insert(key.to_string());
                         }
                         _ => {
                             out.presence = true;
-                            out.fields.insert(key.to_string());
+                            changed.insert(key.to_string());
                         }
                     }
                 }
@@ -410,12 +412,13 @@ pub fn item_changes(
                 let sorted_by = |key: &String| {
                     new.collections.get(key).is_some_and(|def| {
                         let sort = def.sort.strip_prefix('-').unwrap_or(&def.sort);
-                        out.fields.contains(sort)
+                        changed.contains(sort)
                     })
                 };
-                if out.fields.contains("path") || page.memberships.keys.iter().any(sorted_by) {
+                if changed.contains("path") || page.memberships.keys.iter().any(sorted_by) {
                     out.membership = true;
                 }
+                out.fields.append(&mut changed);
             }
         }
     }

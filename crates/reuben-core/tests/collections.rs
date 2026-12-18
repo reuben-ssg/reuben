@@ -680,3 +680,86 @@ fn two_extras_with_one_name_are_an_error_even_when_empty() {
         "{err:?}"
     );
 }
+
+#[test]
+fn a_clash_is_reported_beside_an_entry_that_fails() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.a]\nname = \"x\"\nfolders = [\"nope\"]\n[collections.b]\nname = \"x\"\nfolders = [\"blog\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let messages = load_messages(&tmp, &site);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m.contains("`nope`")),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains(
+            "two collections are named \"x\": `[collections.a]` and `[collections.b]`; give one another `name`"
+        )),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_clash_with_a_folder_is_named_by_the_build() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("[collections.writing]\nname = \"blog\"\nfolders = [\"essays\"]\n")
+        .unwrap();
+    tmp.child("content/blog/a.md").write_str(&md("A")).unwrap();
+    tmp.child("content/essays/b.md")
+        .write_str(&md("B"))
+        .unwrap();
+    let err = Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_err();
+    let text = format!("{err:?}");
+    assert_eq!(
+        text.matches("two collections are named").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("the folder `content/blog` and `[collections.writing]`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_clash_blames_the_file_that_sets_the_name() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("[collections.a]\nsort = \"title\"\n")
+        .unwrap();
+    tmp.child("reuben.prod.toml")
+        .write_str("[collections.b]\nname = \"a\"\nfolders = [\"essays\"]\n")
+        .unwrap();
+    tmp.child("content/a/x.md").write_str(&md("X")).unwrap();
+    tmp.child("content/essays/y.md")
+        .write_str(&md("Y"))
+        .unwrap();
+    let site = Site::load_with(
+        tmp.path(),
+        &reuben_core::site::LoadOptions {
+            envs: vec!["prod".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].starts_with("reuben.prod.toml: ")
+            && errors[0].contains("`[collections.a]` and `[collections.b]`"),
+        "{errors:#?}"
+    );
+}

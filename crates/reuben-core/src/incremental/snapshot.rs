@@ -17,6 +17,8 @@ pub(crate) struct Snapshot {
     /// [`config_print`] of the site's config.
     pub config: u64,
     pub collections_named: bool,
+    /// [`defs_print`] of the site's collections, which also follow the folders of `content/`.
+    pub collections: u64,
     /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
     pub code_files: BTreeSet<PathBuf>,
     /// Keyed by the page's source.
@@ -38,6 +40,11 @@ pub(crate) struct SnapPage {
 /// A hash of the config. Everything in it is ordered, so two loads of one file agree.
 pub(crate) fn config_print(config: &Config) -> u64 {
     xxh3_64(format!("{config:?}").as_bytes())
+}
+
+/// A hash of the site's collection definitions.
+pub(crate) fn defs_print(defs: &crate::collections::Defs) -> u64 {
+    xxh3_64(format!("{defs:?}").as_bytes())
 }
 
 impl Snapshot {
@@ -99,6 +106,7 @@ impl Snapshot {
         Snapshot {
             config: config_print(&site.config),
             collections_named: site.collections_named,
+            collections: defs_print(&site.collections),
             code_files,
             pages,
             data: site
