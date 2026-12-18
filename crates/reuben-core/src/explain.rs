@@ -218,6 +218,7 @@ impl Site {
                     || bound.contains(&e.path)
             })
             .cloned()
+            .chain(collections::where_failures(&[page]))
             .collect()
     }
 

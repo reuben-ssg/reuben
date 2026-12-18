@@ -106,10 +106,38 @@ pub(crate) fn filter_engine() -> rhai::Engine {
     engine.set_max_strings_interned(0);
     engine.set_max_array_size(100_000);
     engine.set_max_map_size(100_000);
-    engine.disable_symbol("eval");
+    // `print` and `debug` would write to the terminal from every page, `sleep` could stall the load and `timestamp`
+    // would let a page reused from the last load disagree with a clean one.
+    for symbol in ["eval", "print", "debug"] {
+        engine.disable_symbol(symbol);
+    }
+    engine.register_fn("sleep", |_: f64| -> RhaiResult {
+        Err(unavailable("sleep"))
+    });
+    engine.register_fn("sleep", |_: i64| -> RhaiResult {
+        Err(unavailable("sleep"))
+    });
+    engine.register_fn("timestamp", || -> RhaiResult {
+        Err(unavailable("timestamp"))
+    });
     engine.set_strict_variables(true);
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     engine
+}
+
+type RhaiResult = Result<(), Box<rhai::EvalAltResult>>;
+
+fn unavailable(name: &str) -> Box<rhai::EvalAltResult> {
+    format!("`{name}` isn't available in `where`").into()
+}
+
+/// Rhai's message with its position given within the expression, since the error itself points at the config line.
+fn where_message(message: impl std::fmt::Display, pos: rhai::Position) -> String {
+    match (pos.line(), pos.position()) {
+        (Some(1), Some(col)) => format!("{message} at position {col} of `where`"),
+        (Some(line), Some(col)) => format!("{message} at line {line}, position {col} of `where`"),
+        _ => message.to_string(),
+    }
 }
 
 /// `where` evaluations, for tests that count them.
@@ -117,6 +145,7 @@ pub(crate) fn filter_engine() -> rhai::Engine {
 pub(crate) static WHERE_EVALS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 impl Filter {
+    /// The scope every `where` runs in for one page: `page`, as a constant.
     fn scope(page: Map) -> rhai::Scope<'static> {
         let mut scope = rhai::Scope::new();
         scope.push_constant("page", page);
@@ -134,7 +163,7 @@ impl Filter {
         scope.push("page", Map::new());
         let ast = engine
             .compile_expression_with_scope(&scope, src)
-            .map_err(|e| e.to_string())?;
+            .map_err(|rhai::ParseError(kind, pos)| where_message(kind, pos))?;
         Ok(Filter {
             src: src.to_string(),
             ast: Arc::new(ast),
@@ -144,18 +173,22 @@ impl Filter {
         })
     }
 
-    /// Whether the page whose `where` map is `page` passes; a failure is the message for every page it fails on.
-    fn admits(&self, page: &Map, source: &Path) -> Result<bool, String> {
+    /// Whether the page `scope` holds passes; a failure is the message for every page it fails on the same way.
+    fn admits(&self, scope: &mut rhai::Scope, source: &Path) -> Result<bool, String> {
         #[cfg(test)]
         WHERE_EVALS.lock().unwrap().push(source.to_path_buf());
         let _ = source;
-        let value: Dynamic = self
-            .engine
-            .eval_ast_with_scope(&mut Self::scope(page.clone()), &self.ast)
-            .map_err(|e| e.to_string())?;
+        let value: Dynamic =
+            self.engine
+                .eval_ast_with_scope(scope, &self.ast)
+                .map_err(|mut e| {
+                    let pos = e.take_position();
+                    where_message(e, pos)
+                })?;
+        // Without the type, so pages that give different ones are one error.
         value
             .as_bool()
-            .map_err(|kind| format!("`where` must give true or false, not {kind}"))
+            .map_err(|_| "`where` must give true or false".to_string())
     }
 }
 
@@ -248,7 +281,7 @@ impl Defs {
 
     /// The collections `page` is in, by index, and each `where` that failed on it.
     fn found(&self, page: &Page, config: &Config, broken: bool) -> Found {
-        let mut map: Option<Option<Map>> = None;
+        let mut scope: Option<Option<rhai::Scope>> = None;
         let mut failed = Vec::new();
         let mut found = Vec::new();
         for (i, def) in self.0.iter().enumerate() {
@@ -263,11 +296,12 @@ impl Defs {
                 continue;
             }
             // Front matter scripts can't see is reported on the page itself, by the build.
-            let Some(map) = map.get_or_insert_with(|| crate::page::where_map(page, config).ok())
-            else {
+            let Some(scope) = scope.get_or_insert_with(|| {
+                crate::page::where_map(page, config).ok().map(Filter::scope)
+            }) else {
                 continue;
             };
-            match filter.admits(map, &page.source) {
+            match filter.admits(scope, &page.source) {
                 Ok(true) => found.push(i),
                 Ok(false) => {}
                 Err(message) => failed.push((
@@ -331,6 +365,26 @@ impl Defs {
                     filter: None,
                 });
                 continue;
+            };
+            // Compiled first, so an entry with other problems still reports its own.
+            let filter = match &entry.filter {
+                Some(src) => {
+                    let at = format!("collections.{key}.where");
+                    let file = config.blame(root, &at);
+                    let in_file = config.source_paths.get(&at).cloned().unwrap_or(at);
+                    let line = std::fs::read_to_string(&file).ok().and_then(|text| {
+                        crate::locate::line_of(&text, crate::locate::Format::Toml, &in_file)
+                    });
+                    let location = line.map(|line| Span { line, column: 1 });
+                    match Filter::compile(src, &engine, file, location) {
+                        Ok(filter) => Some(filter),
+                        Err(message) => {
+                            fail(Some("where"), message);
+                            None
+                        }
+                    }
+                }
+                None => None,
             };
             let folders: Vec<PathBuf> = match &entry.folders {
                 // The config's own checks report the bad entries.
@@ -447,25 +501,6 @@ impl Defs {
                     exclude.push(path);
                 }
             }
-            let filter = match &entry.filter {
-                Some(src) => {
-                    let at = format!("collections.{key}.where");
-                    let file = config.blame(root, &at);
-                    let in_file = config.source_paths.get(&at).cloned().unwrap_or(at);
-                    let line = std::fs::read_to_string(&file).ok().and_then(|text| {
-                        crate::locate::line_of(&text, crate::locate::Format::Toml, &in_file)
-                    });
-                    let location = line.map(|line| Span { line, column: 1 });
-                    match Filter::compile(src, &engine, file, location) {
-                        Ok(filter) => Some(filter),
-                        Err(message) => {
-                            fail(Some("where"), message);
-                            None
-                        }
-                    }
-                }
-                None => None,
-            };
             if failed {
                 continue;
             }
@@ -663,7 +698,7 @@ pub(crate) fn check(pages: &[&Page], defs: &Defs) -> Vec<Error> {
 
 /// Each `where` that failed on a page of the build; one that fails on several pages is merged into one error when
 /// errors are sorted.
-fn where_failures<'p>(pages: &'p [&Page]) -> impl Iterator<Item = Error> + 'p {
+pub(crate) fn where_failures<'p>(pages: &'p [&Page]) -> impl Iterator<Item = Error> + 'p {
     pages.iter().flat_map(|page| {
         page.memberships
             .failed
@@ -947,7 +982,7 @@ mod tests {
         let engine = Arc::new(filter_engine());
         let filter = Filter::compile(src, &engine, PathBuf::from("reuben.toml"), None)?;
         let map = crate::page::where_map(page, &config()).unwrap();
-        filter.admits(&map, &page.source)
+        filter.admits(&mut Filter::scope(map), &page.source)
     }
 
     fn featured(value: bool) -> Page {
@@ -1008,10 +1043,7 @@ mod tests {
     #[test]
     fn a_non_bool_is_an_error() {
         let e = run_where("page.title", &featured(true)).unwrap_err();
-        assert!(
-            e.contains("`where` must give true or false, not string"),
-            "{e}"
-        );
+        assert_eq!(e, "`where` must give true or false");
     }
 
     #[test]
@@ -1031,5 +1063,33 @@ mod tests {
         let mut p = page("blog/a.md", None, "x");
         p.front_matter.weight = Some(5);
         assert_eq!(run_where("page.weight * 2 > 6", &p), Ok(true));
+    }
+
+    #[test]
+    fn where_cannot_print_sleep_or_read_the_clock() {
+        for src in ["print(\"x\") == ()", "debug(1) == ()"] {
+            let e = run_where(src, &featured(true)).unwrap_err();
+            assert!(e.contains("disabled"), "{src}: {e}");
+        }
+        for (src, name) in [
+            ("sleep(1.0) == ()", "sleep"),
+            ("sleep(1) == ()", "sleep"),
+            ("Fn(\"sleep\").call(1.0) == ()", "sleep"),
+            ("timestamp() == ()", "timestamp"),
+        ] {
+            let e = run_where(src, &featured(true)).unwrap_err();
+            assert!(
+                e.contains(&format!("`{name}` isn't available")),
+                "{src}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_position_is_given_within_the_expression() {
+        let e = run_where("page.weight * 2 > 6", &featured(true)).unwrap_err();
+        assert!(e.ends_with("at position 13 of `where`"), "{e}");
+        let e = run_where("page.x ==", &featured(true)).unwrap_err();
+        assert!(e.contains("of `where`") && !e.contains("(line"), "{e}");
     }
 }

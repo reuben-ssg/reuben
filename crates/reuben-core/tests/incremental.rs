@@ -1655,6 +1655,12 @@ fn a_page_that_starts_failing_where_matches_a_clean_build() {
 
 #[test]
 fn a_draft_change_reevaluates_where() {
+    for drafts in [true, false] {
+        draft_change_reevaluates_where(drafts);
+    }
+}
+
+fn draft_change_reevaluates_where(drafts: bool) {
     let mut h = Harness::with(
         &[
             (
@@ -1671,7 +1677,7 @@ fn a_draft_change_reevaluates_where() {
             ("content/blog/index.md", "---\ntitle: Blog\n---\nBlog\n"),
             ("content/blog/a.md", "---\ntitle: A\n---\nA\n"),
         ],
-        true,
+        drafts,
     );
     assert!(h.built("index.html").unwrap().contains("[A,Blog,]"));
     h.edit(

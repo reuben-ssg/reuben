@@ -56,7 +56,7 @@ An ignored layout, include or module counts as missing, so the theme's is used; 
 `reuben explain` of an ignored file says so and names the glob.
 `[collections.<name>]` can set `folders`, a list of folders under `content/` that the collection spans (default: its own name, as before), `exclude`, subfolders of those left out with everything inside them, and `where`, a Rhai expression that a page must make `true` to be in the collection, such as `where = "page.featured == true"`.
 An entry whose name isn't a top-level folder defines an extra collection beside the automatic one per folder, so `[collections.writing] folders = ["blog", "essays"]` gives `collections.writing` alongside `collections.blog` and `collections.essays`; its tree has one child per folder.
-`where` sees `page` as scripts do, without `toc` and `collections`, and only Rhai's own functions; a syntax error or another variable is a config error, and a page it fails on or that gives something other than `true` or `false` is an error listing every such page.
+`where` sees `page` as scripts do, without `toc` and `collections`, and only Rhai's own functions, less `print`, `debug`, `sleep` and `timestamp`; a syntax error or another variable is a config error, and a page it fails on or that gives something other than `true` or `false` is an error, one for each way it fails, listing every page that fails that way.
 
 ### Changed scripting
 

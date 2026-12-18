@@ -661,3 +661,22 @@ fn explaining_an_ignored_file_names_the_glob() {
     // The default no longer applies once `ignore` is set, so `.b.md` is a page.
     assert!(site.explain(".b.md").is_ok());
 }
+
+#[test]
+fn a_failing_where_is_among_the_pages_errors() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"blog\"]\nwhere = \"page.weight * 2 > 6\"\n",
+        ),
+        ("content/blog/post.md", POST),
+    ]);
+    let ex = explain(&tmp, "blog/post.md");
+    assert!(
+        ex.errors
+            .iter()
+            .any(|e| e.to_string().contains("`where` of collection `w`")),
+        "{:?}",
+        ex.errors
+    );
+}

@@ -189,7 +189,8 @@ sort = "-date"
 
 That gives `collections.writing` beside `collections.blog` and `collections.essays`, and its tree has one child per folder.
 `where` is a Rhai expression that sees `page`, without `toc` and `collections`, and only Rhai's own functions.
-`page.collection` names the collection of the page's top-level folder, the one its layout comes from.
+A `where` or `exclude` in a folder's own entry, such as `[collections.blog]`, filters that folder's collection too.
+`page.collection` names the collection of the page's top-level folder, the one its layout comes from, even when a `where` or `exclude` leaves the page out of it.
 `page.collections` lists every collection the page is in.
 
 ## Linking to pages

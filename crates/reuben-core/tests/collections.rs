@@ -965,3 +965,90 @@ fn a_where_config_error_is_reported_at_load() {
         );
     }
 }
+
+#[test]
+fn two_failing_wheres_on_one_page_are_two_errors() {
+    let errors = build_errors(
+        &[
+            (
+                "reuben.toml",
+                "[collections.p]\nfolders = [\"blog\"]\nwhere = \"page.weight * 2 > 6\"\n[collections.q]\nfolders = [\"blog\"]\nwhere = \"page.title\"\n",
+            ),
+            ("content/blog/a.md", &md("A")),
+        ],
+        false,
+    );
+    let wheres: Vec<&String> = errors.iter().filter(|e| e.contains("`where`")).collect();
+    assert_eq!(wheres.len(), 2, "{errors:#?}");
+    assert!(
+        wheres
+            .iter()
+            .any(|e| e.contains("collection `p`") && e.contains("line: 3")),
+        "{errors:#?}"
+    );
+    assert!(
+        wheres
+            .iter()
+            .any(|e| e.contains("collection `q`") && e.contains("line: 6")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn pages_giving_different_types_are_one_error() {
+    let errors = build_errors(
+        &[
+            (
+                "reuben.toml",
+                "[collections.p]\nfolders = [\"blog\"]\nwhere = \"page.weight\"\n",
+            ),
+            ("content/blog/a.md", &md("A")),
+            ("content/blog/b.md", &weighted("B", 2)),
+        ],
+        false,
+    );
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("a.md") && errors[0].contains("b.md"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_where_from_an_included_file_points_at_its_line() {
+    let errors = build_errors(
+        &[
+            (
+                "reuben.toml",
+                "[collections]\nw = { include = \"w.toml\" }\n",
+            ),
+            (
+                "w.toml",
+                "folders = [\"blog\"]\n\nwhere = \"page.weight * 2 > 6\"\n",
+            ),
+            ("content/blog/a.md", &md("A")),
+        ],
+        false,
+    );
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("path: \"w.toml\"") && errors[0].contains("line: 3"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_where_on_a_folders_own_entry_filters_it() {
+    let html = home(
+        &[
+            (
+                "reuben.toml",
+                "[collections.blog]\nwhere = \"page.title == \\\"A\\\"\"\n",
+            ),
+            ("content/blog/a.md", &md("A")),
+            ("content/blog/b.md", &md("B")),
+        ],
+        "[{{ collections.blog.map(|p| p.title + \",\") }}]",
+    );
+    assert!(html.contains("[A,]"), "{html}");
+}
