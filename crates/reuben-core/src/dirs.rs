@@ -176,6 +176,15 @@ fn check_scripts(value: Option<&Value>) -> Result<(), String> {
                 "`scripts` holds {item}, which isn't a path; give each script as a string"
             ));
         };
+        if entry.is_empty() {
+            return Err("`scripts` holds an empty name; give each script's path".into());
+        }
+        let name = Path::new(entry).file_name();
+        if name.is_some_and(|n| n.eq_ignore_ascii_case(".rhai")) {
+            return Err(format!(
+                "`scripts` names `{entry}`, which has no name before `.rhai`"
+            ));
+        }
         let rhai = Path::new(entry)
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("rhai"));

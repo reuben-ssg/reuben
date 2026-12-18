@@ -27,6 +27,13 @@ fn scripts_of(site: &Site, rel: &str) -> Vec<PathBuf> {
     page.scripts.to_vec()
 }
 
+/// `path` relative to the folder the tests run in, as a site root given as `--root .` or `--root site` is.
+fn relative(path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap();
+    let up = "../".repeat(cwd.components().count() - 1);
+    PathBuf::from(up).join(path.strip_prefix("/").unwrap())
+}
+
 /// The load errors, each with the site's root taken out.
 fn load_messages(tmp: &TempDir, site: &Site) -> Vec<String> {
     let root = format!("{}/", tmp.path().display());
@@ -314,4 +321,180 @@ fn a_content_template_gets_folder_scripts() {
         scripts_of(&site, "feed.xml"),
         [tmp.path().join("content/site.rhai")]
     );
+}
+
+#[test]
+fn a_relative_root_resolves_every_entry() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "let a = 1;\n"),
+        ("content/blog/_dir.toml", "scripts = [\"../shared.rhai\"]\n"),
+        ("content/shared.rhai", "let s = 1;\n"),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    // The root as `--root .` would give it, and as a path relative to the folder the tests run in.
+    for root in [tmp.path().join("."), relative(tmp.path())] {
+        let site = Site::load(&root).unwrap();
+        assert!(
+            site.load_errors.is_empty(),
+            "{root:?}: {:#?}",
+            site.load_errors
+        );
+        let page = site
+            .pages
+            .iter()
+            .find(|p| p.rel == Path::new("blog/a.md"))
+            .unwrap();
+        assert_eq!(page.scripts.len(), 2, "{root:?}: {:?}", page.scripts);
+    }
+}
+
+#[test]
+fn a_bad_entry_hides_no_other_error() {
+    let tmp = site(&[
+        (
+            "content/blog/_dir.toml",
+            "scripts = [\"nope.rhai\", \"broken.rhai\", \"t.rhai\"]\n",
+        ),
+        ("content/blog/broken.rhai", "let = ;\n"),
+        ("content/blog/t.rhai", "let t = 1;\n"),
+        (
+            "content/blog/inner/_dir.toml",
+            "scripts = [\"../t.rhai\"]\n",
+        ),
+        ("content/blog/inner/a.md", &md("A")),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let messages = load_messages(&tmp, &site);
+    assert_eq!(messages.len(), 3, "{messages:#?}");
+    let has = |prefix: &str, word: &str| {
+        messages
+            .iter()
+            .any(|m| m.starts_with(prefix) && m.contains(word))
+    };
+    assert!(
+        has("content/blog/_dir.toml: ", "nope.rhai"),
+        "{messages:#?}"
+    );
+    assert!(has("content/blog/broken.rhai", ""), "{messages:#?}");
+    assert!(
+        has("content/blog/inner/_dir.toml: ", "already a folder script"),
+        "{messages:#?}"
+    );
+}
+
+#[test]
+fn odd_entries_say_what_is_wrong() {
+    for (entry, words) in [
+        ("", "empty name"),
+        (".rhai", "no name before `.rhai`"),
+        ("sub\\\\s.rhai", "separate folders with `/`"),
+        // Out of `content/` and out of the site, which a `..` taken back by the next `..` would turn into `s.rhai`.
+        ("../../s.rhai", "leads outside content/"),
+    ] {
+        let tmp = site(&[
+            ("content/_dir.toml", &format!("scripts = [\"{entry}\"]\n")),
+            ("content/s.rhai", "let s = 1;\n"),
+            ("content/a.md", &md("A")),
+        ]);
+        let site = Site::load(tmp.path()).unwrap();
+        let messages = load_messages(&tmp, &site);
+        assert_eq!(messages.len(), 1, "{entry}: {messages:#?}");
+        assert!(messages[0].contains(words), "{entry}: {messages:#?}");
+    }
+}
+
+#[test]
+fn a_script_beside_an_asset_or_of_another_case_is_no_sidecar() {
+    let tmp = site(&[
+        (
+            "content/_dir.toml",
+            "scripts = [\"logo.rhai\", \"index.RHAI\"]\n",
+        ),
+        ("content/logo.rhai", "let l = 1;\n"),
+        ("content/logo.png", "png"),
+        ("content/index.RHAI", "let i = 1;\n"),
+        ("content/index.md", &md("Index")),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    // A filesystem that ignores case makes `index.RHAI` the sidecar of `index.md`.
+    if tmp.path().join("content/INDEX.md").exists() {
+        return;
+    }
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+}
+
+#[test]
+fn a_sidecar_named_as_a_folder_script_drops_its_folder() {
+    let calls = "---\ntitle: P\n---\n{{ from_script() }}\n";
+    let tmp = site(&[
+        ("content/blog/_dir.toml", "scripts = [\"index.rhai\"]\n"),
+        ("content/blog/index.md", &md("Index")),
+        ("content/blog/index.rhai", "let i = 1;\n"),
+        ("content/blog/a.md", calls),
+        ("content/about.md", &md("About")),
+    ]);
+    let failure = Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_err();
+    assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
+    let message = failure.errors[0].to_string();
+    assert!(
+        message.contains("content/blog/_dir.toml")
+            && message.contains("sidecar of `content/blog/index.md`"),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_compared_by_the_file_they_lead_to() {
+    let tmp = site(&[
+        ("reuben.toml", "ignore = [\"content/hidden\"]\n"),
+        ("content/_dir.toml", "scripts = [\"s.rhai\"]\n"),
+        ("content/s.rhai", "let s = 1;\n"),
+        ("content/blog/_dir.toml", "scripts = [\"again.rhai\"]\n"),
+        ("content/blog/a.md", &md("A")),
+        ("content/ignored/_dir.toml", "scripts = [\"h.rhai\"]\n"),
+        ("content/ignored/a.md", &md("A")),
+        ("content/hidden/h.rhai", "let h = 1;\n"),
+        ("content/side/_dir.toml", "scripts = [\"linked.rhai\"]\n"),
+        ("content/side/index.md", &md("Index")),
+        ("content/side/index.rhai", "let i = 1;\n"),
+    ]);
+    let link = |target: &str, at: &str| {
+        std::os::unix::fs::symlink(tmp.path().join(target), tmp.path().join(at)).unwrap();
+    };
+    link("content/s.rhai", "content/blog/again.rhai");
+    link("content/hidden/h.rhai", "content/ignored/h.rhai");
+    link("content/side/index.rhai", "content/side/linked.rhai");
+    // Under a relative root, only following the links shows two paths are one file.
+    let root = relative(tmp.path());
+    let site = Site::load(&root).unwrap();
+    let prefix = format!("{}/", root.display());
+    let messages: Vec<String> = site
+        .load_errors
+        .iter()
+        .map(|e| e.to_string().replace(&prefix, ""))
+        .collect();
+    assert_eq!(messages.len(), 3, "{messages:#?}");
+    let has = |prefix: &str, word: &str| {
+        messages
+            .iter()
+            .any(|m| m.starts_with(prefix) && m.contains(word))
+    };
+    assert!(
+        has("content/blog/_dir.toml: ", "already a folder script"),
+        "{messages:#?}"
+    );
+    assert!(
+        has("content/ignored/_dir.toml: ", "content/hidden/h.rhai"),
+        "{messages:#?}"
+    );
+    assert!(has("content/side/_dir.toml: ", "sidecar"), "{messages:#?}");
 }

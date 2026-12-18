@@ -962,20 +962,24 @@ fn own_files(site: &Site, page: &Page) -> Vec<PathBuf> {
             }
         }
     }
+    // A page's folder scripts can change while every `_dir.toml` stays the same, when a script it names comes or goes.
+    files.extend(page.scripts.iter().cloned());
     files
 }
 
 /// Whether `own` is [`own_files`] of `page`, without building that list. For one source under one root, only the
-/// sidecar can differ: the source comes first, then the sidecar if any, then a `_dir.toml` for each folder above a
-/// page under `content/`.
+/// sidecar and the folder scripts can differ: the source comes first, then the sidecar if any, then a `_dir.toml` for
+/// each folder above a page under `content/`, then the folder scripts.
 fn own_files_are(site: &Site, page: &Page, own: &[PathBuf]) -> bool {
     let folders = match page.from_static {
         true => 0,
         false => 1 + page.rel.parent().map_or(0, |p| p.components().count()),
     };
+    let scripts = page.scripts.len();
     let same = own.first() == Some(&page.source)
-        && own.len() == 1 + usize::from(page.sidecar.is_some()) + folders
-        && page.sidecar.as_ref().is_none_or(|s| own.get(1) == Some(s));
+        && own.len() == 1 + usize::from(page.sidecar.is_some()) + folders + scripts
+        && page.sidecar.as_ref().is_none_or(|s| own.get(1) == Some(s))
+        && own[own.len() - scripts..] == page.scripts[..];
     debug_assert_eq!(
         same,
         own == own_files(site, page),
@@ -986,7 +990,8 @@ fn own_files_are(site: &Site, page: &Page, own: &[PathBuf]) -> bool {
 }
 
 /// Whether a load may take a page, as the last load gave it, in place of reading it again: none of the files it was
-/// loaded from, `own` (its source, its sidecar and, under `content/`, each `_dir.toml` over it), is in `changed`.
+/// loaded from, `own` (its source, its sidecar, under `content/` each `_dir.toml` over it, and its folder scripts), is in
+/// `changed`.
 /// Every class of page qualifies, since the load checks the rest before it takes one: the config, the files the
 /// walks of `content/` and `static/` find, and the modules every `_dir.toml` binds must be as they were, and a page
 /// whose front matter binds modules must resolve its names to the same files again. Whether a page is a draft is

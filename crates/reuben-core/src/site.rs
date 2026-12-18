@@ -69,8 +69,8 @@ pub struct Page {
     pub rel: PathBuf,
     /// The sibling `<stem>.rhai`, if present.
     pub sidecar: Option<PathBuf>,
-    /// The folder scripts the `_dir.toml` files above the page name, outermost first; every page in one folder shares
-    /// one list.
+    /// The folder scripts the `_dir.toml` files above the page name, outermost first, as paths under the site root.
+    /// Pages read in one load share one list per folder.
     pub scripts: Arc<[PathBuf]>,
     pub route: Route,
     /// What scripts see as `page.slug`: front matter `slug`, else the file name without its date prefix.
@@ -699,6 +699,13 @@ impl Site {
                 }
             }
         }
+        sidecar_scripts(
+            &pages,
+            &folders.dir_scripts,
+            &content,
+            &mut errors,
+            &mut broken_dirs,
+        );
         mark_draft_excluded(&mut pages, &dirs);
         collection_defs.assign(&mut pages, &config, &|rel| dirs.folder_broken(rel));
         let content_assets = asset_rels
@@ -2926,7 +2933,9 @@ struct ScriptsIn<'a> {
 
 impl ScriptsIn<'_> {
     /// Each `_dir.toml`'s folder scripts, keyed by the file, and the scripts that don't parse. A list with a bad entry
-    /// is reported on its `_dir.toml` and breaks its folder, so the pages beneath add no errors of their own.
+    /// is reported on its `_dir.toml` and breaks its folder, so the pages beneath add no errors of their own. Its good
+    /// entries are still parsed, and still count as named for the lists below it, so one bad entry hides no other
+    /// error.
     fn resolve(
         &self,
         dirs: &DirDefaults,
@@ -2934,37 +2943,46 @@ impl ScriptsIn<'_> {
         broken_dirs: &mut BTreeSet<PathBuf>,
     ) -> (HashMap<PathBuf, Arc<[PathBuf]>>, BTreeSet<PathBuf>) {
         let mut lists: HashMap<PathBuf, Arc<[PathBuf]>> = HashMap::new();
+        // The scripts each list names, good or bad, as the files they resolve to, keyed by the `_dir.toml`.
+        let mut named: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+        let mut to_parse: BTreeSet<PathBuf> = BTreeSet::new();
         // Folders come outermost first, so every list above a folder is resolved before its own.
         for (rel_dir, values, file) in dirs.files() {
             let entries = dirs::scripts_in(values);
             if entries.is_empty() {
                 continue;
             }
-            let above: Vec<(&Path, &Arc<[PathBuf]>)> = dirs
+            let above: Vec<(&Path, &Vec<PathBuf>)> = dirs
                 .layers_for(rel_dir)
                 .into_iter()
                 .filter(|(_, f)| *f != file)
-                .filter_map(|(_, f)| lists.get_key_value(f).map(|(k, v)| (k.as_path(), v)))
+                .filter_map(|(_, f)| named.get_key_value(f).map(|(k, v)| (*k, v)))
                 .collect();
             let mut good: Vec<PathBuf> = Vec::new();
+            let mut real: Vec<PathBuf> = Vec::new();
             let mut bad = Vec::new();
             for entry in entries {
                 match self.script(rel_dir, entry) {
                     Err(message) => bad.push(message),
-                    Ok(path) if good.contains(&path) => {
+                    Ok((_, target)) if real.contains(&target) => {
                         bad.push(format!("`{entry}` is named twice, so it would run twice"));
                     }
-                    Ok(path) => {
-                        match above.iter().find(|(_, list)| list.contains(&path)) {
-                            Some((outer, _)) => bad.push(format!(
+                    Ok((path, target)) => {
+                        if let Some((outer, _)) =
+                            above.iter().find(|(_, list)| list.contains(&target))
+                        {
+                            bad.push(format!(
                                 "`{entry}` is already a folder script of `{}`, so it would run twice for the pages here",
                                 outer.display()
-                            )),
-                            None => good.push(path),
+                            ));
                         }
+                        to_parse.insert(path.clone());
+                        good.push(path);
+                        real.push(target);
                     }
                 }
             }
+            named.insert(file, real);
             if bad.is_empty() {
                 lists.insert(file.to_path_buf(), good.into());
             } else {
@@ -2975,69 +2993,135 @@ impl ScriptsIn<'_> {
                 );
             }
         }
-        let distinct: BTreeSet<&PathBuf> = lists.values().flat_map(|l| l.iter()).collect();
         let mut failed = BTreeSet::new();
-        for script in distinct {
-            if let Err(e) = self.engine.check_script(script) {
+        for script in to_parse {
+            if let Err(e) = self.engine.check_script(&script) {
                 errors.push(e);
-                failed.insert(script.clone());
+                failed.insert(script);
             }
         }
         (lists, failed)
     }
 
-    /// The script `entry` of the `_dir.toml` in `rel_dir` names, or why it can't be one.
-    fn script(&self, rel_dir: &Path, entry: &str) -> Result<PathBuf, String> {
-        let path = css::normalize(&self.content.join(rel_dir).join(entry));
-        let Ok(rel) = path.strip_prefix(self.content) else {
+    /// The script `entry` of the `_dir.toml` in `rel_dir` names, and the file it resolves to through any link, or why
+    /// it can't be one.
+    fn script(&self, rel_dir: &Path, entry: &str) -> Result<(PathBuf, PathBuf), String> {
+        if entry.contains('\\') {
+            return Err(format!("`{entry}` holds `\\`; separate folders with `/`"));
+        }
+        let Some(rel) = confined(&rel_dir.join(entry)) else {
             return Err(format!(
                 "`{entry}` leads outside content/; folder scripts live under content/"
             ));
         };
-        let shown = Path::new("content").join(rel);
+        let path = self.content.join(&rel);
+        let shown = Path::new("content").join(&rel);
         if let Some(glob) = self.ignore.ignores_at(self.root, &path) {
             return Err(format!(
                 "`{entry}` is `{}`, which is ignored by `ignore` (`{glob}`), so the build never reads it",
                 shown.display()
             ));
         }
-        if path.is_symlink() {
-            let inside = fs::canonicalize(&path)
-                .ok()
-                .zip(fs::canonicalize(self.content).ok())
-                .is_some_and(|(target, content)| target.starts_with(content) && target.is_file());
-            if !inside {
+        if !path.is_symlink() {
+            if !self.listing.files.contains(&path) {
                 return Err(format!(
-                    "`{entry}` is a link to a file outside content/, or to none; folder scripts live under content/"
+                    "`{entry}` isn't a file: there's no `{}`",
+                    shown.display()
                 ));
             }
-        } else if !self.listing.files.contains(&path) {
+            return Ok((path.clone(), real_path(&path)));
+        }
+        let outside = || {
+            format!(
+                "`{entry}` is a link to a file outside content/, or to none; folder scripts live under content/"
+            )
+        };
+        let (Ok(target), Ok(content)) = (fs::canonicalize(&path), fs::canonicalize(self.content))
+        else {
+            return Err(outside());
+        };
+        let Ok(target_rel) = target.strip_prefix(&content) else {
+            return Err(outside());
+        };
+        if !target.is_file() {
+            return Err(outside());
+        }
+        let target_shown = Path::new("content").join(target_rel);
+        if let Some(glob) = self
+            .ignore
+            .ignores_at(self.root, &self.content.join(target_rel))
+        {
             return Err(format!(
-                "`{entry}` isn't a file: there's no `{}`",
-                shown.display()
+                "`{entry}` is a link to `{}`, which is ignored by `ignore` (`{glob}`), so the build never reads it",
+                target_shown.display()
             ));
         }
-        if let Some(page) = self.page_beside(&path) {
-            return Err(format!(
-                "`{entry}` is the sidecar of `{}`; a folder script can't also be a page's sidecar, so rename it",
-                Path::new("content").join(page).display()
-            ));
-        }
-        Ok(path)
+        Ok((path, target))
     }
+}
 
-    /// The page, relative to `content/`, whose sidecar `script` would be.
-    fn page_beside(&self, script: &Path) -> Option<PathBuf> {
-        let (dir, stem) = (script.parent()?, script.file_stem()?);
-        self.listing
-            .files
-            .iter()
-            .filter(|f| f.parent() == Some(dir) && f.file_stem() == Some(stem) && *f != script)
-            .filter_map(|f| f.strip_prefix(self.content).ok())
-            .filter(|rel| content_walk_loads(rel))
-            .min()
-            .map(Path::to_path_buf)
+/// Reports each folder script that is also the sidecar of a page in `pages`, on the `_dir.toml` that names it, and
+/// breaks that folder. Only a load can tell which files are sidecars: one beside an asset isn't.
+fn sidecar_scripts(
+    pages: &[Page],
+    dir_scripts: &HashMap<PathBuf, Arc<[PathBuf]>>,
+    content: &Path,
+    errors: &mut Vec<Error>,
+    broken_dirs: &mut BTreeSet<PathBuf>,
+) {
+    if dir_scripts.is_empty() {
+        return;
     }
+    let sidecars: HashMap<PathBuf, &Page> = pages
+        .iter()
+        .filter_map(|p| Some((real_path(p.sidecar.as_deref()?), p)))
+        .collect();
+    if sidecars.is_empty() {
+        return;
+    }
+    let mut files: Vec<&PathBuf> = dir_scripts.keys().collect();
+    files.sort();
+    for file in files {
+        for script in dir_scripts[file].iter() {
+            let Some(page) = sidecars.get(&real_path(script)) else {
+                continue;
+            };
+            let shown = |p: &Path| Path::new("content").join(p.strip_prefix(content).unwrap_or(p));
+            errors.push(Error::new(
+                file,
+                ErrorKind::Config(format!(
+                    "`scripts`: `{}` is the sidecar of `{}`; a folder script can't also be a page's sidecar, so rename it",
+                    shown(script).display(),
+                    Path::new("content").join(&page.rel).display()
+                )),
+            ));
+            let dir = file.parent().and_then(|d| d.strip_prefix(content).ok());
+            broken_dirs.insert(dir.unwrap_or(Path::new("")).to_path_buf());
+        }
+    }
+}
+
+/// `rel`, a path under `content/`, with `.` and `..` resolved, or `None` if it leads outside or is absolute.
+fn confined(rel: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The file `path` names once every link is followed, or `path` itself if that can't be found.
+fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// What pages load with besides their own file: the `_dir.toml` files over them and the modules those bind.

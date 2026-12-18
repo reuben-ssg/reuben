@@ -1710,3 +1710,22 @@ fn a_page_that_joins_a_second_collection_rerenders_its_readers() {
     h.rebuild();
     assert!(h.built("index.html").unwrap().contains("notes/n.md"));
 }
+
+#[test]
+fn a_folder_script_edit_renders_the_pages_that_run_it() {
+    let mut h = Harness::new(&[
+        ("content/blog/_dir.toml", "scripts = [\"s.rhai\"]\n"),
+        ("content/blog/s.rhai", "let s = 1;\n"),
+        ("content/blog/a.md", &page("A", "a\n")),
+        ("content/blog/b.md", &page("B", "b\n")),
+        ("content/c.md", &page("C", "c\n")),
+    ]);
+    h.edit("content/blog/s.rhai", "1", "2");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+    h.write("content/blog/s.rhai", "let = ;\n");
+    h.rebuild();
+    h.write("content/blog/s.rhai", "let s = 3;\n");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+}
