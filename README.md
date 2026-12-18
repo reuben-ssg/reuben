@@ -5,7 +5,8 @@ Chips and pickle included.
 
 Reuben is a static site generator written in Rust.
 It's built on rye: [Rhai](https://rhai.rs) scripting runs inside your Markdown at build time, with access to collections and page data.
-Shared functions live in Rhai modules that a folder's `_dir.toml` binds by name, and an include sees only the values passed to it, plus `site` and `data`, so every variable a page uses can be traced back to where it was passed in.
+Shared functions live in Rhai modules that a folder's `_dir.toml` binds by name, and in folder scripts that a `_dir.toml` names.
+An include sees only the values passed to it, plus `site` and `data`, so every variable a page uses can be traced back to where it was passed in.
 
 Reuben is in early development: `reuben new`, `build`, `serve`, `check`, `explain` and `mv` work today, but anything may still change.
 
@@ -104,7 +105,7 @@ a11y:
 Each level adds to the ones above it, so a page skips every rule switched off in `reuben.toml`, in any `_dir.toml` on its path, and in its own front matter.
 A rule switched off at one level can't be switched back on below it.
 The script rules, `missing-field` and `shadowed-function`, work on code rather than on pages, so a `_dir.toml` or front matter `a11y.disable` covers only that page's own blocks and sidecar.
-Layouts, includes and modules follow `reuben.toml` only.
+Folder scripts, like layouts, includes and modules, follow `reuben.toml` only.
 A rule in `a11y.disable` in `reuben.toml` stays off even when `a11y.enable` lists it, and in `reuben check` too.
 An id that isn't a rule is an error, reported against the file it's in.
 
@@ -192,6 +193,20 @@ That gives `collections.writing` beside `collections.blog` and `collections.essa
 A `where` or `exclude` in a folder's own entry, such as `[collections.blog]`, filters that folder's collection too.
 `page.collection` names the collection of the page's top-level folder, the one its layout comes from, even when a `where` or `exclude` leaves the page out of it.
 `page.collections` lists every collection the page is in.
+
+## Folder scripts
+
+A `_dir.toml` can name Rhai scripts that run for every page in its folder and below it, before the page's own sidecar:
+
+```toml
+# content/blog/_dir.toml
+scripts = ["blog-helpers.rhai", "../shared/cards.rhai"]
+```
+
+Each path is relative to the `_dir.toml` and must be a `.rhai` file inside `content/`, which is never published.
+The outermost folder's scripts run first, then each inner folder's in list order, then the sidecar, and each sees the variables, functions and imports of the ones before it.
+Their functions reach the page's blocks and its layout, as a sidecar's do.
+A later function with the same name and number of parameters replaces an earlier one, and `shadowed-function` says where.
 
 ## Linking to pages
 

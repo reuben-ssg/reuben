@@ -197,6 +197,8 @@ pub struct Site {
     broken_dirs: BTreeSet<PathBuf>,
     /// Folder scripts that don't parse, each already reported.
     pub(crate) failed_scripts: BTreeSet<PathBuf>,
+    /// The folder scripts each `_dir.toml` names, keyed by the file, for the lists that resolved.
+    pub(crate) dir_scripts: HashMap<PathBuf, Arc<[PathBuf]>>,
     /// Markdown files under `content/` (relative to it) that failed to load. Links to them resolve, so the
     /// file's own error isn't repeated on every page that links to it.
     failed_markdown: Vec<PathBuf>,
@@ -782,6 +784,7 @@ impl Site {
         // Pages the walks no longer reach, if any, go with the rest of the earlier load.
         drop(reusable);
         let failed_scripts = std::mem::take(&mut folders.failed_scripts);
+        let dir_scripts = folders.dir_scripts.clone();
 
         let theme_static_files = match config.theme.as_ref() {
             Some(theme) if theme.join("static").exists() => {
@@ -830,6 +833,7 @@ impl Site {
             load_errors: errors,
             broken_dirs,
             failed_scripts,
+            dir_scripts,
             failed_markdown,
             site_map: site_scope,
             collections_named,
