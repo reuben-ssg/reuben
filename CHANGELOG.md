@@ -64,6 +64,7 @@ A later function with the same name and number of parameters replaces an earlier
 Folder scripts otherwise behave as sidecars do, so their functions reach the page's blocks and layout, and one named after a helper is hidden as a sidecar's is.
 A missing or unparsable folder script, one named twice on one folder's path, one outside `content/` or ignored, and one that is also a page's sidecar are each one error naming the `_dir.toml`, or the script for one that doesn't parse, and the pages beneath are skipped rather than reported one by one.
 A folder script that fails as it runs is one error listing every page it failed on.
+`reuben explain` lists each folder script a page runs, in order, with the `_dir.toml` that names it, and credits each variable and function to the script whose definition the page ends up with; explaining a folder script itself names the `_dir.toml` files that name it.
 
 ### Changed scripting
 
@@ -196,6 +197,7 @@ The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of 
 `site::Page` gained `memberships`, a `collections::Memberships`, and `scripts`, its folder scripts, so struct literals no longer compile, and `collections::build` takes the site's `collections::Defs` (breaking).
 `data::load` and `layout::find_layout` take the site's `Ignore`, `Layouts::new` takes it too, and `dirs::load` takes the site root and the `Ignore` in place of the `content/` folder (breaking).
 `ErrorKind` gained `Ignored`.
+`explain::Source` gained `FolderScript` and `ErrorKind` gained `FolderScript` (breaking for exhaustive matches).
 
 ## 0.6.0 (2026-12-07)
 

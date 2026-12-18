@@ -131,3 +131,32 @@ fn an_error_about_the_root_names_it_as_dot() {
         "{stderr}"
     );
 }
+
+#[test]
+fn explain_prints_a_folder_script_row() {
+    let tmp = site(&[
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "// helpers\n\nlet who = \"blog\";\n",
+        ),
+        ("content/blog/post.md", "---\ntitle: Hello\n---\nBody.\n"),
+    ]);
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "blog/post.md", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    let who = predicates::str::is_match(
+        r#"^who\s+"blog"\s+folder script content/blog/blog\.rhai:3 \(content/blog/_dir\.toml\)$"#,
+    )
+    .unwrap();
+    assert!(out.lines().any(|l| who.eval(l)), "{out}");
+    let run = predicates::str::is_match(
+        r#"^scripts\s+1 of 1\s+folder script content/blog/blog\.rhai \(content/blog/_dir\.toml\)$"#,
+    )
+    .unwrap();
+    assert!(out.lines().any(|l| run.eval(l)), "{out}");
+}

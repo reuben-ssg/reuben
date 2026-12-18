@@ -154,7 +154,7 @@ Add `--drafts` to check draft pages too, and `--env <name>` (repeatable) to chec
 
 ### `reuben explain`
 
-`reuben explain <page>` lists every name in scope for one page, such as `page.title`, `site.base_url`, collections and helpers, with its value and the file and line that set it.
+`reuben explain <page>` lists every name in scope for one page, such as `page.title`, `site.base_url`, collections, folder scripts and helpers, with its value and the file and line that set it.
 The page can be a source path like `content/blog/x.md` or `blog/x.md`, or a URL like `/blog/x/`.
 
 ```bash

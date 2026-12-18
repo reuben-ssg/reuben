@@ -66,6 +66,11 @@ pub enum ErrorKind {
     PageNotFound(String),
     #[error("`{path}` is ignored by `ignore` (`{glob}`), so the build never reads it")]
     Ignored { path: String, glob: String },
+    #[error(
+        "`{path}` is a folder script, not a page: {} names it, so explain a page beneath it to see what it sets",
+        named_by.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(" and ")
+    )]
+    FolderScript { path: String, named_by: Vec<String> },
     #[error("internal error: a block placeholder was left in the rendered page")]
     UnsplicedPlaceholder,
     #[error("file is not valid UTF-8")]
@@ -155,6 +160,10 @@ impl Clone for ErrorKind {
             Self::Ignored { path, glob } => Self::Ignored {
                 path: path.clone(),
                 glob: glob.clone(),
+            },
+            Self::FolderScript { path, named_by } => Self::FolderScript {
+                path: path.clone(),
+                named_by: named_by.clone(),
             },
             Self::UnsplicedPlaceholder => Self::UnsplicedPlaceholder,
             Self::NotUtf8 => Self::NotUtf8,

@@ -23,14 +23,40 @@ use crate::site::{Page, Site, shared_dirs};
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    FrontMatter { file: PathBuf, line: Option<usize> },
-    DirDefaults { file: PathBuf, line: Option<usize> },
-    Config { file: PathBuf, line: Option<usize> },
-    Data { file: PathBuf, line: Option<usize> },
-    Sidecar { file: PathBuf, line: Option<usize> },
-    Module { file: PathBuf, line: Option<usize> },
+    FrontMatter {
+        file: PathBuf,
+        line: Option<usize>,
+    },
+    DirDefaults {
+        file: PathBuf,
+        line: Option<usize>,
+    },
+    Config {
+        file: PathBuf,
+        line: Option<usize>,
+    },
+    Data {
+        file: PathBuf,
+        line: Option<usize>,
+    },
+    Sidecar {
+        file: PathBuf,
+        line: Option<usize>,
+    },
+    /// A folder script, with the `_dir.toml` that names it.
+    FolderScript {
+        file: PathBuf,
+        line: Option<usize>,
+        named_by: PathBuf,
+    },
+    Module {
+        file: PathBuf,
+        line: Option<usize>,
+    },
     Computed,
-    Collection { name: String },
+    Collection {
+        name: String,
+    },
     Helper,
 }
 
@@ -47,7 +73,7 @@ pub struct Explanation {
     pub page: PathBuf,
     pub url: String,
     pub entries: Vec<Entry>,
-    /// Errors in the page, its sidecar, its `_dir.toml` files, the includes and the data.
+    /// Errors in the page, its sidecar and folder scripts, its `_dir.toml` files, the includes and the data.
     pub errors: Vec<Error>,
 }
 
@@ -115,7 +141,7 @@ impl Site {
                 Err(_) if reached_failed => {}
                 // A sidecar that fails fails the render too, with the same error, so only a good one goes on.
                 Ok(scope) => {
-                    self.sidecar_entries(found, &scope, &mut texts, &mut entries);
+                    self.script_entries(found, &scope, &mut texts, &mut entries);
                     let layouts = Layouts::new(
                         &self.root,
                         self.config.theme.as_deref(),
@@ -164,6 +190,28 @@ impl Site {
                 ErrorKind::Ignored {
                     path: query.display().to_string(),
                     glob: glob.to_string(),
+                },
+            )];
+        }
+        // A folder script is code for the pages beneath the `_dir.toml` files that name it.
+        let mut named_by: Vec<String> = self
+            .dir_scripts
+            .iter()
+            .filter(|(_, list)| list.iter().any(|s| candidates.contains(s)))
+            .map(|(file, _)| {
+                file.strip_prefix(&self.root)
+                    .unwrap_or(file)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        if !named_by.is_empty() {
+            named_by.sort();
+            return vec![Error::new(
+                &self.root,
+                ErrorKind::FolderScript {
+                    path: query.display().to_string(),
+                    named_by,
                 },
             )];
         }
@@ -313,54 +361,113 @@ impl Site {
         }
     }
 
-    fn sidecar_entries(
+    /// The `_dir.toml` above `page` whose `scripts` names `script`; only one on a page's path can.
+    fn named_by(&self, page: &Page, script: &Path) -> PathBuf {
+        let mut naming: Vec<&PathBuf> = self
+            .dir_scripts
+            .iter()
+            .filter(|(file, list)| {
+                list.iter().any(|s| s == script)
+                    && file.parent().is_some_and(|d| page.source.starts_with(d))
+            })
+            .map(|(file, _)| file)
+            .collect();
+        naming.sort();
+        naming
+            .pop()
+            .cloned()
+            .unwrap_or_else(|| self.root.join("content/_dir.toml"))
+    }
+
+    /// The page's folder scripts in the order they run, then the variables and functions its folder scripts and
+    /// sidecar leave in `scope`. A variable is credited to the last script that declares it, and a function to the
+    /// last that defines it, which is the one blocks and layouts call.
+    fn script_entries(
         &self,
         page: &Page,
         scope: &rhai::Scope<'static>,
         texts: &mut Texts,
         out: &mut Vec<Entry>,
     ) {
-        let Some(file) = &page.sidecar else {
+        let chain: Vec<(&Path, Option<PathBuf>)> = page
+            .scripts
+            .iter()
+            .map(|s| (s.as_path(), Some(self.named_by(page, s))))
+            .chain(page.sidecar.as_deref().map(|s| (s, None)))
+            .collect();
+        if chain.is_empty() {
             return;
+        }
+        let source = |file: &Path, named_by: &Option<PathBuf>, line: Option<usize>| match named_by {
+            Some(named_by) => Source::FolderScript {
+                file: file.to_path_buf(),
+                line,
+                named_by: named_by.clone(),
+            },
+            None => Source::Sidecar {
+                file: file.to_path_buf(),
+                line,
+            },
         };
+        let count = page.scripts.len();
+        for (i, (file, named_by)) in chain.iter().take(count).enumerate() {
+            out.push(Entry {
+                name: "scripts".to_string(),
+                value: format!("{} of {count}", i + 1),
+                source: source(file, named_by, None),
+            });
+        }
         // The scope starts with `page`, `site`, `data`, `collections` and maybe the module set. A name declared twice
         // keeps its last value.
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
-        let sidecar = scope.iter().skip(4).filter(|(name, ..)| {
+        let set = scope.iter().skip(4).filter(|(name, ..)| {
             *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR
         });
-        for (name, _, value) in sidecar {
+        for (name, _, value) in set {
             variables.retain(|(earlier, _)| *earlier != name);
             variables.push((name, value));
         }
         for (name, value) in variables {
-            let line = texts.get(file).and_then(|t| locate::let_line(t, name));
-            let source = Source::Sidecar {
-                file: file.clone(),
-                line,
-            };
+            let found = chain.iter().rev().find_map(|(file, named_by)| {
+                let line = texts.get(file).and_then(|t| locate::let_line(t, name))?;
+                Some(source(file, named_by, Some(line)))
+            });
+            let (file, named_by) = chain.last().expect("the chain isn't empty");
+            let source = found.unwrap_or_else(|| source(file, named_by, None));
             out.push(entry(name.to_string(), &value, source));
         }
-        if let Some(text) = texts.get(file) {
-            // A sidecar fn that clashes with a built-in helper stays with the sidecar's own code, so no block can call it.
-            let natives = self.engine.natives();
+        // A function that clashes with a built-in helper stays with its script's own code, so no block can call it,
+        // and a private one with its script. A later public one replaces an earlier one of the same name and arity.
+        let natives = self.engine.natives();
+        let mut functions: Vec<((String, usize), locate::FnDecl, Source)> = Vec::new();
+        for (file, named_by) in &chain {
+            let Some(text) = texts.get(file) else {
+                continue;
+            };
             let callable = locate::fn_decls(text).into_iter().filter(|decl| {
                 !helpers::clashes_with_helper(natives, &decl.name, decl.params.len())
             });
             for decl in callable {
-                out.push(Entry {
-                    name: format!("{}/{}", decl.name, decl.params.len()),
-                    value: if decl.private {
-                        format!("({}) (private)", decl.params.join(", "))
-                    } else {
-                        format!("({})", decl.params.join(", "))
-                    },
-                    source: Source::Sidecar {
-                        file: file.clone(),
-                        line: Some(decl.line),
-                    },
-                });
+                let key = (decl.name.clone(), decl.params.len());
+                let at = source(file, named_by, Some(decl.line));
+                match functions.iter_mut().find(|(k, ..)| *k == key) {
+                    // A later private function doesn't reach blocks, so the earlier public one still does.
+                    Some((_, prev, _)) if decl.private && !prev.private => {}
+                    Some(slot) => *slot = (key, decl, at),
+                    None => functions.push((key, decl, at)),
+                }
             }
+        }
+        for ((name, arity), decl, source) in functions {
+            out.push(Entry {
+                name: format!("{name}/{arity}"),
+                value: if decl.private {
+                    format!("({}) (private)", decl.params.join(", "))
+                } else {
+                    format!("({})", decl.params.join(", "))
+                },
+                source,
+            });
         }
     }
 
