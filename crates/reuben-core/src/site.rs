@@ -193,6 +193,8 @@ pub struct Site {
     pub(crate) collections_named: bool,
     /// The `site` scope variable, built once from the config.
     pub(crate) site_map: rhai::Map,
+    /// Every collection, resolved from `[collections]` and the top-level folders of `content/`.
+    pub collections: Arc<collections::Defs>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -557,6 +559,16 @@ impl Site {
         if hash_walk {
             outcome.walk = walk_print(&walked);
         }
+        // Every folder holding a file, so collections can name only folders the build reads.
+        let walked_dirs: BTreeSet<PathBuf> = walked
+            .iter()
+            .flat_map(|(_, rel)| rel.ancestors().skip(1))
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+        let (collection_defs, mut def_errors) =
+            collections::Defs::resolve(root, &config, &walked_dirs);
+        errors.append(&mut def_errors);
         let (dirs, mut dir_errors) =
             dirs::from_files(&content, walked.iter().map(|(path, _)| path.as_path()));
         errors.append(&mut dir_errors);
@@ -796,6 +808,7 @@ impl Site {
             failed_markdown,
             site_map: site_scope,
             collections_named,
+            collections: Arc::new(collection_defs),
         };
         Ok((site, outcome))
     }

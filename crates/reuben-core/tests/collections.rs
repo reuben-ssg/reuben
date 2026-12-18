@@ -144,3 +144,212 @@ fn duplicate_collection_names_are_reported_once_whether_or_not_a_script_reads_co
     }
     assert_eq!(duplicate_name_errors(false), duplicate_name_errors(true));
 }
+
+fn load_site(files: &[(&str, &str)]) -> (TempDir, Site) {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    let site = Site::load(tmp.path()).unwrap();
+    (tmp, site)
+}
+
+fn md(title: &str) -> String {
+    format!("---\ntitle: {title}\n---\nx\n")
+}
+
+fn load_messages(tmp: &TempDir, site: &Site) -> Vec<String> {
+    site.load_errors
+        .iter()
+        .map(|e| {
+            format!(
+                "{}: {e}",
+                e.path.strip_prefix(tmp.path()).unwrap_or(&e.path).display()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn every_top_folder_is_a_collection() {
+    let (_tmp, site) = load_site(&[
+        ("content/blog/a.md", &md("A")),
+        ("content/docs/b.md", &md("B")),
+        ("content/index.md", &md("H")),
+    ]);
+    let keys: Vec<(&str, bool)> = site
+        .collections
+        .iter()
+        .map(|d| (d.key.as_str(), d.configured))
+        .collect();
+    assert_eq!(keys, [("blog", false), ("docs", false)]);
+    assert_eq!(
+        site.collections.get("blog").unwrap().folders,
+        [Path::new("blog")]
+    );
+}
+
+#[test]
+fn an_entry_for_a_top_folder_configures_it() {
+    let (_tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.blog]\nname = \"posts\"\nsort = \"-date\"\nexclude = [\"blog/old-ones\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+        ("content/blog/old-ones/b.md", &md("B")),
+    ]);
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    let blog = site.collections.get("blog").unwrap();
+    assert!(blog.configured);
+    assert_eq!((blog.name.as_str(), blog.sort.as_str()), ("posts", "-date"));
+    assert_eq!(blog.folders, [Path::new("blog")]);
+    assert_eq!(blog.exclude, [Path::new("blog/old-ones")]);
+}
+
+#[test]
+fn an_extra_entry_spans_its_folders() {
+    let (_tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\", \"./essays/\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+        ("content/essays/b.md", &md("B")),
+    ]);
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    let writing = site.collections.get("writing").unwrap();
+    assert_eq!(writing.folders, [Path::new("blog"), Path::new("essays")]);
+    assert!(site.collections.get("blog").is_some() && site.collections.get("essays").is_some());
+}
+
+#[test]
+fn a_stale_entry_fails_the_build() {
+    let (tmp, site) = load_site(&[
+        ("reuben.toml", "[collections.typo]\nsort = \"date\"\n"),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].starts_with("reuben.toml: "), "{errors:#?}");
+    assert!(
+        errors[0].contains("`[collections.typo]` isn't a folder under content/; add `folders`"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn an_extra_with_layout_is_an_error() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\"]\nlayout = \"x.html\"\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("collections.writing.layout"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn missing_folders_and_excludes_are_all_reported() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"blog\", \"nope\"]\nexclude = [\"blog/gone\", \"docs/x\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+        ("content/docs/x/b.md", &md("B")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("`nope`")), "{errors:#?}");
+    assert!(
+        errors.iter().any(|e| e.contains("`blog/gone`")),
+        "{errors:#?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("`docs/x`") && e.contains("inside")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn exclude_equal_to_a_folder_is_an_error() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"blog\", \"docs\"]\nexclude = [\"docs\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+        ("content/docs/b.md", &md("B")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("leaves out the whole folder"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn nested_folders_in_one_list_are_an_error() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"docs\", \"docs/guides\"]\n",
+        ),
+        ("content/docs/guides/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("`docs/guides`") && errors[0].contains("inside `docs`"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn an_ignored_folder_counts_as_missing() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "ignore = [\"content/blog/archived\"]\n[collections.blog]\nexclude = [\"blog/archived\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+        ("content/blog/archived/b.md", &md("B")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("content/blog/archived") && errors[0].contains("`ignore`"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn collection_errors_from_an_environment_blame_its_file() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml").write_str("").unwrap();
+    tmp.child("reuben.prod.toml")
+        .write_str("[collections.w]\nfolders = [\"nope\"]\n")
+        .unwrap();
+    tmp.child("content/blog/a.md").write_str(&md("A")).unwrap();
+    let site = Site::load_with(
+        tmp.path(),
+        &reuben_core::site::LoadOptions {
+            envs: vec!["prod".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].starts_with("reuben.prod.toml: "), "{errors:#?}");
+}

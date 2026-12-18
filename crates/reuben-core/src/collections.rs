@@ -1,7 +1,7 @@
 //! Collections: each top-level `content/` folder as a sorted list of pages and a tree.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 use rhai::{Array, Dynamic, Map};
 
@@ -10,6 +10,222 @@ use crate::error::{Error, ErrorKind};
 use crate::page::{PreBlock, extra_map, page_map};
 use crate::script::collection::{Collection, compare, sort_array};
 use crate::site::{Page, PageKind};
+
+/// A `folders` or `exclude` entry as a path relative to `content/`: a leading `./` and a trailing `/` are dropped, and
+/// what's left must be plain folder names separated by `/`.
+pub(crate) fn content_path(text: &str) -> Result<PathBuf, String> {
+    let trimmed = text
+        .strip_prefix("./")
+        .unwrap_or(text)
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("an entry is empty; name a folder under content/".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') {
+        return Err(format!(
+            "`{text}` must be a path relative to content/, with `/` between names and no leading `/`"
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.components().all(|c| matches!(c, Component::Normal(_)))
+        || trimmed
+            .split('/')
+            .any(|name| name.is_empty() || name == ".")
+    {
+        return Err(format!(
+            "`{text}` must name a folder under content/ by plain names, without `..` or `.`"
+        ));
+    }
+    Ok(path)
+}
+
+/// One collection: an automatic one per top-level folder of `content/`, or one an entry in `[collections]` sets up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Def {
+    /// The key in `[collections]`, or the folder's name for an automatic collection.
+    pub key: String,
+    /// The name scripts use for it.
+    pub name: String,
+    /// Folders under `content/` it spans, relative to `content/`.
+    pub folders: Vec<PathBuf>,
+    /// Folders under `content/` left out of it, with everything inside them.
+    pub exclude: Vec<PathBuf>,
+    pub sort: String,
+    /// Whether an entry in `[collections]` sets it up.
+    pub configured: bool,
+}
+
+/// Every collection of a site, in key order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Defs(Vec<Def>);
+
+impl Defs {
+    pub fn iter(&self) -> impl Iterator<Item = &Def> {
+        self.0.iter()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Def> {
+        self.0.iter().find(|d| d.key == key)
+    }
+
+    /// The collections of a site whose walk of `content/` found `dirs`, every folder holding a file, relative to
+    /// `content/`, ignored ones left out. Each problem the config's own checks can't see is reported, and the entry
+    /// with it is left out.
+    pub(crate) fn resolve(
+        root: &Path,
+        config: &Config,
+        dirs: &BTreeSet<PathBuf>,
+    ) -> (Defs, Vec<Error>) {
+        let tops: BTreeSet<String> = dirs
+            .iter()
+            .filter(|d| d.components().count() == 1)
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        let keys: BTreeSet<&String> = tops.iter().chain(config.collections.keys()).collect();
+        let mut defs = Vec::new();
+        let mut errors = Vec::new();
+        for key in keys {
+            let entry = config.collections.get(key);
+            let top = tops.contains(key);
+            let mut failed = false;
+            let mut fail = |field: Option<&str>, message: String| {
+                failed = true;
+                let at = field.map_or_else(
+                    || format!("collections.{key}"),
+                    |f| format!("collections.{key}.{f}"),
+                );
+                let message = match field {
+                    Some(_) => format!("`{}`: {message}", config.shown_key(&at)),
+                    None => message,
+                };
+                errors.push(Error::new(
+                    config.blame(root, &at),
+                    ErrorKind::Config(message),
+                ));
+            };
+            let Some(entry) = entry else {
+                defs.push(Def {
+                    key: key.clone(),
+                    name: key.clone(),
+                    folders: vec![PathBuf::from(key)],
+                    exclude: Vec::new(),
+                    sort: String::new(),
+                    configured: false,
+                });
+                continue;
+            };
+            let folders: Vec<PathBuf> = match &entry.folders {
+                // The config's own checks report the bad entries.
+                Some(list) => list.iter().filter_map(|f| content_path(f).ok()).collect(),
+                None if top => vec![PathBuf::from(key)],
+                None => {
+                    fail(
+                        None,
+                        format!(
+                            "`[collections.{key}]` isn't a folder under content/; add `folders`"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            if entry.layout.is_some() && !top {
+                fail(
+                    Some("layout"),
+                    "only a collection named after a top-level folder of content/ can set `layout`, since a page's \
+                     layout comes from its top-level folder's collection"
+                        .to_string(),
+                );
+            }
+            let found = |field: &str,
+                         path: &Path,
+                         fail: &mut dyn FnMut(Option<&str>, String)|
+             -> bool {
+                let under = Path::new("content").join(path);
+                if let Some(glob) = config.ignore.ignores(&under) {
+                    fail(
+                        Some(field),
+                        format!(
+                            "`{}` is ignored by `ignore` (`{glob}`), so the build never reads it",
+                            under.display()
+                        ),
+                    );
+                    return false;
+                }
+                if !dirs.contains(path) {
+                    fail(
+                        Some(field),
+                        format!("`{}` isn't a folder under content/", path.display()),
+                    );
+                    return false;
+                }
+                true
+            };
+            let mut kept = Vec::new();
+            for folder in &folders {
+                if !found("folders", folder, &mut fail) {
+                    continue;
+                }
+                if let Some(outer) = folders
+                    .iter()
+                    .find(|o| *o != folder && folder.starts_with(o))
+                {
+                    fail(
+                        Some("folders"),
+                        format!(
+                            "`{}` is inside `{}`, so its pages would be listed twice; keep only `{}`",
+                            folder.display(),
+                            outer.display(),
+                            outer.display()
+                        ),
+                    );
+                    continue;
+                }
+                kept.push(folder.clone());
+            }
+            let mut exclude = Vec::new();
+            for text in &entry.exclude {
+                let Ok(path) = content_path(text) else {
+                    continue;
+                };
+                if folders.contains(&path) {
+                    fail(
+                        Some("exclude"),
+                        format!(
+                            "`{}` leaves out the whole folder; remove it from `folders`",
+                            path.display()
+                        ),
+                    );
+                    continue;
+                }
+                if !folders.iter().any(|f| path.starts_with(f)) {
+                    fail(
+                        Some("exclude"),
+                        format!(
+                            "`{}` isn't inside any of the collection's `folders`",
+                            path.display()
+                        ),
+                    );
+                    continue;
+                }
+                if found("exclude", &path, &mut fail) {
+                    exclude.push(path);
+                }
+            }
+            if failed {
+                continue;
+            }
+            defs.push(Def {
+                key: key.clone(),
+                name: entry.name.clone().unwrap_or_else(|| key.clone()),
+                folders: kept,
+                exclude,
+                sort: entry.sort.clone().unwrap_or_default(),
+                configured: true,
+            });
+        }
+        (Defs(defs), errors)
+    }
+}
 
 /// The first folder under `content/` when the page is inside one; root-level files belong to no collection.
 pub fn collection_of(rel: &Path) -> Option<String> {
