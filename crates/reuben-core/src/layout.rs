@@ -93,8 +93,19 @@ impl Layouts {
     }
 }
 
+/// The ids the headings of a layout's includes and `markdown()` calls must avoid.
+pub enum Taken<'a> {
+    /// A Markdown page's table of contents.
+    Toc(&'a [TocEntry]),
+    /// Every id in the content, for an HTML page without a table of contents. It is scanned only when a heading
+    /// needs it.
+    ContentIds,
+    /// None, for a page that isn't HTML.
+    Nothing,
+}
+
 /// Renders the layout at `path` around the content of the page from `page`. The headings of includes in the layout
-/// get ids unique against `toc`, the page's final table of contents, but don't join it.
+/// get ids unique against the ids `taken` names, but don't join the page's table of contents.
 pub fn render_layout(
     path: &Path,
     page: &Path,
@@ -102,7 +113,7 @@ pub fn render_layout(
     engine: &ScriptEngine,
     scope: &mut rhai::Scope<'static>,
     content: Html,
-    toc: &[TocEntry],
+    taken: Taken<'_>,
 ) -> Result<String, Vec<Error>> {
     let fail = |kind: ErrorKind| vec![Error::new(path, kind)];
     let text = layouts.text(path).map_err(|e| vec![e])?;
@@ -130,7 +141,25 @@ pub fn render_layout(
         return Err(errors);
     }
 
-    headings::rename_include_headings(toc.iter().map(|e| e.id.as_str()), &mut outputs);
+    let headed = outputs
+        .iter()
+        .any(|o| matches!(o, Output::Html(m) if !m.headings.is_empty()));
+    if headed {
+        match taken {
+            Taken::Toc(toc) => {
+                headings::rename_include_headings(toc.iter().map(|e| e.id.as_str()), &mut outputs);
+            }
+            Taken::ContentIds => {
+                let ids = scope
+                    .get("content")
+                    .and_then(|d| d.read_lock::<Html>())
+                    .map(|content| crate::check::page_ids(page, &content.markup))
+                    .unwrap_or_default();
+                headings::rename_include_headings(ids.iter().map(String::as_str), &mut outputs);
+            }
+            Taken::Nothing => headings::rename_include_headings([], &mut outputs),
+        }
+    }
     Ok(substitute(&extracted.text, &outputs))
 }
 

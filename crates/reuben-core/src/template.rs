@@ -45,6 +45,15 @@ pub fn starts_with_front_matter(bytes: &[u8]) -> bool {
 
 /// Replaces each block placeholder in one pass, so output that happens to look like a placeholder stays literal.
 pub fn substitute(text: &str, outputs: &[Output]) -> String {
+    substitute_by(text, outputs, |out, result| match out {
+        Output::Text(s) => result.push_str(s),
+        Output::Html(m) => result.push_str(&m.html),
+        Output::Nothing => {}
+    })
+}
+
+/// [`substitute`], with `write` putting each output in place.
+fn substitute_by(text: &str, outputs: &[Output], write: impl Fn(&Output, &mut String)) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('\u{E000}') {
@@ -57,11 +66,7 @@ pub fn substitute(text: &str, outputs: &[Output]) -> String {
         });
         match replacement {
             Some((out, consumed)) => {
-                match out {
-                    Output::Text(s) => result.push_str(s),
-                    Output::Html(m) => result.push_str(&m.html),
-                    Output::Nothing => {}
-                }
+                write(out, &mut result);
                 rest = &after[consumed..];
             }
             None => {
@@ -74,10 +79,37 @@ pub fn substitute(text: &str, outputs: &[Output]) -> String {
     result
 }
 
+/// Renames the headings `markdown()` and includes wrote into `outputs`, in order, to ids nothing else in the page
+/// holds: the template's own markup, and every other id in the blocks' output, as a Markdown page's headings do.
+fn unique_heading_ids(source: &Path, text: &str, outputs: &mut [Output]) {
+    if !outputs
+        .iter()
+        .any(|o| matches!(o, Output::Html(m) if !m.headings.is_empty()))
+    {
+        return;
+    }
+    // The page as it would be with the renamed headings' ids left empty, which hold no id.
+    let others = substitute_by(text, outputs, |out, result| match out {
+        Output::Text(s) => result.push_str(s),
+        Output::Html(m) => {
+            let mut at = 0;
+            for heading in &m.headings {
+                result.push_str(&m.html[at..heading.at.start]);
+                at = heading.at.end;
+            }
+            result.push_str(&m.html[at..]);
+        }
+        Output::Nothing => {}
+    });
+    let taken = crate::check::page_ids(source, &others);
+    crate::headings::rename_include_headings(taken.iter().map(String::as_str), outputs);
+}
+
 /// Evaluates every block in the template body. Returns the text and the scope, so a layout sees its variables.
 pub fn render(
     page: &Page,
     escape: Escape,
+    html: bool,
     engine: &ScriptEngine,
     config: &Config,
     scopes: &page::SiteScopes<'_>,
@@ -104,6 +136,9 @@ pub fn render(
     }
     if failed {
         return Err(errors);
+    }
+    if html {
+        unique_heading_ids(&page.source, &extracted.text, &mut outputs);
     }
     Ok((substitute(&extracted.text, &outputs), scope))
 }

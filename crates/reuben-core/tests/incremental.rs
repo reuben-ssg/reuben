@@ -1366,3 +1366,24 @@ fn toggling_redirect_outputs() {
     h.rebuild();
     assert!(h.built("2019/hello.html").is_some());
 }
+
+#[test]
+fn a_template_pages_heading_ids_follow_an_include_edit() {
+    let mut h = Harness::new(&[
+        ("includes/card.md", "## Card\n"),
+        (
+            "content/t.html",
+            "---\ntitle: T\nlayout: wrap.html\n---\n<h2 id=\"card\">Mine</h2>{{ include(\"card.md\") }}\n",
+        ),
+        (
+            "layouts/wrap.html",
+            "{{ content }}{{ include(\"card.md\") }}",
+        ),
+    ]);
+    h.rebuild();
+    // Every rebuild is compared with a clean build and a warm start.
+    h.write("includes/card.md", "## Mine\n\n## Card\n");
+    h.rebuild();
+    h.write("content/t.html", "---\ntitle: T\nlayout: wrap.html\n---\n<h2 id=\"mine\">Mine</h2>{{ include(\"card.md\") }}\n");
+    h.rebuild();
+}

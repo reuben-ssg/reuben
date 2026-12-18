@@ -120,6 +120,7 @@ An error in an include called from a data script, or with more than one failing 
 A failed `build`, `check` or `serve` rebuild now prints plain warnings such as the skipped sitemap and counts them in its summary line, as a successful run does.
 Headings from an include in a layout, or in a block inside a heading, now get ids unique on the page instead of repeating the page's.
 A `#fragment` link in an include used more than once now points at the heading in its own copy instead of the first copy's.
+On a template page built to a `.html` file, headings from `markdown()` and includes, in the page and in its layout, now get ids unique against every other id the page holds, as on a Markdown page; `.xml`, `.svg` and other templates keep their ids.
 An unreadable folder under `modules/` no longer hides the other modules' errors, a `./` module or include works when `content/` is a symlink to a folder elsewhere, from a page or from another module or include under it, an error in a `./` module names its path relative to the site, and `serve` notices a `modules/` or `includes/` folder created while it runs even when the config is broken.
 
 ### Library API
