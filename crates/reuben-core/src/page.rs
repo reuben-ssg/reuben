@@ -51,8 +51,9 @@ pub fn site_map(config: &Config) -> Result<Map, Error> {
 
 /// The fields every page's map has whatever its front matter: those [`page_map`] sets, and a collection item's
 /// `summary`.
-pub(crate) const COMPUTED_FIELDS: [&str; 12] = [
+pub(crate) const COMPUTED_FIELDS: [&str; 13] = [
     "collection",
+    "collections",
     "date",
     "description",
     "draft",
@@ -89,6 +90,13 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
         "collection".into(),
         collections::public_name(&page.rel, config).into(),
     );
+    let names: rhai::Array = page
+        .memberships
+        .names
+        .iter()
+        .map(|n| n.as_str().into())
+        .collect();
+    map.insert("collections".into(), names.into());
     map.insert("toc".into(), headings::toc_array(toc).into());
     Ok(map)
 }

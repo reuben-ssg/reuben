@@ -162,6 +162,7 @@ fn only_names_in_the_page_scope_are_computed() {
             ("page.path", "\"blog/post.md\""),
             ("page.slug", "\"post\""),
             ("page.collection", "\"blog\""),
+            ("page.collections", "[\"blog\"]"),
             ("page.toc", "[]"),
         ]
     );

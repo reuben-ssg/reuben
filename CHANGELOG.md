@@ -69,6 +69,9 @@ An include's missing parameter is now reported when the read runs instead of bef
 Comparing it with `==`, adding to it with `+` or `mixin`, `filter` and `to_json` no longer work on `include`.
 A function given `include`, as in `m::f(include)`, keeps the check, so a read of a parameter the call didn't pass is an error naming the function's file where it gave `()` before; test for an optional one with `"x" in p` or `p.get("x")`.
 
+`page.collections` lists the public name of every collection a page is in, sorted; a front matter field named `collections` is now replaced by it (breaking).
+A collection set up in `[collections]` now always exists in `collections`, with no pages when nothing matches, where a folder of drafts had none.
+
 ### Changed output
 
 `reuben serve` serves `hello.html` at `/hello` and redirects the other form (`/hello/` to `/hello`, and `/docs` to `/docs/` for `docs/index.html`), and live reload follows pages at either address.
@@ -178,6 +181,7 @@ The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of 
 `config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
 `Config` gained `source_paths`, each included key's path inside its file, `files`, every config file read, and `ignore`, an `ignore::Ignore`, so struct literals no longer compile.
 `config::CollectionConfig` gained `folders`, `exclude` and `filter` (`where` in TOML), so struct literals no longer compile, and `Site` gained `collections`, the resolved `collections::Defs`.
+`site::Page` gained `memberships`, so struct literals no longer compile.
 `data::load` and `layout::find_layout` take the site's `Ignore`, `Layouts::new` takes it too, and `dirs::load` takes the site root and the `Ignore` in place of the `content/` folder (breaking).
 `ErrorKind` gained `Ignored`.
 

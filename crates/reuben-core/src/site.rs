@@ -82,6 +82,8 @@ pub struct Page {
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
     pub draft_excluded: bool,
+    /// The collections the page is in.
+    pub memberships: collections::Memberships,
     /// The rules checked on this page: the config's, minus the page's own `a11y.disable`.
     pub rules: RuleSet,
     /// Parsed at load for a collection member when some script may read `collections`, so other pages can read its
@@ -678,6 +680,7 @@ impl Site {
             }
         }
         mark_draft_excluded(&mut pages, &dirs);
+        collection_defs.assign(&mut pages);
         let content_assets = asset_rels
             .into_iter()
             .map(|rel| {
@@ -1006,11 +1009,11 @@ impl Site {
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
         let collections = if self.collections_named {
             let (collections, mut collection_errors) =
-                collections::build_with(&pages, &self.config, true);
+                collections::build_with(&pages, &self.collections, &self.config, true);
             errors.append(&mut collection_errors);
             collections
         } else {
-            errors.extend(collections::check(&pages, &self.config));
+            errors.extend(collections::check(&pages, &self.collections));
             rhai::Map::new()
         };
 
@@ -2494,7 +2497,8 @@ impl Site {
     #[cfg(test)]
     pub(crate) fn render_recorded(&self) -> Vec<(PathBuf, bool, crate::incremental::record::Deps)> {
         let pages: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
-        let (collections, _) = collections::build_with(&pages, &self.config, true);
+        let (collections, _) =
+            collections::build_with(&pages, &self.collections, &self.config, true);
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
             site: &self.site_map,
@@ -3143,6 +3147,7 @@ fn load_page_from(
         redirects,
         front_matter_sources: sources,
         draft_excluded: false,
+        memberships: Default::default(),
         pre_block: None,
         modules,
         own_modules: own_modules.map(Box::new),
@@ -3795,6 +3800,7 @@ mod tests {
             redirects: None,
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
+            memberships: Default::default(),
             pre_block: None,
             modules: ModuleSet::default(),
             own_modules: None,

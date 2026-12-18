@@ -439,3 +439,244 @@ fn a_key_that_needs_quotes_is_shown_quoted() {
         "{errors:#?}"
     );
 }
+
+/// Builds `files` and returns `dist/index.html`.
+fn home(files: &[(&str, &str)], body: &str) -> String {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp.child("content/index.md")
+        .write_str(&format!("---\ntitle: Home\n---\n{body}\n"))
+        .unwrap();
+    let site = Site::load(tmp.path()).unwrap();
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    site.build(&BuildOptions {
+        drafts: false,
+        out: tmp.path().join("dist"),
+        jobs: None,
+    })
+    .unwrap();
+    fs::read_to_string(tmp.path().join("dist/index.html")).unwrap()
+}
+
+fn weighted(title: &str, weight: i64) -> String {
+    format!("---\ntitle: {title}\nweight: {weight}\n---\nx\n")
+}
+
+const WRITING: &str = "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = [\"blog/archived\"]\nsort = \"-weight\"\n";
+
+fn writing_site() -> Vec<(&'static str, String)> {
+    vec![
+        ("reuben.toml", WRITING.to_string()),
+        ("content/blog/a.md", weighted("A", 1)),
+        ("content/blog/b.md", weighted("B", 4)),
+        ("content/blog/archived/c.md", weighted("C", 9)),
+        ("content/essays/index.md", weighted("Essays", 2)),
+        ("content/essays/d.md", weighted("D", 3)),
+        ("content/docs/e.md", weighted("E", 5)),
+    ]
+}
+
+fn writing_home(body: &str) -> String {
+    let files = writing_site();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    home(&refs, body)
+}
+
+#[test]
+fn an_extra_collection_spans_folders() {
+    let html = writing_home("[{{ collections.writing.map(|p| p.path + \",\") }}]");
+    assert!(
+        html.contains("[blog/b.md,essays/d.md,essays/index.md,blog/a.md,]"),
+        "{html}"
+    );
+}
+
+#[test]
+fn automatic_collections_stay() {
+    let html = writing_home(
+        "[{{ collections.blog.map(|p| p.path + \",\") }}]{{ \"essays\" in collections }}{{ \"docs\" in collections }}",
+    );
+    assert!(
+        html.contains("[blog/a.md,blog/archived/c.md,blog/b.md,]truetrue"),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_page_lists_every_collection_it_is_in() {
+    let html = writing_home(
+        "{{ let all = collections.blog.pages + collections.docs.pages; all.map(|p| p.path + \"=\" + p.collections.reduce(|s, c| s + c + \"+\", \"\") + \";\") }}|{{ page.collections.len() }}",
+    );
+    for want in [
+        "blog/a.md=blog+writing+;",
+        "blog/archived/c.md=blog+;",
+        "docs/e.md=docs+;",
+    ] {
+        assert!(html.contains(want), "{want}: {html}");
+    }
+    assert!(html.contains("|0"), "{html}");
+}
+
+#[test]
+fn an_exclude_leaves_the_folder_out_of_its_own_collection() {
+    let html = home(
+        &[
+            (
+                "reuben.toml",
+                "[collections.blog]\nexclude = [\"blog/archived\"]\n",
+            ),
+            ("content/blog/a.md", &md("A")),
+            ("content/blog/archived/c.md", &md("C")),
+        ],
+        "{{ collections.blog.map(|p| p.path) }}",
+    );
+    assert!(html.contains("blog/a.md"), "{html}");
+    assert!(!html.contains("archived"), "{html}");
+}
+
+#[test]
+fn an_excluded_page_still_names_its_collection() {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in [
+        (
+            "reuben.toml",
+            "[collections.blog]\nexclude = [\"blog/archived\"]\n".to_string(),
+        ),
+        ("content/blog/a.md", md("A")),
+        (
+            "content/blog/archived/c.md",
+            "---\ntitle: C\n---\n[{{ page.collection }}|{{ page.collections.len() }}]\n"
+                .to_string(),
+        ),
+    ] {
+        tmp.child(path).write_str(&text).unwrap();
+    }
+    let site = Site::load(tmp.path()).unwrap();
+    site.build(&BuildOptions {
+        drafts: false,
+        out: tmp.path().join("dist"),
+        jobs: None,
+    })
+    .unwrap();
+    let html = fs::read_to_string(tmp.path().join("dist/blog/archived/c/index.html")).unwrap();
+    assert!(html.contains("[blog|0]"), "{html}");
+}
+
+#[test]
+fn a_tree_over_two_folders_has_a_child_each() {
+    let html = writing_home(
+        "{{ let t = collections.writing.tree; t.title + \"|\" + t.is_dir + \"|\" + t.path + \"|\" + t.children.reduce(|s, n| s + n.title + \",\", \"\") }}",
+    );
+    assert!(html.contains("writing|true||blog,Essays,"), "{html}");
+}
+
+#[test]
+fn a_single_folder_extra_has_the_folders_tree() {
+    let html = home(
+        &[
+            (
+                "reuben.toml",
+                "[collections.guides]\nfolders = [\"docs\"]\n",
+            ),
+            ("content/docs/index.md", &md("Docs")),
+            ("content/docs/a.md", &md("A")),
+        ],
+        "[{{ collections.guides.tree.title }}|{{ collections.guides.tree.children.map(|n| n.title) }}]",
+    );
+    assert!(html.contains("[Docs|A]"), "{html}");
+}
+
+#[test]
+fn nested_folder_collection() {
+    let html = home(
+        &[
+            (
+                "reuben.toml",
+                "[collections.past]\nfolders = [\"blog/archived\"]\n",
+            ),
+            ("content/blog/a.md", &md("A")),
+            ("content/blog/archived/c.md", &md("C")),
+        ],
+        "[{{ collections.past.map(|p| p.path) }}]",
+    );
+    assert!(html.contains("[blog/archived/c.md]"), "{html}");
+}
+
+#[test]
+fn a_configured_collection_of_drafts_is_empty() {
+    let html = home(
+        &[
+            ("reuben.toml", "[collections.notes]\nsort = \"date\"\n"),
+            ("content/notes/a.md", "---\ntitle: A\ndraft: true\n---\nx\n"),
+            ("content/tips/a.md", "---\ntitle: A\ndraft: true\n---\nx\n"),
+        ],
+        "[{{ collections.notes.len() }}|{{ \"tips\" in collections }}]",
+    );
+    assert!(html.contains("[0|false]"), "{html}");
+}
+
+#[test]
+fn a_page_field_named_collections_is_replaced() {
+    let html = home(
+        &[(
+            "content/blog/a.md",
+            "---\ntitle: A\ncollections: [x, y]\n---\nx\n",
+        )],
+        "[{{ collections.blog.map(|p| p.collections.len()) }}]",
+    );
+    assert!(html.contains("[1]"), "{html}");
+}
+
+#[test]
+fn layout_follows_the_top_folder() {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in [
+        (
+            "reuben.toml",
+            "[collections.blog]\nfolders = [\"news\"]\nlayout = \"post\"\n".to_string(),
+        ),
+        ("content/blog/a.md", md("A")),
+        ("content/news/b.md", md("B")),
+        (
+            "layouts/post.html",
+            "<article>{{ content }}</article>".to_string(),
+        ),
+    ] {
+        tmp.child(path).write_str(&text).unwrap();
+    }
+    let site = Site::load(tmp.path()).unwrap();
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    site.build(&BuildOptions {
+        drafts: false,
+        out: tmp.path().join("dist"),
+        jobs: None,
+    })
+    .unwrap();
+    let html = fs::read_to_string(tmp.path().join("dist/blog/a/index.html")).unwrap();
+    assert!(html.contains("<article>"), "{html}");
+}
+
+#[test]
+fn two_extras_with_one_name_are_an_error_even_when_empty() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("[collections.a]\nfolders = [\"blog\"]\nname = \"x\"\n[collections.b]\nfolders = [\"blog\"]\nname = \"x\"\n")
+        .unwrap();
+    tmp.child("content/blog/a.md")
+        .write_str("---\ntitle: A\ndraft: true\n---\nx\n")
+        .unwrap();
+    let site = Site::load(tmp.path()).unwrap();
+    let err = site
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("two collections are named \\\"x\\\""),
+        "{err:?}"
+    );
+}

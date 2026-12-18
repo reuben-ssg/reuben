@@ -405,13 +405,15 @@ pub fn item_changes(
                         }
                     }
                 }
-                // The value a collection sorts by, or the page's path, decides where the item sits.
+                // The value each of its collections sorts by, or the page's path, decides where the item sits.
                 let page = new_at[source.as_path()];
-                let sort = collections::collection_of(&page.rel)
-                    .and_then(|folder| new.config.collections.get(&folder)?.sort.clone())
-                    .unwrap_or_default();
-                let sort = sort.strip_prefix('-').unwrap_or(&sort);
-                if out.fields.contains(sort) || out.fields.contains("path") {
+                let sorted_by = |key: &String| {
+                    new.collections.get(key).is_some_and(|def| {
+                        let sort = def.sort.strip_prefix('-').unwrap_or(&def.sort);
+                        out.fields.contains(sort)
+                    })
+                };
+                if out.fields.contains("path") || page.memberships.keys.iter().any(sorted_by) {
                     out.membership = true;
                 }
             }

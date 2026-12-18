@@ -23,7 +23,7 @@ use crate::output::OutputIndex;
 use crate::site::{Kept, Rendered};
 
 const MAGIC: &[u8; 8] = b"REUBENC1";
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 const STATE: &str = "state";
 /// The header's length and the checksum.
 const TRAILER: usize = 16;

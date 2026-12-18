@@ -193,6 +193,17 @@ fn a_cache_from_another_run_starts_cold() {
         h["header"]["env"] = serde_json::Value::Null;
     });
     fs::write(&state, prev).unwrap();
+    assert_cold(
+        warm_rebuild(&root, default.clone(), false, &cache),
+        "format",
+    );
+
+    // A cache from before pages listed their collections kept items without `collections`.
+    fs::write(
+        &state,
+        rewrite_header(&good, |h| h["header"]["format"] = 2.into()),
+    )
+    .unwrap();
     assert_cold(warm_rebuild(&root, default, false, &cache), "format");
 }
 

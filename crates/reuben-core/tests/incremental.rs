@@ -1415,3 +1415,125 @@ fn a_template_pages_heading_ids_follow_an_include_edit() {
     h.write("content/t.html", "---\ntitle: T\nlayout: wrap.html\n---\n<h2 id=\"mine\">Mine</h2>{{ include(\"card.md\") }}\n");
     h.rebuild();
 }
+
+/// Pages in `blog` and `essays`, a `writing` collection over both with `blog/archived` left out, and a home page
+/// that lists it.
+fn writing() -> Vec<(&'static str, String)> {
+    let weighted =
+        |title: &str, weight: i32| format!("---\ntitle: {title}\nweight: {weight}\n---\n{title}\n");
+    vec![
+        (
+            "reuben.toml",
+            "title = \"W\"\nbase_url = \"https://x.dev/\"\n\n[collections.writing]\nfolders = [\"blog\", \"essays\"]\n\
+             exclude = [\"blog/archived\"]\nsort = \"-weight\"\n"
+                .to_string(),
+        ),
+        (
+            "content/index.md",
+            page(
+                "Home",
+                "[{{ collections.writing.map(|p| p.path + \",\") }}]{{ page.collections.len() }}\n",
+            ),
+        ),
+        ("content/blog/a.md", weighted("A", 1)),
+        ("content/blog/b.md", weighted("B", 4)),
+        ("content/blog/archived/c.md", weighted("C", 9)),
+        ("content/essays/index.md", weighted("Essays", 2)),
+        ("content/essays/d.md", weighted("D", 3)),
+        ("content/about.md", page("About", "About.\n")),
+    ]
+}
+
+fn writing_harness() -> Harness {
+    let files = writing();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    Harness::new(&refs)
+}
+
+#[test]
+fn adding_a_page_under_an_excluded_folder_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.write("content/blog/archived/z.md", &page("Z", "Z\n"));
+    h.rebuild();
+    let home = h.built("index.html").unwrap();
+    assert!(home.contains("blog/a.md"), "{home}");
+    assert!(!home.contains("archived"), "{home}");
+    h.write("content/blog/y.md", &page("Y", "Y\n"));
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("blog/y.md"));
+}
+
+#[test]
+fn moving_an_exclude_by_config_edit_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.write("content/essays/notes/f.md", &page("F", "F\n"));
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("essays/notes/f.md"));
+    h.edit(
+        "reuben.toml",
+        "exclude = [\"blog/archived\"]",
+        "exclude = [\"essays/notes\"]",
+    );
+    h.rebuild();
+    let home = h.built("index.html").unwrap();
+    assert!(home.contains("blog/archived/c.md"), "{home}");
+    assert!(!home.contains("essays/notes"), "{home}");
+}
+
+#[test]
+fn a_sort_field_of_an_extra_collection_rerenders_its_readers() {
+    let mut h = writing_harness();
+    assert!(
+        h.built("index.html")
+            .unwrap()
+            .contains("[blog/b.md,essays/d.md,essays/index.md,blog/a.md,]")
+    );
+    h.edit("content/blog/a.md", "weight: 1", "weight: 7");
+    let stats = h.rebuild();
+    assert!(stats.rendered >= 2, "the page and the home page: {stats:?}");
+    assert!(
+        h.built("index.html")
+            .unwrap()
+            .contains("[blog/a.md,blog/b.md,essays/d.md,essays/index.md,]")
+    );
+}
+
+#[test]
+fn drafting_a_folder_index_drops_its_pages_from_an_extra_collection() {
+    let mut h = writing_harness();
+    h.edit(
+        "content/essays/index.md",
+        "title: Essays",
+        "title: Essays\ndraft: true",
+    );
+    h.rebuild();
+    let home = h.built("index.html").unwrap();
+    assert!(!home.contains("essays"), "{home}");
+    h.edit(
+        "content/essays/index.md",
+        "title: Essays\ndraft: true",
+        "title: Essays",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("essays/d.md"));
+}
+
+#[test]
+fn creating_a_missing_folder_of_a_collection_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    assert!(
+        h.built("index.html").is_none(),
+        "a missing folder fails the build"
+    );
+    h.write("content/notes/n.md", &page("N", "N\n"));
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("notes/n.md"));
+    h.edit("content/about.md", "About.", "About us.");
+    h.rebuild();
+}

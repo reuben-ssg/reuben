@@ -1,7 +1,8 @@
 //! Collections: each top-level `content/` folder as a sorted list of pages and a tree.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rhai::{Array, Dynamic, Map};
 
@@ -59,6 +60,22 @@ pub struct Def {
     pub configured: bool,
 }
 
+/// The collections a page is in: their keys, and the names scripts use for them, each sorted. Pages in the same
+/// collections share one copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Memberships {
+    pub keys: Arc<[String]>,
+    pub names: Arc<[String]>,
+}
+
+impl Def {
+    /// Whether the page at `rel`, relative to `content/`, is under one of the folders and none of the exclusions.
+    fn contains(&self, rel: &Path) -> bool {
+        self.folders.iter().any(|f| rel.starts_with(f))
+            && !self.exclude.iter().any(|e| rel.starts_with(e))
+    }
+}
+
 /// Every collection of a site, in key order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Defs(Vec<Def>);
@@ -70,6 +87,38 @@ impl Defs {
 
     pub fn get(&self, key: &str) -> Option<&Def> {
         self.0.iter().find(|d| d.key == key)
+    }
+
+    /// Gives each page that can join a collection its [`Memberships`]: every collection with a folder the page is
+    /// under and no `exclude` it is under.
+    pub(crate) fn assign(&self, pages: &mut [Page]) {
+        let mut shared: HashMap<Vec<usize>, Memberships> = HashMap::new();
+        for page in pages.iter_mut() {
+            if !joins_collection(page) {
+                page.memberships = Memberships::default();
+                continue;
+            }
+            let found: Vec<usize> = self
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.contains(&page.rel))
+                .map(|(i, _)| i)
+                .collect();
+            page.memberships = shared
+                .entry(found)
+                .or_insert_with_key(|found| {
+                    let keys: Vec<String> = found.iter().map(|&i| self.0[i].key.clone()).collect();
+                    let mut names: Vec<String> =
+                        found.iter().map(|&i| self.0[i].name.clone()).collect();
+                    names.sort();
+                    Memberships {
+                        keys: keys.into(),
+                        names: names.into(),
+                    }
+                })
+                .clone();
+        }
     }
 
     /// The collections of a site whose walk of `content/` found `dirs`, every folder below it, relative to
@@ -290,7 +339,7 @@ fn joins_collection(page: &Page) -> bool {
 
 /// Whether `page` is an item of some collection, so other pages may read its summary and toc.
 pub(crate) fn is_member(page: &Page) -> bool {
-    joins_collection(page) && collection_of(&page.rel).is_some()
+    !page.memberships.keys.is_empty()
 }
 
 /// The source of every page an item was built for, for tests that count them.
@@ -300,52 +349,63 @@ pub(crate) static ITEMS_BUILT: std::sync::Mutex<Vec<std::path::PathBuf>> =
 
 /// Builds every collection from the pages that are in the build. Callers exclude drafts first.
 /// A collection that can't be built is reported and left out; the others are still returned.
-pub fn build(pages: &[&Page], config: &Config) -> (Map, Vec<Error>) {
-    build_with(pages, config, true)
+pub fn build(pages: &[&Page], defs: &Defs, config: &Config) -> (Map, Vec<Error>) {
+    build_with(pages, defs, config, true)
 }
 
 /// [`build`], with each item's `toc` and `summary` left empty unless `pre_block` is set, for a render where no script
 /// can read them. With it set, a member parsed for neither yet is parsed here.
-pub(crate) fn build_with(pages: &[&Page], config: &Config, pre_block: bool) -> (Map, Vec<Error>) {
+pub(crate) fn build_with(
+    pages: &[&Page],
+    defs: &Defs,
+    config: &Config,
+    pre_block: bool,
+) -> (Map, Vec<Error>) {
     let math = config.markdown.math;
     let unread = PreBlock::default();
     let mut out = Map::new();
     let mut errors = Vec::new();
-    for (folder, group) in folders(pages) {
-        let settings = config.collections.get(&folder);
-        let name = name_of(&folder, config);
-        let sort = settings.and_then(|c| c.sort.as_deref()).unwrap_or("");
-
+    // A page in several collections is one item in each, built once.
+    let mut items: HashMap<&Path, Option<Map>> = HashMap::new();
+    for (def, group) in groups(pages, defs) {
         let mut entries = Vec::with_capacity(group.len());
         for page in group {
-            let early = if pre_block {
-                page.pre_block(math)
-            } else {
-                std::borrow::Cow::Borrowed(&unread)
-            };
-            #[cfg(test)]
-            ITEMS_BUILT.lock().unwrap().push(page.source.clone());
-            match page_map(page, config, &early.toc) {
-                Ok(mut map) => {
-                    map.insert("summary".into(), early.summary.clone().into());
-                    entries.push((page.rel.as_path(), map));
+            let item = items.entry(page.source.as_path()).or_insert_with(|| {
+                let early = if pre_block {
+                    page.pre_block(math)
+                } else {
+                    std::borrow::Cow::Borrowed(&unread)
+                };
+                #[cfg(test)]
+                ITEMS_BUILT.lock().unwrap().push(page.source.clone());
+                match page_map(page, config, &early.toc) {
+                    Ok(mut map) => {
+                        map.insert("summary".into(), early.summary.clone().into());
+                        Some(map)
+                    }
+                    Err(e) => {
+                        errors.push(e);
+                        None
+                    }
                 }
-                Err(e) => errors.push(e),
+            });
+            if let Some(map) = item {
+                entries.push((page.rel.as_path(), map.clone()));
             }
         }
-        let mut items: Array = entries
+        let mut list: Array = entries
             .iter()
             .map(|(_, m)| Dynamic::from(m.clone()))
             .collect();
-        sort_array(&mut items, sort);
-        let tree = tree_node(Path::new(&folder), &entries, sort);
+        sort_array(&mut list, &def.sort);
+        let tree = collection_tree(def, &entries);
 
-        if out.contains_key(name.as_str()) {
-            errors.push(duplicate_name(&name));
+        if out.contains_key(def.name.as_str()) {
+            errors.push(duplicate_name(&def.name));
         } else {
             out.insert(
-                name.into(),
-                Dynamic::from(Collection::new(items, tree_map(&tree))),
+                def.name.as_str().into(),
+                Dynamic::from(Collection::new(list, tree_map(&tree))),
             );
         }
     }
@@ -354,36 +414,55 @@ pub(crate) fn build_with(pages: &[&Page], config: &Config, pre_block: bool) -> (
 
 /// The errors [`build_with`] reports, without building any item, for a render where no script can read
 /// `collections`.
-pub(crate) fn check(pages: &[&Page], config: &Config) -> Vec<Error> {
+pub(crate) fn check(pages: &[&Page], defs: &Defs) -> Vec<Error> {
     let mut names = std::collections::HashSet::new();
+    let mut checked = std::collections::HashSet::new();
     let mut errors = Vec::new();
-    for (folder, group) in folders(pages) {
-        errors.extend(group.iter().filter_map(|p| extra_map(p).err()));
-        let name = name_of(&folder, config);
-        if !names.insert(name.clone()) {
-            errors.push(duplicate_name(&name));
+    for (def, group) in groups(pages, defs) {
+        for page in group {
+            if checked.insert(page.source.as_path()) {
+                errors.extend(extra_map(page).err());
+            }
+        }
+        if !names.insert(def.name.as_str()) {
+            errors.push(duplicate_name(&def.name));
         }
     }
     errors
 }
 
-/// Collection members grouped by folder, in folder order and in `pages` order within each.
-fn folders<'a>(pages: &[&'a Page]) -> BTreeMap<String, Vec<&'a Page>> {
-    let mut folders: BTreeMap<String, Vec<&Page>> = BTreeMap::new();
-    for page in pages.iter().filter(|p| joins_collection(p)) {
-        if let Some(folder) = collection_of(&page.rel) {
-            folders.entry(folder).or_default().push(page);
-        }
-    }
-    folders
+/// Each collection that exists in this build with its members, in `pages` order: every configured collection, even
+/// with no member, and each automatic one with a member.
+fn groups<'d, 'p>(pages: &[&'p Page], defs: &'d Defs) -> Vec<(&'d Def, Vec<&'p Page>)> {
+    defs.iter()
+        .filter_map(|def| {
+            let group: Vec<&Page> = pages
+                .iter()
+                .filter(|p| p.memberships.keys.contains(&def.key))
+                .copied()
+                .collect();
+            (def.configured || !group.is_empty()).then_some((def, group))
+        })
+        .collect()
 }
 
-fn name_of(folder: &str, config: &Config) -> String {
-    config
-        .collections
-        .get(folder)
-        .and_then(|c| c.name.clone())
-        .unwrap_or_else(|| folder.to_string())
+/// A collection's tree: its folder's, for one folder, or a node titled with its name holding each folder's, in
+/// `folders` order.
+fn collection_tree(def: &Def, entries: &[(&Path, Map)]) -> TreeNode {
+    match def.folders.as_slice() {
+        [one] => tree_node(one, entries, &def.sort),
+        many => TreeNode {
+            title: def.name.clone(),
+            url: String::new(),
+            path: String::new(),
+            is_dir: true,
+            page: None,
+            children: many
+                .iter()
+                .map(|f| tree_node(f, entries, &def.sort))
+                .collect(),
+        },
+    }
 }
 
 fn duplicate_name(name: &str) -> Error {
@@ -524,6 +603,7 @@ mod tests {
             redirects: None,
             front_matter_sources: Default::default(),
             draft_excluded: false,
+            memberships: Default::default(),
             pre_block: None,
             modules: Default::default(),
             own_modules: None,
@@ -588,14 +668,18 @@ mod tests {
             "blog".to_string(),
             crate::config::CollectionConfig::default(),
         );
-        let pages = [
+        let mut pages = [
             page("posts/a.md", None, "x"),
             page("blog/b.md", None, "x"),
             page("guide/c.md", None, "x"),
         ];
+        let dirs = ["posts", "blog", "guide"].map(PathBuf::from).into();
+        let (defs, errors) = Defs::resolve(Path::new("/site"), &config, &dirs);
+        assert!(errors.is_empty(), "{errors:?}");
+        defs.assign(&mut pages);
         let pages: Vec<&Page> = pages.iter().collect();
-        let (_, built) = build_with(&pages, &config, false);
-        let checked = check(&pages, &config);
+        let (_, built) = build_with(&pages, &defs, &config, false);
+        let checked = check(&pages, &defs);
         let messages =
             |errors: &[Error]| errors.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(messages(&checked), messages(&built));

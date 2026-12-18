@@ -54,7 +54,7 @@ pub struct Explanation {
 const VALUE_WIDTH: usize = 60;
 
 /// `page.*` names Reuben always sets itself, over any front matter of the same name.
-const COMPUTED: [&str; 5] = ["url", "path", "slug", "collection", "toc"];
+const COMPUTED: [&str; 6] = ["url", "path", "slug", "collection", "collections", "toc"];
 
 impl Site {
     /// `page` is a source path (`content/blog/x.md`), a path under `content/` (`blog/x.md`) or a URL (`/blog/x/`).
@@ -74,8 +74,12 @@ impl Site {
         self.data_entries(&mut entries);
 
         let visible: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
-        let (collections, _) =
-            collections::build_with(&visible, &self.config, self.collections_named);
+        let (collections, _) = collections::build_with(
+            &visible,
+            &self.collections,
+            &self.config,
+            self.collections_named,
+        );
         for (name, value) in &collections {
             let count = value
                 .clone()
