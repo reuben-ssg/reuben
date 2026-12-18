@@ -264,3 +264,71 @@ fn a_plain_text_template_is_left_as_it_is() {
     );
     assert!(text.contains("<h2 id=\"a\">A</h2>"), "{text}");
 }
+
+#[test]
+fn an_xml_template_keeps_its_ids() {
+    let item = "<item><description><![CDATA[{{ markdown(\"## Intro\\n\\nSee [intro](#intro).\") }}]]></description></item>";
+    let xml = build(
+        &[(
+            "content/feed.xml",
+            &format!("---\ntitle: Feed\n---\n<rss><channel>{item}{item}</channel></rss>\n"),
+        )],
+        "feed.xml",
+    );
+    assert_eq!(xml.matches("id=\"intro\"").count(), 2, "{xml}");
+    assert_eq!(xml.matches("href=\"#intro\"").count(), 2, "{xml}");
+    assert!(!xml.contains("intro-1"), "{xml}");
+}
+
+#[test]
+fn a_template_pages_headings_avoid_other_ids_in_the_same_block() {
+    let html = build(
+        &[
+            (
+                "includes/card.md",
+                "<div id=\"box\">static</div>\n\n## Inner\n",
+            ),
+            (
+                "content/index.html",
+                "---\ntitle: T\n---\n{{ include(\"card.md\") }}{{ markdown(\"## Box\\n\\n## Inner\") }}\n",
+            ),
+        ],
+        "index.html",
+    );
+    assert!(html.contains("<div id=\"box\">static</div>"), "{html}");
+    assert!(html.contains("<h2 id=\"box-1\">Box</h2>"), "{html}");
+    assert!(html.contains("<h2 id=\"inner\">Inner</h2>"), "{html}");
+    assert!(html.contains("<h2 id=\"inner-1\">Inner</h2>"), "{html}");
+}
+
+#[test]
+fn a_template_pages_renamed_headings_carry_their_links() {
+    let html = build(
+        &[(
+            "content/index.html",
+            "---\ntitle: T\n---\n<h2 id=\"a\">Mine</h2>{{ markdown(\"[go](#a)\\n\\n## A\") }}\n",
+        )],
+        "index.html",
+    );
+    assert!(html.contains("href=\"#a-1\""), "{html}");
+    assert!(html.contains("<h2 id=\"a-1\">A</h2>"), "{html}");
+}
+
+#[test]
+fn a_plain_text_templates_layout_is_left_as_it_is() {
+    let text = build(
+        &[
+            ("includes/usage.md", "## Usage\n"),
+            (
+                "content/notes.txt",
+                "---\ntitle: T\nlayout: wrap.html\n---\n<p id=\"usage\"></p>\n",
+            ),
+            (
+                "layouts/wrap.html",
+                "{{ content }}{{ include(\"usage.md\") }}",
+            ),
+        ],
+        "notes.txt",
+    );
+    assert!(text.contains("<h2 id=\"usage\">Usage</h2>"), "{text}");
+}

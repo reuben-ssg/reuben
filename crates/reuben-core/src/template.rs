@@ -45,6 +45,15 @@ pub fn starts_with_front_matter(bytes: &[u8]) -> bool {
 
 /// Replaces each block placeholder in one pass, so output that happens to look like a placeholder stays literal.
 pub fn substitute(text: &str, outputs: &[Output]) -> String {
+    substitute_by(text, outputs, |out, result| match out {
+        Output::Text(s) => result.push_str(s),
+        Output::Html(m) => result.push_str(&m.html),
+        Output::Nothing => {}
+    })
+}
+
+/// [`substitute`], with `write` putting each output in place.
+fn substitute_by(text: &str, outputs: &[Output], write: impl Fn(&Output, &mut String)) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('\u{E000}') {
@@ -57,11 +66,7 @@ pub fn substitute(text: &str, outputs: &[Output]) -> String {
         });
         match replacement {
             Some((out, consumed)) => {
-                match out {
-                    Output::Text(s) => result.push_str(s),
-                    Output::Html(m) => result.push_str(&m.html),
-                    Output::Nothing => {}
-                }
+                write(out, &mut result);
                 rest = &after[consumed..];
             }
             None => {
@@ -75,23 +80,28 @@ pub fn substitute(text: &str, outputs: &[Output]) -> String {
 }
 
 /// Renames the headings `markdown()` and includes wrote into `outputs`, in order, to ids nothing else in the page
-/// holds: the template's own markup and the other blocks' output, as a Markdown page's headings do.
-fn unique_heading_ids(text: &str, outputs: &mut [Output]) {
-    let headed = |o: &Output| matches!(o, Output::Html(m) if !m.headings.is_empty());
-    if !outputs.iter().any(headed) {
+/// holds: the template's own markup, and every other id in the blocks' output, as a Markdown page's headings do.
+fn unique_heading_ids(source: &Path, text: &str, outputs: &mut [Output]) {
+    if !outputs
+        .iter()
+        .any(|o| matches!(o, Output::Html(m) if !m.headings.is_empty()))
+    {
         return;
     }
-    let rest: Vec<Output> = outputs
-        .iter()
-        .map(|o| {
-            if headed(o) {
-                Output::Nothing
-            } else {
-                o.clone()
+    // The page as it would be with the renamed headings' ids left empty, which hold no id.
+    let others = substitute_by(text, outputs, |out, result| match out {
+        Output::Text(s) => result.push_str(s),
+        Output::Html(m) => {
+            let mut at = 0;
+            for heading in &m.headings {
+                result.push_str(&m.html[at..heading.at.start]);
+                at = heading.at.end;
             }
-        })
-        .collect();
-    let taken = reuben_a11y::page_ids(&substitute(text, &rest));
+            result.push_str(&m.html[at..]);
+        }
+        Output::Nothing => {}
+    });
+    let taken = crate::check::page_ids(source, &others);
     crate::headings::rename_include_headings(taken.iter().map(String::as_str), outputs);
 }
 
@@ -99,6 +109,7 @@ fn unique_heading_ids(text: &str, outputs: &mut [Output]) {
 pub fn render(
     page: &Page,
     escape: Escape,
+    html: bool,
     engine: &ScriptEngine,
     config: &Config,
     scopes: &page::SiteScopes<'_>,
@@ -126,8 +137,8 @@ pub fn render(
     if failed {
         return Err(errors);
     }
-    if escape == Escape::Html {
-        unique_heading_ids(&extracted.text, &mut outputs);
+    if html {
+        unique_heading_ids(&page.source, &extracted.text, &mut outputs);
     }
     Ok((substitute(&extracted.text, &outputs), scope))
 }

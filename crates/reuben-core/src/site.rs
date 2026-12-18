@@ -2165,8 +2165,14 @@ impl Site {
                 )
             }
             PageKind::Template { escape } => {
-                let (text, scope) =
-                    template::render(page, escape, &self.engine, &self.config, scopes)?;
+                let (text, scope) = template::render(
+                    page,
+                    escape,
+                    is_html(page),
+                    &self.engine,
+                    &self.config,
+                    scopes,
+                )?;
                 // Folder defaults and collection layouts are meant for pages, so only a layout the template names
                 // itself wraps it; otherwise its output is written as-is.
                 let own = page.front_matter_sources.get("layout") == Some(&page.source);
@@ -2188,13 +2194,10 @@ impl Site {
         let html = match (layout, page.kind) {
             (Some(path), kind) => {
                 // A template page has no table of contents, so its layout's headings avoid every id its output holds.
-                let page_ids = match kind {
-                    PageKind::Markdown => Default::default(),
-                    PageKind::Template { .. } => reuben_a11y::page_ids(&body),
-                };
-                let taken: Vec<&str> = match kind {
-                    PageKind::Markdown => toc.iter().map(|e| e.id.as_str()).collect(),
-                    PageKind::Template { .. } => page_ids.iter().map(String::as_str).collect(),
+                let taken = match kind {
+                    PageKind::Markdown => layout::Taken::Toc(&toc),
+                    PageKind::Template { .. } if is_html(page) => layout::Taken::ContentIds,
+                    PageKind::Template { .. } => layout::Taken::Nothing,
                 };
                 layout::render_layout(
                     &path,
@@ -2203,7 +2206,7 @@ impl Site {
                     &self.engine,
                     &mut scope,
                     Html::new(body),
-                    &taken,
+                    taken,
                 )
                 .map_err(failed)?
             }
@@ -2501,6 +2504,15 @@ impl Site {
     }
 }
 
+/// Whether `page` is an HTML page: every Markdown page, and a template page built to a `.html` file. Only these are
+/// checked, and only these get heading ids unique on the page.
+fn is_html(page: &Page) -> bool {
+    match page.kind {
+        PageKind::Markdown => true,
+        PageKind::Template { .. } => page.route.file.extension().is_some_and(|e| e == "html"),
+    }
+}
+
 /// Runs the HTML pass on a page's finished text, with the tree pass's findings. Only HTML pages are checked:
 /// Markdown pages and `.html` templates. Other templates are CSS, XML and the like.
 ///
@@ -2516,11 +2528,7 @@ fn check_html(
     anchors: Vec<AnchorRequest>,
     ids_now: bool,
 ) -> Rendered {
-    let is_html = match page.kind {
-        PageKind::Markdown => true,
-        PageKind::Template { .. } => page.route.file.extension().is_some_and(|e| e == "html"),
-    };
-    if !is_html {
+    if !is_html(page) {
         return Rendered::unchecked();
     }
     let (mut findings, reported_ids) =
@@ -4034,6 +4042,20 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_template_layout_without_headings_does_not_scan_the_page() {
+        let tmp = site_dir(&[
+            ("reuben.toml", ALL_RULES_OFF),
+            (
+                "content/t.html",
+                "---\ntitle: T\nlayout: wrap.html\n---\n<h2 id=\"a\">A</h2>\n",
+            ),
+            ("layouts/wrap.html", "<main>{{ content }}</main>"),
+        ]);
+        render_site(tmp.path()).unwrap();
+        assert_eq!(html_scans(tmp.path()), 0);
     }
 
     #[test]
