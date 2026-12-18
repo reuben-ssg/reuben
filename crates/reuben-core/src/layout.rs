@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::blocks;
 use crate::error::{Error, ErrorKind};
-use crate::headings::{self, TocEntry};
+use crate::headings;
 use crate::incremental::record;
 use crate::script::{Html, ScriptEngine};
 use crate::splice::Output;
@@ -94,7 +94,7 @@ impl Layouts {
 }
 
 /// Renders the layout at `path` around the content of the page from `page`. The headings of includes in the layout
-/// get ids unique against `toc`, the page's final table of contents, but don't join it.
+/// get ids unique against `taken`, the ids the page's content already holds, but don't join its table of contents.
 pub fn render_layout(
     path: &Path,
     page: &Path,
@@ -102,7 +102,7 @@ pub fn render_layout(
     engine: &ScriptEngine,
     scope: &mut rhai::Scope<'static>,
     content: Html,
-    toc: &[TocEntry],
+    taken: &[&str],
 ) -> Result<String, Vec<Error>> {
     let fail = |kind: ErrorKind| vec![Error::new(path, kind)];
     let text = layouts.text(path).map_err(|e| vec![e])?;
@@ -130,7 +130,7 @@ pub fn render_layout(
         return Err(errors);
     }
 
-    headings::rename_include_headings(toc.iter().map(|e| e.id.as_str()), &mut outputs);
+    headings::rename_include_headings(taken.iter().copied(), &mut outputs);
     Ok(substitute(&extracted.text, &outputs))
 }
 

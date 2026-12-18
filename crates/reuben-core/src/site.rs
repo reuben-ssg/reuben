@@ -2186,16 +2186,27 @@ impl Site {
             failed(vec![e])
         })?;
         let html = match (layout, page.kind) {
-            (Some(path), _) => layout::render_layout(
-                &path,
-                &page.source,
-                layouts,
-                &self.engine,
-                &mut scope,
-                Html::new(body),
-                &toc,
-            )
-            .map_err(failed)?,
+            (Some(path), kind) => {
+                // A template page has no table of contents, so its layout's headings avoid every id its output holds.
+                let page_ids = match kind {
+                    PageKind::Markdown => Default::default(),
+                    PageKind::Template { .. } => reuben_a11y::page_ids(&body),
+                };
+                let taken: Vec<&str> = match kind {
+                    PageKind::Markdown => toc.iter().map(|e| e.id.as_str()).collect(),
+                    PageKind::Template { .. } => page_ids.iter().map(String::as_str).collect(),
+                };
+                layout::render_layout(
+                    &path,
+                    &page.source,
+                    layouts,
+                    &self.engine,
+                    &mut scope,
+                    Html::new(body),
+                    &taken,
+                )
+                .map_err(failed)?
+            }
             (None, PageKind::Markdown) => builtin_page(&PageShell {
                 title: &page.front_matter.title,
                 lang: "en",

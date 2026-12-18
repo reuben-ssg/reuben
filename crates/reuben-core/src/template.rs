@@ -74,6 +74,27 @@ pub fn substitute(text: &str, outputs: &[Output]) -> String {
     result
 }
 
+/// Renames the headings `markdown()` and includes wrote into `outputs`, in order, to ids nothing else in the page
+/// holds: the template's own markup and the other blocks' output, as a Markdown page's headings do.
+fn unique_heading_ids(text: &str, outputs: &mut [Output]) {
+    let headed = |o: &Output| matches!(o, Output::Html(m) if !m.headings.is_empty());
+    if !outputs.iter().any(headed) {
+        return;
+    }
+    let rest: Vec<Output> = outputs
+        .iter()
+        .map(|o| {
+            if headed(o) {
+                Output::Nothing
+            } else {
+                o.clone()
+            }
+        })
+        .collect();
+    let taken = reuben_a11y::page_ids(&substitute(text, &rest));
+    crate::headings::rename_include_headings(taken.iter().map(String::as_str), outputs);
+}
+
 /// Evaluates every block in the template body. Returns the text and the scope, so a layout sees its variables.
 pub fn render(
     page: &Page,
@@ -104,6 +125,9 @@ pub fn render(
     }
     if failed {
         return Err(errors);
+    }
+    if escape == Escape::Html {
+        unique_heading_ids(&extracted.text, &mut outputs);
     }
     Ok((substitute(&extracted.text, &outputs), scope))
 }
