@@ -235,6 +235,16 @@ fn scope_with_toc(
     scope.push_constant("collections", scopes.collections.clone());
     crate::script::push_modules(&mut scope, &page.modules);
 
+    // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.
+    for script in page.scripts.iter() {
+        engine
+            .run_file(&mut scope, script, &page.source)
+            .map_err(|mut e| {
+                // Every page under the folder runs the script, so its errors merge into one listing them.
+                e.pages = vec![page.source.clone()];
+                vec![Error::new(script, ErrorKind::Script(e))]
+            })?;
+    }
     if let Some(sidecar) = &page.sidecar {
         engine
             .run_file(&mut scope, sidecar, &page.source)

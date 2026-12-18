@@ -498,3 +498,237 @@ fn links_are_compared_by_the_file_they_lead_to() {
     );
     assert!(has("content/side/_dir.toml: ", "sidecar"), "{messages:#?}");
 }
+
+// ----- running folder scripts -----
+
+fn build(tmp: &TempDir) -> Result<(), reuben_core::site::Failure> {
+    let site = Site::load(tmp.path())?;
+    site.build(&BuildOptions {
+        drafts: false,
+        out: tmp.path().join("dist"),
+        jobs: None,
+    })
+    .map(|_| ())
+}
+
+/// The built page at `url`, a path under the site such as `blog/a`.
+fn built(tmp: &TempDir, url: &str) -> String {
+    build(tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    std::fs::read_to_string(tmp.path().join("dist").join(url).join("index.html")).unwrap()
+}
+
+#[test]
+fn folder_functions_reach_blocks_and_layouts() {
+    let tmp = site(&[
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "fn badge(x) { \"[\" + x + \"]\" }\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ badge(\"page\") }}\n",
+        ),
+        (
+            "layouts/default.html",
+            "{{ content }}<i>{{ badge(\"layout\") }}</i>",
+        ),
+    ]);
+    let html = built(&tmp, "blog/a");
+    assert!(
+        html.contains("[page]") && html.contains("<i>[layout]</i>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn outer_scripts_run_first() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "let who = \"site\";\n"),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        ("content/blog/blog.rhai", "who += \"/blog\";\n"),
+        ("content/blog/a.rhai", "who += \"/page\";\n"),
+        ("content/blog/a.md", "---\ntitle: A\n---\n<{{ who }}>\n"),
+    ]);
+    let html = built(&tmp, "blog/a");
+    assert!(html.contains("site/blog/page"), "{html}");
+}
+
+#[test]
+fn a_later_function_overrides() {
+    let files = [
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "fn label() { \"site\" }\n"),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        ("content/blog/blog.rhai", "fn label() { \"blog\" }\n"),
+        ("content/blog/a.md", "---\ntitle: A\n---\n<{{ label() }}>\n"),
+        ("content/b.md", "---\ntitle: B\n---\n<{{ label() }}>\n"),
+    ];
+    let tmp = site(&files);
+    assert!(built(&tmp, "blog/a").contains("&lt;blog&gt;"));
+    assert!(built(&tmp, "b").contains("&lt;site&gt;"));
+    tmp.child("content/blog/a.rhai")
+        .write_str("fn label() { \"page\" }\n")
+        .unwrap();
+    assert!(built(&tmp, "blog/a").contains("&lt;page&gt;"));
+}
+
+#[test]
+fn same_name_other_arity_both_stay() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "fn f(a) { \"one\" }\n"),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        ("content/blog/blog.rhai", "fn f(a, b) { \"two\" }\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ f(1) }} {{ f(1, 2) }}\n",
+        ),
+    ]);
+    let html = built(&tmp, "blog/a");
+    assert!(html.contains("one two"), "{html}");
+}
+
+#[test]
+fn a_later_script_calls_an_earlier_function() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "const MARK = \"*\";\nfn mark(x) { global::MARK + x }\n",
+        ),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "const END = \"!\";\nconst MARK = \"#\";\nfn loud(x) { mark(x) + global::END }\nlet at_load = loud(\"a\");\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ at_load }} {{ loud(\"b\") }}\n",
+        ),
+    ]);
+    let html = built(&tmp, "blog/a");
+    // Each function keeps the constants of the script that defined it, though a later script shadows one.
+    assert!(html.contains("*a! *b!"), "{html}");
+}
+
+#[test]
+fn a_function_calls_the_versions_defined_before_it() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "fn label() { \"site\" }\nfn show_site() { label() }\n",
+        ),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        ("content/blog/blog.rhai", "fn show_blog() { label() }\n"),
+        ("content/blog/a.rhai", "fn label() { \"page\" }\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ show_site() }} {{ show_blog() }} {{ label() }}\n",
+        ),
+    ]);
+    // The sidecar's `label` replaces the site's for the page's blocks, but not inside functions defined before it.
+    let html = built(&tmp, "blog/a");
+    assert!(html.contains("site site page"), "{html}");
+}
+
+#[test]
+fn a_folder_function_named_after_a_helper_is_hidden() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "fn escape(s) { \"MINE\" }\n"),
+        ("content/a.md", "---\ntitle: A\n---\n{{ escape(\"<\") }}\n"),
+    ]);
+    let html = built(&tmp, "a");
+    assert!(
+        !html.contains("MINE") && html.contains("&amp;lt;"),
+        "{html}"
+    );
+}
+
+#[test]
+fn imports_carry_from_a_folder_script() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn f() { \"from m\" }\n"),
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "import \"m\" as m;\n"),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        ("content/blog/blog.rhai", "let early = m::f();\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ early }}, {{ m::f() }}\n",
+        ),
+        ("layouts/default.html", "{{ content }}<i>{{ m::f() }}</i>"),
+    ]);
+    let html = built(&tmp, "blog/a");
+    assert!(
+        html.contains("from m, from m") && html.contains("<i>from m</i>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn a_runtime_error_names_each_page() {
+    let tmp = site(&[
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "let year = page.date.sub_string(0, 4);\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+        ("content/blog/b.md", &md("B")),
+        ("content/c.md", &md("C")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
+    let error = &failure.errors[0];
+    assert!(error.path.ends_with("content/blog/blog.rhai"), "{error:?}");
+    let reuben_core::ErrorKind::Script(script) = &error.kind else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        script.pages,
+        [
+            tmp.path().join("content/blog/a.md"),
+            tmp.path().join("content/blog/b.md")
+        ]
+    );
+}
+
+#[test]
+fn a_page_beneath_a_failed_script_is_skipped() {
+    let calls = "---\ntitle: P\n---\n{{ from_script() }}\n";
+    let tmp = site(&[
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "fn from_script() { 1 }\nlet = ;\n",
+        ),
+        ("content/blog/a.md", calls),
+        ("content/blog/b.md", calls),
+        ("content/c.md", &md("C")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
+    assert!(failure.errors[0].path.ends_with("content/blog/blog.rhai"));
+}
+
+#[test]
+fn a_folder_script_reads_summaries_and_tocs_of_a_collection() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "let listed = collections.blog.map(|p| p.summary + \"/\" + p.toc.len() + \",\");\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\n---\nOpening words.\n\n## Part\n\nMore.\n",
+        ),
+        ("content/a.md", "---\ntitle: A\n---\n[{{ listed }}]\n"),
+    ]);
+    let html = built(&tmp, "a");
+    assert!(html.contains("Opening words./1,"), "{html}");
+}

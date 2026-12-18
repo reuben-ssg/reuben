@@ -1711,8 +1711,87 @@ fn a_page_that_joins_a_second_collection_rerenders_its_readers() {
     assert!(h.built("index.html").unwrap().contains("notes/n.md"));
 }
 
+// ----- folder scripts -----
+
+fn folder_script_site() -> Vec<(&'static str, String)> {
+    vec![
+        ("content/blog/_dir.toml", "scripts = [\"s.rhai\"]\n".into()),
+        ("content/blog/s.rhai", "let s = 1;\n".into()),
+        ("content/blog/a.md", page("A", "a {{ s }}\n")),
+        ("content/blog/b.md", page("B", "b {{ s }}\n")),
+        ("content/c.md", page("C", "c\n")),
+    ]
+}
+
+fn harness_of(files: &[(&'static str, String)]) -> Harness {
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    Harness::new(&files)
+}
+
 #[test]
-fn a_folder_script_edit_renders_the_pages_that_run_it() {
+fn editing_a_folder_script_rerenders_its_pages() {
+    let mut h = harness_of(&folder_script_site());
+    h.edit("content/blog/s.rhai", "1", "2");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+    h.write("content/blog/s.rhai", "let = ;\n");
+    h.rebuild();
+    h.write("content/blog/s.rhai", "let s = 3;\n");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+}
+
+#[test]
+fn adding_a_scripts_entry_matches_a_clean_build() {
+    let mut files = folder_script_site();
+    files.push(("content/t.rhai", "let t = \"top\";\n".into()));
+    files.push(("content/d.md", page("D", "d\n")));
+    let mut h = harness_of(&files);
+    h.write("content/_dir.toml", "scripts = [\"t.rhai\"]\n");
+    h.edit("content/blog/a.md", "a {{ s }}", "a {{ s }} {{ t }}");
+    h.rebuild();
+    h.edit(
+        "content/blog/_dir.toml",
+        "[\"s.rhai\"]",
+        "[\"s.rhai\", \"../t.rhai\"]",
+    );
+    // Named twice on one chain: the build fails, then recovers once the entry goes.
+    h.rebuild();
+    h.edit("content/blog/_dir.toml", ", \"../t.rhai\"", "");
+    h.rebuild();
+}
+
+#[test]
+fn creating_a_missing_folder_script_recovers() {
+    let mut files = folder_script_site();
+    files.retain(|(p, _)| *p != "content/blog/s.rhai");
+    let mut h = harness_of(&files);
+    h.write("content/blog/s.rhai", "let s = 5;\n");
+    let stats = h.rebuild();
+    assert!(stats.rendered >= 2, "{stats:?}");
+    h.remove("content/blog/s.rhai");
+    h.rebuild();
+}
+
+#[test]
+fn a_folder_script_that_names_collections_turns_items_on() {
+    let mut files = folder_script_site();
+    files.push((
+        "content/blog/c.md",
+        page("C", "First paragraph.\n\n## Part\n\nMore.\n"),
+    ));
+    let mut h = harness_of(&files);
+    h.write(
+        "content/blog/s.rhai",
+        "let s = collections.blog.map(|p| p.title + \":\" + p.summary + \":\" + p.toc.len() + \",\");\n",
+    );
+    h.rebuild();
+    h.write("content/blog/s.rhai", "let s = 1;\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_folder_script_edit_renders_only_the_pages_that_run_it() {
     let mut h = Harness::new(&[
         ("content/blog/_dir.toml", "scripts = [\"s.rhai\"]\n"),
         ("content/blog/s.rhai", "let s = 1;\n"),

@@ -629,3 +629,26 @@ fn a_failed_cold_build_saves_nothing_and_a_failed_warm_build_saves() {
     let stats = warm_rebuild(&root, LoadOptions::default(), false, &cache);
     assert_eq!(stats.rendered, 1, "{stats:?}");
 }
+
+#[test]
+fn a_warm_start_with_folder_scripts_renders_nothing() {
+    let (_dir, root) = site();
+    write_file(
+        &root.join("content/blog/_dir.toml"),
+        "scripts = [\"s.rhai\"]\n",
+    );
+    write_file(&root.join("content/blog/s.rhai"), "fn mark() { \"*\" }\n");
+    write_file(
+        &root.join("content/blog/two.md"),
+        "---\ntitle: Two\ndate: 2026-02-01\n---\n# Two\n\n{{ mark() }}\n",
+    );
+    let mut memory = saved(&root);
+    let stats = warm_rebuild(&root, LoadOptions::default(), false, &cache_dir(&root));
+    assert_eq!(stats.rendered, 0, "{stats:?}");
+    // Edited while stopped: a warm start renders what the session would have.
+    write_file(&root.join("content/blog/s.rhai"), "fn mark() { \"+\" }\n");
+    let warm = warm_rebuild(&root, LoadOptions::default(), false, &cache_dir(&root));
+    let expected = rebuild_checked(&mut memory, &root, &LoadOptions::default(), false);
+    assert_eq!(warm, expected);
+    assert!(warm.rendered > 0 && warm.reused > 0, "{warm:?}");
+}

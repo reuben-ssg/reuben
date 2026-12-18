@@ -2639,7 +2639,8 @@ fn built_html(output: &Output, stage: Option<&Path>, page: &Page) -> Option<Resu
 
 /// Whether any script a render may run names `collections`: a Markdown page's body when it has a block opener, a
 /// template page's body, a sidecar, any file in the site's or the theme's `layouts/` (comments and unused layouts
-/// included), or a module as it was compiled. A sidecar or layout that can't be read counts as naming it.
+/// included), a folder script, or a module as it was compiled. A script or layout that can't be read counts as naming
+/// it.
 ///
 /// When none does, no page can read another's summary or toc, because a script reaches a scope variable only by
 /// naming it: `eval` is disabled, scripts can't list their scope, `markdown()` never runs blocks so no script text
@@ -2666,8 +2667,17 @@ fn collections_named(root: &Path, config: &Config, pages: &[Page], engine: &Scri
         };
         (blocks && page.body.contains(NAME)) || page.sidecar.as_deref().is_some_and(names)
     };
+    // Pages in one folder share their folder scripts, so each is read once.
+    let in_folder_scripts = || {
+        let scripts: HashSet<&Path> = pages
+            .iter()
+            .flat_map(|p| p.scripts.iter().map(PathBuf::as_path))
+            .collect();
+        scripts.into_iter().any(names)
+    };
     engine.modules_mention(NAME)
         || pages.iter().any(in_page)
+        || in_folder_scripts()
         || [Some(root), config.theme.as_deref()]
             .into_iter()
             .flatten()

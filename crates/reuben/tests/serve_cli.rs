@@ -340,6 +340,33 @@ fn serve_rebuilds_when_an_included_file_changes() {
 }
 
 #[test]
+fn serve_rebuilds_when_a_folder_script_changes() {
+    let tmp = site("S={{ who }}");
+    tmp.child("content/_dir.toml")
+        .write_str("scripts = [\"site.rhai\"]\n")
+        .unwrap();
+    tmp.child("content/site.rhai")
+        .write_str("let who = \"first\";\n")
+        .unwrap();
+    let serve = start(tmp.path());
+    assert!(
+        body_contains(serve.port, "S=first"),
+        "{}",
+        serve_stderr(&serve)
+    );
+    tmp.child("content/site.rhai")
+        .write_str("let who = \"second\";\n")
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || body_contains(
+            serve.port, "S=second"
+        )),
+        "{}",
+        serve_stderr(&serve)
+    );
+}
+
+#[test]
 fn serve_rebuilds_when_a_missing_include_target_appears() {
     let tmp = site("M={{ site.params.menu.name }}");
     tmp.child("reuben.toml")
