@@ -1695,3 +1695,18 @@ fn draft_change_reevaluates_where(drafts: bool) {
     h.rebuild();
     assert!(h.built("index.html").unwrap().contains("[A,Blog,]"));
 }
+
+#[test]
+fn a_page_that_joins_a_second_collection_rerenders_its_readers() {
+    let mut h = writing_harness();
+    h.write("content/notes/n.md", &page("N", "N\n"));
+    h.rebuild();
+    assert!(!h.built("index.html").unwrap().contains("notes/n.md"));
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("notes/n.md"));
+}

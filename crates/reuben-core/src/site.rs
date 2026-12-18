@@ -4815,6 +4815,29 @@ mod tests {
         assert_eq!(items_built(reads.path()), 2);
     }
 
+    #[test]
+    fn nothing_is_built_without_a_script_naming_collections() {
+        let page = "---\ntitle: T\nweight: 2\n---\n# T\n\nx\n";
+        let tmp = site_dir(&[
+            (
+                "reuben.toml",
+                "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = [\"blog/archived\"]\nwhere = \"page.weight > 1\"\n",
+            ),
+            ("content/blog/a.md", page),
+            ("content/blog/archived/b.md", page),
+            ("content/essays/c.md", page),
+            ("content/index.md", "---\ntitle: H\n---\nhome\n"),
+        ]);
+        let site = Site::load(tmp.path()).unwrap();
+        site.render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .unwrap();
+        assert_eq!(items_built(tmp.path()), 0);
+        assert!(site.pages.iter().all(|p| p.pre_block.is_none()));
+    }
+
     /// Every member reads every member's summary and table of contents, so under parallel rendering some read a page
     /// that hasn't rendered yet. The page's own `page.toc` is the one before blocks run in its sidecar and blocks,
     /// and the final one in its layout.
