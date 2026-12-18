@@ -142,9 +142,12 @@ impl Config {
         blame_in(&self.sources, key).unwrap_or_else(|| root.join("reuben.toml"))
     }
 
-    /// `key` as the file that set it writes it, which differs for a key an include table supplied.
-    pub(crate) fn shown_key<'a>(&'a self, key: &'a str) -> &'a str {
-        self.source_paths.get(key).map_or(key, String::as_str)
+    /// The key at `parts` as the file that set it writes it, which differs for a key an include table supplied.
+    pub(crate) fn shown(&self, parts: &[&str]) -> String {
+        self.source_paths
+            .get(&parts.join("."))
+            .cloned()
+            .unwrap_or_else(|| dotted(parts))
     }
 }
 
@@ -525,7 +528,10 @@ fn collection_checks(
         };
         let mut push = |field: &str, message: String| {
             let at = format!("collections.{key}.{field}");
-            let shown = source_paths.get(&at).unwrap_or(&at);
+            let shown = source_paths
+                .get(&at)
+                .cloned()
+                .unwrap_or_else(|| dotted(&["collections", key, field]));
             let blamed = blame_at(layered, &at).unwrap_or_else(|| path.to_path_buf());
             errors.push(Error::new(
                 blamed,
@@ -567,6 +573,24 @@ fn collection_checks(
             );
         }
     }
+}
+
+/// `parts` as a dotted TOML key, each part quoted when it isn't a bare key.
+pub(crate) fn dotted(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| {
+            let bare = !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            match bare {
+                true => (*part).to_string(),
+                false => format!("{part:?}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// The file that set `key`, or everything under it when that is a single file.
@@ -1146,6 +1170,33 @@ mod tests {
             errors
                 .iter()
                 .any(|e| e.contains("`../b`") && e.contains("without `..`")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn slash_only_and_doubled_slash_entries_are_each_named() {
+        let errors = config_errors(&[(
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"/\", \"./\", \"a//b\"]\n",
+        )]);
+        assert_eq!(errors.len(), 3, "{errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`/`") && e.contains("no leading `/`")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`./`") && e.contains("empty")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`a//b`") && e.contains("empty name")),
             "{errors:#?}"
         );
     }

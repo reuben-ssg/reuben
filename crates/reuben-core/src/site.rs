@@ -559,15 +559,8 @@ impl Site {
         if hash_walk {
             outcome.walk = walk_print(&walked);
         }
-        // Every folder holding a file, so collections can name only folders the build reads.
-        let walked_dirs: BTreeSet<PathBuf> = walked
-            .iter()
-            .flat_map(|(_, rel)| rel.ancestors().skip(1))
-            .filter(|d| !d.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .collect();
         let (collection_defs, mut def_errors) =
-            collections::Defs::resolve(root, &config, &walked_dirs);
+            collections::Defs::resolve(root, &config, &listing.dirs);
         errors.append(&mut def_errors);
         let (dirs, mut dir_errors) =
             dirs::from_files(&content, walked.iter().map(|(path, _)| path.as_path()));
@@ -2756,6 +2749,8 @@ struct Listing {
     ask: HashSet<PathBuf>,
     /// The site root and its `ignore`, so a probe never finds a sidecar the walk passed over.
     ignore: Option<(PathBuf, Ignore)>,
+    /// Every folder below the walk's top that it entered, relative to that top.
+    dirs: BTreeSet<PathBuf>,
 }
 
 impl Listing {
@@ -2842,6 +2837,11 @@ fn walk(
                     .expect("walkdir yields paths under its root")
                     .to_path_buf();
                 files.push((path, rel));
+            }
+            Ok(entry) if entry.file_type().is_dir() && entry.depth() > 0 => {
+                if let Ok(rel) = entry.path().strip_prefix(dir) {
+                    listing.dirs.insert(rel.to_path_buf());
+                }
             }
             Ok(entry) if entry.file_type().is_symlink() => {
                 if let Some(parent) = entry.path().parent() {

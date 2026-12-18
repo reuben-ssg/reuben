@@ -353,3 +353,89 @@ fn collection_errors_from_an_environment_blame_its_file() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert!(errors[0].starts_with("reuben.prod.toml: "), "{errors:#?}");
 }
+
+#[test]
+fn a_top_folder_with_no_page_still_counts() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("content/blog/.gitkeep").write_str("").unwrap();
+    tmp.child("content/notes").create_dir_all().unwrap();
+    tmp.child("content/docs/a.md").write_str(&md("A")).unwrap();
+    tmp.child("content/docs/prev/b.md")
+        .write_str(&md("B"))
+        .unwrap();
+    tmp.child("reuben.toml").write_str("ignore = [\"content/docs/prev/*.md\", \"content/**/.*\"]\n[collections.blog]\nsort = \"title\"\n[collections.notes]\nsort = \"title\"\n[collections.w]\nfolders = [\"docs\"]\nexclude = [\"docs/prev\"]\n").unwrap();
+    let site = Site::load(tmp.path()).unwrap();
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    assert!(site.collections.get("blog").is_some() && site.collections.get("notes").is_some());
+}
+
+#[test]
+fn a_missing_folder_hides_the_excludes_under_it() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"nope\", \"blog\"]\nexclude = [\"nope/x\", \"blog/gone\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("`nope`")), "{errors:#?}");
+    assert!(
+        errors.iter().any(|e| e.contains("`blog/gone`")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn an_entry_for_an_ignored_folder_names_the_glob() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "ignore = [\"content/blog\"]\n[collections.blog]\nsort = \"title\"\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("`content/blog`") && errors[0].contains("`ignore`"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn an_included_entry_is_named_as_its_file_writes_it() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections]\nmore = { include = \"m.toml\" }\n",
+        ),
+        ("m.toml", "sort = \"date\"\n"),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].starts_with("m.toml: "), "{errors:#?}");
+    assert!(
+        !errors[0].contains("[collections.more]") && errors[0].contains("`more`"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_key_that_needs_quotes_is_shown_quoted() {
+    let (tmp, site) = load_site(&[
+        (
+            "reuben.toml",
+            "[collections.\"x y\"]\nfolders = [\"gone\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("`collections.\"x y\".folders`"),
+        "{errors:#?}"
+    );
+}

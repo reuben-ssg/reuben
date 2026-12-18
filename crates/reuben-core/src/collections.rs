@@ -1,7 +1,7 @@
 //! Collections: each top-level `content/` folder as a sorted list of pages and a tree.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use rhai::{Array, Dynamic, Map};
 
@@ -14,29 +14,33 @@ use crate::site::{Page, PageKind};
 /// A `folders` or `exclude` entry as a path relative to `content/`: a leading `./` and a trailing `/` are dropped, and
 /// what's left must be plain folder names separated by `/`.
 pub(crate) fn content_path(text: &str) -> Result<PathBuf, String> {
+    if text.is_empty() {
+        return Err("an entry is empty; name a folder under content/".to_string());
+    }
+    if text.starts_with('/') || text.contains('\\') {
+        return Err(format!(
+            "`{text}` must be a path relative to content/, with `/` between names and no leading `/`"
+        ));
+    }
     let trimmed = text
         .strip_prefix("./")
         .unwrap_or(text)
         .trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("an entry is empty; name a folder under content/".to_string());
-    }
-    if trimmed.starts_with('/') || trimmed.contains('\\') {
         return Err(format!(
-            "`{text}` must be a path relative to content/, with `/` between names and no leading `/`"
+            "`{text}` is empty once `./` and the trailing `/` are dropped; name a folder under content/"
         ));
     }
-    let path = PathBuf::from(trimmed);
-    if !path.components().all(|c| matches!(c, Component::Normal(_)))
-        || trimmed
-            .split('/')
-            .any(|name| name.is_empty() || name == ".")
-    {
+    let names: Vec<&str> = trimmed.split('/').collect();
+    if names.iter().any(|n| n.is_empty()) {
+        return Err(format!("`{text}` has an empty name between two `/`"));
+    }
+    if names.iter().any(|n| *n == "." || *n == "..") {
         return Err(format!(
             "`{text}` must name a folder under content/ by plain names, without `..` or `.`"
         ));
     }
-    Ok(path)
+    Ok(PathBuf::from(trimmed))
 }
 
 /// One collection: an automatic one per top-level folder of `content/`, or one an entry in `[collections]` sets up.
@@ -68,7 +72,7 @@ impl Defs {
         self.0.iter().find(|d| d.key == key)
     }
 
-    /// The collections of a site whose walk of `content/` found `dirs`, every folder holding a file, relative to
+    /// The collections of a site whose walk of `content/` found `dirs`, every folder below it, relative to
     /// `content/`, ignored ones left out. Each problem the config's own checks can't see is reported, and the entry
     /// with it is left out.
     pub(crate) fn resolve(
@@ -95,7 +99,7 @@ impl Defs {
                     |f| format!("collections.{key}.{f}"),
                 );
                 let message = match field {
-                    Some(_) => format!("`{}`: {message}", config.shown_key(&at)),
+                    Some(f) => format!("`{}`: {message}", config.shown(&["collections", key, f])),
                     None => message,
                 };
                 errors.push(Error::new(
@@ -119,12 +123,24 @@ impl Defs {
                 Some(list) => list.iter().filter_map(|f| content_path(f).ok()).collect(),
                 None if top => vec![PathBuf::from(key)],
                 None => {
-                    fail(
-                        None,
-                        format!(
-                            "`[collections.{key}]` isn't a folder under content/; add `folders`"
+                    let under = Path::new("content").join(key);
+                    // An entry an include table supplies has no `[collections.<key>]` header to point at.
+                    let included = config
+                        .source_paths
+                        .keys()
+                        .any(|k| k.starts_with(&format!("collections.{key}.")));
+                    let header = match included {
+                        true => format!("the collection `{key}` this file sets up"),
+                        false => format!("`[collections.{}]`", crate::config::dotted(&[key])),
+                    };
+                    let message = match config.ignore.ignores(&under) {
+                        Some(glob) => format!(
+                            "{header} names `{}`, which is ignored by `ignore` (`{glob}`), so the build never reads it; add `folders`",
+                            under.display()
                         ),
-                    );
+                        None => format!("{header} isn't a folder under content/; add `folders`"),
+                    };
+                    fail(None, message);
                     continue;
                 }
             };
@@ -161,8 +177,10 @@ impl Defs {
                 true
             };
             let mut kept = Vec::new();
+            let mut missing = Vec::new();
             for folder in &folders {
                 if !found("folders", folder, &mut fail) {
+                    missing.push(folder);
                     continue;
                 }
                 if let Some(outer) = folders
@@ -195,6 +213,10 @@ impl Defs {
                             path.display()
                         ),
                     );
+                    continue;
+                }
+                // Under a folder already reported missing, it adds nothing.
+                if missing.iter().any(|f| path.starts_with(f)) {
                     continue;
                 }
                 if !folders.iter().any(|f| path.starts_with(f)) {
