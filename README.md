@@ -161,6 +161,7 @@ The page can be a source path like `content/blog/x.md` or `blog/x.md`, or a URL 
 reuben explain /blog/x/
 ```
 
+Explaining a folder script itself names the `_dir.toml` files that name it, after any error in the script, since a folder script is explained through a page beneath it.
 It exits 1 if loading the site found errors, after printing them.
 
 ### `reuben mv`

@@ -889,3 +889,131 @@ fn explaining_a_folder_script_names_its_dir_toml() {
         );
     }
 }
+
+#[test]
+fn explaining_a_broken_folder_script_shows_its_error_first() {
+    let tmp = scripted(&[("content/blog/blog.rhai", "let w = ;\n")]);
+    let errors = Site::load(tmp.path())
+        .unwrap()
+        .explain("blog/blog.rhai")
+        .unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].path.ends_with("content/blog/blog.rhai"),
+        "{errors:?}"
+    );
+    assert!(
+        matches!(&errors[1].kind, ErrorKind::FolderScript { .. }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_script_named_only_by_a_failed_list_is_still_a_folder_script() {
+    let tmp = scripted(&[
+        (
+            "content/docs/_dir.toml",
+            "scripts = [\"../s.rhai\", \"nope.rhai\"]\n",
+        ),
+        ("content/notes/_dir.toml", "scripts = [\"../s.rhai\"]\n"),
+        ("content/s.rhai", "let s = 1;\n"),
+        ("content/docs/d.md", POST),
+        ("content/notes/n.md", POST),
+    ]);
+    let errors = Site::load(tmp.path())
+        .unwrap()
+        .explain("s.rhai")
+        .unwrap_err();
+    assert!(
+        errors.iter().any(
+            |e| matches!(&e.kind, ErrorKind::FolderScript { named_by, .. }
+            if named_by == &["content/docs/_dir.toml", "content/notes/_dir.toml"])
+        ),
+        "{errors:?}"
+    );
+    let tmp = scripted(&[
+        (
+            "content/docs/_dir.toml",
+            "scripts = [\"../s.rhai\", \"nope.rhai\"]\n",
+        ),
+        ("content/s.rhai", "let s = 1;\n"),
+        ("content/docs/d.md", POST),
+    ]);
+    let errors = Site::load(tmp.path())
+        .unwrap()
+        .explain("s.rhai")
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(&e.kind, ErrorKind::FolderScript { .. })),
+        "{errors:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explaining_the_target_of_a_linked_folder_script_names_its_dir_toml() {
+    let tmp = scripted(&[
+        ("content/docs/_dir.toml", "scripts = [\"link.rhai\"]\n"),
+        ("content/shared/x.rhai", "let x = 1;\n"),
+        ("content/docs/d.md", POST),
+    ]);
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/shared/x.rhai"),
+        tmp.path().join("content/docs/link.rhai"),
+    )
+    .unwrap();
+    // Under a relative root only the real path shows the page path and the link's target are one file.
+    let cwd = std::env::current_dir().unwrap();
+    let up = "../".repeat(cwd.components().count() - 1);
+    let root = std::path::PathBuf::from(up).join(tmp.path().strip_prefix("/").unwrap());
+    let errors = Site::load(&root)
+        .unwrap()
+        .explain("shared/x.rhai")
+        .unwrap_err();
+    assert!(
+        errors.iter().any(
+            |e| matches!(&e.kind, ErrorKind::FolderScript { named_by, .. }
+            if named_by == &["content/docs/_dir.toml"])
+        ),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_page_beneath_a_failing_script_still_lists_its_scripts() {
+    for bad in ["let w = ;\n", "let w = page.nope.len();\n"] {
+        let tmp = scripted(&[("content/blog/blog.rhai", bad)]);
+        let ex = explain(&tmp, "blog/a.md");
+        assert!(!ex.errors.is_empty(), "{bad}");
+        let rows = ex.entries.iter().filter(|e| e.name == "scripts").count();
+        assert_eq!(rows, 2, "{bad}: {:?}", ex.entries);
+    }
+}
+
+#[test]
+fn script_names_follow_what_blocks_get() {
+    let tmp = scripted(&[
+        (
+            "content/blog/blog.rhai",
+            "who = \"changed\";\nfn escape(s) { s }\nfn inner() { let deep = 1; deep }\nlet top = 1;\nif true { let nested = 2; }\n",
+        ),
+        ("content/blog/a.rhai", "let top = 2;\n"),
+    ]);
+    let ex = explain(&tmp, "blog/a.md");
+    // A reassignment keeps the variable credited to the script that declared it.
+    assert_eq!(entry(&ex, "who").value, "\"changed\"");
+    assert!(folder_script(&ex, "who").0.ends_with("content/site.rhai"));
+    // The sidecar's `top` shadows the folder script's.
+    assert_eq!(entry(&ex, "top").value, "2");
+    assert!(matches!(&entry(&ex, "top").source, Source::Sidecar { .. }));
+    // Blocks get the helper, not the folder script's `escape`; locals stay out.
+    for hidden in ["escape/1", "deep", "nested"] {
+        assert!(
+            !ex.entries.iter().any(|e| e.name == hidden),
+            "{hidden}: {:?}",
+            ex.entries
+        );
+    }
+}

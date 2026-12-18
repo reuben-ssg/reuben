@@ -120,6 +120,8 @@ impl Site {
             });
         }
 
+        self.script_rows(found, &mut entries);
+
         // A page that binds a broken module or runs a broken folder script would only fail on its account, as
         // `render_page` skips it.
         if !self.binds_failed_module(found) && !self.runs_failed_script(found) {
@@ -193,11 +195,23 @@ impl Site {
                 },
             )];
         }
-        // A folder script is code for the pages beneath the `_dir.toml` files that name it.
-        let mut named_by: Vec<String> = self
-            .dir_scripts
+        let broken: Vec<Error> = self
+            .load_errors
             .iter()
-            .filter(|(_, list)| list.iter().any(|s| candidates.contains(s)))
+            .filter(|e| candidates.contains(&e.path))
+            .cloned()
+            .collect();
+        // A folder script is code for the pages beneath the `_dir.toml` files that name it, whether or not it, or
+        // their lists, load; its own errors come first.
+        let real: Vec<PathBuf> = candidates
+            .iter()
+            .filter(|c| c.is_file())
+            .map(|c| crate::site::real_path(c))
+            .collect();
+        let named_by: Vec<String> = self
+            .script_names
+            .iter()
+            .filter(|(_, targets)| targets.iter().any(|t| real.contains(t)))
             .map(|(file, _)| {
                 file.strip_prefix(&self.root)
                     .unwrap_or(file)
@@ -205,30 +219,23 @@ impl Site {
                     .to_string()
             })
             .collect();
+        let mut errors = broken;
         if !named_by.is_empty() {
-            named_by.sort();
-            return vec![Error::new(
+            errors.push(Error::new(
                 &self.root,
                 ErrorKind::FolderScript {
                     path: query.display().to_string(),
                     named_by,
                 },
-            )];
+            ));
         }
-        let broken: Vec<Error> = self
-            .load_errors
-            .iter()
-            .filter(|e| candidates.contains(&e.path))
-            .cloned()
-            .collect();
-        if broken.is_empty() {
-            vec![Error::new(
+        if errors.is_empty() {
+            errors.push(Error::new(
                 &self.root,
                 ErrorKind::PageNotFound(query.display().to_string()),
-            )]
-        } else {
-            broken
+            ));
         }
+        errors
     }
 
     /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the modules it binds,
@@ -376,11 +383,26 @@ impl Site {
         naming
             .pop()
             .cloned()
-            .unwrap_or_else(|| self.root.join("content/_dir.toml"))
+            .expect("a page's folder scripts come from the `_dir.toml` files above it")
     }
 
-    /// The page's folder scripts in the order they run, then the variables and functions its folder scripts and
-    /// sidecar leave in `scope`. A variable is credited to the last script that declares it, and a function to the
+    /// The page's folder scripts in the order they run, listed whether or not they ran.
+    fn script_rows(&self, page: &Page, out: &mut Vec<Entry>) {
+        let count = page.scripts.len();
+        for (i, file) in page.scripts.iter().enumerate() {
+            out.push(Entry {
+                name: "scripts".to_string(),
+                value: format!("{} of {count}", i + 1),
+                source: Source::FolderScript {
+                    file: file.clone(),
+                    line: None,
+                    named_by: self.named_by(page, file),
+                },
+            });
+        }
+    }
+
+    /// The variables and functions the page's folder scripts and sidecar leave in `scope`. A variable is credited to the last script that declares it, and a function to the
     /// last that defines it, which is the one blocks and layouts call.
     fn script_entries(
         &self,
@@ -409,14 +431,6 @@ impl Site {
                 line,
             },
         };
-        let count = page.scripts.len();
-        for (i, (file, named_by)) in chain.iter().take(count).enumerate() {
-            out.push(Entry {
-                name: "scripts".to_string(),
-                value: format!("{} of {count}", i + 1),
-                source: source(file, named_by, None),
-            });
-        }
         // The scope starts with `page`, `site`, `data`, `collections` and maybe the module set. A name declared twice
         // keeps its last value.
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();

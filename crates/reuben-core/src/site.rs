@@ -199,6 +199,8 @@ pub struct Site {
     pub(crate) failed_scripts: BTreeSet<PathBuf>,
     /// The folder scripts each `_dir.toml` names, keyed by the file, for the lists that resolved.
     pub(crate) dir_scripts: HashMap<PathBuf, Arc<[PathBuf]>>,
+    /// Every `_dir.toml` with a `scripts` list and the files its good entries lead to, bad lists included.
+    pub(crate) script_names: ScriptNames,
     /// Markdown files under `content/` (relative to it) that failed to load. Links to them resolve, so the
     /// file's own error isn't repeated on every page that links to it.
     failed_markdown: Vec<PathBuf>,
@@ -785,6 +787,7 @@ impl Site {
         drop(reusable);
         let failed_scripts = std::mem::take(&mut folders.failed_scripts);
         let dir_scripts = folders.dir_scripts.clone();
+        let script_names = std::mem::take(&mut folders.script_names);
 
         let theme_static_files = match config.theme.as_ref() {
             Some(theme) if theme.join("static").exists() => {
@@ -834,6 +837,7 @@ impl Site {
             broken_dirs,
             failed_scripts,
             dir_scripts,
+            script_names,
             failed_markdown,
             site_map: site_scope,
             collections_named,
@@ -2935,6 +2939,19 @@ impl From<Error> for LoadFailure {
     }
 }
 
+/// Each `_dir.toml` with a `scripts` list, and the files its good entries lead to through any link, whether or not
+/// the list as a whole resolved.
+pub(crate) type ScriptNames = Vec<(PathBuf, Vec<PathBuf>)>;
+
+/// What [`ScriptsIn::resolve`] found.
+struct ResolvedScripts {
+    /// The lists with no bad entry, keyed by `_dir.toml`.
+    lists: HashMap<PathBuf, Arc<[PathBuf]>>,
+    /// The scripts that don't parse.
+    failed: BTreeSet<PathBuf>,
+    names: ScriptNames,
+}
+
 /// What resolving `scripts` lists needs: the walk of `content/`, the site's `ignore`, and the engine to parse each
 /// script with.
 struct ScriptsIn<'a> {
@@ -2955,7 +2972,7 @@ impl ScriptsIn<'_> {
         dirs: &DirDefaults,
         errors: &mut Vec<Error>,
         broken_dirs: &mut BTreeSet<PathBuf>,
-    ) -> (HashMap<PathBuf, Arc<[PathBuf]>>, BTreeSet<PathBuf>) {
+    ) -> ResolvedScripts {
         let mut lists: HashMap<PathBuf, Arc<[PathBuf]>> = HashMap::new();
         // The scripts each list names, good or bad, as the files they resolve to, keyed by the `_dir.toml`.
         let mut named: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
@@ -3014,7 +3031,16 @@ impl ScriptsIn<'_> {
                 failed.insert(script);
             }
         }
-        (lists, failed)
+        let mut names: ScriptNames = named
+            .into_iter()
+            .map(|(file, real)| (file.to_path_buf(), real))
+            .collect();
+        names.sort();
+        ResolvedScripts {
+            lists,
+            failed,
+            names,
+        }
     }
 
     /// The script `entry` of the `_dir.toml` in `rel_dir` names, and the file it resolves to through any link, or why
@@ -3134,7 +3160,7 @@ fn confined(rel: &Path) -> Option<PathBuf> {
 }
 
 /// The file `path` names once every link is followed, or `path` itself if that can't be found.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -3155,6 +3181,8 @@ struct Folders<'a> {
     scripts_by_dir: Mutex<HashMap<PathBuf, Arc<[PathBuf]>>>,
     /// Folder scripts that don't parse, each reported once.
     failed_scripts: BTreeSet<PathBuf>,
+    /// Every `_dir.toml`'s `scripts`, as the files they lead to, bad lists too.
+    script_names: ScriptNames,
 }
 
 impl<'a> Folders<'a> {
@@ -3182,7 +3210,11 @@ impl<'a> Folders<'a> {
                 stray.extend(set.iter().map(|b| b.key.clone()));
             }
         }
-        let (dir_scripts, failed_scripts) = scripts.resolve(dirs, errors, broken_dirs);
+        let ResolvedScripts {
+            lists: dir_scripts,
+            failed: failed_scripts,
+            names: script_names,
+        } = scripts.resolve(dirs, errors, broken_dirs);
         Self {
             dirs: Some(dirs),
             dir_sets,
@@ -3191,6 +3223,7 @@ impl<'a> Folders<'a> {
             dir_scripts,
             scripts_by_dir: Mutex::default(),
             failed_scripts,
+            script_names,
         }
     }
 
@@ -3203,6 +3236,7 @@ impl<'a> Folders<'a> {
             dir_scripts: HashMap::new(),
             scripts_by_dir: Mutex::default(),
             failed_scripts: BTreeSet::new(),
+            script_names: Vec::new(),
         }
     }
 
