@@ -882,6 +882,7 @@ mod tests {
             front_matter_sources: Default::default(),
             draft_excluded: false,
             memberships: Default::default(),
+            scripts: Default::default(),
             pre_block: None,
             modules: Default::default(),
             own_modules: None,

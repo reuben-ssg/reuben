@@ -94,8 +94,9 @@ impl Site {
             });
         }
 
-        // A page that binds a broken module would only fail on the module's account, as `render_page` skips it.
-        if !self.binds_failed_module(found) {
+        // A page that binds a broken module or runs a broken folder script would only fail on its account, as
+        // `render_page` skips it.
+        if !self.binds_failed_module(found) && !self.runs_failed_script(found) {
             let index = Arc::new(self.page_index(found.draft_excluded));
             let scopes = SiteScopes {
                 site: &self.site_map,

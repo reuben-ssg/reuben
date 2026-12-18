@@ -109,6 +109,7 @@ An `include` glob with a `..` part or an absolute path is now an error (breaking
 An error about a mistyped value, `theme` or `params` names the file that set it, and the key as that file writes it.
 `--env` naming a file that doesn't exist is now an error (breaking), where it was ignored, and an environment name can't be empty, start with `.` or hold `/` or `\`.
 A `[collections.<name>]` entry whose name isn't a folder under `content/` is now an error unless it sets `folders` (breaking), where it was silently unused.
+`scripts` in a `_dir.toml` now names folder scripts and must be a list of `.rhai` paths (breaking), and `scripts` in a page's front matter is an error (breaking); rename a field of your own that used the name.
 
 ### Performance
 
@@ -185,7 +186,7 @@ The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of 
 `config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
 `Config` gained `source_paths`, each included key's path inside its file, `files`, every config file read, and `ignore`, an `ignore::Ignore`, so struct literals no longer compile.
 `config::CollectionConfig` gained `folders`, `exclude` and `filter` (`where` in TOML), so struct literals no longer compile, and `Site` gained `collections`, the resolved `collections::Defs`.
-`site::Page` gained `memberships`, a `collections::Memberships`, so struct literals no longer compile, and `collections::build` takes the site's `collections::Defs` (breaking).
+`site::Page` gained `memberships`, a `collections::Memberships`, and `scripts`, its folder scripts, so struct literals no longer compile, and `collections::build` takes the site's `collections::Defs` (breaking).
 `data::load` and `layout::find_layout` take the site's `Ignore`, `Layouts::new` takes it too, and `dirs::load` takes the site root and the `Ignore` in place of the `content/` folder (breaking).
 `ErrorKind` gained `Ignored`.
 

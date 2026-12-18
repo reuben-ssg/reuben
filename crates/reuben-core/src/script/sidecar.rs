@@ -19,6 +19,24 @@ pub(crate) struct SidecarFns {
 }
 
 impl ScriptEngine {
+    /// Parses the script at `path` without running it, so one that doesn't parse is reported once, on its own file,
+    /// however many pages run it.
+    pub(crate) fn check_script(&self, path: &Path) -> Result<(), crate::error::Error> {
+        use crate::error::{Error, ErrorKind};
+        let src = std::fs::read_to_string(path).map_err(|e| Error::new(path, e))?;
+        self.engine.compile(&src).map(|_| ()).map_err(|e| {
+            Error::new(
+                path,
+                ErrorKind::Script(ScriptError {
+                    message: parse_message(&e),
+                    location: in_file(Span { line: 1, column: 1 }, 0, e.position()),
+                    stack: Vec::new(),
+                    pages: Vec::new(),
+                }),
+            )
+        })
+    }
+
     /// Runs `path`, the sidecar of `page`, in `scope`. Its code can call the modules bound in `scope`, as the page's
     /// blocks can.
     pub fn run_file(

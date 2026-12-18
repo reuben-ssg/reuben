@@ -107,6 +107,8 @@ struct LastLoad {
     static_walk: u64,
     /// [`crate::site::LoadOutcome::dir_sets`].
     dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// [`crate::site::LoadOutcome::dir_scripts`].
+    dir_scripts: HashMap<PathBuf, std::sync::Arc<[PathBuf]>>,
     /// The pages left out of the build, which have no node, and their own files.
     unbuilt: Unbuilt,
 }
@@ -654,6 +656,7 @@ impl Incremental {
             walk: outcome.walk,
             static_walk: outcome.static_walk,
             dir_sets: outcome.dir_sets,
+            dir_scripts: outcome.dir_scripts,
             unbuilt,
         };
         self.teardown.finish(site);
@@ -733,6 +736,7 @@ impl Incremental {
             walk: last.walk,
             static_walk: last.static_walk,
             dir_sets: last.dir_sets,
+            dir_scripts: last.dir_scripts,
             pages,
         };
         Offer {
