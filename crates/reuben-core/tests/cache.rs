@@ -160,8 +160,9 @@ fn a_cache_from_another_run_starts_cold() {
 
     assert_cold(warm_rebuild(&root, default.clone(), true, &cache), "drafts");
 
+    write_file(&root.join("reuben.x.toml"), "");
     let env = LoadOptions {
-        env: Some("x".into()),
+        envs: vec!["x".into()],
         ..Default::default()
     };
     assert_cold(warm_rebuild(&root, env, false, &cache), "env");
@@ -181,7 +182,18 @@ fn a_cache_from_another_run_starts_cold() {
     assert_eq!(same.rendered, 0, "rewritten unchanged: {same:?}");
     let rewritten = rewrite_header(&good, |h| h["header"]["version"] = "0.0.0-old".into());
     fs::write(&state, rewritten).unwrap();
-    assert_cold(warm_rebuild(&root, default, false, &cache), "version");
+    assert_cold(
+        warm_rebuild(&root, default.clone(), false, &cache),
+        "version",
+    );
+
+    // A 0.6 cache stored one env as a string; its format number keeps it from loading.
+    let prev = rewrite_header(&good, |h| {
+        h["header"]["format"] = 1.into();
+        h["header"]["env"] = serde_json::Value::Null;
+    });
+    fs::write(&state, prev).unwrap();
+    assert_cold(warm_rebuild(&root, default, false, &cache), "format");
 }
 
 #[test]

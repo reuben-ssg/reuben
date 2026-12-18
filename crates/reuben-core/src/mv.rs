@@ -106,6 +106,16 @@ pub enum MoveProblem {
         slashed(dest)
     )]
     ChangesKind { path: PathBuf, dest: PathBuf },
+    #[error(
+        "`{}` is a config file another config file includes; move it by hand and change what names it",
+        slashed(path)
+    )]
+    ConfigFile { path: PathBuf },
+    #[error(
+        "`{}` is ignored by `ignore` (`{glob}`), so the build never reads it",
+        slashed(path)
+    )]
+    Ignored { path: PathBuf, glob: String },
     #[error("`mv` couldn't read {0}")]
     Unreadable(Error),
     #[error(
@@ -281,6 +291,28 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
         true => fixed_names(&[&from], problems),
         false => fixed_names(&[&from, &dest], problems),
     }
+    // A config file names what it includes by path, and `mv` doesn't rewrite config files.
+    for file in &config_files(site) {
+        let rel = file.strip_prefix(root).unwrap_or(file);
+        if rel.starts_with(&from) {
+            problems.push(MoveProblem::ConfigFile {
+                path: rel.to_path_buf(),
+            });
+        }
+    }
+    // The build never reads an ignored path, so nothing moves from or to one.
+    for path in [&from, &dest] {
+        if let Some(glob) = site.config.ignore.ignores(path)
+            && !problems
+                .iter()
+                .any(|p| matches!(p, MoveProblem::Ignored { path: seen, .. } if seen == path))
+        {
+            problems.push(MoveProblem::Ignored {
+                path: path.clone(),
+                glob: glob.to_string(),
+            });
+        }
+    }
     // Compared as macOS and Windows see names, so `docs` can't move into `Docs/inner` either.
     let (from_key, dest_key) = (output_key(&from), output_key(&dest));
     let (from_key, dest_key) = (Path::new(from_key.as_ref()), Path::new(dest_key.as_ref()));
@@ -320,18 +352,6 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
             _ => {}
         }
     }
-    // A folder moved under a `.` name is skipped by the content walk, and all it holds with it.
-    if is_dir
-        && from_side == Top::Content
-        && dest
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-    {
-        problems.push(MoveProblem::ChangesKind {
-            path: from.clone(),
-            dest: dest.clone(),
-        });
-    }
     if meta.file_type().is_symlink() {
         problems.push(MoveProblem::Symlink { path: from.clone() });
     } else if is_dir {
@@ -369,7 +389,7 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
             .collect(),
         false => vec![from_abs.clone()],
     };
-    let dirs = dirs_after(root, from_side, is_dir, &from, &dest);
+    let dirs = dirs_after(site, from_side, is_dir, &from, &dest);
     let by_source: HashMap<&Path, &Page> =
         site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
     let mut out = Vec::new();
@@ -382,6 +402,21 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
             true => dest.clone(),
             false => dest.join(rest),
         };
+        // A file inside a moved folder may be ignored where it is or where it goes, which the build would drop or
+        // newly read; one already reported through a folder above it isn't reported again.
+        if is_dir {
+            for path in [&rel_root, &dest_file] {
+                let covered = problems.iter().any(|p| {
+                    matches!(p, MoveProblem::Ignored { path: seen, .. } if path.starts_with(seen))
+                });
+                if !covered && let Some(glob) = site.config.ignore.ignores(path) {
+                    problems.push(MoveProblem::Ignored {
+                        path: path.clone(),
+                        glob: glob.to_string(),
+                    });
+                }
+            }
+        }
         let what = what_is(site, &by_source, from_side, file);
         if !is_dir
             && let Some(what) = &what
@@ -544,13 +579,13 @@ fn what_is<'a>(
     known.then_some(What::File(kind))
 }
 
-fn load_dirs(root: &Path) -> DirDefaults {
-    dirs::load(&root.join("content")).0
+fn load_dirs(site: &Site) -> DirDefaults {
+    dirs::load(&site.root, &site.config.ignore).0
 }
 
 /// The folder defaults after moving `from` to `dest` (relative to the root), `None` under `static/`.
 fn dirs_after(
-    root: &Path,
+    site: &Site,
     side: Top,
     is_dir: bool,
     from: &Path,
@@ -558,8 +593,8 @@ fn dirs_after(
 ) -> Option<DirDefaults> {
     let content = |p: &Path| p.strip_prefix("content").unwrap_or(p).to_path_buf();
     match side {
-        Top::Content if is_dir => Some(load_dirs(root).moved(&content(from), &content(dest))),
-        Top::Content => Some(load_dirs(root)),
+        Top::Content if is_dir => Some(load_dirs(site).moved(&content(from), &content(dest))),
+        Top::Content => Some(load_dirs(site)),
         Top::Static => None,
     }
 }
@@ -802,24 +837,45 @@ fn relative_url(from: &[String], to: &str) -> String {
 /// first, so `/repo/` is tried before `/`.
 fn base_paths(site: &Site) -> Vec<String> {
     let mut bases = vec![check::base_path(&site.config.base_url)];
-    if let Ok(entries) = fs::read_dir(&site.root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(env) = name
-                .strip_prefix("reuben.")
-                .and_then(|n| n.strip_suffix(".toml"))
-            else {
-                continue;
-            };
-            if let Ok(config) = config::load(&site.root, Some(env)) {
-                bases.push(check::base_path(&config.base_url));
-            }
+    for env in env_names(site) {
+        if let Ok(config) = config::load(&site.root, &[env]) {
+            bases.push(check::base_path(&config.base_url));
         }
     }
     bases.push("/".into());
     bases.sort_by_key(|b| std::cmp::Reverse(b.len()));
     bases.dedup();
     bases
+}
+
+/// The `<name>` of each `reuben.<name>.toml` at the site's top.
+fn env_names(site: &Site) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(&site.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let env = name.strip_prefix("reuben.")?.strip_suffix(".toml")?;
+            Some(env.to_string())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every config file a build reads, with or without an environment: `reuben.toml`'s and each environment's
+/// includes. An environment that fails to load still names the files it read.
+fn config_files(site: &Site) -> Vec<PathBuf> {
+    let mut files = site.config.files.clone();
+    for env in env_names(site) {
+        for file in config::load_traced(&site.root, &[env], false).1.files {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    files
 }
 
 /// Every file with links in it that `mv` rewrites, as (path relative to the root, how to read it, its page).
@@ -841,7 +897,7 @@ fn link_files(site: &Site) -> Vec<(PathBuf, Shape, Option<&Page>)> {
         walkdir::WalkDir::new(root.join(dir))
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(site.config.ignore.keeps(root))
             .filter_map(Result::ok)
             .filter(|e| e.path().is_file())
             .map(|e| rel(e.path()))
@@ -1181,8 +1237,8 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
 
     let by_source: HashMap<&Path, &Page> =
         site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
-    let dirs_now = (side == Top::Content).then(|| load_dirs(root));
-    let dirs = dirs_after(root, side, is_dir, &from, &dest);
+    let dirs_now = (side == Top::Content).then(|| load_dirs(site));
+    let dirs = dirs_after(site, side, is_dir, &from, &dest);
     // Each moved page's place afterwards, with its aliases added, and whether it is a draft there.
     let mut routed: HashMap<PathBuf, (Routed, bool)> = HashMap::new();
     for m in &moved {
@@ -1474,7 +1530,7 @@ fn script_chunks(site: &Site) -> Vec<Chunk> {
         }
     }
     // Folder defaults' `modules`, resolved against their `_dir.toml`.
-    for (_, values, source) in load_dirs(root).files() {
+    for (_, values, source) in load_dirs(site).files() {
         if let Some(serde_json::Value::Array(names)) = values.get(bindings::KEY) {
             let text = fs::read_to_string(source).unwrap_or_default();
             for name in names.iter().filter_map(|n| n.as_str()) {
@@ -1497,7 +1553,7 @@ fn script_chunks(site: &Site) -> Vec<Chunk> {
         for entry in walkdir::WalkDir::new(root.join(dir))
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(site.config.ignore.keeps(root))
             .filter_map(Result::ok)
             .filter(|e| e.path().is_file())
         {
@@ -1737,7 +1793,7 @@ fn mentions(
             walkdir::WalkDir::new(root.join(dir))
                 .sort_by_file_name()
                 .into_iter()
-                .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .filter_entry(site.config.ignore.keeps(root))
                 .filter_map(Result::ok)
                 .filter(|e| e.path().is_file())
                 .map(|e| {
@@ -1759,6 +1815,13 @@ fn mentions(
             .collect();
         configs.sort();
         files.extend(configs);
+    }
+    // Included config files may live anywhere in the site.
+    for file in &config_files(site) {
+        let rel = file.strip_prefix(root).unwrap_or(file).to_path_buf();
+        if !files.contains(&rel) {
+            files.push(rel);
+        }
     }
     let path_char = |c: char| c.is_alphanumeric() || "/._-%~".contains(c);
     let (mut notes, mut found) = (Vec::new(), Vec::new());
@@ -1859,7 +1922,7 @@ fn drafts_after(
 ) -> HashMap<PathBuf, bool> {
     let root = site.root.as_path();
     // Under static/ nothing moves under content/, whose folders stay as they are.
-    let dirs_now = (side == Top::Static).then(|| load_dirs(root));
+    let dirs_now = (side == Top::Static).then(|| load_dirs(site));
     let dirs = dirs.or(dirs_now.as_ref());
     // (source, place relative to its top folder after the move, its own draft, from static/).
     let pages: Vec<(PathBuf, PathBuf, bool, bool)> = site
@@ -2092,7 +2155,7 @@ fn css_references(site: &Site, renames: &[(PathBuf, PathBuf)]) -> Vec<MoveProble
         for entry in walkdir::WalkDir::new(root.join(dir))
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(site.config.ignore.keeps(root))
             .filter_map(Result::ok)
             .filter(|e| e.path().is_file())
         {

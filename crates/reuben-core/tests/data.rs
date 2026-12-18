@@ -81,8 +81,11 @@ fn data_script_error_has_location() {
 }
 
 #[test]
-fn hidden_and_junk_data_files_are_skipped() {
+fn ignored_and_junk_data_files_are_skipped() {
     let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("ignore = [\"data/**/.*\"]\n")
+        .unwrap();
     tmp.child("data/team.toml").write_str("n = 1\n").unwrap();
     tmp.child("data/._team.toml")
         .write_str("\u{0}\u{1}[[")
@@ -102,6 +105,23 @@ fn hidden_and_junk_data_files_are_skipped() {
         .unwrap();
     let html = fs::read_to_string(tmp.path().join("dist/index.html")).unwrap();
     assert!(html.contains('1'), "{html}");
+}
+
+#[test]
+fn dot_files_in_data_are_read_by_default() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("data/.hidden/x.json").write_str("{").unwrap();
+    tmp.child("content/index.md")
+        .write_str("---\ntitle: H\n---\nH")
+        .unwrap();
+    let site = Site::load(tmp.path()).unwrap();
+    assert!(
+        site.load_errors
+            .iter()
+            .any(|e| e.path.ends_with(".hidden/x.json")),
+        "{:?}",
+        site.load_errors
+    );
 }
 
 #[test]

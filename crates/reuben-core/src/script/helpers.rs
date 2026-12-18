@@ -13,6 +13,7 @@ use crate::config::MarkdownConfig;
 use crate::doc::{Document, Origin};
 use crate::headings;
 use crate::html::{HtmlOptions, escape_text, render_opts};
+use crate::ignore::Ignore;
 use crate::links::{parse_source_link, relative_links, resolve_tree, source_links};
 use crate::markdown::parse_with;
 use crate::math::render_math;
@@ -59,8 +60,8 @@ pub fn register(engine: &mut Engine, site_root: &Path, include_files: &IncludeFi
         .register_fn("sort_by", |items: &mut Array, key: &str| {
             collection::sorted(items, key)
         })
-        .register_fn("format_date", format_date)
-        .register_fn("load_data", move |path: &str| load_data(&root, path));
+        .register_fn("format_date", format_date);
+    register_load_data(engine, &root, Ignore::default());
     register_markdown(engine, include_files, MarkdownConfig::default());
     register_url_for(engine, "/");
     register_asset(engine, include_files);
@@ -220,7 +221,36 @@ fn format_date(date: &str, fmt: &str) -> RhaiResult<String> {
     parsed.format(fmt).map_err(fail)
 }
 
-fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {
+/// Makes `load_data` refuse what `ignore` matches, and editor temp files, as every other read of the site does.
+pub fn register_load_data(engine: &mut Engine, site_root: &Path, ignore: Ignore) {
+    let root = site_root.to_path_buf();
+    engine.register_fn("load_data", move |path: &str| {
+        load_data(&root, &ignore, path)
+    });
+}
+
+/// Why a build never reads `rel`, a path under the site: an `ignore` glob matches it, or it's an editor temp file.
+fn unread(ignore: &Ignore, rel: &Path) -> Option<String> {
+    if let Some(glob) = ignore.ignores(rel) {
+        let path = rel.display();
+        return Some(format!(
+            "`{path}` is ignored by `ignore` (`{glob}`), so the build never reads it"
+        ));
+    }
+    crate::site::is_junk(rel).then(|| {
+        format!(
+            "`{}` is an editor temp file, so the build never reads it",
+            rel.display()
+        )
+    })
+}
+
+fn load_data(root: &Path, ignore: &Ignore, path: &str) -> RhaiResult<Dynamic> {
+    let fail = |msg: String| -> Box<EvalAltResult> { msg.into() };
+    // Refused before anything is recorded: `ignore` is part of the config, so changing it voids every reuse anyway.
+    if let Some(why) = unread(ignore, Path::new(path)) {
+        return Err(fail(format!("load_data(\"{path}\"): {why}")));
+    }
     // Recorded before the checks, so a file that's missing now counts as changed once it appears. Only a path that
     // stays inside the site: anything else fails below, and never becomes a dependency.
     let inside = Path::new(path).components().all(|c| {
@@ -232,7 +262,6 @@ fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {
     if inside && crate::incremental::record::recording() {
         crate::incremental::record::note_file(&root.join(path));
     }
-    let fail = |msg: String| -> Box<EvalAltResult> { msg.into() };
     let canonical_root = root
         .canonicalize()
         .map_err(|e| fail(format!("load_data: can't read the site root: {e}")))?;
@@ -244,6 +273,14 @@ fn load_data(root: &Path, path: &str) -> RhaiResult<Dynamic> {
         return Err(fail(format!(
             "load_data(\"{path}\"): path is outside the site"
         )));
+    }
+    // A link inside the site can still lead into an ignored folder.
+    if let Some(why) = full
+        .strip_prefix(&canonical_root)
+        .ok()
+        .and_then(|rel| unread(ignore, rel))
+    {
+        return Err(fail(format!("load_data(\"{path}\"): {why}")));
     }
     crate::incremental::record::note_file(&full);
     let text =

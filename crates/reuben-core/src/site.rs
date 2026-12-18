@@ -25,6 +25,7 @@ use crate::data::{self, SiteData};
 use crate::dirs::{self, DirDefaults};
 use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{self, FrontMatter};
+use crate::ignore::Ignore;
 use crate::lastmod;
 use crate::layout::Layouts;
 use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
@@ -196,8 +197,8 @@ pub struct Site {
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
-    /// Merges `reuben.<env>.toml` over the base config when it exists.
-    pub env: Option<String>,
+    /// Each `reuben.<env>.toml` to merge over the base config, in order; each must exist.
+    pub envs: Vec<String>,
     /// The load is `reuben check`'s, which turns the script rules, [`crate::config::LINT_RULES`], on unless the site
     /// disables them. Otherwise each is on only when the site lists it in `a11y.enable`.
     pub lint: bool,
@@ -465,6 +466,7 @@ impl<'a> Merged<'a> {
                     .filter(|p| is_css(&p.route.file))
                     .map(|p| css::normalize(&p.source))
                     .collect(),
+                ignore: Some((css::normalize(&site.root), site.config.ignore.clone())),
             },
             partial_pages: 0,
             entries: Vec::new(),
@@ -525,8 +527,7 @@ impl Site {
         let mut pages = Vec::new();
         let mut outcome = LoadOutcome::default();
 
-        let config =
-            config::load_with(root, opts.env.as_deref(), opts.lint).map_err(|e| vec![e])?;
+        let config = config::load_with(root, &opts.envs, opts.lint)?;
         let mut engine = ScriptEngine::new(root);
         engine.set_base_url(&config.base_url);
         engine.set_markdown(&config.markdown);
@@ -534,6 +535,7 @@ impl Site {
             .load_modules(&Roots {
                 site: root.to_path_buf(),
                 theme: config.theme.clone(),
+                ignore: config.ignore.clone(),
             })
             .err()
             .unwrap_or_default();
@@ -545,13 +547,13 @@ impl Site {
 
         // A data script's includes see `site` but not `data`, which they are still building.
         engine.set_site_scope(site_scope.clone(), rhai::Map::new());
-        let (site_data, mut data_errors) = data::load(root, &engine, &site_scope);
+        let (site_data, mut data_errors) = data::load(root, &engine, &site_scope, &config.ignore);
         errors.append(&mut data_errors);
         engine.set_site_scope(site_scope.clone(), site_data.value.clone());
 
         let content = root.join("content");
         let mut walk_errors = Vec::new();
-        let (walked, listing) = walk(&content, &mut walk_errors);
+        let (walked, listing) = walk(&content, root, &config.ignore, &mut walk_errors);
         if hash_walk {
             outcome.walk = walk_print(&walked);
         }
@@ -682,7 +684,7 @@ impl Site {
         let static_dir = root.join("static");
         let mut static_files = Vec::new();
         if static_dir.exists() {
-            let (walked, listing) = walk(&static_dir, &mut errors);
+            let (walked, listing) = walk(&static_dir, root, &config.ignore, &mut errors);
             if hash_walk {
                 outcome.static_walk = walk_print(&walked);
             }
@@ -747,7 +749,7 @@ impl Site {
 
         let theme_static_files = match config.theme.as_ref() {
             Some(theme) if theme.join("static").exists() => {
-                walk(&theme.join("static"), &mut errors)
+                walk(&theme.join("static"), root, &config.ignore, &mut errors)
                     .0
                     .into_iter()
                     .map(|(_, rel)| rel)
@@ -1022,7 +1024,11 @@ impl Site {
             pages: &index,
         };
         let stager = stage.map(|dir| Stage::new(dir.to_path_buf()));
-        let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
+        let layouts = Layouts::new(
+            &self.root,
+            self.config.theme.as_deref(),
+            &self.config.ignore,
+        );
         let ids_now = |page: &Page| {
             !colliding.is_empty() && colliding.contains(output_key(&page.route.file).as_ref())
         };
@@ -2491,7 +2497,11 @@ impl Site {
             pages: &index,
         };
         let assets = self.asset_map(false);
-        let layouts = Layouts::new(&self.root, self.config.theme.as_deref());
+        let layouts = Layouts::new(
+            &self.root,
+            self.config.theme.as_deref(),
+            &self.config.ignore,
+        );
         pages
             .iter()
             .map(|page| {
@@ -2592,7 +2602,8 @@ fn collections_named(root: &Path, config: &Config, pages: &[Page], engine: &Scri
         Ok(mut entries) => entries.any(|entry| match entry {
             Ok(entry) => {
                 let path = entry.path();
-                path.is_file() && names(&path)
+                // An ignored layout is never used, so it can't name `collections`.
+                path.is_file() && config.ignore.ignores_at(root, &path).is_none() && names(&path)
             }
             Err(_) => true,
         }),
@@ -2730,6 +2741,8 @@ struct Listing {
     rhai_lower: HashSet<PathBuf>,
     /// Folders the walk can't vouch for: they hold a symlink, a file with a non-ASCII name, or something unreadable.
     ask: HashSet<PathBuf>,
+    /// The site root and its `ignore`, so a probe never finds a sidecar the walk passed over.
+    ignore: Option<(PathBuf, Ignore)>,
 }
 
 impl Listing {
@@ -2747,6 +2760,13 @@ impl Listing {
             || self
                 .rhai_lower
                 .contains(&dir.join(name.to_ascii_lowercase()));
+        if self
+            .ignore
+            .as_ref()
+            .is_some_and(|(root, ignore)| ignore.ignores_at(root, &candidate).is_some())
+        {
+            return None;
+        }
         #[cfg(test)]
         if ask {
             SIDECAR_PROBES.lock().unwrap().push(candidate.clone());
@@ -2765,13 +2785,29 @@ fn walk_print(walked: &[(PathBuf, PathBuf)]) -> u64 {
     hasher.digest()
 }
 
-/// Every file under `dir`, sorted, as (full path, path relative to `dir`), and the listing of what was seen.
-fn walk(dir: &Path, errors: &mut Vec<Error>) -> (Vec<(PathBuf, PathBuf)>, Listing) {
+/// Every file under `dir`, sorted, as (full path, path relative to `dir`), and the listing of what was seen. A
+/// file or folder `ignore` matches, relative to `root`, is passed over, and so is all of a matched folder.
+fn walk(
+    dir: &Path,
+    root: &Path,
+    ignore: &Ignore,
+    errors: &mut Vec<Error>,
+) -> (Vec<(PathBuf, PathBuf)>, Listing) {
     #[cfg(test)]
     WALKS.lock().unwrap().push(dir.to_path_buf());
     let mut files = Vec::new();
-    let mut listing = Listing::default();
-    for entry in WalkDir::new(dir).sort_by_file_name() {
+    let mut listing = Listing {
+        ignore: Some((root.to_path_buf(), ignore.clone())),
+        ..Listing::default()
+    };
+    if ignore.ignores_at(root, dir).is_some() {
+        return (files, listing);
+    }
+    for entry in WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(ignore.keeps(root))
+    {
         match entry {
             Ok(entry) if entry.file_type().is_file() => {
                 let path = entry.into_path();
@@ -3687,17 +3723,20 @@ pub(crate) fn content_walk_loads(rel: &Path) -> bool {
     if !is_css(rel) && name.to_string_lossy().starts_with('_') {
         return false;
     }
-    !(rel
-        .components()
-        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-        || is_junk(rel))
+    !is_junk(rel)
 }
 
 /// OS and editor leftovers that are never published, wherever they sit.
 pub(crate) fn is_junk(rel: &Path) -> bool {
     rel.file_name().is_some_and(|n| {
         let n = n.to_string_lossy();
-        n == ".DS_Store" || n == "Thumbs.db" || n.ends_with(".swp") || n.ends_with('~')
+        n == ".DS_Store"
+            || n == "Thumbs.db"
+            || n.starts_with(".#")
+            || n.starts_with(".goutputstream-")
+            || [".swp", ".swx", ".kate-swp", ".tmp", "~"]
+                .iter()
+                .any(|end| n.ends_with(end))
     })
 }
 

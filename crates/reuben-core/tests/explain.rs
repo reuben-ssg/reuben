@@ -52,7 +52,7 @@ fn four_layers_show_the_winner() {
     let site = Site::load_with(
         tmp.path(),
         &LoadOptions {
-            env: Some("production".into()),
+            envs: vec!["production".into()],
             ..Default::default()
         },
     )
@@ -80,6 +80,25 @@ fn four_layers_show_the_winner() {
     assert!(matches!(title.source, Source::FrontMatter { .. }));
     assert_eq!(file_line(&title.source), at("content/blog/post.md", 2));
     assert_eq!(entry(&ex, "site.title").value, "\"T\"");
+}
+
+#[test]
+fn a_key_from_an_include_table_shows_its_line_in_that_file() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "title = \"T\"\n[params]\nmenu = { include = \"config/menu.toml\" }\n",
+        ),
+        ("config/menu.toml", "# menu\n\n[docs]\nurl = \"/docs/\"\n"),
+        ("content/index.md", POST),
+    ]);
+    let ex = explain(&tmp, "content/index.md");
+    let url = entry(&ex, "site.params.menu.docs.url");
+    let Source::Config { file, line } = &url.source else {
+        panic!("{:?}", url.source);
+    };
+    assert_eq!(*file, tmp.path().join("config/menu.toml"));
+    assert_eq!(*line, Some(4));
 }
 
 #[test]
@@ -617,4 +636,27 @@ fn a_sidecar_function_with_a_helper_name_but_other_arity_is_listed() {
     ]);
     let ex = explain(&tmp, "a.md");
     assert_eq!(entry(&ex, "escape/2").value, "(text, quote)");
+}
+
+#[test]
+fn explaining_an_ignored_file_names_the_glob() {
+    let tmp = site(&[
+        ("reuben.toml", "ignore = [\"content/wip\"]\n"),
+        ("content/index.md", "---\ntitle: H\n---\nH\n"),
+        ("content/wip/a.md", "---\ntitle: A\n---\nA\n"),
+        ("content/.b.md", "---\ntitle: B\n---\nB\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    for (query, glob) in [
+        ("wip/a.md", "content/wip"),
+        ("content/wip/a.md", "content/wip"),
+    ] {
+        let errors = site.explain(query).unwrap_err();
+        assert!(
+            matches!(&errors[0].kind, ErrorKind::Ignored { glob: g, .. } if g == glob),
+            "{query}: {errors:?}"
+        );
+    }
+    // The default no longer applies once `ignore` is set, so `.b.md` is a page.
+    assert!(site.explain(".b.md").is_ok());
 }

@@ -66,11 +66,77 @@ fn script_error_shows_snippet() {
 #[test]
 fn build_accepts_env_flag() {
     let tmp = fixture("basic");
+    tmp.child("reuben.production.toml")
+        .write_str("title = \"Prod\"\n")
+        .unwrap();
     reuben()
         .args(["build", "--env", "production", "--root"])
         .arg(tmp.path())
         .assert()
         .success();
+}
+
+#[test]
+fn every_command_merges_repeated_envs_in_order() {
+    let tmp = fixture("basic");
+    tmp.child("reuben.a.toml")
+        .write_str("title = \"From A\"\nbase_url = \"https://a.example/\"\nsitemap = true\n")
+        .unwrap();
+    tmp.child("reuben.b.toml")
+        .write_str("title = \"From B\"\n[a11y]\ndisable = [\"no-such-rule\"]\n")
+        .unwrap();
+    // `b` merges last, so its bad rule fails `check`; without it, `check` passes.
+    reuben()
+        .args(["check", "--env", "a", "--env", "b", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("no-such-rule"));
+    tmp.child("reuben.b.toml")
+        .write_str("title = \"From B\"\n")
+        .unwrap();
+    for cmd in ["build", "check"] {
+        reuben()
+            .args([cmd, "--env", "a", "--env", "b", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success();
+    }
+    // `a` set the sitemap and its base URL, and `b` didn't undo them.
+    let sitemap = std::fs::read_to_string(tmp.path().join("dist/sitemap.xml")).unwrap();
+    assert!(sitemap.contains("https://a.example/"), "{sitemap}");
+    reuben()
+        .args(["explain", "index.md", "--env", "a", "--env", "b", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .stdout(predicates::str::is_match(r#"site\.title +"From B" +reuben\.b\.toml:1"#).unwrap())
+        .stdout(
+            predicates::str::is_match(
+                r#"site\.base_url +"https://a\.example/" +reuben\.a\.toml:2"#,
+            )
+            .unwrap(),
+        );
+}
+
+#[test]
+fn every_missing_env_is_reported() {
+    let tmp = fixture("basic");
+    for cmd in [
+        &["build"][..],
+        &["check"],
+        &["serve"],
+        &["explain", "index.md"],
+    ] {
+        reuben()
+            .args(cmd)
+            .args(["--env", "nope", "--env", "gone", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .code(1)
+            .stderr(predicates::str::contains("reuben.nope.toml"))
+            .stderr(predicates::str::contains("reuben.gone.toml"));
+    }
 }
 
 #[test]

@@ -29,8 +29,19 @@ pub fn site_map(config: &Config) -> Result<Map, Error> {
     map.insert("title".into(), config.title.clone().into());
     map.insert("base_url".into(), config.base_url.clone().into());
     let params = to_dynamic(&config.params).map_err(|e| {
+        // The file that set `params`, when one file did; otherwise the root config.
+        let mut files = config
+            .sources
+            .iter()
+            .filter(|(k, _)| k.as_str() == "params" || k.starts_with("params."))
+            .map(|(_, f)| f);
+        let first = files.next();
+        let blamed = match first {
+            Some(f) if files.all(|g| g == f) => f.clone(),
+            _ => std::path::PathBuf::from("reuben.toml"),
+        };
         Error::new(
-            "reuben.toml",
+            blamed,
             ErrorKind::Config(format!("params can't be passed to scripts: {e}")),
         )
     })?;

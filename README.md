@@ -111,16 +111,19 @@ An id that isn't a rule is an error, reported against the file it's in.
 ### `reuben build`
 
 `reuben build` writes the site to `dist/`, or to the folder `--out` names.
-Add `--drafts` to include draft pages and `--env <name>` to merge `reuben.<name>.toml`.
+Add `--drafts` to include draft pages and `--env <name>` to merge `reuben.<name>.toml`, repeating it to merge several in order.
 A plain `build` renders everything and neither reads nor writes `.reuben-cache/`.
 Add `--cached` to build from that folder and update it, which renders only what changed and keeps the unchanged files in `dist/`.
 Add `--clean` to delete `.reuben-cache/` and the output folder first.
 `--cached` can't be combined with `--clean`.
 
+A build skips editor temp files, and the paths that `ignore` in `reuben.toml` lists as globs, such as `ignore = ["content/**/.*", "content/drafts"]`.
+Setting `ignore` replaces its default, `["content/**/.*"]`, which skips dot files and folders under `content/`.
+
 ### `reuben serve`
 
 `reuben serve` builds the site in memory, serves it on `127.0.0.1`, rebuilds when a file changes and reloads the browser.
-Add `--drafts` to include draft pages, `--env <name>` to merge `reuben.<name>.toml`, and `--no-reload` to skip the reload script.
+Add `--drafts` to include draft pages, `--env <name>` (repeatable) to merge `reuben.<name>.toml`, and `--no-reload` to skip the reload script.
 Add `--clean` to delete `.reuben-cache/` before starting, and `--no-cache` to neither read nor write it.
 
 The first build prints every warning, as `build` does.
@@ -146,7 +149,7 @@ It exits 1 on any error, and on warnings only with `--fail-on-warning`, so it ca
 reuben check --fail-on-warning
 ```
 
-Add `--drafts` to check draft pages too, and `--env <name>` to check with `reuben.<name>.toml` merged in.
+Add `--drafts` to check draft pages too, and `--env <name>` (repeatable) to check with `reuben.<name>.toml` merged in.
 
 ### `reuben explain`
 
@@ -169,6 +172,7 @@ reuben mv content/docs content/guide --dry-run
 ```
 
 It lists every problem that would break the site, such as a script naming the page by its path, and then changes nothing; `--dry-run` prints the plan without making it.
+It reads `reuben.toml` without any environment, so an `ignore` set only in a `reuben.<name>.toml` doesn't apply to it.
 
 ## Linking to pages
 

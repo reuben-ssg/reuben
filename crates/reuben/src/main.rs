@@ -66,9 +66,9 @@ enum Command {
         /// Include pages marked `draft: true`.
         #[arg(long)]
         drafts: bool,
-        /// Merge `reuben.<name>.toml` over `reuben.toml` if it exists.
-        #[arg(long)]
-        env: Option<String>,
+        /// Merge `reuben.<name>.toml` over `reuben.toml`; repeat it to merge several, in order.
+        #[arg(long = "env", value_name = "NAME", action = clap::ArgAction::Append)]
+        env: Vec<String>,
         /// Read, render and write with this many threads. Defaults to the performance cores on Apple silicon,
         /// and one per core elsewhere. Deleting the previous output after a build isn't limited by it.
         #[arg(long, value_name = "N")]
@@ -91,9 +91,9 @@ enum Command {
         /// Include pages marked `draft: true`.
         #[arg(long)]
         drafts: bool,
-        /// Merge `reuben.<name>.toml` over `reuben.toml` if it exists.
-        #[arg(long)]
-        env: Option<String>,
+        /// Merge `reuben.<name>.toml` over `reuben.toml`; repeat it to merge several, in order.
+        #[arg(long = "env", value_name = "NAME", action = clap::ArgAction::Append)]
+        env: Vec<String>,
         /// Read and render with this many threads. Defaults to the performance cores on Apple silicon, and one
         /// per core elsewhere.
         #[arg(long, value_name = "N")]
@@ -116,9 +116,9 @@ enum Command {
         /// Include pages marked `draft: true`.
         #[arg(long)]
         drafts: bool,
-        /// Merge `reuben.<name>.toml` over `reuben.toml` if it exists.
-        #[arg(long)]
-        env: Option<String>,
+        /// Merge `reuben.<name>.toml` over `reuben.toml`; repeat it to merge several, in order.
+        #[arg(long = "env", value_name = "NAME", action = clap::ArgAction::Append)]
+        env: Vec<String>,
         /// Read and render with this many threads. Defaults to the performance cores on Apple silicon, and one
         /// per core elsewhere.
         #[arg(long, value_name = "N")]
@@ -134,9 +134,9 @@ enum Command {
         /// Site root, containing `content/` and optionally `static/`.
         #[arg(long, default_value = ".")]
         root: PathBuf,
-        /// Merge `reuben.<name>.toml` over `reuben.toml` if it exists.
-        #[arg(long)]
-        env: Option<String>,
+        /// Merge `reuben.<name>.toml` over `reuben.toml`; repeat it to merge several, in order.
+        #[arg(long = "env", value_name = "NAME", action = clap::ArgAction::Append)]
+        env: Vec<String>,
     },
     /// Move a page, a folder or a static file, rewriting every link to it and keeping its previous address.
     #[command(visible_alias = "move")]
@@ -243,7 +243,7 @@ fn build(
     root: PathBuf,
     out: Option<PathBuf>,
     drafts: bool,
-    env: Option<String>,
+    env: Vec<String>,
     jobs: Option<usize>,
     cache: BuildCache,
 ) -> ExitCode {
@@ -263,7 +263,10 @@ fn build(
             return ExitCode::FAILURE;
         }
     }
-    let load = LoadOptions { env, lint: false };
+    let load = LoadOptions {
+        envs: env,
+        lint: false,
+    };
     let result = if !cache.cached {
         Site::load_and_build_for_exit(&root, &load, &opts)
     } else {
@@ -303,7 +306,7 @@ fn build(
 fn check(
     root: &Path,
     drafts: bool,
-    env: Option<String>,
+    env: Vec<String>,
     jobs: Option<usize>,
     fail_on_warning: bool,
 ) -> ExitCode {
@@ -347,8 +350,11 @@ fn check(
 }
 
 /// Prints the names in scope for one page, then any errors found along the way. Exits 1 if there were any.
-fn explain(page: &str, root: &Path, env: Option<String>) -> ExitCode {
-    let load = LoadOptions { env, lint: false };
+fn explain(page: &str, root: &Path, env: Vec<String>) -> ExitCode {
+    let load = LoadOptions {
+        envs: env,
+        lint: false,
+    };
     let explained = Site::load_with(root, &load).and_then(|site| site.explain(page));
     match explained {
         Ok(explanation) => {
@@ -725,12 +731,12 @@ type Rendered = Result<(Output, BuildReport), Failure>;
 /// even when the render fails.
 fn check_render(
     root: &Path,
-    env: &Option<String>,
+    env: &[String],
     drafts: bool,
     jobs: Option<usize>,
 ) -> (Option<Config>, Rendered) {
     let load = LoadOptions {
-        env: env.clone(),
+        envs: env.to_vec(),
         lint: true,
     };
     match Site::load_and_render(root, &load, &RenderOptions { drafts, jobs }) {
@@ -794,7 +800,7 @@ fn serve(
     root: &Path,
     port: u16,
     drafts: bool,
-    env: Option<String>,
+    env: Vec<String>,
     jobs: Option<usize>,
     no_reload: bool,
     cache: CacheMode,
@@ -806,7 +812,7 @@ fn serve(
         eprintln!("warning: can't delete {}: {e}", cache_path.display());
     }
     let load = LoadOptions {
-        env: env.clone(),
+        envs: env.to_vec(),
         lint: false,
     };
     let render = RenderOptions { drafts, jobs };
@@ -861,7 +867,7 @@ fn serve(
             return ExitCode::FAILURE;
         }
     };
-    for problem in watcher.sync(config.as_ref(), env.as_deref()).problems {
+    for problem in watcher.sync(config.as_ref(), &env).problems {
         eprintln!("warning: {problem}");
     }
     // The output is already live, so writing the cache delays nothing.
@@ -903,7 +909,7 @@ fn serve(
 fn rebuild_and_serve(
     session: &mut Incremental,
     changed: &BTreeSet<PathBuf>,
-    env: &Option<String>,
+    env: &[String],
     root: &Path,
     server: &DevServer,
     state: &mut LoopState,
@@ -934,7 +940,7 @@ fn rebuild_and_serve(
             (None, Err(Vec::new().into()), Default::default(), 0)
         }
     };
-    let synced = watcher.sync(config.as_ref(), env.as_deref());
+    let synced = watcher.sync(config.as_ref(), env);
     for problem in &synced.problems {
         eprintln!("warning: {problem}");
     }

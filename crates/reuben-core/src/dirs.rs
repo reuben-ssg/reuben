@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use walkdir::WalkDir;
 
+use crate::ignore::Ignore;
+
 use crate::error::{Error, ErrorKind};
 use crate::merge::{Layered, toml_to_json};
 
@@ -27,17 +29,26 @@ struct FolderFile {
     drafted: bool,
 }
 
-/// Reads every `_dir.toml` under `content`. A bad one is reported and its folder loads without defaults.
-pub fn load(content: &Path) -> (DirDefaults, Vec<Error>) {
+/// Reads every `_dir.toml` under `root`'s `content/` that `ignore` passes over. A bad one is reported and its
+/// folder loads without defaults.
+pub fn load(root: &Path, ignore: &Ignore) -> (DirDefaults, Vec<Error>) {
+    load_in(&root.join("content"), root, ignore)
+}
+
+fn load_in(content: &Path, root: &Path, ignore: &Ignore) -> (DirDefaults, Vec<Error>) {
     let mut files = Vec::new();
     let mut errors = Vec::new();
-    if content.is_dir() {
+    if content.is_dir() && ignore.ignores_at(root, content).is_none() {
         #[cfg(test)]
         crate::site::WALKS
             .lock()
             .unwrap()
             .push(content.to_path_buf());
-        for entry in WalkDir::new(content).sort_by_file_name() {
+        for entry in WalkDir::new(content)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(ignore.keeps(root))
+        {
             match entry {
                 Ok(entry) if entry.file_type().is_file() => files.push(entry.into_path()),
                 Ok(_) => {}
@@ -243,7 +254,7 @@ mod tests {
             ("_dir.toml", "layout = \"a\"\n[params]\nx = 1\ny = 1\n"),
             ("g/_dir.toml", "layout = \"b\"\n[params]\ny = 2\n"),
         ]);
-        let (dirs, errors) = load(tmp.path());
+        let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
         assert!(errors.is_empty());
         let l = dirs.defaults_for(Path::new("g/sub"));
         assert_eq!(
@@ -258,7 +269,7 @@ mod tests {
     #[test]
     fn modules_list_stays_out_of_the_defaults() {
         let tmp = site(&[("_dir.toml", "layout = \"a\"\nmodules = [\"price\"]\n")]);
-        let (dirs, errors) = load(tmp.path());
+        let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
         assert!(errors.is_empty());
         let l = dirs.defaults_for(Path::new(""));
         assert_eq!(Value::Object(l.value), json!({"layout": "a"}));
@@ -272,7 +283,7 @@ mod tests {
     #[test]
     fn drafted_folder_covers_descendants_only() {
         let tmp = site(&[("g/old/_dir.toml", "draft = true\n"), ("h/x", "")]);
-        let (dirs, errors) = load(tmp.path());
+        let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
         assert!(errors.is_empty());
         assert!(dirs.folder_drafted(Path::new("g/old")));
         assert!(dirs.folder_drafted(Path::new("g/old/deep")));
@@ -283,7 +294,7 @@ mod tests {
     #[test]
     fn bad_toml_and_bad_draft_name_their_files() {
         let tmp = site(&[("a/_dir.toml", "x = [\n"), ("b/_dir.toml", "draft = 1\n")]);
-        let (dirs, errors) = load(tmp.path());
+        let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
         assert!(dirs.folder_broken(Path::new("a/x")));
         assert_eq!(errors.len(), 2);
         assert!(errors[0].path.ends_with("a/_dir.toml"));
@@ -297,7 +308,7 @@ mod tests {
             ("b/_dir.toml", "address = 3\n"),
             ("c/_dir.toml", "address = \"/c/:slug/\"\n"),
         ]);
-        let (dirs, errors) = load(tmp.path());
+        let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors[0].to_string().contains(":nope"), "{}", errors[0]);
         assert!(dirs.folder_broken(Path::new("a")));
@@ -313,7 +324,7 @@ mod tests {
             ("c/_dir.toml", "prev_address = 3\n"),
             ("d/_dir.toml", "prev_address = \"/d/:slug.html\"\n"),
         ]);
-        let (dirs, errors) = load(tmp.path());
+        let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(errors[0].to_string().contains("aliases"), "{}", errors[0]);
         assert!(errors[1].to_string().contains(":nope"), "{}", errors[1]);
@@ -328,7 +339,7 @@ mod tests {
     #[test]
     fn missing_content_dir_is_empty() {
         let tmp = TempDir::new().unwrap();
-        let (dirs, errors) = load(&tmp.path().join("content"));
+        let (dirs, errors) = load(tmp.path(), &Ignore::new(&[]).unwrap());
         assert!(errors.is_empty());
         assert!(dirs.defaults_for(Path::new("a")).value.is_empty());
     }

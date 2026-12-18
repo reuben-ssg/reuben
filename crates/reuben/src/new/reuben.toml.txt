@@ -6,6 +6,10 @@ base_url = "https://example.com/"
 # Write a sitemap.xml listing every page.
 # sitemap = true
 
+# Paths the build never reads, relative to the site; this is the default, which skips dot files in content/.
+# Setting it replaces the default, so keep "content/**/.*" when you add a path such as "content/drafts".
+# ignore = ["content/**/.*"]
+
 # Highlight fenced code blocks at build time; the colours come from a stylesheet made with `reuben css highlight`.
 # [markdown]
 # highlight = true

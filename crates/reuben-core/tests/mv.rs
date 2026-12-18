@@ -286,11 +286,9 @@ fn a_destination_that_changes_what_the_file_is_is_refused() {
         ("content/a.md", "content/b.txt"),
         ("content/a.md", "content/b.html"),
         ("content/a.md", "content/_a.md"),
-        ("content/a.md", "content/.hidden/a.md"),
         ("content/a.md", "content/a.md~"),
         ("content/a.md", "content/a.rhai"),
         ("content/t.html", "content/t.md"),
-        ("content/docs", "content/.trash"),
         ("static/feed.xml", "static/feed.md"),
         ("static/x.txt", "static/.DS_Store"),
         // Only `md` in lower case is Markdown, as the build reads it.
@@ -308,6 +306,18 @@ fn a_destination_that_changes_what_the_file_is_is_refused() {
         assert_eq!(
             kinds(&problems),
             ["ChangesKind"],
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+    // The default `ignore` covers dot paths under content/, which the build never reads.
+    for (from, to) in [
+        ("content/a.md", "content/.hidden/a.md"),
+        ("content/docs", "content/.trash"),
+    ] {
+        let (_, problems) = run(&tmp, from, to);
+        assert_eq!(
+            kinds(&problems),
+            ["Ignored"],
             "{from} -> {to}: {problems:?}"
         );
     }
@@ -2028,5 +2038,163 @@ fn a_stylesheet_with_non_ascii_text_is_read() {
         ["StaticReference"],
         "{:?}",
         plan.problems
+    );
+}
+
+#[test]
+fn a_move_from_or_to_an_ignored_path_is_refused() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "ignore = [\"content/wip\", \"static/private\"]\n",
+        ),
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/wip/b.md", &page("")),
+        ("static/x.txt", "x"),
+    ]);
+    for (from, to, ignored) in [
+        ("content/a.md", "content/wip/a.md", "content/wip/a.md"),
+        ("content/wip/b.md", "content/b.md", "content/wip/b.md"),
+        (
+            "static/x.txt",
+            "static/private/x.txt",
+            "static/private/x.txt",
+        ),
+    ] {
+        let (_, problems) = run(&tmp, from, to);
+        assert!(
+            problems
+                .iter()
+                .any(|p| format!("{p:?}").starts_with("Ignored")
+                    && p.to_string().contains(ignored)
+                    && p.to_string().contains("`ignore`")),
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn moving_an_included_config_file_is_refused() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "include = [\"static/conf/*.toml\"]\n[params]\nm = { include = \"content/menu.toml\" }\n",
+        ),
+        ("content/index.md", &page("")),
+        ("content/menu.toml", "a = 1\n"),
+        ("static/conf/x.toml", "title = \"X\"\n"),
+    ]);
+    for (from, to) in [
+        ("content/menu.toml", "content/menus.toml"),
+        ("static/conf", "static/configs"),
+    ] {
+        let (_, problems) = run(&tmp, from, to);
+        assert!(
+            problems
+                .iter()
+                .any(|p| format!("{p:?}").starts_with("ConfigFile")),
+            "{from} -> {to}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn moving_a_config_file_only_an_environment_includes_is_refused() {
+    let tmp = site_of(&[
+        ("reuben.toml", ""),
+        (
+            "reuben.prod.toml",
+            "[params]\nn = { include = \"content/sec/nav.toml\" }\n",
+        ),
+        ("content/index.md", &page("")),
+        ("content/sec/a.md", &page("")),
+        ("content/sec/nav.toml", "a = 1\n"),
+    ]);
+    let (_, problems) = run(&tmp, "content/sec", "content/sec2");
+    assert!(
+        problems
+            .iter()
+            .any(|p| format!("{p:?}").starts_with("ConfigFile")
+                && p.to_string().contains("content/sec/nav.toml")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn a_mention_in_a_file_only_an_environment_includes_is_found() {
+    let tmp = site_of(&[
+        ("reuben.toml", ""),
+        ("reuben.prod.toml", "include = [\"conf/*.toml\"]\n"),
+        ("conf/links.toml", "[params]\nlogo = \"/logo.png\"\n"),
+        ("content/index.md", &page("")),
+        ("static/logo.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/logo.png", "static/img/logo.png");
+    let all = format!("{:?} {:?}", plan.problems, plan.notes);
+    assert!(all.contains("conf/links.toml"), "{all}");
+}
+
+#[test]
+fn a_mention_in_an_included_config_file_is_found() {
+    let tmp = site_of(&[
+        ("reuben.toml", "include = [\"conf/*.toml\"]\n"),
+        ("conf/links.toml", "[params]\nlogo = \"/logo.png\"\n"),
+        ("content/index.md", &page("")),
+        ("static/logo.png", "png"),
+    ]);
+    let plan = planned(&tmp, "static/logo.png", "static/img/logo.png");
+    let all = format!("{:?} {:?}", plan.problems, plan.notes);
+    assert!(all.contains("conf/links.toml"), "{all}");
+}
+
+#[test]
+fn a_folder_move_that_ignores_or_unignores_a_file_inside_is_refused() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "ignore = [\"content/archive/**/*.md\", \"content/blog/x.md\"]\n",
+        ),
+        ("content/index.md", &page("[a](@/blog/a.md)")),
+        ("content/blog/a.md", &page("")),
+        ("content/blog/x.md", &page("")),
+    ]);
+    let (_, problems) = run(&tmp, "content/blog", "content/archive/blog");
+    let ignored: Vec<String> = problems
+        .iter()
+        .filter(|p| format!("{p:?}").starts_with("Ignored"))
+        .map(|p| p.to_string())
+        .collect();
+    assert!(
+        ignored
+            .iter()
+            .any(|m| m.contains("content/archive/blog/a.md")),
+        "{problems:?}"
+    );
+    let (_, problems) = run(&tmp, "content/blog", "content/posts");
+    assert!(
+        problems
+            .iter()
+            .any(|p| format!("{p:?}").starts_with("Ignored")
+                && p.to_string().contains("content/blog/x.md")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn an_ignored_top_folder_is_not_scanned() {
+    let tmp = site_of(&[
+        ("reuben.toml", "ignore = [\"includes\"]\n"),
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("includes/x.md", "[a](@/a.md) /logo.png"),
+        ("static/logo.png", "png"),
+    ]);
+    ok(&tmp, "static/logo.png", "static/img/logo.png");
+    let plan = planned(&tmp, "content/a.md", "content/b.md");
+    assert!(
+        plan.edits.iter().all(|e| !e.source.starts_with("includes")),
+        "{:?}",
+        plan.edits
     );
 }

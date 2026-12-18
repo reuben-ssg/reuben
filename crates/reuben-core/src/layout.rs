@@ -1,5 +1,6 @@
 //! Layouts: HTML files whose blocks are all live, resolved site-first and then from the theme.
 
+use crate::ignore::Ignore;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ pub fn find_layout(
     name: Option<&str>,
     root: &Path,
     theme: Option<&Path>,
+    ignore: &Ignore,
 ) -> Result<Option<PathBuf>, Error> {
     let stem = name.map(|n| n.strip_suffix(".html").unwrap_or(n));
     if let Some(stem) = stem
@@ -34,7 +36,8 @@ pub fn find_layout(
         .into_iter()
         .flatten()
         .map(|dir| dir.join("layouts").join(&file))
-        .find(|p| p.is_file());
+        // An ignored layout falls through to the theme's, as a missing one does.
+        .find(|p| p.is_file() && ignore.ignores_at(root, p).is_none());
     match (found, stem) {
         (Some(path), _) => Ok(Some(path)),
         (None, None) => Ok(None),
@@ -49,16 +52,18 @@ type Found = Result<Option<PathBuf>, Error>;
 pub struct Layouts {
     root: PathBuf,
     theme: Option<PathBuf>,
+    ignore: Ignore,
     /// Keyed by the layout name without `.html`; `None` is the default layout.
     found: Mutex<HashMap<Option<String>, Found>>,
     texts: Mutex<HashMap<PathBuf, Result<Arc<str>, Error>>>,
 }
 
 impl Layouts {
-    pub fn new(root: &Path, theme: Option<&Path>) -> Self {
+    pub fn new(root: &Path, theme: Option<&Path>, ignore: &Ignore) -> Self {
         Self {
             root: root.to_path_buf(),
             theme: theme.map(Path::to_path_buf),
+            ignore: ignore.clone(),
             found: Mutex::default(),
             texts: Mutex::default(),
         }
@@ -71,7 +76,7 @@ impl Layouts {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         let found = found
             .entry(key)
-            .or_insert_with(|| find_layout(name, &self.root, self.theme.as_deref()))
+            .or_insert_with(|| find_layout(name, &self.root, self.theme.as_deref(), &self.ignore))
             .clone();
         if let Ok(Some(path)) = &found {
             record::note_file(path);
@@ -173,7 +178,7 @@ mod tests {
     fn a_layout_is_found_and_read_once_per_render() {
         let tmp = TempDir::new().unwrap();
         tmp.child("layouts/default.html").write_str("one").unwrap();
-        let layouts = Layouts::new(tmp.path(), None);
+        let layouts = Layouts::new(tmp.path(), None, &Ignore::default());
         let path = layouts.find(None).unwrap().unwrap();
         assert_eq!(&*layouts.text(&path).unwrap(), "one");
         fs::write(&path, "two").unwrap();
@@ -181,7 +186,12 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(layouts.find(None).unwrap(), Some(path));
         // A fresh render sees the change.
-        assert_eq!(Layouts::new(tmp.path(), None).find(None).unwrap(), None);
+        assert_eq!(
+            Layouts::new(tmp.path(), None, &Ignore::default())
+                .find(None)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -189,7 +199,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         tmp.child("theme/layouts/x.html").write_str("x").unwrap();
         let theme = tmp.path().join("theme");
-        let layouts = Layouts::new(tmp.path(), Some(&theme));
+        let layouts = Layouts::new(tmp.path(), Some(&theme), &Ignore::default());
         assert_eq!(
             layouts.find(Some("x")).unwrap(),
             Some(theme.join("layouts/x.html"))
@@ -212,7 +222,7 @@ mod tests {
     fn a_read_error_is_kept_and_names_the_layout() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("layouts/gone.html");
-        let layouts = Layouts::new(tmp.path(), None);
+        let layouts = Layouts::new(tmp.path(), None, &Ignore::default());
         for _ in 0..2 {
             let err = layouts.text(&path).unwrap_err();
             assert_eq!(err.path, path);

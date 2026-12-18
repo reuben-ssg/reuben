@@ -3,6 +3,8 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use crate::ignore::Ignore;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Module,
@@ -51,11 +53,12 @@ impl Kind {
     }
 }
 
-/// Where bare names are looked up: the site's folder, then the theme's.
+/// Where bare names are looked up: the site's folder, then the theme's. A file `ignore` matches is not found.
 #[derive(Debug, Clone)]
 pub(crate) struct Roots {
     pub site: PathBuf,
     pub theme: Option<PathBuf>,
+    pub ignore: Ignore,
 }
 
 impl Roots {
@@ -117,7 +120,12 @@ fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupErr
         .chain(roots.theme.as_ref())
         .map(|root| root.join(folder))
         .collect();
-    if let Some(dir) = dirs.iter().find(|d| d.join(&file).is_file()) {
+    // An ignored file falls through to the theme's, as a missing one does.
+    let ignored = |p: &Path| roots.ignore.ignores_at(&roots.site, p).is_some();
+    if let Some(dir) = dirs
+        .iter()
+        .find(|d| d.join(&file).is_file() && !ignored(&d.join(&file)))
+    {
         // A symlink in the folder may point outside it.
         let real = canonical(&dir.join(&file))?;
         if !real.starts_with(canonical(dir)?) {
@@ -181,7 +189,7 @@ fn find_relative(
     let path = written;
     // Noted whether or not it exists: a script that caught the miss renders differently once the file appears.
     crate::incremental::record::note_file(&path);
-    if !path.is_file() {
+    if !path.is_file() || roots.ignore.ignores_at(&root, &path).is_some() {
         let is_dir =
             within_site_as_written(&roots.site, &root, base, name).is_some_and(|p| p.is_dir());
         if is_dir {
@@ -312,6 +320,7 @@ mod tests {
         let roots = Roots {
             site: dir.path().join("site"),
             theme: Some(dir.path().join("theme")),
+            ignore: Default::default(),
         };
         std::fs::create_dir_all(&roots.site).unwrap();
         (dir, roots)
@@ -529,6 +538,7 @@ mod tests {
         let roots = Roots {
             site: PathBuf::from("."),
             theme: None,
+            ignore: Default::default(),
         };
         let err = find(
             &roots,

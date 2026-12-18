@@ -20,6 +20,7 @@ use crate::assets::AssetMap;
 use crate::config::CssConfig;
 use crate::doc::Span;
 use crate::error::{Error, ErrorKind};
+use crate::ignore::Ignore;
 
 /// Resolves a Browserslist query, caching the answer because every CSS file in a build asks for the same one.
 pub(crate) fn targets(query: &str) -> Result<Targets, String> {
@@ -42,6 +43,17 @@ pub(crate) struct CssTemplates {
     pub(crate) rendered: HashMap<PathBuf, String>,
     /// Templates this build leaves out (drafts). Importing one is an error, since its file isn't CSS.
     pub(crate) unrendered: HashSet<PathBuf>,
+    /// The site root, normalized, and its `ignore`: an ignored file can't be imported, and an ignored site file
+    /// doesn't replace the theme's.
+    pub(crate) ignore: Option<(PathBuf, Ignore)>,
+}
+
+impl CssTemplates {
+    fn ignores(&self, file: &Path) -> bool {
+        self.ignore
+            .as_ref()
+            .is_some_and(|(root, ignore)| ignore.ignores_at(root, file).is_some())
+    }
 }
 
 /// Processes one stylesheet.
@@ -552,9 +564,19 @@ impl SourceProvider for Provider<'_> {
             .find_map(|b| resolved.strip_prefix(&b.norm).ok())
             .ok_or_else(outside)?;
         let (target, base) = match &self.overrides {
-            Some(over) if over.norm.join(rel).is_file() => (over.norm.join(rel), &over.norm),
+            Some(over)
+                if over.norm.join(rel).is_file()
+                    && !self.templates.ignores(&over.norm.join(rel)) =>
+            {
+                (over.norm.join(rel), &over.norm)
+            }
             _ => (self.root.norm.join(rel), &self.root.norm),
         };
+        if self.templates.ignores(&target) {
+            return Err(ProviderError(format!(
+                "import `{specifier}` names a file `ignore` matches"
+            )));
+        }
         // A symlink inside a root must not lead out of it either.
         if let (Ok(real), Ok(base)) = (target.canonicalize(), base.canonicalize())
             && !real.starts_with(base)
@@ -820,6 +842,7 @@ mod tests {
                 ":root{--w:2px}".to_string(),
             )]),
             unrendered: HashSet::new(),
+            ignore: None,
         };
         let out = process_with(
             &dir.join("main.css"),
