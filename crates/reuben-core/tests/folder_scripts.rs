@@ -732,3 +732,105 @@ fn a_folder_script_reads_summaries_and_tocs_of_a_collection() {
     let html = built(&tmp, "a");
     assert!(html.contains("Opening words./1,"), "{html}");
 }
+
+#[test]
+fn a_missing_module_in_a_folder_script_is_one_error() {
+    let tmp = site(&[
+        ("modules/m.rhai", "fn f() { 1 }\n"),
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "let x = m::f();\n"),
+        ("content/blog/p1.md", &md("P1")),
+        ("content/blog/p2.md", &md("P2")),
+        ("content/p3.md", &md("P3")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
+    let reuben_core::ErrorKind::Script(script) = &failure.errors[0].kind else {
+        panic!("{:#?}", failure.errors);
+    };
+    assert_eq!(script.pages.len(), 3, "{script:?}");
+    assert!(
+        script
+            .message
+            .contains("the pages that run this folder script")
+            && script.message.contains("modules/m.rhai"),
+        "{}",
+        script.message
+    );
+}
+
+#[test]
+fn a_frame_in_a_folder_script_is_placed_past_its_imports() {
+    // The function is on the first line, where the imports the script is compiled with go.
+    let line = "fn boom(x) { m::f(); x.nope() }";
+    let tmp = site(&[
+        ("modules/m.rhai", "fn f() { 1 }\n"),
+        (
+            "content/_dir.toml",
+            "modules = [\"m\"]\nscripts = [\"site.rhai\"]\n",
+        ),
+        ("content/site.rhai", &format!("{line}\n")),
+        ("content/a.md", "---\ntitle: A\n---\n{{ boom(2) }}\n"),
+        // Called as a later folder script runs, rather than from a block.
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        ("content/blog/blog.rhai", "let r = boom(3);\n"),
+        ("content/blog/b.md", &md("B")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    assert_eq!(failure.errors.len(), 2, "{:#?}", failure.errors);
+    let nope = line.find("nope").unwrap() + 1;
+    for error in &failure.errors {
+        let reuben_core::ErrorKind::Script(script) = &error.kind else {
+            panic!("{:#?}", failure.errors);
+        };
+        let frame = &script.stack[0];
+        assert!(frame.file.ends_with("content/site.rhai"), "{script:?}");
+        assert_eq!(frame.line, 1, "{script:?}");
+        assert!(
+            (nope - 2..=nope).contains(&frame.column),
+            "column {} for `nope` at {nope}: {script:?}",
+            frame.column
+        );
+    }
+}
+
+#[test]
+fn a_private_function_stays_in_its_script() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "private fn secret() { 1 }\nfn open() { secret() + 1 }\n",
+        ),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "let via = open();\nlet direct = if is_def_fn(\"secret\", 0) { \"seen\" } else { \"hidden\" };\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ via }} {{ direct }} {{ if is_def_fn(\"secret\", 0) { \"seen\" } else { \"hidden\" } }}\n",
+        ),
+    ]);
+    let html = built(&tmp, "blog/a");
+    assert!(html.contains("2 hidden hidden"), "{html}");
+}
+
+#[test]
+fn explain_reports_a_folder_script_that_does_not_parse() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        ("content/site.rhai", "let = ;\n"),
+        ("content/a.md", &md("A")),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let explained = site.explain("a.md").unwrap();
+    assert!(
+        explained
+            .errors
+            .iter()
+            .any(|e| e.path.ends_with("content/site.rhai")),
+        "{:?}",
+        explained.errors
+    );
+}

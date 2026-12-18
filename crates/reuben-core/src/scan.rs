@@ -451,10 +451,10 @@ pub(crate) fn overridden_functions(
     let content = site.root.join("content");
     // Each later definition is found once for each `_dir.toml` or sidecar's page it replaces an earlier one for.
     let mut seen: HashSet<(&Path, &str, usize, String)> = HashSet::new();
-    let mut chains: HashSet<(&[PathBuf], Option<&Path>)> = HashSet::new();
     let mut findings = Vec::new();
     for page in site.pages.iter().filter(|p| !p.from_static) {
-        if page.scripts.is_empty() || !chains.insert((&page.scripts[..], page.sidecar.as_deref())) {
+        // Two folders can run the same scripts, so each page's chain is walked; `seen` keeps one finding each.
+        if page.scripts.is_empty() {
             continue;
         }
         let mut defined: HashMap<(&str, usize), &Path> = HashMap::new();
@@ -1436,6 +1436,25 @@ mod tests {
                 "the pages beneath `content/y/_dir.toml`; rename one if both are meant to stay",
             ]
         );
+    }
+
+    #[test]
+    fn two_folders_running_the_same_scripts_each_warn() {
+        let found = script_findings(&[
+            ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+            ("content/site.rhai", "fn label() { \"site\" }\n"),
+            ("content/x/_dir.toml", "scripts = [\"../shared.rhai\"]\n"),
+            ("content/y/_dir.toml", "scripts = [\"../shared.rhai\"]\n"),
+            ("content/shared.rhai", "fn label() { \"shared\" }\n"),
+            ("content/x/a.md", "---\ntitle: A\n---\nA\n"),
+            ("content/y/c.md", "---\ntitle: C\n---\nC\n"),
+        ]);
+        let named: Vec<bool> = ["content/x/_dir.toml", "content/y/_dir.toml"]
+            .iter()
+            .map(|d| found.iter().any(|(.., m)| m.contains(d)))
+            .collect();
+        assert_eq!(named, [true, true], "{found:#?}");
+        assert_eq!(found.len(), 2, "{found:#?}");
     }
 
     #[test]

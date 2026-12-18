@@ -1,6 +1,6 @@
 //! A page's sidecar script, and the functions and imports it hands its blocks and layout.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::*;
 
@@ -17,6 +17,18 @@ pub(crate) struct SidecarFns {
     /// `None` when the sidecar defines no function a block can call.
     pub(super) ast: Option<std::sync::Arc<rhai::AST>>,
     pub(super) imports: std::sync::Arc<str>,
+    /// How many characters of imports went before each script's first line, by the file's name as Rhai reports it,
+    /// so a frame in one of its functions is placed where the file has it.
+    pub(super) prefixes: std::sync::Arc<[(PathBuf, usize)]>,
+}
+
+/// Moves each frame on the first line of a script in `prefixes` back by that script's imports.
+pub(super) fn place_frames(err: &mut ScriptError, prefixes: &[(PathBuf, usize)]) {
+    for frame in err.stack.iter_mut().filter(|f| f.line == 1) {
+        if let Some((_, prefix)) = prefixes.iter().find(|(file, _)| *file == frame.file) {
+            frame.column = frame.column.saturating_sub(*prefix).max(1);
+        }
+    }
 }
 
 impl ScriptEngine {
@@ -46,6 +58,27 @@ impl ScriptEngine {
         path: &Path,
         page: &Path,
     ) -> Result<(), ScriptError> {
+        self.run_script(scope, path, page, false)
+    }
+
+    /// [`ScriptEngine::run_file`] for a folder script, which every page beneath its `_dir.toml` runs: its errors
+    /// never name `page`, so the errors of all those pages merge into one.
+    pub(crate) fn run_folder_script(
+        &self,
+        scope: &mut rhai::Scope<'static>,
+        path: &Path,
+        page: &Path,
+    ) -> Result<(), ScriptError> {
+        self.run_script(scope, path, page, true)
+    }
+
+    fn run_script(
+        &self,
+        scope: &mut rhai::Scope<'static>,
+        path: &Path,
+        page: &Path,
+        folder_script: bool,
+    ) -> Result<(), ScriptError> {
         let path_str = path.display().to_string();
         let start = Span { line: 1, column: 1 };
         set_position(&path_str, start, 0);
@@ -55,13 +88,20 @@ impl ScriptEngine {
             stack: Vec::new(),
             pages: Vec::new(),
         })?;
-        let prev = scope
+        let (prev, prev_prefixes) = scope
             .get(SIDECAR_FNS_VAR)
             .and_then(rhai::Dynamic::read_lock::<SidecarFns>)
-            .and_then(|fns| fns.ast.clone());
+            .map_or((None, None), |fns| {
+                (fns.ast.clone(), Some(fns.prefixes.clone()))
+            });
         // What the scripts before it imported come after the bound modules it names, as in a block.
         let imports = imports_for(scope, &src) + carried_imports(scope, page).as_str();
         let prefix = imports.chars().count();
+        let prefixes: std::sync::Arc<[(PathBuf, usize)]> = prev_prefixes
+            .iter()
+            .flat_map(|p| p.iter().cloned())
+            .chain((prefix > 0).then(|| (path.to_path_buf(), prefix)))
+            .collect();
         let source = imports.clone() + src.as_str();
         set_position(&path_str, start, prefix);
         let map_pos = |pos: rhai::Position| in_file(start, prefix, pos);
@@ -80,11 +120,12 @@ impl ScriptEngine {
         let before = scope.len();
         modules::failing_on_failed_modules(|| {
             self.engine.run_ast_with_scope(scope, &run).map_err(|e| {
-                let hint = self.missing_hint(&e, &source, scope, page);
+                let hint = self.missing_hint(&e, &source, scope, (!folder_script).then_some(page));
                 let mut err = runtime_error(*e, map_pos);
                 if let Some(hint) = hint {
                     err.message = hint;
                 }
+                place_frames(&mut err, &prefixes);
                 self.add_global_hint(&mut err);
                 err
             })
@@ -110,6 +151,7 @@ impl ScriptEngine {
                 SidecarFns {
                     ast: fns,
                     imports: carried.as_str().into(),
+                    prefixes,
                 },
             );
         }

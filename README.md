@@ -207,6 +207,7 @@ Each path is relative to the `_dir.toml` and must be a `.rhai` file inside `cont
 The outermost folder's scripts run first, then each inner folder's in list order, then the sidecar, and each sees the variables, functions and imports of the ones before it.
 Their functions reach the page's blocks and its layout, as a sidecar's do.
 A later function with the same name and number of parameters replaces an earlier one, and `shadowed-function` says where.
+A function keeps calling the versions defined before it, and a `private` function stays in its own script.
 
 ## Linking to pages
 

@@ -213,6 +213,7 @@ impl Site {
             .filter(|e| {
                 e.path == page.source
                     || page.sidecar.as_ref() == Some(&e.path)
+                    || page.scripts.contains(&e.path)
                     || dir_files.contains(&e.path)
                     || e.path.starts_with(&data)
                     || shared.iter().any(|d| e.path.starts_with(d))

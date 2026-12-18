@@ -60,7 +60,7 @@ An entry whose name isn't a top-level folder defines an extra collection beside 
 
 `scripts = ["blog-helpers.rhai"]` in a `_dir.toml` names folder scripts, relative to that folder and inside `content/`, for every page in the folder and below it.
 Unlike other lists in `_dir.toml`, `scripts` adds to the lists above it: the outermost folder's scripts run first, then each inner folder's, then the page's sidecar, and each sees the variables, functions and imports of the ones before it.
-A later function with the same name and number of parameters replaces an earlier one for the scripts after it and the page's blocks and layout, and `shadowed-function` reports it at the later definition; a function keeps calling the versions defined before it.
+A later function with the same name and number of parameters replaces an earlier one for the scripts after it and the page's blocks and layout, and `shadowed-function` reports it at the later definition; a function keeps calling the versions defined before it, and a `private` one passes to no later script.
 Folder scripts otherwise behave as sidecars do, so their functions reach the page's blocks and layout, and one named after a helper is hidden as a sidecar's is.
 A missing or unparsable folder script, one named twice on one folder's path, one outside `content/` or ignored, and one that is also a page's sidecar are each one error naming the `_dir.toml`, or the script for one that doesn't parse, and the pages beneath are skipped rather than reported one by one.
 A folder script that fails as it runs is one error listing every page it failed on.

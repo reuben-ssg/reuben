@@ -630,10 +630,13 @@ impl ScriptEngine {
                 }),
                 Err(e) => {
                     FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
-                    let hint = self.missing_hint(&e, &source, scope, page);
+                    let hint = self.missing_hint(&e, &source, scope, Some(page));
                     let mut err = runtime_error(*e, map_pos);
                     if let Some(hint) = hint {
                         err.message = hint;
+                    }
+                    if let Some(fns) = &sidecar_fns {
+                        sidecar::place_frames(&mut err, &fns.prefixes);
                     }
                     self.add_global_hint(&mut err);
                     Err(err)
