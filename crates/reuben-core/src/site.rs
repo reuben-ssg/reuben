@@ -680,7 +680,7 @@ impl Site {
             }
         }
         mark_draft_excluded(&mut pages, &dirs);
-        collection_defs.assign(&mut pages);
+        collection_defs.assign(&mut pages, &config, &|rel| dirs.folder_broken(rel));
         let content_assets = asset_rels
             .into_iter()
             .map(|rel| {

@@ -54,6 +54,9 @@ An environment file, and any file a glob includes, can hold `include` globs of i
 An ignored layout, include or module counts as missing, so the theme's is used; a link to an ignored page is broken, and a CSS `@import` or `load_data()` of an ignored file is an error.
 `reuben mv` refuses a move from or to an ignored path, a folder move that would ignore or stop ignoring a file inside it, and a move of a config file another config file includes, and finds mentions of what moves in every config file the site reads, each environment's included.
 `reuben explain` of an ignored file says so and names the glob.
+`[collections.<name>]` can set `folders`, a list of folders under `content/` that the collection spans (default: its own name, as before), `exclude`, subfolders of those left out with everything inside them, and `where`, a Rhai expression that a page must make `true` to be in the collection, such as `where = "page.featured == true"`.
+An entry whose name isn't a top-level folder defines an extra collection beside the automatic one per folder, so `[collections.writing] folders = ["blog", "essays"]` gives `collections.writing` alongside `collections.blog` and `collections.essays`; its tree has one child per folder.
+`where` sees `page` as scripts do, without `toc` and `collections`, and only Rhai's own functions; a syntax error or another variable is a config error, and a page it fails on or that gives something other than `true` or `false` is an error listing every such page.
 
 ### Changed scripting
 

@@ -1577,3 +1577,115 @@ fn removing_a_folder_of_a_collection_matches_a_clean_build() {
     fs::remove_dir(h.path("content/notes")).unwrap();
     h.rebuild();
 }
+
+/// A `featured` collection over `blog` with a `where`, a home page that lists it, and a page that reads nothing.
+fn featured_harness(filter: &str) -> Harness {
+    let toml = format!(
+        "title = \"F\"\nbase_url = \"https://x.dev/\"\n\n[collections.featured]\nfolders = [\"blog\"]\nwhere = {filter:?}\n"
+    );
+    let home = page(
+        "Home",
+        "[{{ collections.featured.map(|p| p.title + \",\") }}]\n",
+    );
+    Harness::new(&[
+        ("reuben.toml", toml.as_str()),
+        ("content/index.md", home.as_str()),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\nfeatured: true\nweight: 4\n---\nA\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\nfeatured: false\nweight: 5\n---\nB\n",
+        ),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\nweight: 1\n---\nBlog\n",
+        ),
+        ("content/about.md", "---\ntitle: About\n---\nAbout.\n"),
+    ])
+}
+
+#[test]
+fn a_front_matter_edit_that_flips_where_matches_a_clean_build() {
+    let mut h = featured_harness("page.featured == true");
+    assert!(h.built("index.html").unwrap().contains("[A,]"));
+    h.edit("content/blog/b.md", "featured: false", "featured: true");
+    let stats = h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[A,B,]"));
+    assert!(
+        stats.rendered < h.pages(),
+        "the about page is reused: {stats:?}"
+    );
+    h.edit("content/blog/a.md", "featured: true", "featured: false");
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[B,]"));
+}
+
+#[test]
+fn editing_where_in_config_matches_a_clean_build() {
+    let mut h = featured_harness("page.featured == true");
+    h.edit(
+        "reuben.toml",
+        "page.featured == true",
+        "page.featured == false",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[B,]"));
+}
+
+#[test]
+fn a_page_that_starts_failing_where_matches_a_clean_build() {
+    let mut h = featured_harness("page.weight * 2 > 6");
+    assert!(h.built("index.html").unwrap().contains("[A,B,]"));
+    h.edit("content/blog/b.md", "weight: 5\n", "");
+    h.rebuild();
+    assert!(
+        h.built("index.html").is_none(),
+        "the failing `where` fails the build"
+    );
+    h.edit(
+        "content/blog/b.md",
+        "featured: false",
+        "featured: false\nweight: 5",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[A,B,]"));
+}
+
+#[test]
+fn a_draft_change_reevaluates_where() {
+    let mut h = Harness::with(
+        &[
+            (
+                "reuben.toml",
+                "title = \"F\"\nbase_url = \"https://x.dev/\"\n\n[collections.live]\nfolders = [\"blog\"]\nwhere = \"page.draft == false\"\n",
+            ),
+            (
+                "content/index.md",
+                &page(
+                    "Home",
+                    "[{{ collections.live.map(|p| p.title + \",\") }}]\n",
+                ),
+            ),
+            ("content/blog/index.md", "---\ntitle: Blog\n---\nBlog\n"),
+            ("content/blog/a.md", "---\ntitle: A\n---\nA\n"),
+        ],
+        true,
+    );
+    assert!(h.built("index.html").unwrap().contains("[A,Blog,]"));
+    h.edit(
+        "content/blog/index.md",
+        "title: Blog",
+        "title: Blog\ndraft: true",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[]"));
+    h.edit(
+        "content/blog/index.md",
+        "title: Blog\ndraft: true",
+        "title: Blog",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[A,Blog,]"));
+}

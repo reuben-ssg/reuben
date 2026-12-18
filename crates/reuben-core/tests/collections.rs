@@ -763,3 +763,205 @@ fn a_clash_blames_the_file_that_sets_the_name() {
         "{errors:#?}"
     );
 }
+
+fn featured(title: &str, featured: bool) -> String {
+    format!("---\ntitle: {title}\nfeatured: {featured}\n---\n[{{{{ page.collections }}}}]\n")
+}
+
+/// The errors of building `files`, each without the site's root.
+fn build_errors(files: &[(&str, &str)], drafts: bool) -> Vec<String> {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    let root = format!("{}/", tmp.path().display());
+    let failure = Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_err();
+    failure
+        .errors
+        .iter()
+        .map(|e| format!("{e:?} {e}").replace(&root, ""))
+        .collect()
+}
+
+#[test]
+fn where_filters_a_collection() {
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in [
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\"]\nwhere = \"page.featured == true\"\n"
+                .to_string(),
+        ),
+        ("content/blog/a.md", featured("A", true)),
+        ("content/blog/b.md", featured("B", false)),
+        ("content/blog/c.md", md("C")),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n[{{ collections.writing.map(|p| p.title) }}]\n".to_string(),
+        ),
+    ] {
+        tmp.child(path).write_str(&text).unwrap();
+    }
+    let site = Site::load(tmp.path()).unwrap();
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    site.build(&BuildOptions {
+        drafts: false,
+        out: tmp.path().join("dist"),
+        jobs: None,
+    })
+    .unwrap();
+    let read = |p: &str| fs::read_to_string(tmp.path().join("dist").join(p)).unwrap();
+    let home = read("index.html");
+    assert!(
+        home.contains("A") && !home.contains("[A, B") && !home.contains("C]"),
+        "{home}"
+    );
+    assert!(read("blog/a/index.html").contains("writing"));
+    assert!(!read("blog/b/index.html").contains("writing"));
+}
+
+#[test]
+fn where_and_exclude_combine() {
+    let files = [
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\"]\nexclude = [\"blog/archived\"]\nwhere = \"page.featured == true\"\n".to_string(),
+        ),
+        ("content/blog/a.md", featured("A", true)),
+        ("content/blog/b.md", featured("B", false)),
+        ("content/blog/archived/c.md", featured("C", true)),
+    ];
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let html = home(&refs, "[{{ collections.writing.map(|p| p.path + \",\") }}]");
+    assert!(html.contains("blog/a.md,"), "{html}");
+    assert!(
+        !html.contains("b.md") && !html.contains("archived"),
+        "{html}"
+    );
+}
+
+const WEIGHTS: &str =
+    "title = \"T\"\n\n[collections.heavy]\nfolders = [\"blog\"]\nwhere = \"page.weight * 2 > 6\"\n";
+
+#[test]
+fn every_failing_page_is_reported_once() {
+    let errors = build_errors(
+        &[
+            ("reuben.toml", WEIGHTS),
+            ("content/bad.md", "---\ntitle: Bad\n---\n{{ nope( }}\n"),
+            ("content/blog/a.md", &md("A")),
+            ("content/blog/b.md", &md("B")),
+            ("content/blog/c.md", &md("C")),
+            ("content/blog/d.md", &weighted("D", 5)),
+        ],
+        false,
+    );
+    let wheres: Vec<&String> = errors.iter().filter(|e| e.contains("`where`")).collect();
+    assert_eq!(wheres.len(), 1, "{errors:#?}");
+    let w = wheres[0];
+    for page in [
+        "content/blog/a.md",
+        "content/blog/b.md",
+        "content/blog/c.md",
+    ] {
+        assert!(w.contains(page), "{page}: {w}");
+    }
+    assert!(!w.contains("d.md"), "{w}");
+    assert!(w.contains("reuben.toml"), "{w}");
+    assert!(w.contains("line: 5"), "{w}");
+    assert!(errors.iter().any(|e| e.contains("bad.md")), "{errors:#?}");
+}
+
+#[test]
+fn a_drafts_where_error_counts_only_with_drafts() {
+    let draft = "---\ntitle: X\ndraft: true\n---\nx\n";
+    let files = [
+        ("reuben.toml", WEIGHTS),
+        ("content/blog/x.md", draft),
+        ("content/blog/d.md", "---\ntitle: D\nweight: 5\n---\nx\n"),
+    ];
+    let errors = build_errors(&files, true);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("`where`") && e.contains("x.md")),
+        "{errors:#?}"
+    );
+    let tmp = TempDir::new().unwrap();
+    for (path, text) in files {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_where_under_a_broken_dir_toml_is_not_reported() {
+    let errors = build_errors(
+        &[
+            ("reuben.toml", WEIGHTS),
+            ("content/blog/_dir.toml", "layout = [\n"),
+            ("content/blog/a.md", &md("A")),
+        ],
+        false,
+    );
+    assert!(!errors.iter().any(|e| e.contains("`where`")), "{errors:#?}");
+    assert!(
+        errors.iter().any(|e| e.contains("_dir.toml")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn where_runs_without_any_script_naming_collections() {
+    let errors = build_errors(
+        &[
+            ("reuben.toml", WEIGHTS),
+            ("content/blog/a.md", &md("A")),
+            ("content/blog/b.md", &md("B")),
+        ],
+        false,
+    );
+    let wheres: Vec<&String> = errors.iter().filter(|e| e.contains("`where`")).collect();
+    assert_eq!(wheres.len(), 1, "{errors:#?}");
+    assert!(
+        wheres[0].contains("a.md") && wheres[0].contains("b.md"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_where_config_error_is_reported_at_load() {
+    for (src, want) in [
+        ("let x = 1; x", "collections.w.where"),
+        ("data.x == 1", "data"),
+        ("page.x ==", "collections.w.where"),
+    ] {
+        let (tmp, site) = load_site(&[
+            (
+                "reuben.toml",
+                &format!("[collections.w]\nfolders = [\"blog\"]\nwhere = {src:?}\n"),
+            ),
+            ("content/blog/a.md", &md("A")),
+        ]);
+        let messages = load_messages(&tmp, &site);
+        assert_eq!(messages.len(), 1, "{src}: {messages:#?}");
+        assert!(
+            messages[0].starts_with("reuben.toml: ") && messages[0].contains(want),
+            "{src}: {messages:#?}"
+        );
+    }
+}

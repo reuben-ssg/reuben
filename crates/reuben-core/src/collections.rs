@@ -8,8 +8,10 @@ use std::sync::Arc;
 use rhai::{Array, Dynamic, Map};
 
 use crate::config::Config;
+use crate::doc::Span;
 use crate::error::{Error, ErrorKind};
 use crate::page::{PreBlock, extra_map, page_map};
+use crate::script::ScriptError;
 use crate::script::collection::{Collection, compare, sort_array};
 use crate::site::{Page, PageKind};
 
@@ -45,6 +47,9 @@ pub(crate) fn content_path(text: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(trimmed))
 }
 
+/// The collections a page is in, by index, and each `where` that failed on it: the config file and the error.
+type Found = (Vec<usize>, Vec<(PathBuf, ScriptError)>);
+
 /// One collection: an automatic one per top-level folder of `content/`, or one an entry in `[collections]` sets up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Def {
@@ -59,14 +64,112 @@ pub struct Def {
     pub sort: String,
     /// Whether an entry in `[collections]` sets it up.
     pub configured: bool,
+    /// Its `where`, which a page must make `true` to be in it.
+    pub(crate) filter: Option<Filter>,
+}
+
+/// A collection's `where`, compiled once per load on [`filter_engine`].
+#[derive(Clone)]
+pub(crate) struct Filter {
+    src: String,
+    ast: Arc<rhai::AST>,
+    engine: Arc<rhai::Engine>,
+    /// The config file that sets it, and the line of `where` in it.
+    file: PathBuf,
+    location: Option<Span>,
+}
+
+impl std::fmt::Debug for Filter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Filter")
+            .field("src", &self.src)
+            .field("file", &self.file)
+            .field("location", &self.location)
+            .finish()
+    }
+}
+
+impl PartialEq for Filter {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.src, &self.file, self.location) == (&other.src, &other.file, other.location)
+    }
+}
+
+/// The engine `where` runs on: the script engine's limits, no `eval`, no modules, and every variable but `page` an
+/// error when the expression compiles.
+pub(crate) fn filter_engine() -> rhai::Engine {
+    let mut engine = rhai::Engine::new();
+    engine.set_max_call_levels(32);
+    engine.set_max_operations(1_000_000);
+    engine.set_max_expr_depths(64, 32);
+    engine.set_max_string_size(10_000_000);
+    engine.set_max_strings_interned(0);
+    engine.set_max_array_size(100_000);
+    engine.set_max_map_size(100_000);
+    engine.disable_symbol("eval");
+    engine.set_strict_variables(true);
+    engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    engine
+}
+
+/// `where` evaluations, for tests that count them.
+#[cfg(test)]
+pub(crate) static WHERE_EVALS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Filter {
+    fn scope(page: Map) -> rhai::Scope<'static> {
+        let mut scope = rhai::Scope::new();
+        scope.push_constant("page", page);
+        scope
+    }
+
+    fn compile(
+        src: &str,
+        engine: &Arc<rhai::Engine>,
+        file: PathBuf,
+        location: Option<Span>,
+    ) -> Result<Filter, String> {
+        // A variable, not a constant: the optimizer would fold reads of an empty constant map to `()`.
+        let mut scope = rhai::Scope::new();
+        scope.push("page", Map::new());
+        let ast = engine
+            .compile_expression_with_scope(&scope, src)
+            .map_err(|e| e.to_string())?;
+        Ok(Filter {
+            src: src.to_string(),
+            ast: Arc::new(ast),
+            engine: engine.clone(),
+            file,
+            location,
+        })
+    }
+
+    /// Whether the page whose `where` map is `page` passes; a failure is the message for every page it fails on.
+    fn admits(&self, page: &Map, source: &Path) -> Result<bool, String> {
+        #[cfg(test)]
+        WHERE_EVALS.lock().unwrap().push(source.to_path_buf());
+        let _ = source;
+        let value: Dynamic = self
+            .engine
+            .eval_ast_with_scope(&mut Self::scope(page.clone()), &self.ast)
+            .map_err(|e| e.to_string())?;
+        value
+            .as_bool()
+            .map_err(|kind| format!("`where` must give true or false, not {kind}"))
+    }
 }
 
 /// The collections a page is in: their keys, and the names scripts use for them, each sorted. Pages in the same
 /// collections share one copy.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Memberships {
     pub keys: Arc<[String]>,
     pub names: Arc<[String]>,
+    /// Each `where` that failed on the page: the config file and the error, reported when the page is in the build.
+    pub(crate) failed: Vec<(PathBuf, ScriptError)>,
+    /// The collections and the page's `draft` these were worked out for, so a page reused from the last load keeps
+    /// them without running `where` again.
+    stamp: Option<(u64, bool)>,
 }
 
 impl Def {
@@ -91,22 +194,38 @@ impl Defs {
     }
 
     /// Gives each page that can join a collection its [`Memberships`]: every collection with a folder the page is
-    /// under and no `exclude` it is under.
-    pub(crate) fn assign(&self, pages: &mut [Page]) {
+    /// under, no `exclude` it is under, and a `where` it passes. A page whose memberships were worked out for these
+    /// collections and its `draft` keeps them. A page in a folder for which `broken` is true is in no collection with a
+    /// `where`, and its failures aren't reported: its `_dir.toml` already is, and its defaults are missing.
+    pub(crate) fn assign(
+        &self,
+        pages: &mut [Page],
+        config: &Config,
+        broken: &(dyn Fn(&Path) -> bool + Sync),
+    ) {
+        use rayon::prelude::*;
+        let print = crate::incremental::snapshot::defs_print(self);
+        let found: Vec<Option<Found>> = pages
+            .par_iter()
+            .map(|page| {
+                if !joins_collection(page)
+                    || page.memberships.stamp == Some((print, page.draft_excluded))
+                {
+                    return None;
+                }
+                let broken = broken(page.rel.parent().unwrap_or(Path::new("")));
+                Some(self.found(page, config, broken))
+            })
+            .collect();
         let mut shared: HashMap<Vec<usize>, Memberships> = HashMap::new();
-        for page in pages.iter_mut() {
-            if !joins_collection(page) {
-                page.memberships = Memberships::default();
+        for (page, found) in pages.iter_mut().zip(found) {
+            let Some((found, failed)) = found else {
+                if !joins_collection(page) {
+                    page.memberships = Memberships::default();
+                }
                 continue;
-            }
-            let found: Vec<usize> = self
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| d.contains(&page.rel))
-                .map(|(i, _)| i)
-                .collect();
-            page.memberships = shared
+            };
+            let mut memberships = shared
                 .entry(found)
                 .or_insert_with_key(|found| {
                     let keys: Vec<String> = found.iter().map(|&i| self.0[i].key.clone()).collect();
@@ -116,10 +235,53 @@ impl Defs {
                     Memberships {
                         keys: keys.into(),
                         names: names.into(),
+                        failed: Vec::new(),
+                        stamp: None,
                     }
                 })
                 .clone();
+            memberships.failed = failed;
+            memberships.stamp = Some((print, page.draft_excluded));
+            page.memberships = memberships;
         }
+    }
+
+    /// The collections `page` is in, by index, and each `where` that failed on it.
+    fn found(&self, page: &Page, config: &Config, broken: bool) -> Found {
+        let mut map: Option<Option<Map>> = None;
+        let mut failed = Vec::new();
+        let mut found = Vec::new();
+        for (i, def) in self.0.iter().enumerate() {
+            if !def.contains(&page.rel) {
+                continue;
+            }
+            let Some(filter) = &def.filter else {
+                found.push(i);
+                continue;
+            };
+            if broken {
+                continue;
+            }
+            // Front matter scripts can't see is reported on the page itself, by the build.
+            let Some(map) = map.get_or_insert_with(|| crate::page::where_map(page, config).ok())
+            else {
+                continue;
+            };
+            match filter.admits(map, &page.source) {
+                Ok(true) => found.push(i),
+                Ok(false) => {}
+                Err(message) => failed.push((
+                    filter.file.clone(),
+                    ScriptError {
+                        message: format!("`where` of collection `{}`: {message}", def.key),
+                        location: filter.location,
+                        stack: Vec::new(),
+                        pages: vec![page.source.clone()],
+                    },
+                )),
+            }
+        }
+        (found, failed)
     }
 
     /// The collections of a site whose walk of `content/` found `dirs`, every folder below it, relative to
@@ -138,6 +300,7 @@ impl Defs {
         let keys: BTreeSet<&String> = tops.iter().chain(config.collections.keys()).collect();
         let mut defs = Vec::new();
         let mut errors = Vec::new();
+        let engine = Arc::new(filter_engine());
         for key in keys {
             let entry = config.collections.get(key);
             let top = tops.contains(key);
@@ -165,6 +328,7 @@ impl Defs {
                     exclude: Vec::new(),
                     sort: String::new(),
                     configured: false,
+                    filter: None,
                 });
                 continue;
             };
@@ -283,6 +447,25 @@ impl Defs {
                     exclude.push(path);
                 }
             }
+            let filter = match &entry.filter {
+                Some(src) => {
+                    let at = format!("collections.{key}.where");
+                    let file = config.blame(root, &at);
+                    let in_file = config.source_paths.get(&at).cloned().unwrap_or(at);
+                    let line = std::fs::read_to_string(&file).ok().and_then(|text| {
+                        crate::locate::line_of(&text, crate::locate::Format::Toml, &in_file)
+                    });
+                    let location = line.map(|line| Span { line, column: 1 });
+                    match Filter::compile(src, &engine, file, location) {
+                        Ok(filter) => Some(filter),
+                        Err(message) => {
+                            fail(Some("where"), message);
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
             if failed {
                 continue;
             }
@@ -293,6 +476,7 @@ impl Defs {
                 exclude,
                 sort: entry.sort.clone().unwrap_or_default(),
                 configured: true,
+                filter,
             });
         }
         errors.extend(configured_clashes(root, config));
@@ -408,6 +592,7 @@ pub(crate) fn build_with(
     // A page in several collections is one item in each, built once.
     let mut items: HashMap<&Path, Option<Map>> = HashMap::new();
     let mut seen: HashMap<&str, &Def> = HashMap::new();
+    errors.extend(where_failures(pages));
     for (def, group) in groups(pages, defs) {
         let mut entries = Vec::with_capacity(group.len());
         for page in group {
@@ -458,8 +643,8 @@ pub(crate) fn build_with(
 /// `collections`.
 pub(crate) fn check(pages: &[&Page], defs: &Defs) -> Vec<Error> {
     let mut seen: HashMap<&str, &Def> = HashMap::new();
+    let mut errors: Vec<Error> = where_failures(pages).collect();
     let mut checked = std::collections::HashSet::new();
-    let mut errors = Vec::new();
     for (def, group) in groups(pages, defs) {
         for page in group {
             if checked.insert(page.source.as_path()) {
@@ -474,6 +659,17 @@ pub(crate) fn check(pages: &[&Page], defs: &Defs) -> Vec<Error> {
         }
     }
     errors
+}
+
+/// Each `where` that failed on a page of the build; one that fails on several pages is merged into one error when
+/// errors are sorted.
+fn where_failures<'p>(pages: &'p [&Page]) -> impl Iterator<Item = Error> + 'p {
+    pages.iter().flat_map(|page| {
+        page.memberships
+            .failed
+            .iter()
+            .map(|(file, e)| Error::new(file.clone(), ErrorKind::Script(e.clone())))
+    })
 }
 
 /// Each collection that exists in this build with its members, in `pages` order: every configured collection, even
@@ -720,7 +916,7 @@ mod tests {
         let dirs = ["posts", "blog", "guide"].map(PathBuf::from).into();
         let (defs, errors) = Defs::resolve(Path::new("/site"), &config, &dirs);
         assert!(errors.is_empty(), "{errors:?}");
-        defs.assign(&mut pages);
+        defs.assign(&mut pages, &config, &|_| false);
         let pages: Vec<&Page> = pages.iter().collect();
         let (_, built) = build_with(&pages, &defs, &config, false);
         let checked = check(&pages, &defs);
@@ -744,5 +940,96 @@ mod tests {
         let p = page("index.md", None, "x");
         let map = crate::page::page_map(&p, &config(), &[]).unwrap();
         assert_eq!(map["collection"].clone().into_string().unwrap(), "");
+    }
+
+    /// What `where = src` gives on `page`: whether it admits the page, or the error.
+    fn run_where(src: &str, page: &Page) -> Result<bool, String> {
+        let engine = Arc::new(filter_engine());
+        let filter = Filter::compile(src, &engine, PathBuf::from("reuben.toml"), None)?;
+        let map = crate::page::where_map(page, &config()).unwrap();
+        filter.admits(&map, &page.source)
+    }
+
+    fn featured(value: bool) -> Page {
+        let mut p = page("blog/a.md", None, "x");
+        p.front_matter
+            .extra
+            .insert("featured".into(), serde_json::Value::Bool(value));
+        p
+    }
+
+    #[test]
+    fn a_where_that_is_true_admits() {
+        assert_eq!(
+            run_where("page.featured == true", &featured(true)),
+            Ok(true)
+        );
+        assert_eq!(
+            run_where("page.featured == true", &featured(false)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_missing_field_is_unit() {
+        let p = page("blog/a.md", None, "x");
+        assert_eq!(run_where("page.featured == true", &p), Ok(false));
+        assert_eq!(run_where("page.featured == ()", &p), Ok(true));
+    }
+
+    #[test]
+    fn where_sees_no_toc_or_collections() {
+        let p = page("blog/a.md", None, "# A\n");
+        assert_eq!(
+            run_where(
+                "page.toc == () && page.collections == () && page.title == \"T\"",
+                &p
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_statement_is_a_compile_error() {
+        assert!(run_where("let x = 1; x", &featured(true)).is_err());
+    }
+
+    #[test]
+    fn an_unknown_variable_is_a_compile_error() {
+        let e = run_where("data.x == 1", &featured(true)).unwrap_err();
+        assert!(e.contains("data"), "{e}");
+    }
+
+    #[test]
+    fn a_syntax_error_is_a_compile_error() {
+        assert!(run_where("page.x ==", &featured(true)).is_err());
+    }
+
+    #[test]
+    fn a_non_bool_is_an_error() {
+        let e = run_where("page.title", &featured(true)).unwrap_err();
+        assert!(
+            e.contains("`where` must give true or false, not string"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_runtime_error_is_an_error() {
+        let e = run_where("page.weight * 2 > 6", &featured(true)).unwrap_err();
+        assert!(e.contains("Function not found"), "{e}");
+    }
+
+    #[test]
+    fn helpers_are_not_available() {
+        let e = run_where("url_for(\"@/a.md\") != \"\"", &featured(true)).unwrap_err();
+        assert!(e.contains("url_for"), "{e}");
+    }
+
+    #[test]
+    fn a_constant_page_is_not_folded_away() {
+        let mut p = page("blog/a.md", None, "x");
+        p.front_matter.weight = Some(5);
+        assert_eq!(run_where("page.weight * 2 > 6", &p), Ok(true));
     }
 }

@@ -1438,6 +1438,40 @@ mod tests {
         assert_eq!(session.scans.groups_scanned() - before, 1);
     }
 
+    #[test]
+    fn a_reused_page_keeps_its_where_result() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "reuben.toml",
+            "[collections.f]\nfolders = [\"blog\"]\nwhere = \"page.title != \\\"\\\"\"\n",
+        );
+        write(root, "content/blog/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/blog/b.md", "---\ntitle: B\n---\nB\n");
+        let evals = |page: &str| {
+            let path = root.join(page);
+            crate::collections::WHERE_EVALS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| **p == path)
+                .count()
+        };
+        let mut session = session(root, false);
+        session.rebuild(&BTreeSet::new());
+        let before = (evals("content/blog/a.md"), evals("content/blog/b.md"));
+        write(root, "content/blog/b.md", "---\ntitle: B\n---\nB, edited\n");
+        session.rebuild(&BTreeSet::from([root.join("content/blog/b.md")]));
+        let after = (evals("content/blog/a.md"), evals("content/blog/b.md"));
+        // A test build that reuses pages loads afresh too, to check the reused ones, so both run once more there.
+        assert_eq!(
+            (after.0 - before.0) + 1,
+            after.1 - before.1,
+            "{before:?} {after:?}"
+        );
+    }
+
     /// A site with a `missing-field` read in its layout and page, and a `shadowed-function` in its page, with
     /// `config` as its `reuben.toml`.
     fn script_problems_site(config: &str) -> assert_fs::TempDir {

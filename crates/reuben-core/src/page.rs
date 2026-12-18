@@ -101,6 +101,15 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
     Ok(map)
 }
 
+/// The page as a collection's `where` sees it: as scripts see it, without `toc` and `collections`, which come from
+/// the body and from the collections `where` decides.
+pub(crate) fn where_map(page: &Page, config: &Config) -> Result<Map, Error> {
+    let mut map = page_map(page, config, &[])?;
+    map.remove("toc");
+    map.remove("collections");
+    Ok(map)
+}
+
 /// The front matter fields Reuben doesn't recognize, as scripts see them. Only these can make [`page_map`] fail.
 pub(crate) fn extra_map(page: &Page) -> Result<Map, Error> {
     let fail = |e: Box<rhai::EvalAltResult>| {

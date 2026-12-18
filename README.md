@@ -174,6 +174,24 @@ reuben mv content/docs content/guide --dry-run
 It lists every problem that would break the site, such as a script naming the page by its path, and then changes nothing; `--dry-run` prints the plan without making it.
 It reads `reuben.toml` without any environment, so an `ignore` set only in a `reuben.<name>.toml` doesn't apply to it.
 
+## Collections
+
+Every top-level folder of `content/` is a collection, so the pages under `content/blog/` are `collections.blog` in scripts.
+An entry in `[collections]` can span several folders, leave some out and filter what's left:
+
+```toml
+[collections.writing]
+folders = ["blog", "essays"]
+exclude = ["blog/archived"]
+where = "page.featured == true"
+sort = "-date"
+```
+
+That gives `collections.writing` beside `collections.blog` and `collections.essays`, and its tree has one child per folder.
+`where` is a Rhai expression that sees `page`, without `toc` and `collections`, and only Rhai's own functions.
+`page.collection` names the collection of the page's top-level folder, the one its layout comes from.
+`page.collections` lists every collection the page is in.
+
 ## Linking to pages
 
 Link to a page by naming its source file, and Reuben writes the page's real URL into the built site.

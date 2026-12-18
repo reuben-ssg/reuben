@@ -415,7 +415,11 @@ pub fn item_changes(
                         changed.contains(sort)
                     })
                 };
-                if changed.contains("path") || page.memberships.keys.iter().any(sorted_by) {
+                // A `where` can let a page in or leave it out on its own fields.
+                if changed.contains("path")
+                    || changed.contains("collections")
+                    || page.memberships.keys.iter().any(sorted_by)
+                {
                     out.membership = true;
                 }
                 out.fields.append(&mut changed);
