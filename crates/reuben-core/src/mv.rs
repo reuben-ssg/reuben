@@ -1767,12 +1767,13 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         out.problems = problems;
         return out;
     };
-    if moved.is_empty() {
+    let root = site.root.as_path();
+    let is_dir = root.join(&from).is_dir();
+    // A folder moves whole even when nothing in it is a page or a file of its own, such as one of folder scripts.
+    if moved.is_empty() && !is_dir {
         out.problems = problems;
         return out;
     }
-    let root = site.root.as_path();
-    let is_dir = root.join(&from).is_dir();
     out.renames.push((from.clone(), dest.clone()));
     if !is_dir {
         out.renames

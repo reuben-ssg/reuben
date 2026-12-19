@@ -2928,3 +2928,29 @@ fn a_folder_script_named_twice_on_a_path_after_the_move_is_a_problem() {
         ]
     );
 }
+
+#[test]
+fn a_folder_of_scripts_alone_moves() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        (
+            "content/blog/_dir.toml",
+            "scripts = [\"../shared/cards.rhai\"]\n",
+        ),
+        ("content/blog/a.md", &page("")),
+        ("content/shared/cards.rhai", "fn card() { \"c\" }\n"),
+    ]);
+    let plan = ok_plan(&tmp, "content/shared", "content/common");
+    assert_eq!(
+        plan.renames,
+        [(
+            PathBuf::from("content/shared"),
+            PathBuf::from("content/common")
+        )]
+    );
+    assert_eq!(
+        after_edits(&tmp, &plan)["content/blog/_dir.toml"],
+        "scripts = [\"../common/cards.rhai\"]\n"
+    );
+    builds_the_same(tmp.path(), "content/shared", "content/common");
+}
