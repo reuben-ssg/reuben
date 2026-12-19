@@ -887,6 +887,13 @@ fn explaining_a_folder_script_names_its_dir_toml() {
                 if named_by == &["content/blog/_dir.toml", "content/notes/_dir.toml"]),
             "{errors:?}"
         );
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("`content/blog/_dir.toml` and `content/notes/_dir.toml` name it,"),
+            "{}",
+            errors[0]
+        );
     }
 }
 

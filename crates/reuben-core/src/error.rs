@@ -67,8 +67,9 @@ pub enum ErrorKind {
     #[error("`{path}` is ignored by `ignore` (`{glob}`), so the build never reads it")]
     Ignored { path: String, glob: String },
     #[error(
-        "`{path}` is a folder script, not a page: {} names it, so explain a page beneath it to see what it sets",
-        named_by.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(" and ")
+        "`{path}` is a folder script, not a page: {} {} it, so explain a page beneath it to see what it sets",
+        named_by.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(" and "),
+        if named_by.len() == 1 { "names" } else { "name" }
     )]
     FolderScript { path: String, named_by: Vec<String> },
     #[error("internal error: a block placeholder was left in the rendered page")]
