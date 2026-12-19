@@ -1367,9 +1367,11 @@ fn a_pages_url_mv_cant_rewrite_is_a_note() {
     ]);
     let plan = planned(&tmp, "content/a.md", "content/blog/a.md");
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    // Besides the page's own note that it joins the collection `blog`.
     let mut notes: Vec<(String, usize)> = plan
         .notes
         .iter()
+        .filter(|n| !n.text.contains("collections"))
         .map(|n| (n.file.to_string_lossy().into_owned(), n.line))
         .collect();
     notes.sort();
@@ -2651,4 +2653,143 @@ fn a_collection_the_move_would_break_is_a_problem() {
         shown.contains("`[collections.blog]` isn't a folder under content/"),
         "{shown}"
     );
+}
+
+// The Task 7 review's cases.
+
+#[test]
+fn renaming_onto_a_key_another_file_sets_up_is_refused() {
+    let tmp = writing_site("include = [\"more.toml\"]\n\n[collections.blog]\nsort = \"title\"\n");
+    tmp.child("more.toml")
+        .write_str("[collections.posts]\nfolders = [\"essays\"]\n")
+        .unwrap();
+    let plan = planned(&tmp, "content/blog", "content/posts");
+    assert_eq!(
+        names(&plan.problems),
+        ["CollectionKey"],
+        "{:?}",
+        plan.problems
+    );
+    let shown = plan.problems[0].to_string();
+    assert!(
+        shown.starts_with("reuben.toml: `collections.blog`") && shown.contains("in `more.toml`"),
+        "{shown}"
+    );
+    assert!(
+        plan.edits
+            .iter()
+            .all(|e| e.file != Path::new("reuben.toml")),
+        "{:?}",
+        plan.edits
+    );
+}
+
+#[test]
+fn a_value_one_config_writes_hides_none_another_cant_place() {
+    let tmp = writing_site("[collections.writing]\nfolders = [\"blog\"]\n");
+    tmp.child("reuben.prod.toml")
+        .write_str("[collections.writing]\nfolders = [{ include = \"f.toml\" }]\n")
+        .unwrap();
+    tmp.child("f.toml")
+        .write_str("items = [\"blog\", \"essays\"]\n")
+        .unwrap();
+    let plan = planned(&tmp, "content/blog", "content/posts");
+    assert_eq!(
+        names(&plan.problems),
+        ["ConfigValue"],
+        "{:?}",
+        plan.problems
+    );
+    assert!(
+        plan.problems[0]
+            .to_string()
+            .starts_with("reuben.prod.toml: `collections.writing.folders`"),
+        "{}",
+        plan.problems[0]
+    );
+}
+
+#[test]
+fn an_entry_that_would_name_the_wrong_folder_says_to_remove_it() {
+    let tmp = writing_site(
+        "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = [\"blog/archived\"]\n",
+    );
+    let plan = planned(&tmp, "content/blog/archived", "content/past");
+    assert_eq!(
+        names(&plan.problems),
+        ["ConfigValue"],
+        "{:?}",
+        plan.problems
+    );
+    let shown = plan.problems[0].to_string();
+    assert!(
+        shown.contains("`blog/archived` would be `past`, outside every folder")
+            && shown.contains("remove it from `exclude` first"),
+        "{shown}"
+    );
+    let plan = planned(&tmp, "content/essays", "content/blog/essays");
+    assert_eq!(
+        names(&plan.problems),
+        ["ConfigValue"],
+        "{:?}",
+        plan.problems
+    );
+    let shown = plan.problems[0].to_string();
+    assert!(
+        shown.contains("`essays` would be `blog/essays`, inside `blog`")
+            && shown.contains("remove it from `folders` first"),
+        "{shown}"
+    );
+    // Moving inside the collection is fine.
+    ok_plan(&tmp, "content/blog/archived", "content/essays/archived");
+}
+
+#[test]
+fn a_page_moved_into_a_new_folder_joins_its_collection() {
+    let tmp = writing_site("");
+    let plan = ok_plan(&tmp, "content/blog/a.md", "content/notes/a.md");
+    assert!(
+        notes_of(&plan).iter().any(|n| n
+            == "content/notes/a.md:1: is in other collections at its new place: leaves `blog`; joins `notes`"),
+        "{:?}",
+        notes_of(&plan)
+    );
+}
+
+#[test]
+fn a_key_that_cant_be_renamed_is_one_problem() {
+    let tmp = read_by_name(
+        "[collections.blog]\nname = \"blog\"\n\n[collections.posts]\nname = \"p\"\nfolders = [\"blog\"]\n",
+    );
+    let plan = planned(&tmp, "content/blog", "content/posts");
+    assert_eq!(
+        names(&plan.problems),
+        ["CollectionKey"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn comments_and_strings_dont_read_a_collection() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/blog/a.md", &page("")),
+        (
+            "content/blog/a.rhai",
+            "// was collections.blog\nlet s = \"collections.blog\";\n/* collections[\"blog\"] */\nlet t = `${collections.blog.len()}`;\n",
+        ),
+    ]);
+    let plan = planned(&tmp, "content/blog", "content/posts");
+    let MoveProblem::CollectionReadBy { files, .. } = &plan.problems[0] else {
+        panic!("{:?}", plan.problems)
+    };
+    assert_eq!(*files, [(PathBuf::from("content/blog/a.rhai"), 4)]);
+}
+
+#[test]
+fn a_collection_error_the_site_has_is_not_one_the_move_makes() {
+    let tmp = writing_site("[collections.ghost]\nsort = \"title\"\n");
+    let plan = planned(&tmp, "content/blog", "content/posts");
+    assert_eq!(names(&plan.problems), ["LoadError"], "{:?}", plan.problems);
 }

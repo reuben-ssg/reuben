@@ -54,6 +54,7 @@ fn a_dry_run_prints_the_plan_and_changes_nothing() {
         "moved content/a.md -> content/blog/a.md\n\
          content/index.md:5: @/a.md -> @/blog/a.md\n\
          alias /a/ added to content/blog/a.md\n\
+         note: content/blog/a.md:1: is in other collections at its new place: joins `blog`\n\
          note: data/x.toml:1: mentions `/a/`, which moves to `/blog/a/`\n\
          dry run: nothing was changed\n"
     );
