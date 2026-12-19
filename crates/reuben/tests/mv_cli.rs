@@ -236,3 +236,21 @@ fn a_dry_run_prints_each_config_edit() {
          dry run: nothing was changed\n"
     );
 }
+
+#[test]
+fn only_the_path_outside_the_site_is_blamed() {
+    let tmp = two_pages();
+    let outside = TempDir::new().unwrap();
+    let stray = outside.path().join("x.md");
+    std::fs::write(&stray, "x").unwrap();
+    let assert = reuben()
+        .args(["mv", "--dry-run", "--root"])
+        .arg(tmp.path())
+        .arg(&stray)
+        .arg(tmp.path().join("content/blog/a.md"))
+        .assert()
+        .failure();
+    let (_, stderr) = output(&assert);
+    assert!(stderr.contains("x.md"), "{stderr}");
+    assert!(!stderr.contains("blog/a.md"), "{stderr}");
+}

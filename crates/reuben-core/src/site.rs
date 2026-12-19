@@ -3135,7 +3135,8 @@ fn sidecar_scripts(
                 file,
                 ErrorKind::Config(format!(
                     "`scripts`: `{}` is the sidecar of `{}`; a folder script can't also be a page's sidecar, so rename it",
-                    shown(script).display(),
+                    // The page's own sidecar is the same file, named as the site walk found it.
+                    shown(page.sidecar.as_deref().unwrap_or(script)).display(),
                     Path::new("content").join(&page.rel).display()
                 )),
             ));

@@ -400,9 +400,11 @@ fn site_paths(root: &Path, from: &Path, to: &Path) -> (PathBuf, PathBuf) {
                 .iter()
                 .find_map(|r| p.strip_prefix(r).ok().map(Path::to_path_buf))
         };
-        if let (Some(f), Some(t)) = (inside(from), inside(to)) {
-            return (f, t);
-        }
+        // Each on its own, so only one outside the site is reported.
+        return (
+            inside(from).unwrap_or_else(|| from.to_path_buf()),
+            inside(to).unwrap_or_else(|| to.to_path_buf()),
+        );
     }
     let as_given = (from.to_path_buf(), to.to_path_buf());
     let (Ok(root), Ok(cwd)) = (root.canonicalize(), std::env::current_dir()) else {

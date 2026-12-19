@@ -716,6 +716,29 @@ fn a_clash_is_reported_beside_an_entry_that_fails() {
 }
 
 #[test]
+fn a_clash_is_reported_beside_a_config_error() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("[collections.a]\nname = \"x\"\nsort = 3\nfolders = [\"blog\"]\n[collections.b]\nname = \"x\"\nfolders = [\"blog\"]\n")
+        .unwrap();
+    tmp.child("content/blog/a.md").write_str(&md("A")).unwrap();
+    let root = format!("{}/", tmp.path().display());
+    let messages: Vec<String> = Site::load(tmp.path())
+        .unwrap_err()
+        .iter()
+        .map(|e| e.to_string().replace(&root, ""))
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages.iter().any(|m| m.contains("sort")), "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m
+            == "reuben.toml: config: two collections are named \"x\": \
+            `[collections.a]` and `[collections.b]`; give one another `name`"),
+        "{messages:?}"
+    );
+}
+
+#[test]
 fn a_clash_with_a_folder_is_named_by_the_build() {
     let tmp = TempDir::new().unwrap();
     tmp.child("reuben.toml")

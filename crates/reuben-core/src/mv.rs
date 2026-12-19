@@ -146,9 +146,10 @@ pub enum MoveProblem {
     #[error("after the move, {0}")]
     WouldCollide(Error),
     #[error(
-        "`{}` is a draft after the move, which the build leaves out, but {} link to it",
+        "`{}` is a draft after the move, which the build leaves out, but {} {} to it",
         slashed(page),
-        linked_from.iter().map(|p| format!("`{}`", slashed(p))).collect::<Vec<_>>().join(", ")
+        linked_from.iter().map(|p| format!("`{}`", slashed(p))).collect::<Vec<_>>().join(", "),
+        if linked_from.len() == 1 { "links" } else { "link" }
     )]
     Draft {
         page: PathBuf,

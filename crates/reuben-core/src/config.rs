@@ -1,6 +1,6 @@
 //! Site configuration from `reuben.toml`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use reuben_a11y::{Rule, RuleSet};
@@ -399,6 +399,8 @@ fn finish(
         }),
     };
     if !errors.is_empty() {
+        // A config that loads has its clashes reported with the collections; one that doesn't still gets them.
+        errors.extend(raw_clashes(&layered, &path));
         return Err(errors);
     }
     Ok(Config {
@@ -508,6 +510,36 @@ fn failures(
         found.push((at, error));
     }
     found
+}
+
+/// Two `[collections]` entries with one public name, read from the merged values, so an entry that fails to parse
+/// hides no clash.
+fn raw_clashes(layered: &Layered, path: &Path) -> Vec<Error> {
+    let Some(Value::Object(collections)) = layered.value.get("collections") else {
+        return Vec::new();
+    };
+    let mut first: HashMap<&str, &String> = HashMap::new();
+    let mut out = Vec::new();
+    for (key, entry) in collections {
+        let named = entry.get("name").and_then(Value::as_str);
+        let name = named.unwrap_or(key);
+        let Some(prev) = first.get(name).copied() else {
+            first.insert(name, key);
+            continue;
+        };
+        let at = if named.is_some() { key } else { prev };
+        let blamed = blame_at(layered, &format!("collections.{at}.name"))
+            .unwrap_or_else(|| path.to_path_buf());
+        out.push(Error::new(
+            blamed,
+            crate::collections::clash_message(
+                name,
+                &crate::collections::entry_shown(prev),
+                &crate::collections::entry_shown(key),
+            ),
+        ));
+    }
+    out
 }
 
 /// The checks on `[collections]` that need no files: each `folders` and `exclude` entry is a plain path under

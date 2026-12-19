@@ -1162,6 +1162,10 @@ fn a_linked_page_mustnt_move_into_a_draft_folder() {
         }
         p => panic!("{p:?}"),
     }
+    assert_eq!(
+        plan.problems[0].to_string(),
+        "`content/a.md` is a draft after the move, which the build leaves out, but `content/index.md` links to it"
+    );
     // Out of one is fine, and so is a page nothing links to.
     assert!(
         planned(&tmp, "content/wip/b.md", "content/b.md")

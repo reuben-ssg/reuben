@@ -555,7 +555,7 @@ fn configured_clashes(root: &Path, config: &Config) -> Vec<Error> {
     errors
 }
 
-fn entry_shown(key: &str) -> String {
+pub(crate) fn entry_shown(key: &str) -> String {
     format!("`[collections.{}]`", crate::config::dotted(&[key]))
 }
 
@@ -566,7 +566,7 @@ fn shown(def: &Def) -> String {
     }
 }
 
-fn clash_message(name: &str, a: &str, b: &str) -> ErrorKind {
+pub(crate) fn clash_message(name: &str, a: &str, b: &str) -> ErrorKind {
     ErrorKind::Config(format!(
         "two collections are named \"{name}\": {a} and {b}; give one another `name`"
     ))

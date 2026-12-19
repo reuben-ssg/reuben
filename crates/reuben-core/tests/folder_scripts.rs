@@ -870,3 +870,24 @@ fn a_sidecar_in_a_list_with_a_bad_entry_is_reported_too() {
         "{messages:#?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_sidecar_script_is_named_from_the_root_through_a_link() {
+    let tmp = site(&[
+        ("content/blog/_dir.toml", "scripts = [\"a.rhai\"]\n"),
+        ("content/blog/a.md", &md("A")),
+        ("content/blog/a.rhai", "let a = 1;\n"),
+    ]);
+    let outer = TempDir::new().unwrap();
+    let link = outer.path().join("site");
+    std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+    let site = Site::load(&link).unwrap();
+    let shown: Vec<String> = site.load_errors.iter().map(|e| e.to_string()).collect();
+    assert!(
+        shown
+            .iter()
+            .any(|m| m.contains("`content/blog/a.rhai` is the sidecar of `content/blog/a.md`")),
+        "{shown:#?}"
+    );
+}
