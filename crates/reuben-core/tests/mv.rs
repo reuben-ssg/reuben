@@ -2954,3 +2954,20 @@ fn a_folder_of_scripts_alone_moves() {
     );
     builds_the_same(tmp.path(), "content/shared", "content/common");
 }
+
+#[test]
+fn a_destination_that_exists_is_named_once() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/blog/b.md", &page("")),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/blog/b.md");
+    assert_eq!(
+        plan.problems
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>(),
+        ["`content/a.md` can't move to `content/blog/b.md`, which exists"]
+    );
+}

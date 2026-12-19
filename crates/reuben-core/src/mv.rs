@@ -86,12 +86,14 @@ pub enum MoveProblem {
     OtherDevice { from: PathBuf, to: PathBuf },
     #[error("`{}` can't move into itself, at `{}`", slashed(from), slashed(to))]
     IntoItself { from: PathBuf, to: PathBuf },
-    #[error(
-        "`{}` would replace `{}`, which exists",
-        slashed(path),
-        slashed(existing)
-    )]
-    DestinationExists { path: PathBuf, existing: PathBuf },
+    /// What moves to `path`, or nothing for a sidecar a moved page would gain, finds `existing` there, which is
+    /// `path` itself or a name for it in another case.
+    #[error("{}", exists_message(from, path, existing))]
+    DestinationExists {
+        from: PathBuf,
+        path: PathBuf,
+        existing: PathBuf,
+    },
     #[error("`{}` is already where it would move to", slashed(path))]
     SamePlace { path: PathBuf },
     #[error(
@@ -226,6 +228,17 @@ pub enum MoveProblem {
         script: PathBuf,
         outer: PathBuf,
     },
+}
+
+fn exists_message(from: &Path, path: &Path, existing: &Path) -> String {
+    let there = match existing == path {
+        true => format!("`{}`, which exists", slashed(path)),
+        false => format!("`{}`, where `{}` exists", slashed(path), slashed(existing)),
+    };
+    match from.as_os_str().is_empty() {
+        true => format!("a moved page's sidecar would be {there}"),
+        false => format!("`{}` can't move to {there}", slashed(from)),
+    }
 }
 
 /// The message for a collection that scripts read by `name`, which the move renames to `new` or removes.
@@ -567,6 +580,7 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
                 script: existing,
             }),
             _ => problems.push(MoveProblem::DestinationExists {
+                from: source,
                 path: target,
                 existing,
             }),
