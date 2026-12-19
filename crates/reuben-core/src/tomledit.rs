@@ -27,16 +27,30 @@ struct ScalarAt {
     string: Option<String>,
 }
 
+/// A list as written: the key it is set at, each item's bytes, and the bytes of the `,` after each item, if any.
+struct ArrayAt {
+    path: Vec<String>,
+    items: Vec<Range<usize>>,
+    commas: Vec<Option<Range<usize>>>,
+}
+
 enum Frame {
-    /// The top level, a `[table]`'s body or an inline table: its path, the dotted key being read, and the key the
-    /// next value is set at.
+    /// The top level, a `[table]`'s body or an inline table: its path, the dotted key being read, the key the next
+    /// value is set at, and where an inline table opened.
     Table {
         path: Vec<String>,
         keys: Vec<String>,
         value: Option<Vec<String>>,
+        open: usize,
     },
-    /// A list: the path it is set at, and the index of the item being read.
-    Array { path: Vec<String>, index: usize },
+    /// A list: the path it is set at, the index of the item being read, where it opened, and its items so far.
+    Array {
+        path: Vec<String>,
+        index: usize,
+        open: usize,
+        items: Vec<Range<usize>>,
+        commas: Vec<Option<Range<usize>>>,
+    },
 }
 
 /// Walks the parser's events, keeping where each key and scalar is.
@@ -47,6 +61,7 @@ struct Walk<'s> {
     stack: Vec<Frame>,
     keys: Vec<KeyAt>,
     scalars: Vec<ScalarAt>,
+    arrays: Vec<ArrayAt>,
 }
 
 impl<'s> Walk<'s> {
@@ -60,9 +75,11 @@ impl<'s> Walk<'s> {
                 path: Vec::new(),
                 keys: Vec::new(),
                 value: None,
+                open: 0,
             }],
             keys: Vec::new(),
             scalars: Vec::new(),
+            arrays: Vec::new(),
         };
         let mut errors: Vec<toml_parser::ParseError> = Vec::new();
         toml_parser::parser::parse_document(&tokens, &mut walk, &mut errors);
@@ -87,7 +104,7 @@ impl<'s> Walk<'s> {
     /// Where the value now being read goes: the key it is set at, and its index in a list.
     fn place(&mut self) -> (Vec<String>, Option<usize>) {
         match self.stack.last_mut() {
-            Some(Frame::Array { path, index }) => (path.clone(), Some(*index)),
+            Some(Frame::Array { path, index, .. }) => (path.clone(), Some(*index)),
             Some(Frame::Table { value, .. }) => (value.take().unwrap_or_default(), None),
             None => (Vec::new(), None),
         }
@@ -108,7 +125,16 @@ impl<'s> Walk<'s> {
             path,
             keys: Vec::new(),
             value: None,
+            open: 0,
         }];
+    }
+
+    /// Notes `span` as an item of the list being read, if a list is.
+    fn item(&mut self, span: Range<usize>) {
+        if let Some(Frame::Array { items, commas, .. }) = self.stack.last_mut() {
+            items.push(span);
+            commas.push(None);
+        }
     }
 }
 
@@ -129,28 +155,51 @@ impl EventReceiver for Walk<'_> {
         self.header_closed();
     }
 
-    fn inline_table_open(&mut self, _: Span, _: &mut dyn ErrorSink) -> bool {
+    fn inline_table_open(&mut self, span: Span, _: &mut dyn ErrorSink) -> bool {
         let path = self.opened();
         self.stack.push(Frame::Table {
             path,
             keys: Vec::new(),
             value: None,
+            open: span.start(),
         });
         true
     }
 
-    fn inline_table_close(&mut self, _: Span, _: &mut dyn ErrorSink) {
-        self.stack.pop();
+    fn inline_table_close(&mut self, span: Span, _: &mut dyn ErrorSink) {
+        if let Some(Frame::Table { open, .. }) = self.stack.pop() {
+            self.item(open..span.end());
+        }
     }
 
-    fn array_open(&mut self, _: Span, _: &mut dyn ErrorSink) -> bool {
+    fn array_open(&mut self, span: Span, _: &mut dyn ErrorSink) -> bool {
         let path = self.opened();
-        self.stack.push(Frame::Array { path, index: 0 });
+        self.stack.push(Frame::Array {
+            path,
+            index: 0,
+            open: span.start(),
+            items: Vec::new(),
+            commas: Vec::new(),
+        });
         true
     }
 
-    fn array_close(&mut self, _: Span, _: &mut dyn ErrorSink) {
-        self.stack.pop();
+    fn array_close(&mut self, span: Span, _: &mut dyn ErrorSink) {
+        if let Some(Frame::Array {
+            path,
+            open,
+            items,
+            commas,
+            ..
+        }) = self.stack.pop()
+        {
+            self.arrays.push(ArrayAt {
+                path,
+                items,
+                commas,
+            });
+            self.item(open..span.end());
+        }
     }
 
     fn simple_key(&mut self, span: Span, encoding: Option<Encoding>, _: &mut dyn ErrorSink) {
@@ -174,7 +223,10 @@ impl EventReceiver for Walk<'_> {
     }
 
     fn key_val_sep(&mut self, _: Span, _: &mut dyn ErrorSink) {
-        if let Some(Frame::Table { path, keys, value }) = self.stack.last_mut() {
+        if let Some(Frame::Table {
+            path, keys, value, ..
+        }) = self.stack.last_mut()
+        {
             let mut at = path.clone();
             at.append(keys);
             *value = Some(at);
@@ -184,6 +236,7 @@ impl EventReceiver for Walk<'_> {
     fn scalar(&mut self, span: Span, encoding: Option<Encoding>, _: &mut dyn ErrorSink) {
         let (path, index) = self.place();
         let string = encoding.map(|_| self.decoded(span, encoding, false));
+        self.item(span.start()..span.end());
         self.scalars.push(ScalarAt {
             path,
             index,
@@ -193,9 +246,12 @@ impl EventReceiver for Walk<'_> {
         });
     }
 
-    fn value_sep(&mut self, _: Span, _: &mut dyn ErrorSink) {
-        if let Some(Frame::Array { index, .. }) = self.stack.last_mut() {
+    fn value_sep(&mut self, span: Span, _: &mut dyn ErrorSink) {
+        if let Some(Frame::Array { index, commas, .. }) = self.stack.last_mut() {
             *index += 1;
+            if let Some(last) = commas.last_mut() {
+                *last = Some(span.start()..span.end());
+            }
         }
     }
 }
@@ -212,6 +268,16 @@ pub(crate) fn strings_at(text: &str, path: &[&str]) -> Option<Vec<Option<String>
     )
 }
 
+/// The line, from 1, that item `index` of the list set at `path` is written on.
+pub(crate) fn item_line(text: &str, path: &[String], index: usize) -> Option<usize> {
+    let walk = Walk::of(text).ok()?;
+    let found = walk
+        .scalars
+        .iter()
+        .find(|s| s.path == path && s.index == Some(index))?;
+    Some(text[..found.span.start].matches('\n').count() + 1)
+}
+
 /// Whether anything is set at `path` in `text`.
 pub(crate) fn is_set(text: &str, path: &[&str]) -> bool {
     parse(text).is_ok_and(|v| value_at(&v, path).is_some())
@@ -223,14 +289,35 @@ pub(crate) fn replace_strings(
     text: &str,
     edits: &[(Vec<String>, usize, String)],
 ) -> Result<Vec<TextEdit>, String> {
+    edit_lists(text, edits, &[])
+}
+
+/// Replaces strings in lists as [`replace_strings`] does and removes items, given as (the key the list is set at, the
+/// item's index), with the `,` that goes with each: an item on lines of its own goes with its lines, comments on them
+/// included. The edits are made at once, so the result is checked as a whole. Indexes are those of the text as it is.
+pub(crate) fn edit_lists(
+    text: &str,
+    replace: &[(Vec<String>, usize, String)],
+    remove: &[(Vec<String>, usize)],
+) -> Result<Vec<TextEdit>, String> {
     let walk = Walk::of(text)?;
     let mut expected = parse(text)?;
+    let mut out = replace_into(&walk, &mut expected, replace)?;
+    out.extend(remove_into(text, &walk, &mut expected, remove)?);
+    verified(text, &out, &expected)?;
+    Ok(out)
+}
+
+fn replace_into(
+    walk: &Walk,
+    expected: &mut toml::Value,
+    edits: &[(Vec<String>, usize, String)],
+) -> Result<Vec<TextEdit>, String> {
     let mut out = Vec::new();
     for (path, index, new) in edits {
         let shown = crate::config::dotted(&path.iter().map(String::as_str).collect::<Vec<_>>());
         let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-        let Some(list) = value_at_mut(&mut expected, &refs).and_then(toml::Value::as_array_mut)
-        else {
+        let Some(list) = value_at_mut(expected, &refs).and_then(toml::Value::as_array_mut) else {
             return Err(format!("`{shown}` isn't a list here"));
         };
         let Some(item) = list.get_mut(*index) else {
@@ -247,8 +334,83 @@ pub(crate) fn replace_strings(
             .ok_or_else(|| format!("item {} of `{shown}` isn't written here", index + 1))?;
         out.push((found.span.clone(), quoted(new, found.encoding)));
     }
-    verified(text, &out, &expected)?;
     Ok(out)
+}
+
+fn remove_into(
+    text: &str,
+    walk: &Walk,
+    expected: &mut toml::Value,
+    removals: &[(Vec<String>, usize)],
+) -> Result<Vec<TextEdit>, String> {
+    let mut paths: Vec<&Vec<String>> = removals.iter().map(|(p, _)| p).collect();
+    paths.sort();
+    paths.dedup();
+    let mut out = Vec::new();
+    for path in paths {
+        let shown = crate::config::dotted(&path.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut gone: Vec<usize> = removals
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, i)| *i)
+            .collect();
+        gone.sort();
+        gone.dedup();
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        let Some(list) = value_at_mut(expected, &refs).and_then(toml::Value::as_array_mut) else {
+            return Err(format!("`{shown}` isn't a list here"));
+        };
+        let array = walk
+            .arrays
+            .iter()
+            .find(|a| a.path == *path && a.items.len() == list.len())
+            .ok_or_else(|| format!("`{shown}` isn't written here"))?;
+        for i in gone.iter().rev() {
+            if *i >= list.len() {
+                return Err(format!("`{shown}` has no item {}", i + 1));
+            }
+            list.remove(*i);
+        }
+        // Each run of neighbouring items goes in one edit.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &i in &gone {
+            match runs.last_mut() {
+                Some((_, end)) if *end + 1 == i => *end = i,
+                _ => runs.push((i, i)),
+            }
+        }
+        for (first, last) in runs {
+            out.push((removed_range(text, array, first, last), String::new()));
+        }
+    }
+    Ok(out)
+}
+
+/// The bytes that removing items `first` to `last` of `array` takes out of `text`.
+fn removed_range(text: &str, array: &ArrayAt, first: usize, last: usize) -> Range<usize> {
+    let start = array.items[first].start;
+    let end = array.commas[last]
+        .as_ref()
+        .map_or(array.items[last].end, |c| c.end);
+    // On lines of their own, the whole lines go, with any comment after them.
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[end..].find('\n').map(|i| end + i + 1);
+    let rest = line_end.map_or(&text[end..], |e| &text[end..e]);
+    let alone = text[line_start..start].trim().is_empty()
+        && (rest.trim().is_empty() || rest.trim_start().starts_with('#'));
+    if alone
+        && array.commas[last].is_some()
+        && let Some(line_end) = line_end
+    {
+        return line_start..line_end;
+    }
+    match (array.items.get(last + 1), first.checked_sub(1)) {
+        // Up to the next item.
+        (Some(next), _) => start..next.start,
+        // The last items go with the `,` before them.
+        (None, Some(prev)) => array.items[prev].end..end,
+        (None, None) => start..end,
+    }
 }
 
 /// Renames the table at `path` to `new`, its last name, wherever its key is written: in `[a.b]` headers, the headers
@@ -527,6 +689,81 @@ mod tests {
         assert!(err.contains("more than that value"), "{err}");
         let err = verified(text, &[(5..8, "\"y".into())], &expected).unwrap_err();
         assert!(err.contains("once edited"), "{err}");
+    }
+
+    fn removed(text: &str, removals: &[(&[&str], usize)]) -> Result<String, String> {
+        let removals: Vec<(Vec<String>, usize)> = removals
+            .iter()
+            .map(|(p, i)| (p.iter().map(|s| s.to_string()).collect(), *i))
+            .collect();
+        edit_lists(text, &[], &removals).map(|e| applied(text, &e))
+    }
+
+    #[test]
+    fn items_are_removed_with_their_commas() {
+        let text = "a = [\"x\", \"y\", \"z\"]\n";
+        assert_eq!(
+            removed(text, &[(&["a"], 0)]).unwrap(),
+            "a = [\"y\", \"z\"]\n"
+        );
+        assert_eq!(
+            removed(text, &[(&["a"], 1)]).unwrap(),
+            "a = [\"x\", \"z\"]\n"
+        );
+        assert_eq!(
+            removed(text, &[(&["a"], 2)]).unwrap(),
+            "a = [\"x\", \"y\"]\n"
+        );
+        assert_eq!(
+            removed(text, &[(&["a"], 1), (&["a"], 2)]).unwrap(),
+            "a = [\"x\"]\n"
+        );
+        assert_eq!(
+            removed(text, &[(&["a"], 0), (&["a"], 2)]).unwrap(),
+            "a = [\"y\"]\n"
+        );
+        assert_eq!(
+            removed(text, &[(&["a"], 0), (&["a"], 1), (&["a"], 2)]).unwrap(),
+            "a = []\n"
+        );
+        assert_eq!(removed("a = ['x',]\n", &[(&["a"], 0)]).unwrap(), "a = []\n");
+        // A list inside the list is an item too.
+        assert_eq!(
+            removed("a = [[1], \"y\"]\n", &[(&["a"], 0)]).unwrap(),
+            "a = [\"y\"]\n"
+        );
+    }
+
+    #[test]
+    fn an_item_on_its_own_line_goes_with_the_line() {
+        let text = "[c]\nexclude = [\n  \"x\", # the first\n  # about y\n  \"y\",\n]\nb = 1\n";
+        assert_eq!(
+            removed(text, &[(&["c", "exclude"], 0)]).unwrap(),
+            "[c]\nexclude = [\n  # about y\n  \"y\",\n]\nb = 1\n"
+        );
+        assert_eq!(
+            removed(text, &[(&["c", "exclude"], 1)]).unwrap(),
+            "[c]\nexclude = [\n  \"x\", # the first\n  # about y\n]\nb = 1\n"
+        );
+        // Without a trailing `,`, the last item takes the one before it.
+        let text = "a = [\n  \"x\",\n  \"y\"\n]\n";
+        assert_eq!(
+            removed(text, &[(&["a"], 1)]).unwrap(),
+            "a = [\n  \"x\"\n]\n"
+        );
+        let text = "a = [\r\n  \"x\",\r\n  \"y\",\r\n]\r\n";
+        assert_eq!(
+            removed(text, &[(&["a"], 0)]).unwrap(),
+            "a = [\r\n  \"y\",\r\n]\r\n"
+        );
+    }
+
+    #[test]
+    fn a_removal_that_cant_be_made_is_refused() {
+        let err = removed("a = [\"x\"]\n", &[(&["a"], 1)]).unwrap_err();
+        assert!(err.contains("no item 2"), "{err}");
+        let err = removed("a = 1\n", &[(&["a"], 0)]).unwrap_err();
+        assert!(err.contains("isn't a list"), "{err}");
     }
 
     #[test]

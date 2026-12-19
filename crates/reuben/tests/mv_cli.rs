@@ -54,7 +54,6 @@ fn a_dry_run_prints_the_plan_and_changes_nothing() {
         "moved content/a.md -> content/blog/a.md\n\
          content/index.md:5: @/a.md -> @/blog/a.md\n\
          alias /a/ added to content/blog/a.md\n\
-         note: content/blog/a.md:1: is in other collections at its new place: joins `blog`\n\
          note: data/x.toml:1: mentions `/a/`, which moves to `/blog/a/`\n\
          dry run: nothing was changed\n"
     );
@@ -166,6 +165,41 @@ fn absolute_paths_in_the_site_work_and_errors_leave_off_the_root() {
 }
 
 #[test]
+fn a_dry_run_prints_each_entry_it_removes() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\"]\nexclude = [\"blog/drafts\", \"blog/notes\"]\n",
+        ),
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &fm("")),
+        ("content/blog/drafts/b.md", &fm("")),
+        ("content/blog/notes/c.md", &fm("")),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/blog/drafts",
+            "content/drafts",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/blog/drafts -> content/drafts\n\
+         reuben.toml:3: \"blog/drafts\" removed\n\
+         alias /blog/drafts/b/ added to content/drafts/b.md\n\
+         note: reuben.toml:3: `blog/drafts` leaves `exclude` of `writing`, since `drafts` is outside every folder of \
+         `writing`\n\
+         dry run: nothing was changed\n"
+    );
+}
+
+#[test]
 fn a_dry_run_prints_each_config_edit() {
     let tmp = site(&[
         (
@@ -199,7 +233,6 @@ fn a_dry_run_prints_each_config_edit() {
          content/blog/_dir.toml:1: \"../shared/x.rhai\" -> \"../../shared/x.rhai\"\n\
          reuben.toml:4: \"blog\" -> \"notes/blog\"\n\
          alias /blog/a/ added to content/notes/blog/a.md\n\
-         note: content/notes/blog/a.md:1: is in other collections at its new place: leaves `blog`; joins `notes`\n\
          dry run: nothing was changed\n"
     );
 }

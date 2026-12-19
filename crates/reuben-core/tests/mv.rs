@@ -2536,15 +2536,21 @@ fn a_page_leaving_a_collection_gets_a_note() {
         ("content/index.md", &page("")),
         ("content/blog/a.md", &page("")),
         ("content/docs/d.md", &page("")),
+        (
+            "layouts/default.html",
+            "<main>{{ page.content }}</main>\n{{ collections.blog.len() }} {{ collections[\"docs\"].len() }}\n",
+        ),
     ]);
     let plan = ok_plan(&tmp, "content/blog/a.md", "content/docs/a.md");
     assert!(
         notes_of(&plan).iter().any(|n| n
-            == "content/docs/a.md:1: is in other collections at its new place: leaves `blog`, `writing`; joins `docs`"),
+            == "content/docs/a.md:1: is in other collections at its new place: leaves `blog` (read at \
+                layouts/default.html:2), `writing`; joins `docs` (read at layouts/default.html:2)"),
         "{:?}",
         notes_of(&plan)
     );
     // A folder that moves with its collection keeps every page in it.
+    std::fs::remove_file(tmp.path().join("layouts/default.html")).unwrap();
     let plan = ok_plan(&tmp, "content/blog", "content/posts");
     assert!(
         !notes_of(&plan).iter().any(|n| n.contains("collections")),
@@ -2710,47 +2716,89 @@ fn a_value_one_config_writes_hides_none_another_cant_place() {
 }
 
 #[test]
-fn an_entry_that_would_name_the_wrong_folder_says_to_remove_it() {
-    let tmp = writing_site(
-        "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = [\"blog/archived\"]\n",
-    );
-    let plan = planned(&tmp, "content/blog/archived", "content/past");
+fn an_entry_that_would_name_the_wrong_folder_is_removed() {
+    let config = "[collections.writing]\nfolders = [\n  \"blog\",\n  \"essays\", # the essays\n]\nexclude = [\"blog/archived\", \"blog/drafts\"]\n";
+    let site = || {
+        let tmp = writing_site(config);
+        tmp.child("content/blog/drafts/c.md")
+            .write_str(&page(""))
+            .unwrap();
+        tmp
+    };
+    let tmp = site();
+    let plan = ok_plan(&tmp, "content/blog/archived", "content/past");
     assert_eq!(
-        names(&plan.problems),
-        ["ConfigValue"],
-        "{:?}",
-        plan.problems
+        after_edits(&tmp, &plan)["reuben.toml"],
+        "[collections.writing]\nfolders = [\n  \"blog\",\n  \"essays\", # the essays\n]\nexclude = [\"blog/drafts\"]\n"
     );
-    let shown = plan.problems[0].to_string();
-    assert!(
-        shown.contains("`blog/archived` would be `past`, outside every folder")
-            && shown.contains("remove it from `exclude` first"),
-        "{shown}"
-    );
-    let plan = planned(&tmp, "content/essays", "content/blog/essays");
     assert_eq!(
-        names(&plan.problems),
-        ["ConfigValue"],
-        "{:?}",
-        plan.problems
+        notes_of(&plan),
+        [
+            "reuben.toml:6: `blog/archived` leaves `exclude` of `writing`, since `past` is outside every folder of `writing`"
+        ]
     );
-    let shown = plan.problems[0].to_string();
-    assert!(
-        shown.contains("`essays` would be `blog/essays`, inside `blog`")
-            && shown.contains("remove it from `folders` first"),
-        "{shown}"
+    let plan = ok_plan(&tmp, "content/essays", "content/blog/essays");
+    assert_eq!(
+        after_edits(&tmp, &plan)["reuben.toml"],
+        "[collections.writing]\nfolders = [\n  \"blog\",\n]\nexclude = [\"blog/archived\", \"blog/drafts\"]\n"
     );
-    // Moving inside the collection is fine.
-    ok_plan(&tmp, "content/blog/archived", "content/essays/archived");
+    assert_eq!(
+        notes_of(&plan),
+        [
+            "reuben.toml:4: `essays` leaves `folders` of `writing`, since `blog/essays` is inside `blog`, which `writing` spans already"
+        ]
+    );
+    // The site as the move leaves it builds.
+    plan.apply(tmp.path()).unwrap();
+    built(tmp.path(), "after");
+    // Moving inside the collection removes nothing.
+    let tmp = site();
+    let plan = ok_plan(&tmp, "content/blog/archived", "content/essays/archived");
+    assert!(notes_of(&plan).is_empty(), "{:?}", notes_of(&plan));
+    // Neighbours that go together get a note each, at the line each was on.
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\"]\nexclude = [\n  \"blog/x/one\",\n  \"blog/x/two\",\n]\n",
+        ),
+        ("content/index.md", &page("")),
+        ("content/blog/a.md", &page("")),
+        ("content/blog/x/one/b.md", &page("")),
+        ("content/blog/x/two/c.md", &page("")),
+    ]);
+    let plan = ok_plan(&tmp, "content/blog/x", "content/x");
+    assert_eq!(
+        after_edits(&tmp, &plan)["reuben.toml"],
+        "[collections.writing]\nfolders = [\"blog\"]\nexclude = [\n]\n"
+    );
+    assert_eq!(
+        notes_of(&plan),
+        [
+            "reuben.toml:4: `blog/x/one` leaves `exclude` of `writing`, since `x/one` is outside every folder of `writing`",
+            "reuben.toml:5: `blog/x/two` leaves `exclude` of `writing`, since `x/two` is outside every folder of `writing`",
+        ]
+    );
 }
 
 #[test]
 fn a_page_moved_into_a_new_folder_joins_its_collection() {
+    // A folder's own collection that nothing reads by name is no news.
     let tmp = writing_site("");
     let plan = ok_plan(&tmp, "content/blog/a.md", "content/notes/a.md");
     assert!(
+        !notes_of(&plan).iter().any(|n| n.contains("collections")),
+        "{:?}",
+        notes_of(&plan)
+    );
+    // One a script reads is, at the script's place after the move.
+    tmp.child("content/blog/a.rhai")
+        .write_str("let n = collections.notes;\n")
+        .unwrap();
+    let plan = ok_plan(&tmp, "content/blog/a.md", "content/notes/a.md");
+    assert!(
         notes_of(&plan).iter().any(|n| n
-            == "content/notes/a.md:1: is in other collections at its new place: leaves `blog`; joins `notes`"),
+            == "content/notes/a.md:1: is in other collections at its new place: joins `notes` (read at \
+                content/notes/a.rhai:1)"),
         "{:?}",
         notes_of(&plan)
     );

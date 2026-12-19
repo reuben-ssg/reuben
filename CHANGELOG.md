@@ -40,7 +40,9 @@ A file that changed, or a destination that appeared, between planning and moving
 If a rename fails, the renames and folders made before it are undone, so the site is as it was; if an edited file can't be put in place, every other one still is, and the error names where each waiting file is.
 Paths are relative to the site root, or to the current folder when it is inside the site, or absolute inside the site, and moving into an existing folder works as `mv` does.
 `reuben mv` rewrites `folders` and `exclude` in `[collections]`, in whichever config file sets them, and `scripts` in each `_dir.toml`, and renames the `[collections.<folder>]` entry of a top-level folder it moves; a move that would rename a collection that scripts read by name is refused, with the fix.
-A moved page that runs other folder scripts, or is in other collections, at its new place gets a note, and a page can't move beside a folder script of its own name, which would become its sidecar.
+An `exclude` entry that the move would put outside every folder of its collection, or a `folders` entry it would put inside another one, is removed, with a note.
+A moved page that runs other folder scripts at its new place gets a note, and so does one that leaves or joins a collection set up in `[collections]` or read by name, with where it is read.
+A page can't move beside a folder script of its own name, which would become its sidecar.
 
 A table whose only key is `include`, anywhere below a config file's top level, is replaced by the TOML file it names, as in `menu = { include = "menus.toml" }` in `[params]` or `[collections]`.
 As a list item, the file's table becomes the item, or a file holding only `items = [...]` supplies several items at that point.

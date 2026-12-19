@@ -1001,6 +1001,8 @@ struct CollectionPlan {
     renamed: Option<(String, String)>,
     /// The key of a moved top folder's collection that can't be renamed, which a problem already names.
     rename_failed: Option<String>,
+    /// A note for each entry the move removes.
+    notes: Vec<Note>,
 }
 
 /// The edits that keep `[collections]` naming the folders a move takes elsewhere, in whichever config file sets
@@ -1014,6 +1016,7 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
         config: site.config.clone(),
         renamed: None,
         rename_failed: None,
+        notes: Vec::new(),
     };
     let (Ok(from_c), Ok(dest_c)) = (from.strip_prefix("content"), dest.strip_prefix("content"))
     else {
@@ -1044,7 +1047,7 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
     let mut keys: Vec<&String> = configs.iter().flat_map(|c| c.collections.keys()).collect();
     keys.sort();
     keys.dedup();
-    // Each (file, key, field, value) an edit rewrites.
+    // Each (file, key, field, value) an edit rewrites or removes.
     let mut placed: HashSet<(PathBuf, String, &str, String)> = HashSet::new();
     let mut key_renamed = false;
     let mut key_failed = false;
@@ -1066,11 +1069,62 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
             ),
         });
     }
+    let key_after = |key: &str| match &rename {
+        Some((prev, new)) if prev == key => new.clone(),
+        _ => key.to_string(),
+    };
+    // Each (file, key, field, value) that would name the wrong folder once rewritten, so it goes, with why: an
+    // `exclude` entry outside every folder of its collection, or a `folders` entry inside another one.
+    let mut dropped: HashMap<(PathBuf, String, &str, String), String> = HashMap::new();
+    for config in &configs {
+        for (key, entry) in &config.collections {
+            let folder =
+                |v: &str| crate::collections::content_path(&rewrite(v).unwrap_or(v.into())).ok();
+            let folders_after: Vec<PathBuf> = match &entry.folders {
+                Some(list) => list.iter().filter_map(|v| folder(v)).collect(),
+                None => vec![PathBuf::from(key_after(key))],
+            };
+            let lists = [
+                ("folders", entry.folders.as_deref().unwrap_or_default()),
+                ("exclude", entry.exclude.as_slice()),
+            ];
+            for (field, values) in lists {
+                let file = rel(&config.blame(root, &format!("collections.{key}.{field}")));
+                for v in values {
+                    let (Some(new), Some(after)) = (rewrite(v), folder(v)) else {
+                        continue;
+                    };
+                    let why = match field {
+                        "exclude" if !folders_after.iter().any(|f| after.starts_with(f)) => {
+                            format!("`{new}` is outside every folder of `{key}`")
+                        }
+                        "folders" => match folders_after
+                            .iter()
+                            .find(|f| **f != after && after.starts_with(f))
+                        {
+                            Some(outer) => format!(
+                                "`{new}` is inside `{}`, which `{key}` spans already",
+                                slashed(outer)
+                            ),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    dropped.insert(
+                        (file.clone(), key.clone(), field, v.clone()),
+                        format!("`{v}` leaves `{field}` of `{key}`, since {why}"),
+                    );
+                }
+            }
+        }
+    }
     for (file, mount) in config_mounts(site, &configs) {
         let Ok(text) = fs::read_to_string(root.join(&file)) else {
             continue;
         };
         let mut changes: Vec<(Vec<String>, usize, String)> = Vec::new();
+        let mut removals: Vec<(Vec<String>, usize)> = Vec::new();
+        let mut notes: Vec<(usize, String)> = Vec::new();
         for key in &keys {
             for field in ["folders", "exclude"] {
                 let Some(path) = in_mount(&mount, &["collections", key, field]) else {
@@ -1081,12 +1135,22 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
                     continue;
                 };
                 for (i, item) in items.iter().enumerate() {
-                    if let Some(value) = item
-                        && let Some(new) = rewrite(value)
-                    {
-                        changes.push((path.clone(), i, new));
-                        placed.insert((file.clone(), (*key).clone(), field, value.clone()));
+                    let Some(value) = item else {
+                        continue;
+                    };
+                    let Some(new) = rewrite(value) else {
+                        continue;
+                    };
+                    let at = (file.clone(), (*key).clone(), field, value.clone());
+                    match dropped.get(&at) {
+                        Some(note) => {
+                            let line = crate::tomledit::item_line(&text, &path, i).unwrap_or(1);
+                            removals.push((path.clone(), i));
+                            notes.push((line, note.clone()));
+                        }
+                        None => changes.push((path.clone(), i, new)),
                     }
+                    placed.insert(at);
                 }
             }
         }
@@ -1099,11 +1163,22 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
                 text,
             });
         };
-        if !changes.is_empty() {
-            match crate::tomledit::replace_strings(&text, &changes) {
-                Ok(edits) => edits.into_iter().for_each(|(r, t)| push(r, t)),
+        if !changes.is_empty() || !removals.is_empty() {
+            match crate::tomledit::edit_lists(&text, &changes, &removals) {
+                Ok(edits) => {
+                    // A removal's note is on the line the item was on.
+                    for (line, text) in &notes {
+                        out.notes.push(Note {
+                            file: after.clone(),
+                            line: *line,
+                            text: text.clone(),
+                        });
+                    }
+                    edits.into_iter().for_each(|(r, t)| push(r, t));
+                }
                 Err(reason) => {
-                    let parts: Vec<&str> = changes[0].0.iter().map(String::as_str).collect();
+                    let first = changes.first().map_or(&removals[0].0, |c| &c.0);
+                    let parts: Vec<&str> = first.iter().map(String::as_str).collect();
                     out.problems.push(MoveProblem::ConfigValue {
                         file: file.clone(),
                         key: config::dotted(&parts),
@@ -1136,67 +1211,23 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
             }
         }
     }
-    // A value that needs rewriting and isn't written where `mv` can reach it, such as one a list's include supplies,
-    // and one that would name the wrong thing once rewritten.
-    let mut found: Vec<(PathBuf, String, String)> = Vec::new();
-    let key_after = |key: &str| match &rename {
-        Some((prev, new)) if prev == key => new.clone(),
-        _ => key.to_string(),
-    };
+    // A value that needs rewriting and isn't written where `mv` can reach it, such as one a list's include supplies.
+    let mut found: Vec<(PathBuf, String)> = Vec::new();
     for config in &configs {
         for (key, entry) in &config.collections {
-            let folder =
-                |v: &str| crate::collections::content_path(&rewrite(v).unwrap_or(v.into())).ok();
-            let folders_after: Vec<PathBuf> = match &entry.folders {
-                Some(list) => list.iter().filter_map(|v| folder(v)).collect(),
-                None => vec![PathBuf::from(key_after(key))],
-            };
             let lists = [
                 ("folders", entry.folders.as_deref().unwrap_or_default()),
                 ("exclude", entry.exclude.as_slice()),
             ];
             for (field, values) in lists {
-                let at = format!("collections.{key}.{field}");
-                let file = rel(&config.blame(root, &at));
+                let file = rel(&config.blame(root, &format!("collections.{key}.{field}")));
+                let missed = values.iter().any(|v| {
+                    rewrite(v).is_some()
+                        && !placed.contains(&(file.clone(), key.clone(), field, v.clone()))
+                });
                 let shown = config.shown(&["collections", key, field]);
-                let mut push = |reason: String| {
-                    let problem = (file.clone(), shown.clone(), reason);
-                    if !found.contains(&problem) {
-                        found.push(problem);
-                    }
-                };
-                for v in values {
-                    let Some(new) = rewrite(v) else {
-                        continue;
-                    };
-                    if !placed.contains(&(file.clone(), key.clone(), field, v.clone())) {
-                        push(
-                            "it isn't written in the list, such as an item an include supplies"
-                                .into(),
-                        );
-                    }
-                    let Some(after) = folder(v) else {
-                        continue;
-                    };
-                    match field {
-                        "exclude" if !folders_after.iter().any(|f| after.starts_with(f)) => {
-                            push(format!(
-                                "`{v}` would be `{new}`, outside every folder of the collection; remove it from `exclude` first"
-                            ))
-                        }
-                        "folders" => {
-                            if let Some(outer) = folders_after
-                                .iter()
-                                .find(|f| **f != after && after.starts_with(f))
-                            {
-                                push(format!(
-                                    "`{v}` would be `{new}`, inside `{}`, which the collection spans already; remove it from `folders` first",
-                                    slashed(outer)
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
+                if missed && !found.contains(&(file.clone(), shown.clone())) {
+                    found.push((file, shown));
                 }
             }
         }
@@ -1204,7 +1235,11 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
     out.problems.extend(
         found
             .into_iter()
-            .map(|(file, key, reason)| MoveProblem::ConfigValue { file, key, reason }),
+            .map(|(file, key)| MoveProblem::ConfigValue {
+                file,
+                key,
+                reason: "it isn't written in the list, such as an item an include supplies".into(),
+            }),
     );
     if let Some((prev, _)) = &rename
         && !key_renamed
@@ -1222,20 +1257,24 @@ fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> Coll
     // The config after the move, as the edits leave it.
     let config_now = &site.config;
     for (key, entry) in out.config.collections.iter_mut() {
-        let moved = |field: &str, v: &mut String| {
+        // Each value as the edits leave it, or `None` when it goes.
+        let moved = |field: &str, v: &String| -> Option<String> {
             let file = rel(&config_now.blame(root, &format!("collections.{key}.{field}")));
-            if placed.contains(&(file, key.clone(), field, v.clone()))
-                && let Some(new) = rewrite(v)
-            {
-                *v = new;
+            let at = (file, key.clone(), field, v.clone());
+            match (placed.contains(&at), rewrite(v)) {
+                (true, Some(_)) if dropped.contains_key(&at) => None,
+                (true, Some(new)) => Some(new),
+                _ => Some(v.clone()),
             }
         };
-        for v in entry.folders.iter_mut().flatten() {
-            moved("folders", v);
+        if let Some(list) = &mut entry.folders {
+            *list = list.iter().filter_map(|v| moved("folders", v)).collect();
         }
-        for v in &mut entry.exclude {
-            moved("exclude", v);
-        }
+        entry.exclude = entry
+            .exclude
+            .iter()
+            .filter_map(|v| moved("exclude", v))
+            .collect();
     }
     if let Some((prev, new)) = rename {
         match key_failed {
@@ -1731,6 +1770,7 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
     // `[collections]` and `scripts` lists that name what moves, and the collections after the move.
     let collections = collection_edits(site, &from, &dest, is_dir);
     out.edits.extend(collections.edits);
+    out.notes.extend(collections.notes.iter().cloned());
     // An edit that can't be made already says why the collections would be wrong after the move.
     let collections_placed = collections.problems.is_empty();
     problems.extend(collections.problems);
@@ -1792,6 +1832,8 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         _ => key.to_string(),
     };
     let renames = out.renames.clone();
+    // The places scripts read each collection by its name.
+    let mut readers: HashMap<String, Vec<(PathBuf, usize)>> = HashMap::new();
     // The folder scripts that run for pages in `dir`, each as the file it is after the move.
     let script_chain = |d: &DirDefaults, dir: &Path| -> Vec<PathBuf> {
         let mut chain = Vec::new();
@@ -1943,28 +1985,37 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                 });
             }
         }
-        // The collections it is in at its new place, each one that moves with it counted as the same.
+        // The collections it is in at its new place, each one that moves with it counted as the same. Only those that
+        // are set up, or that scripts read by name, are worth a note: every top folder is a collection of its own.
         if side == Top::Content && !page.from_static {
             let before: Vec<String> = page.memberships.keys.iter().map(|k| key_after(k)).collect();
             let after = defs_after.keys_for(page, rel_after, &collections.config);
-            let shown = |keys: Vec<String>| -> String {
-                keys.iter()
-                    .map(|k| format!("`{k}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            let mut worth = |def: &crate::collections::Def| -> Option<String> {
+                let at = readers
+                    .entry(def.name.clone())
+                    .or_insert_with(|| collection_readers(site, &def.name));
+                if at.is_empty() {
+                    return def.configured.then(|| format!("`{}`", def.name));
+                }
+                let at: Vec<String> = at
+                    .iter()
+                    .map(|(f, line)| format!("{}:{line}", slashed(&renamed(&renames, f))))
+                    .collect();
+                Some(format!("`{}` (read at {})", def.name, at.join(", ")))
             };
             let leaves: Vec<String> = page
                 .memberships
                 .keys
                 .iter()
                 .filter(|k| !after.contains(&key_after(k)))
-                .filter_map(|k| site.collections.get(k).map(|d| d.name.clone()))
+                .filter_map(|k| site.collections.get(k).and_then(&mut worth))
                 .collect();
             let joins: Vec<String> = after
                 .iter()
                 .filter(|k| !before.contains(k))
-                .filter_map(|k| defs_after.get(k).map(|d| d.name.clone()))
+                .filter_map(|k| defs_after.get(k).and_then(&mut worth))
                 .collect();
+            let shown = |names: Vec<String>| names.join(", ");
             let mut parts = Vec::new();
             if !leaves.is_empty() {
                 parts.push(format!("leaves {}", shown(leaves)));

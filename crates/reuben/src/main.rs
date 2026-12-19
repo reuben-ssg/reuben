@@ -504,11 +504,17 @@ fn move_files(from: &Path, to: &Path, root: &Path, dry_run: bool) -> ExitCode {
             .get(..e.range.start)
             .map_or(0, |t| t.matches('\n').count() + 1);
         let prev = text.get(e.range.clone()).unwrap_or("");
-        out.push_str(&format!(
-            "{}:{line}: {prev} -> {}\n",
-            slashed(&e.source),
-            e.text
-        ));
+        if e.text.is_empty() {
+            // A list item that goes, with its `,` and the line it was on.
+            let prev = prev.trim().trim_matches(',').trim();
+            out.push_str(&format!("{}:{line}: {prev} removed\n", slashed(&e.source)));
+        } else {
+            out.push_str(&format!(
+                "{}:{line}: {prev} -> {}\n",
+                slashed(&e.source),
+                e.text
+            ));
+        }
     }
     for (page, aliases) in &plan.aliases {
         for alias in aliases {
