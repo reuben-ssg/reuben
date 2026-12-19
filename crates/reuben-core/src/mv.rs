@@ -181,6 +181,58 @@ pub enum MoveProblem {
         line: usize,
         text: String,
     },
+    #[error(
+        "{}: `{key}` can't be renamed with the folder it names: {reason}; rename it by hand and run `mv` again",
+        slashed(file)
+    )]
+    CollectionKey {
+        file: PathBuf,
+        key: String,
+        reason: String,
+    },
+    #[error("{}", read_by(name, new.as_deref(), files))]
+    CollectionReadBy {
+        name: String,
+        /// The collection's name after the move, or `None` when it would be gone.
+        new: Option<String>,
+        files: Vec<(PathBuf, usize)>,
+    },
+    #[error(
+        "{}: `{key}` names what moves, but `mv` can't rewrite it: {reason}; change it by hand and run `mv` again",
+        slashed(file)
+    )]
+    ConfigValue {
+        file: PathBuf,
+        key: String,
+        reason: String,
+    },
+    #[error(
+        "`{}` would make the folder script `{}` its sidecar; give the page another name",
+        slashed(page),
+        slashed(script)
+    )]
+    SidecarOntoScript { page: PathBuf, script: PathBuf },
+}
+
+/// The message for a collection that scripts read by `name`, which the move renames to `new` or removes.
+fn read_by(name: &str, new: Option<&str>, files: &[(PathBuf, usize)]) -> String {
+    let at: Vec<String> = files
+        .iter()
+        .map(|(f, line)| format!("{}:{line}", slashed(f)))
+        .collect();
+    let entry = config::dotted(&["collections", name]);
+    match new {
+        Some(new) => format!(
+            "the collection `{name}` would be named `{new}` after the move, but scripts read it by name, at {}; give \
+             `[{entry}]` the line `name = \"{name}\"` first, so it keeps its name",
+            at.join(", ")
+        ),
+        None => format!(
+            "the collection `{name}` would be gone after the move, but scripts read it by name, at {}; change them by \
+             hand and run `mv` again",
+            at.join(", ")
+        ),
+    }
 }
 
 /// Something worth checking after a move that doesn't stop it. Paths are relative to the site root.
@@ -394,7 +446,9 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
         site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
     let mut out = Vec::new();
     // The destination, and each moving or would-be sidecar's, mustn't exist.
-    let mut targets: Vec<(PathBuf, PathBuf)> = vec![(from.clone(), dest.clone())];
+    // (what moves there, the target, and the page a sidecar target is for).
+    let mut targets: Vec<(PathBuf, PathBuf, Option<PathBuf>)> =
+        vec![(from.clone(), dest.clone(), None)];
     for file in &files {
         let rel_root = file.strip_prefix(root).unwrap_or(file).to_path_buf();
         let rest = rel_root.strip_prefix(&from).unwrap_or(Path::new(""));
@@ -446,7 +500,7 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
                         if !is_dir {
                             // A script already there would become this page's sidecar.
                             let src = sidecar.as_ref().map_or_else(PathBuf::new, |s| s.0.clone());
-                            targets.push((src, sidecar_dest));
+                            targets.push((src, sidecar_dest, Some(dest_file.clone())));
                         }
                         let kind = match page.kind {
                             PageKind::Markdown => MovedKind::Page,
@@ -487,12 +541,21 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
             None => problems.push(MoveProblem::NotMovable { path: rel_root }),
         }
     }
-    for (source, target) in targets {
-        if let Some(existing) = existing_like(root, &target, &source) {
-            problems.push(MoveProblem::DestinationExists {
+    for (source, target, page) in targets {
+        let Some(existing) = existing_like(root, &target, &source) else {
+            continue;
+        };
+        let real = crate::site::real_path(&root.join(&existing));
+        let folder_script = site.script_names.iter().any(|(_, t)| t.contains(&real));
+        match page {
+            Some(page) if folder_script => problems.push(MoveProblem::SidecarOntoScript {
+                page,
+                script: existing,
+            }),
+            _ => problems.push(MoveProblem::DestinationExists {
                 path: target,
                 existing,
-            });
+            }),
         }
     }
     out
@@ -878,6 +941,373 @@ fn config_files(site: &Site) -> Vec<PathBuf> {
     files
 }
 
+/// Every config the site has: the one without an environment, then each environment's that loads.
+fn configs(site: &Site) -> Vec<config::Config> {
+    let mut out = vec![site.config.clone()];
+    out.extend(
+        env_names(site)
+            .into_iter()
+            .filter_map(|env| config::load(&site.root, &[env]).ok()),
+    );
+    out
+}
+
+/// Each config file, relative to the root, with the dotted key its own top level is read at in the config: empty
+/// for `reuben.toml`, an environment's file and the files their `include` globs match, and the key an include table
+/// mounts a file at otherwise.
+fn config_mounts(site: &Site, configs: &[config::Config]) -> Vec<(PathBuf, String)> {
+    let root = site.root.as_path();
+    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_path_buf();
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    let mut push = |file: PathBuf, mount: String| {
+        if !out.contains(&(file.clone(), mount.clone())) {
+            out.push((file, mount));
+        }
+    };
+    push(PathBuf::from("reuben.toml"), String::new());
+    for env in env_names(site) {
+        push(PathBuf::from(format!("reuben.{env}.toml")), String::new());
+    }
+    for config in configs {
+        for (key, file) in &config.sources {
+            let mount = match config.source_paths.get(key) {
+                None => Some(""),
+                Some(in_file) => key
+                    .strip_suffix(in_file.as_str())
+                    .and_then(|m| m.strip_suffix('.')),
+            };
+            if let Some(mount) = mount {
+                push(rel(file), mount.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The path of `parts`, a key in the config, inside a file read at `mount`; `None` when the file can't hold it.
+fn in_mount(mount: &str, parts: &[&str]) -> Option<Vec<String>> {
+    (0..=parts.len())
+        .find(|&n| parts[..n].join(".") == mount)
+        .map(|n| parts[n..].iter().map(|p| p.to_string()).collect())
+}
+
+/// What a move does to `[collections]`.
+struct CollectionPlan {
+    edits: Vec<Edit>,
+    problems: Vec<MoveProblem>,
+    /// The config as the build reads it after the move, with only the changes the edits make.
+    config: config::Config,
+    /// The key of a moved top folder's collection, and the one it takes.
+    renamed: Option<(String, String)>,
+}
+
+/// The edits that keep `[collections]` naming the folders a move takes elsewhere, in whichever config file sets
+/// them: each `folders` and `exclude` entry at or under `from`, and the key of a moved top folder's entry. `from` and
+/// `dest` are relative to the root, and the move is of a folder when `is_dir`.
+fn collection_edits(site: &Site, from: &Path, dest: &Path, is_dir: bool) -> CollectionPlan {
+    let root = site.root.as_path();
+    let mut out = CollectionPlan {
+        edits: Vec::new(),
+        problems: Vec::new(),
+        config: site.config.clone(),
+        renamed: None,
+    };
+    let (Ok(from_c), Ok(dest_c)) = (from.strip_prefix("content"), dest.strip_prefix("content"))
+    else {
+        return out;
+    };
+    if !is_dir {
+        return out;
+    }
+    // A value naming the moved folder or a folder inside it, rewritten, keeping a leading `./` and a trailing `/`.
+    let rewrite = |value: &str| -> Option<String> {
+        let path = crate::collections::content_path(value).ok()?;
+        let rest = path.strip_prefix(from_c).ok()?;
+        let mut new = match rest.as_os_str().is_empty() {
+            true => slashed(dest_c),
+            false => slashed(&dest_c.join(rest)),
+        };
+        if value.starts_with("./") {
+            new.insert_str(0, "./");
+        }
+        if value.ends_with('/') {
+            new.push('/');
+        }
+        (new != value).then_some(new)
+    };
+    let top = |p: &Path| (p.components().count() == 1).then(|| p.to_string_lossy().into_owned());
+    let rename = top(from_c).zip(top(dest_c)).filter(|(a, b)| a != b);
+    let configs = configs(site);
+    let mut keys: Vec<&String> = configs.iter().flat_map(|c| c.collections.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    // Each (key, field, value) an edit rewrites.
+    let mut placed: HashSet<(String, &str, String)> = HashSet::new();
+    let mut key_renamed = false;
+    let mut key_failed = false;
+    for (file, mount) in config_mounts(site, &configs) {
+        let Ok(text) = fs::read_to_string(root.join(&file)) else {
+            continue;
+        };
+        let mut changes: Vec<(Vec<String>, usize, String)> = Vec::new();
+        for key in &keys {
+            for field in ["folders", "exclude"] {
+                let Some(path) = in_mount(&mount, &["collections", key, field]) else {
+                    continue;
+                };
+                let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+                let Some(items) = crate::tomledit::strings_at(&text, &refs) else {
+                    continue;
+                };
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(value) = item
+                        && let Some(new) = rewrite(value)
+                    {
+                        changes.push((path.clone(), i, new));
+                        placed.insert(((*key).clone(), field, value.clone()));
+                    }
+                }
+            }
+        }
+        let after = renamed(&[(from.to_path_buf(), dest.to_path_buf())], &file);
+        let mut push = |range: Range<usize>, text: String| {
+            out.edits.push(Edit {
+                file: after.clone(),
+                source: file.clone(),
+                range,
+                text,
+            });
+        };
+        if !changes.is_empty() {
+            match crate::tomledit::replace_strings(&text, &changes) {
+                Ok(edits) => edits.into_iter().for_each(|(r, t)| push(r, t)),
+                Err(reason) => {
+                    let parts: Vec<&str> = changes[0].0.iter().map(String::as_str).collect();
+                    out.problems.push(MoveProblem::ConfigValue {
+                        file: file.clone(),
+                        key: config::dotted(&parts),
+                        reason,
+                    });
+                }
+            }
+        }
+        if let Some((prev, new)) = &rename
+            && let Some(path) = in_mount(&mount, &["collections", prev])
+            && !path.is_empty()
+        {
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            if crate::tomledit::is_set(&text, &refs) {
+                match crate::tomledit::rename_table(&text, &refs, new) {
+                    Ok(edits) => {
+                        key_renamed = true;
+                        edits.into_iter().for_each(|(r, t)| push(r, t));
+                    }
+                    Err(reason) => {
+                        key_failed = true;
+                        out.problems.push(MoveProblem::CollectionKey {
+                            file: file.clone(),
+                            key: config::dotted(&refs),
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // A value that needs rewriting and isn't written where `mv` can reach it, such as one a list's include supplies.
+    let mut unplaced: Vec<(PathBuf, String)> = Vec::new();
+    for config in &configs {
+        for (key, entry) in &config.collections {
+            let lists = [
+                ("folders", entry.folders.as_deref().unwrap_or_default()),
+                ("exclude", entry.exclude.as_slice()),
+            ];
+            for (field, values) in lists {
+                let missed = values.iter().any(|v| {
+                    rewrite(v).is_some() && !placed.contains(&(key.clone(), field, v.clone()))
+                });
+                let at = format!("collections.{key}.{field}");
+                let file = config.blame(root, &at);
+                let file = file.strip_prefix(root).unwrap_or(&file).to_path_buf();
+                let shown = config.shown(&["collections", key, field]);
+                if missed && !unplaced.contains(&(file.clone(), shown.clone())) {
+                    unplaced.push((file, shown));
+                }
+            }
+        }
+    }
+    out.problems.extend(
+        unplaced
+            .into_iter()
+            .map(|(file, key)| MoveProblem::ConfigValue {
+                file,
+                key,
+                reason: "it isn't written in the list, such as an item an include supplies".into(),
+            }),
+    );
+    if let Some((prev, _)) = &rename
+        && !key_renamed
+        && !key_failed
+        && configs.iter().any(|c| c.collections.contains_key(prev))
+    {
+        let at = format!("collections.{prev}");
+        let file = site.config.blame(root, &at);
+        out.problems.push(MoveProblem::CollectionKey {
+            file: file.strip_prefix(root).unwrap_or(&file).to_path_buf(),
+            key: config::dotted(&["collections", prev]),
+            reason: "it isn't written where `mv` can rename it".into(),
+        });
+    }
+    // The config after the move, as the edits leave it.
+    for (key, entry) in out.config.collections.iter_mut() {
+        let moved = |field: &str, v: &mut String| {
+            if placed.contains(&(key.clone(), field, v.clone()))
+                && let Some(new) = rewrite(v)
+            {
+                *v = new;
+            }
+        };
+        for v in entry.folders.iter_mut().flatten() {
+            moved("folders", v);
+        }
+        for v in &mut entry.exclude {
+            moved("exclude", v);
+        }
+    }
+    if let Some((prev, new)) = rename {
+        if key_renamed
+            && !key_failed
+            && let Some(entry) = out.config.collections.remove(&prev)
+        {
+            out.config.collections.insert(new.clone(), entry);
+        }
+        out.renamed = Some((prev, new));
+    }
+    out
+}
+
+/// The edits that keep each `_dir.toml`'s `scripts` naming the same files once `renames` are made: an entry whose
+/// file or `_dir.toml` moves, so it would lead elsewhere, is written again from the `_dir.toml`'s new folder.
+fn script_edits(site: &Site, renames: &[(PathBuf, PathBuf)]) -> (Vec<Edit>, Vec<MoveProblem>) {
+    let root = site.root.as_path();
+    let (mut edits, mut problems) = (Vec::new(), Vec::new());
+    for (_, values, source) in load_dirs(site).files() {
+        let Some(serde_json::Value::Array(items)) = values.get(dirs::SCRIPTS_KEY) else {
+            continue;
+        };
+        let file = source.strip_prefix(root).unwrap_or(source).to_path_buf();
+        let dir = file.parent().unwrap_or(Path::new(""));
+        let dir_after = renamed(renames, dir);
+        let mut changes = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let Some(entry) = item.as_str() else {
+                continue;
+            };
+            let Some(target) = norm(&dir.join(entry)) else {
+                continue;
+            };
+            let target_after = renamed(renames, &target);
+            if norm(&dir_after.join(entry)).as_ref() == Some(&target_after) {
+                continue;
+            }
+            let new = relative(&segments(&dir_after), &segments(&target_after));
+            changes.push((vec![dirs::SCRIPTS_KEY.to_string()], i, new));
+        }
+        if changes.is_empty() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(source) else {
+            continue;
+        };
+        match crate::tomledit::replace_strings(&text, &changes) {
+            Ok(found) => edits.extend(found.into_iter().map(|(range, text)| Edit {
+                file: renamed(renames, &file),
+                source: file.clone(),
+                range,
+                text,
+            })),
+            Err(reason) => problems.push(MoveProblem::ConfigValue {
+                file,
+                key: dirs::SCRIPTS_KEY.to_string(),
+                reason,
+            }),
+        }
+    }
+    (edits, problems)
+}
+
+/// Where scripts read the collection `name` by its name, as `collections.<name>` or `collections["<name>"]`: each
+/// file, relative to the root, and line, in order.
+fn collection_readers(site: &Site, name: &str) -> Vec<(PathBuf, usize)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out: Vec<(PathBuf, usize)> = Vec::new();
+    for chunk in script_chunks(site) {
+        let code = chunk.code.as_str();
+        for (at, word) in code.match_indices("collections") {
+            if code[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| ident(c) || c == '.')
+            {
+                continue;
+            }
+            let rest = code[at + word.len()..].trim_start();
+            let reads = if let Some(field) = rest.strip_prefix('.') {
+                let field = field.trim_start();
+                field
+                    .strip_prefix(name)
+                    .is_some_and(|after| !after.starts_with(ident))
+            } else if let Some(index) = rest.strip_prefix('[') {
+                let index = index.trim_start();
+                ['"', '`'].iter().any(|q| {
+                    index
+                        .strip_prefix(*q)
+                        .and_then(|i| i.strip_prefix(name))
+                        .is_some_and(|i| i.starts_with(*q))
+                })
+            } else {
+                false
+            };
+            if reads {
+                let line = chunk.line + code[..at].matches('\n').count();
+                if !out.contains(&(chunk.file.clone(), line)) {
+                    out.push((chunk.file.clone(), line));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Every folder under `content/`, relative to it, ignored ones left out, once `renames` are made.
+fn content_dirs_after(
+    site: &Site,
+    renames: &[(PathBuf, PathBuf)],
+) -> std::collections::BTreeSet<PathBuf> {
+    let root = site.root.as_path();
+    walkdir::WalkDir::new(root.join("content"))
+        .min_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(site.config.ignore.keeps(root))
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_dir())
+        .filter_map(|e| {
+            let rel = e.path().strip_prefix(root).ok()?;
+            let after = renamed(renames, rel);
+            after.strip_prefix("content").ok().map(Path::to_path_buf)
+        })
+        // A folder the move makes, above the one it renames.
+        .flat_map(|dir| {
+            dir.ancestors()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Every file with links in it that `mv` rewrites, as (path relative to the root, how to read it, its page).
 fn link_files(site: &Site) -> Vec<(PathBuf, Shape, Option<&Page>)> {
     let root = site.root.as_path();
@@ -1234,6 +1664,64 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
     let (edits, link_problems) = link_edits(site, &moved, &from, &dest);
     out.edits = edits;
     problems.extend(link_problems);
+    // `[collections]` and `scripts` lists that name what moves, and the collections after the move.
+    let collections = collection_edits(site, &from, &dest, is_dir);
+    out.edits.extend(collections.edits);
+    // An edit that can't be made already says why the collections would be wrong after the move.
+    let collections_placed = collections.problems.is_empty();
+    problems.extend(collections.problems);
+    if side == Top::Content && is_dir {
+        let (edits, found) = script_edits(site, &out.renames);
+        out.edits.extend(edits);
+        problems.extend(found);
+    }
+    let (defs_after, def_errors) = match side {
+        Top::Content => crate::collections::Defs::resolve(
+            root,
+            &collections.config,
+            &content_dirs_after(site, &out.renames),
+        ),
+        Top::Static => ((*site.collections).clone(), Vec::new()),
+    };
+    // A collection that scripts read by its name mustn't lose it.
+    if side == Top::Content && is_dir {
+        for def in site.collections.iter() {
+            if defs_after.iter().any(|d| d.name == def.name) {
+                continue;
+            }
+            let key_after = match &collections.renamed {
+                Some((prev, new)) if *prev == def.key => new.clone(),
+                _ => def.key.clone(),
+            };
+            let files = collection_readers(site, &def.name);
+            if !files.is_empty() {
+                problems.push(MoveProblem::CollectionReadBy {
+                    name: def.name.clone(),
+                    new: defs_after.get(&key_after).map(|d| d.name.clone()),
+                    files,
+                });
+            }
+        }
+    }
+    let key_after = |key: &str| match &collections.renamed {
+        Some((prev, new)) if prev == key => new.clone(),
+        _ => key.to_string(),
+    };
+    let renames = out.renames.clone();
+    // The folder scripts that run for pages in `dir`, each as the file it is after the move.
+    let script_chain = |d: &DirDefaults, dir: &Path| -> Vec<PathBuf> {
+        let mut chain = Vec::new();
+        for (values, file) in d.layers_for(dir) {
+            let file = file.strip_prefix(root).unwrap_or(file);
+            let file_dir = file.parent().unwrap_or(Path::new(""));
+            for entry in dirs::scripts_in(values) {
+                if let Some(target) = norm(&file_dir.join(entry)) {
+                    chain.push(renamed(&renames, &target));
+                }
+            }
+        }
+        chain
+    };
 
     let by_source: HashMap<&Path, &Page> =
         site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
@@ -1354,6 +1842,9 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
             if modules(now, dir_now) != modules(after, dir_after) {
                 keys.push(bindings::KEY);
             }
+            if script_chain(now, dir_now) != script_chain(after, dir_after) {
+                keys.push(dirs::SCRIPTS_KEY);
+            }
             keys.sort();
             keys.dedup();
             if !keys.is_empty() {
@@ -1364,6 +1855,46 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                     text: format!(
                         "takes other folder defaults at its new place, so it may look different: {}",
                         keys.join(", ")
+                    ),
+                });
+            }
+        }
+        // The collections it is in at its new place, each one that moves with it counted as the same.
+        if side == Top::Content && !page.from_static {
+            let before: Vec<String> = page.memberships.keys.iter().map(|k| key_after(k)).collect();
+            let after = defs_after.keys_for(page, rel_after, &collections.config);
+            let shown = |keys: Vec<String>| -> String {
+                keys.iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let leaves: Vec<String> = page
+                .memberships
+                .keys
+                .iter()
+                .filter(|k| !after.contains(&key_after(k)))
+                .filter_map(|k| site.collections.get(k).map(|d| d.name.clone()))
+                .collect();
+            let joins: Vec<String> = after
+                .iter()
+                .filter(|k| !before.contains(k))
+                .filter_map(|k| defs_after.get(k).map(|d| d.name.clone()))
+                .collect();
+            let mut parts = Vec::new();
+            if !leaves.is_empty() {
+                parts.push(format!("leaves {}", shown(leaves)));
+            }
+            if !joins.is_empty() {
+                parts.push(format!("joins {}", shown(joins)));
+            }
+            if !parts.is_empty() {
+                out.notes.push(Note {
+                    file: m.dest.clone(),
+                    line: 1,
+                    text: format!(
+                        "is in other collections at its new place: {}",
+                        parts.join("; ")
                     ),
                 });
             }
@@ -1413,13 +1944,16 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
     let refused = problems.iter().any(|p| {
         matches!(
             p,
-            MoveProblem::FixedName { .. } | MoveProblem::DestinationExists { .. }
+            MoveProblem::FixedName { .. }
+                | MoveProblem::DestinationExists { .. }
+                | MoveProblem::SidecarOntoScript { .. }
         )
     });
     if !refused {
         problems.extend(
             moved_site_errors(site, &moved, &routed, &drafted, &out.renames)
                 .into_iter()
+                .chain(def_errors.into_iter().filter(|_| collections_placed))
                 .map(MoveProblem::WouldCollide),
         );
     }

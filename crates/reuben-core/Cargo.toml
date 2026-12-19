@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 toml.workspace = true
+toml_parser.workspace = true
 thiserror.workspace = true
 comrak.workspace = true
 pulldown-latex.workspace = true

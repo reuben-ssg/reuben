@@ -1952,6 +1952,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny_http",
  "toml",
+ "toml_parser",
  "unicode-normalization",
  "walkdir",
  "xxhash-rust",

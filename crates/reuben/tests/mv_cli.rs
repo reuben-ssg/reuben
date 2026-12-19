@@ -163,3 +163,42 @@ fn absolute_paths_in_the_site_work_and_errors_leave_off_the_root() {
         .success();
     assert!(tmp.path().join("content/b.md").exists());
 }
+
+#[test]
+fn a_dry_run_prints_each_config_edit() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "title = \"S\"\n\n[collections.writing]\nfolders = [\"blog\"]\n",
+        ),
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &fm("")),
+        (
+            "content/blog/_dir.toml",
+            "scripts = [\"../shared/x.rhai\"]\n",
+        ),
+        ("content/shared/x.rhai", "fn x() { 1 }\n"),
+        ("content/shared/s.md", &fm("")),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/blog",
+            "content/notes/blog",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/blog -> content/notes/blog\n\
+         content/blog/_dir.toml:1: \"../shared/x.rhai\" -> \"../../shared/x.rhai\"\n\
+         reuben.toml:4: \"blog\" -> \"notes/blog\"\n\
+         alias /blog/a/ added to content/notes/blog/a.md\n\
+         note: content/notes/blog/a.md:1: is in other collections at its new place: leaves `blog`; joins `notes`\n\
+         dry run: nothing was changed\n"
+    );
+}

@@ -166,7 +166,7 @@ It exits 1 if loading the site found errors, after printing them.
 
 ### `reuben mv`
 
-`reuben mv <from> <to>` moves a page, a folder or a static file and rewrites every link to it, and a moved page keeps its previous address in its `aliases`.
+`reuben mv <from> <to>` moves a page, a folder or a static file and rewrites every link to it, and the collection folders and folder scripts that name what moved; a moved page keeps its previous address in its `aliases`.
 
 ```bash
 reuben mv content/notes/hello.md content/blog/hello.md

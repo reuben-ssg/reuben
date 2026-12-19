@@ -1819,50 +1819,55 @@ fn a_moved_site_builds_the_same_site_at_the_new_addresses() {
         ] {
             site.child(path).write_str(&text).unwrap();
         }
-        let before = built(site.path(), "before");
-        let loaded = Site::load(site.path()).unwrap();
-        let (moved, _) = moved(&loaded, &request(from, to));
-        let plan = plan(&loaded, &request(from, to));
-        assert!(plan.problems.is_empty(), "{:?}", plan.problems);
-        plan.apply(site.path()).unwrap();
-        let after = built(site.path(), "after");
-        let file_of = |url: &str| format!("{}index.html", &url[1..]);
-        let urls: Vec<(String, String)> = moved
+        builds_the_same(site.path(), from, to);
+    }
+}
+
+/// That moving `from` to `to` in the site at `site` builds the same site at the new addresses: every page as before
+/// once each moved URL is put back, and only redirect pages, the sitemap and the redirects added.
+fn builds_the_same(site: &Path, from: &str, to: &str) {
+    let before = built(site, "before");
+    let loaded = Site::load(site).unwrap();
+    let (moved, _) = moved(&loaded, &request(from, to));
+    let plan = plan(&loaded, &request(from, to));
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    plan.apply(site).unwrap();
+    let after = built(site, "after");
+    let file_of = |url: &str| format!("{}index.html", &url[1..]);
+    let urls: Vec<(String, String)> = moved
+        .iter()
+        .filter(|m| m.kind == MovedKind::Page)
+        .map(|m| (m.prev_url.clone(), m.url.clone()))
+        .collect();
+    for (path, text) in &before {
+        if path == "sitemap.xml" || path == "_redirects" {
+            continue;
+        }
+        let new_path = urls
             .iter()
-            .filter(|m| m.kind == MovedKind::Page)
-            .map(|m| (m.prev_url.clone(), m.url.clone()))
-            .collect();
-        for (path, text) in &before {
-            if path == "sitemap.xml" || path == "_redirects" {
-                continue;
+            .find(|(prev, _)| file_of(prev) == *path)
+            .map_or(path.clone(), |(_, url)| file_of(url));
+        let got = after
+            .get(&new_path)
+            .unwrap_or_else(|| panic!("{from}: no {new_path} in {:?}", after.keys()));
+        // Each moved URL put back, whole URLs only.
+        let mut back = got.clone();
+        for (prev, url) in &urls {
+            for attr in ["href", "src"] {
+                back = back.replace(&format!("{attr}=\"{url}\""), &format!("{attr}=\"{prev}\""));
             }
-            let new_path = urls
+        }
+        assert_eq!(&back, text, "{from}: {path}");
+    }
+    // The only new files are the redirect pages at each previous address, and the sitemap and redirects.
+    for path in after.keys() {
+        let expected = before.contains_key(path)
+            || urls
                 .iter()
-                .find(|(prev, _)| file_of(prev) == *path)
-                .map_or(path.clone(), |(_, url)| file_of(url));
-            let got = after
-                .get(&new_path)
-                .unwrap_or_else(|| panic!("{from}: no {new_path} in {:?}", after.keys()));
-            // Each moved URL put back, whole URLs only.
-            let mut back = got.clone();
-            for (prev, url) in &urls {
-                for attr in ["href", "src"] {
-                    back =
-                        back.replace(&format!("{attr}=\"{url}\""), &format!("{attr}=\"{prev}\""));
-                }
-            }
-            assert_eq!(&back, text, "{from}: {path}");
-        }
-        // The only new files are the redirect pages at each previous address, and the sitemap and redirects.
-        for path in after.keys() {
-            let expected = before.contains_key(path)
-                || urls
-                    .iter()
-                    .any(|(prev, url)| *path == file_of(url) || *path == file_of(prev))
-                || path == "sitemap.xml"
-                || path == "_redirects";
-            assert!(expected, "{from}: unexpected {path}");
-        }
+                .any(|(prev, url)| *path == file_of(url) || *path == file_of(prev))
+            || path == "sitemap.xml"
+            || path == "_redirects";
+        assert!(expected, "{from}: unexpected {path}");
     }
 }
 
@@ -2196,5 +2201,454 @@ fn an_ignored_top_folder_is_not_scanned() {
         plan.edits.iter().all(|e| !e.source.starts_with("includes")),
         "{:?}",
         plan.edits
+    );
+}
+
+// Collections and folder scripts.
+
+fn ok_plan(tmp: &TempDir, from: &str, to: &str) -> MovePlan {
+    let plan = planned(tmp, from, to);
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    plan
+}
+
+fn notes_of(plan: &MovePlan) -> Vec<String> {
+    plan.notes
+        .iter()
+        .map(|n| format!("{}:{}: {}", n.file.display(), n.line, n.text))
+        .collect()
+}
+
+fn writing_site(config: &str) -> TempDir {
+    site_of(&[
+        ("reuben.toml", config),
+        ("content/index.md", &page("")),
+        ("content/blog/a.md", &page("")),
+        ("content/blog/archived/b.md", &page("")),
+        ("content/essays/e.md", &page("")),
+    ])
+}
+
+#[test]
+fn moving_a_folder_rewrites_folders_and_exclude() {
+    let tmp = writing_site(
+        "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = ['./blog/archived/']\n",
+    );
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    let edits = after_edits(&tmp, &plan);
+    assert_eq!(
+        edits["reuben.toml"],
+        "[collections.writing]\nfolders = [\"posts\", \"essays\"]\nexclude = ['./posts/archived/']\n"
+    );
+    // A folder inside one named moves the names below it only.
+    let tmp = writing_site("[collections.writing]\nfolders = [\"blog/archived\", \"essays\"]\n");
+    let plan = ok_plan(&tmp, "content/blog", "content/notes/blog");
+    assert_eq!(
+        after_edits(&tmp, &plan)["reuben.toml"],
+        "[collections.writing]\nfolders = [\"notes/blog/archived\", \"essays\"]\n"
+    );
+    // A folder beside a named one, sharing the start of its name, changes nothing.
+    let tmp = writing_site("[collections.writing]\nfolders = [\"blog\"]\n");
+    std::fs::create_dir_all(tmp.path().join("content/bl")).unwrap();
+    tmp.child("content/blogroll/r.md")
+        .write_str(&page(""))
+        .unwrap();
+    let plan = ok_plan(&tmp, "content/blogroll", "content/links");
+    assert!(!after_edits(&tmp, &plan).contains_key("reuben.toml"));
+}
+
+#[test]
+fn moving_an_excluded_folder_rewrites_exclude() {
+    let tmp = writing_site(
+        "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = [\"blog/archived\"]\n",
+    );
+    let plan = ok_plan(&tmp, "content/blog/archived", "content/blog/past");
+    assert_eq!(
+        after_edits(&tmp, &plan)["reuben.toml"],
+        "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = [\"blog/past\"]\n"
+    );
+}
+
+#[test]
+fn values_in_an_included_config_file_are_rewritten() {
+    let tmp = writing_site("title = \"S\"\ncollections = { include = \"collections.toml\" }\n");
+    tmp.child("collections.toml")
+        .write_str("[writing]\nfolders = [\"blog\", \"essays\"]\n")
+        .unwrap();
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    let edits = after_edits(&tmp, &plan);
+    assert_eq!(
+        edits["collections.toml"],
+        "[writing]\nfolders = [\"posts\", \"essays\"]\n"
+    );
+    assert!(!edits.contains_key("reuben.toml"), "{edits:?}");
+    // And through a top-level `include`.
+    let tmp = writing_site("include = [\"more.toml\"]\n");
+    tmp.child("more.toml")
+        .write_str("[collections.writing]\nfolders = [\"blog\"]\n")
+        .unwrap();
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    assert_eq!(
+        after_edits(&tmp, &plan)["more.toml"],
+        "[collections.writing]\nfolders = [\"posts\"]\n"
+    );
+}
+
+#[test]
+fn values_in_an_environment_file_are_rewritten() {
+    let tmp = writing_site("[collections.writing]\nfolders = [\"blog\", \"essays\"]\n");
+    tmp.child("reuben.prod.toml")
+        .write_str("[collections.writing]\nfolders = [\"blog\"]\n")
+        .unwrap();
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    let edits = after_edits(&tmp, &plan);
+    assert_eq!(
+        edits["reuben.toml"],
+        "[collections.writing]\nfolders = [\"posts\", \"essays\"]\n"
+    );
+    assert_eq!(
+        edits["reuben.prod.toml"],
+        "[collections.writing]\nfolders = [\"posts\"]\n"
+    );
+    // A collection only an environment sets up, in a file only it includes.
+    let tmp = writing_site("title = \"S\"\n");
+    tmp.child("reuben.prod.toml")
+        .write_str("include = [\"prod/*.toml\"]\n")
+        .unwrap();
+    tmp.child("prod/c.toml")
+        .write_str("[collections.extra]\nfolders = [\"blog\"]\n")
+        .unwrap();
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    assert_eq!(
+        after_edits(&tmp, &plan)["prod/c.toml"],
+        "[collections.extra]\nfolders = [\"posts\"]\n"
+    );
+}
+
+#[test]
+fn moving_a_top_folder_renames_its_entry() {
+    let tmp = writing_site("[collections.blog]\nname = \"journal\"\nsort = \"title\"\n");
+    tmp.child("reuben.prod.toml")
+        .write_str("collections.blog.sort = \"date\"\n")
+        .unwrap();
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    let edits = after_edits(&tmp, &plan);
+    assert_eq!(
+        edits["reuben.toml"],
+        "[collections.posts]\nname = \"journal\"\nsort = \"title\"\n"
+    );
+    assert_eq!(
+        edits["reuben.prod.toml"],
+        "collections.posts.sort = \"date\"\n"
+    );
+    // A folder moving to a top folder whose name an entry already has can't take its entry along.
+    let tmp = writing_site(
+        "[collections.blog]\nname = \"journal\"\n\n[collections.posts]\nname = \"p\"\nfolders = [\"essays\"]\n",
+    );
+    let plan = planned(&tmp, "content/blog", "content/posts");
+    assert_eq!(
+        names(&plan.problems),
+        ["CollectionKey"],
+        "{:?}",
+        plan.problems
+    );
+    let shown = plan.problems[0].to_string();
+    assert!(
+        shown.contains("reuben.toml") && shown.contains("collections.posts"),
+        "{shown}"
+    );
+}
+
+/// A site whose home page reads the collection `blog` on line 4, and whose layout reads it on line 2.
+fn read_by_name(config: &str) -> TempDir {
+    site_of(&[
+        ("reuben.toml", config),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ collections.blog.len() }}\n",
+        ),
+        ("content/blog/a.md", &page("")),
+        (
+            "layouts/default.html",
+            "<main>{{ page.content }}</main>\n{{ collections[\"blog\"].len() }}\n",
+        ),
+        // A read on line 3 of a script, and a map's own `collections`, which isn't the site's.
+        (
+            "content/blog/a.rhai",
+            "let a = 1;\nlet b = 2;\nlet n = collections .blog.len();\nlet d = #{ collections: 1 }.collections.blog;\n",
+        ),
+    ])
+}
+
+#[test]
+fn a_renamed_collection_read_by_a_script_is_a_problem() {
+    for config in ["[collections.blog]\nsort = \"title\"\n", ""] {
+        let tmp = read_by_name(config);
+        let plan = planned(&tmp, "content/blog", "content/posts");
+        assert_eq!(
+            names(&plan.problems),
+            ["CollectionReadBy"],
+            "{:?}",
+            plan.problems
+        );
+        let MoveProblem::CollectionReadBy { name, files, .. } = &plan.problems[0] else {
+            unreachable!()
+        };
+        assert_eq!(name, "blog");
+        assert_eq!(
+            *files,
+            [
+                (PathBuf::from("content/blog/a.rhai"), 3),
+                (PathBuf::from("content/index.md"), 4),
+                (PathBuf::from("layouts/default.html"), 2)
+            ]
+        );
+        let shown = plan.problems[0].to_string();
+        assert!(
+            shown.contains("`posts`") && shown.contains("name = \"blog\""),
+            "{shown}"
+        );
+        let before = tree(tmp.path());
+        assert!(plan.apply(tmp.path()).is_err());
+        assert_eq!(tree(tmp.path()), before);
+    }
+    // Moved under another folder, the collection is gone.
+    let tmp = read_by_name("");
+    let plan = planned(&tmp, "content/blog", "content/notes/blog");
+    assert_eq!(
+        names(&plan.problems),
+        ["CollectionReadBy"],
+        "{:?}",
+        plan.problems
+    );
+    assert!(
+        plan.problems[0].to_string().contains("gone"),
+        "{}",
+        plan.problems[0]
+    );
+}
+
+#[test]
+fn setting_name_first_lets_the_move_through() {
+    let tmp = read_by_name("[collections.blog]\nname = \"blog\"\n");
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    assert_eq!(
+        after_edits(&tmp, &plan)["reuben.toml"],
+        "[collections.posts]\nname = \"blog\"\n"
+    );
+    plan.apply(tmp.path()).unwrap();
+    let site = Site::load(tmp.path()).unwrap();
+    assert_eq!(
+        site.collections.get("posts").map(|d| d.name.as_str()),
+        Some("blog")
+    );
+}
+
+#[test]
+fn moving_a_folder_rewrites_scripts_paths() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        (
+            "content/blog/_dir.toml",
+            "scripts = [\"../shared/x.rhai\", \"inner.rhai\", './deeper/../inner2.rhai']\n",
+        ),
+        ("content/blog/a.md", &page("")),
+        ("content/blog/inner.rhai", "fn i() { 1 }\n"),
+        ("content/blog/inner2.rhai", "fn j() { 1 }\n"),
+        ("content/shared/x.rhai", "fn x() { 1 }\n"),
+        ("content/shared/s.md", &page("")),
+    ]);
+    let plan = ok_plan(&tmp, "content/blog", "content/notes/blog");
+    let edits = after_edits(&tmp, &plan);
+    assert_eq!(
+        edits["content/notes/blog/_dir.toml"],
+        "scripts = [\"../../shared/x.rhai\", \"inner.rhai\", './deeper/../inner2.rhai']\n"
+    );
+    plan.apply(tmp.path()).unwrap();
+    assert!(Site::load(tmp.path()).unwrap().load_errors.is_empty());
+}
+
+#[test]
+fn moving_a_folder_with_a_named_script_rewrites_outside_names() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/_dir.toml", "scripts = [\"shared/x.rhai\"]\n"),
+        (
+            "content/blog/_dir.toml",
+            "scripts = [\"../shared/y.rhai\"]\n",
+        ),
+        ("content/blog/a.md", &page("")),
+        ("content/shared/x.rhai", "fn x() { 1 }\n"),
+        ("content/shared/y.rhai", "fn y() { 1 }\n"),
+        ("content/shared/s.md", &page("")),
+    ]);
+    let plan = ok_plan(&tmp, "content/shared", "content/lib");
+    let edits = after_edits(&tmp, &plan);
+    assert_eq!(edits["content/_dir.toml"], "scripts = [\"lib/x.rhai\"]\n");
+    assert_eq!(
+        edits["content/blog/_dir.toml"],
+        "scripts = [\"../lib/y.rhai\"]\n"
+    );
+    plan.apply(tmp.path()).unwrap();
+    assert!(Site::load(tmp.path()).unwrap().load_errors.is_empty());
+}
+
+#[test]
+fn a_page_moving_under_other_folder_scripts_gets_a_note() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/blog/_dir.toml", "scripts = [\"b.rhai\"]\n"),
+        ("content/blog/b.rhai", "fn b() { 1 }\n"),
+        ("content/blog/c.md", &page("")),
+    ]);
+    let plan = ok_plan(&tmp, "content/a.md", "content/blog/a.md");
+    assert!(
+        notes_of(&plan).iter().any(|n| n
+            == "content/blog/a.md:1: takes other folder defaults at its new place, so it may look different: `scripts`"),
+        "{:?}",
+        notes_of(&plan)
+    );
+    // The same scripts named another way are no change.
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/_dir.toml", "scripts = [\"s.rhai\"]\n"),
+        ("content/s.rhai", "fn s() { 1 }\n"),
+        ("content/x/a.md", &page("")),
+    ]);
+    let plan = ok_plan(&tmp, "content/x/a.md", "content/y/a.md");
+    assert!(
+        !notes_of(&plan).iter().any(|n| n.contains("scripts")),
+        "{:?}",
+        notes_of(&plan)
+    );
+}
+
+#[test]
+fn a_page_leaving_a_collection_gets_a_note() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\"]\n",
+        ),
+        ("content/index.md", &page("")),
+        ("content/blog/a.md", &page("")),
+        ("content/docs/d.md", &page("")),
+    ]);
+    let plan = ok_plan(&tmp, "content/blog/a.md", "content/docs/a.md");
+    assert!(
+        notes_of(&plan).iter().any(|n| n
+            == "content/docs/a.md:1: is in other collections at its new place: leaves `blog`, `writing`; joins `docs`"),
+        "{:?}",
+        notes_of(&plan)
+    );
+    // A folder that moves with its collection keeps every page in it.
+    let plan = ok_plan(&tmp, "content/blog", "content/posts");
+    assert!(
+        !notes_of(&plan).iter().any(|n| n.contains("collections")),
+        "{:?}",
+        notes_of(&plan)
+    );
+}
+
+#[test]
+fn a_page_moving_beside_a_folder_script_of_its_name_is_a_problem() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a.md", &page("")),
+        ("content/blog/_dir.toml", "scripts = [\"x.rhai\"]\n"),
+        ("content/blog/x.rhai", "fn x() { 1 }\n"),
+        ("content/blog/c.md", &page("")),
+    ]);
+    let plan = planned(&tmp, "content/a.md", "content/blog/X.md");
+    assert_eq!(
+        names(&plan.problems),
+        ["SidecarOntoScript"],
+        "{:?}",
+        plan.problems
+    );
+    let shown = plan.problems[0].to_string();
+    assert!(
+        shown.contains("content/blog/X.md") && shown.contains("content/blog/x.rhai"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_folder_script_alone_still_cant_move() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/blog/_dir.toml", "scripts = [\"x.rhai\"]\n"),
+        ("content/blog/x.rhai", "fn x() { 1 }\n"),
+        ("content/blog/c.md", &page("")),
+    ]);
+    let plan = planned(&tmp, "content/blog/x.rhai", "content/blog/y.rhai");
+    assert_eq!(names(&plan.problems), ["NotMovable"], "{:?}", plan.problems);
+}
+
+#[test]
+fn every_collection_problem_at_once() {
+    let tmp = read_by_name("[collections.writing]\nfolders = [{ include = \"folders.toml\" }]\n");
+    tmp.child("folders.toml")
+        .write_str("items = [\"blog\"]\n")
+        .unwrap();
+    tmp.child("content/notes/blog/z.md")
+        .write_str(&page(""))
+        .unwrap();
+    let plan = planned(&tmp, "content/blog", "content/notes");
+    assert_eq!(
+        names(&plan.problems),
+        ["CollectionReadBy", "ConfigValue", "DestinationExists"],
+        "{:?}",
+        plan.problems
+    );
+    let before = tree(tmp.path());
+    assert!(plan.apply(tmp.path()).is_err());
+    assert_eq!(tree(tmp.path()), before);
+}
+
+#[test]
+fn a_moved_collection_site_builds_the_same() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sites/collections");
+    let outer = TempDir::new().unwrap();
+    let site = outer.child("site");
+    for entry in walkdir::WalkDir::new(&src)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let rel = entry.path().strip_prefix(&src).unwrap();
+        if entry.file_type().is_file() {
+            site.child(rel).write_file(entry.path()).unwrap();
+        }
+    }
+    builds_the_same(site.path(), "content/posts", "content/articles");
+    let text = std::fs::read_to_string(site.path().join("reuben.toml")).unwrap();
+    assert!(text.starts_with("[collections.articles]\n"), "{text}");
+    // The guide is read by its name, which it takes from its folder.
+    let loaded = Site::load(site.path()).unwrap();
+    let plan = plan(&loaded, &request("content/guide", "content/handbook"));
+    assert_eq!(
+        names(&plan.problems),
+        ["CollectionReadBy"],
+        "{:?}",
+        plan.problems
+    );
+}
+
+#[test]
+fn a_collection_the_move_would_break_is_a_problem() {
+    // Under another folder, `blog` is no top folder, so its entry needs `folders`.
+    let tmp = writing_site("[collections.blog]\nsort = \"title\"\n");
+    let plan = planned(&tmp, "content/blog", "content/notes/blog");
+    assert_eq!(
+        names(&plan.problems),
+        ["WouldCollide"],
+        "{:?}",
+        plan.problems
+    );
+    let shown = plan.problems[0].to_string();
+    assert!(
+        shown.contains("`[collections.blog]` isn't a folder under content/"),
+        "{shown}"
     );
 }

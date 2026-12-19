@@ -279,13 +279,28 @@ impl Defs {
         }
     }
 
+    /// The keys of the collections `page` would be in at `rel`, relative to `content/`, with a `where` it fails, or
+    /// that fails on it, left out. `mv` reads this for a page's new place.
+    pub(crate) fn keys_for(&self, page: &Page, rel: &Path, config: &Config) -> Vec<String> {
+        if !joins_collection(page) {
+            return Vec::new();
+        }
+        let found = self.found_at(page, rel, config, false).0;
+        found.into_iter().map(|i| self.0[i].key.clone()).collect()
+    }
+
     /// The collections `page` is in, by index, and each `where` that failed on it.
     fn found(&self, page: &Page, config: &Config, broken: bool) -> Found {
+        self.found_at(page, &page.rel, config, broken)
+    }
+
+    /// [`Self::found`], for `page` at `rel` instead of its own place.
+    fn found_at(&self, page: &Page, rel: &Path, config: &Config, broken: bool) -> Found {
         let mut scope: Option<Option<rhai::Scope>> = None;
         let mut failed = Vec::new();
         let mut found = Vec::new();
         for (i, def) in self.0.iter().enumerate() {
-            if !def.contains(&page.rel) {
+            if !def.contains(rel) {
                 continue;
             }
             let Some(filter) = &def.filter else {

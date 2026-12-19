@@ -25,6 +25,8 @@ serde-saphyr = "2.1"
 # Those types can change in any minor release, so Rhai stays on 1.27.x until they're checked against a newer one.
 rhai = { version = "~1.27", features = ["sync", "serde", "internals"] }
 toml = "1.2"
+# The parser `toml` is built on, for `mv`'s edits at the bytes of a key or a string.
+toml_parser = "1.1"
 clap = { version = "4.6", features = ["derive"] }
 thiserror = "2.0"
 walkdir = "2.5"
