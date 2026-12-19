@@ -194,17 +194,17 @@ fn an_entry_for_a_top_folder_configures_it() {
     let (_tmp, site) = load_site(&[
         (
             "reuben.toml",
-            "[collections.blog]\nname = \"posts\"\nsort = \"-date\"\nexclude = [\"blog/old-ones\"]\n",
+            "[collections.blog]\nname = \"posts\"\nsort = \"-date\"\nexclude = [\"blog/archived\"]\n",
         ),
         ("content/blog/a.md", &md("A")),
-        ("content/blog/old-ones/b.md", &md("B")),
+        ("content/blog/archived/b.md", &md("B")),
     ]);
     assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
     let blog = site.collections.get("blog").unwrap();
     assert!(blog.configured);
     assert_eq!((blog.name.as_str(), blog.sort.as_str()), ("posts", "-date"));
     assert_eq!(blog.folders, [Path::new("blog")]);
-    assert_eq!(blog.exclude, [Path::new("blog/old-ones")]);
+    assert_eq!(blog.exclude, [Path::new("blog/archived")]);
 }
 
 #[test]
@@ -251,6 +251,17 @@ fn an_extra_with_layout_is_an_error() {
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert!(
         errors[0].contains("collections.writing.layout"),
+        "{errors:#?}"
+    );
+    // Beside a missing `folders` too.
+    let (tmp, site) = load_site(&[
+        ("reuben.toml", "[collections.u]\nlayout = \"x.html\"\n"),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let errors = load_messages(&tmp, &site);
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(
+        errors.iter().any(|e| e.contains("collections.u.layout")),
         "{errors:#?}"
     );
 }

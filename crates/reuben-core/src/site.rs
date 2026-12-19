@@ -705,7 +705,7 @@ impl Site {
         }
         sidecar_scripts(
             &pages,
-            &folders.dir_scripts,
+            &folders.script_names,
             &content,
             &mut errors,
             &mut broken_dirs,
@@ -3004,7 +3004,11 @@ impl ScriptsIn<'_> {
                         {
                             bad.push(format!(
                                 "`{entry}` is already a folder script of `{}`, so it would run twice for the pages here",
-                                outer.display()
+                                outer
+                                    .strip_prefix(self.root)
+                                    .unwrap_or(outer)
+                                    .to_string_lossy()
+                                    .replace('\\', "/")
                             ));
                         }
                         to_parse.insert(path.clone());
@@ -3101,15 +3105,16 @@ impl ScriptsIn<'_> {
 }
 
 /// Reports each folder script that is also the sidecar of a page in `pages`, on the `_dir.toml` that names it, and
-/// breaks that folder. Only a load can tell which files are sidecars: one beside an asset isn't.
+/// breaks that folder. Only a load can tell which files are sidecars: one beside an asset isn't. Every good entry
+/// counts, in a list with a bad one too, so one error hides no other.
 fn sidecar_scripts(
     pages: &[Page],
-    dir_scripts: &HashMap<PathBuf, Arc<[PathBuf]>>,
+    script_names: &ScriptNames,
     content: &Path,
     errors: &mut Vec<Error>,
     broken_dirs: &mut BTreeSet<PathBuf>,
 ) {
-    if dir_scripts.is_empty() {
+    if script_names.is_empty() {
         return;
     }
     let sidecars: HashMap<PathBuf, &Page> = pages
@@ -3119,11 +3124,10 @@ fn sidecar_scripts(
     if sidecars.is_empty() {
         return;
     }
-    let mut files: Vec<&PathBuf> = dir_scripts.keys().collect();
-    files.sort();
-    for file in files {
-        for script in dir_scripts[file].iter() {
-            let Some(page) = sidecars.get(&real_path(script)) else {
+    // In file order already.
+    for (file, scripts) in script_names {
+        for script in scripts {
+            let Some(page) = sidecars.get(script) else {
                 continue;
             };
             let shown = |p: &Path| Path::new("content").join(p.strip_prefix(content).unwrap_or(p));

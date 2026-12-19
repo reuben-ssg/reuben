@@ -367,6 +367,76 @@ fn serve_rebuilds_when_a_folder_script_changes() {
 }
 
 #[test]
+fn serve_rebuilds_when_a_dir_toml_names_another_script() {
+    let tmp = site("S={{ who }}");
+    tmp.child("content/_dir.toml")
+        .write_str("scripts = [\"one.rhai\"]\n")
+        .unwrap();
+    tmp.child("content/one.rhai")
+        .write_str("let who = \"one\";\n")
+        .unwrap();
+    tmp.child("content/two.rhai")
+        .write_str("let who = \"two\";\n")
+        .unwrap();
+    let serve = start(tmp.path());
+    assert!(
+        body_contains(serve.port, "S=one"),
+        "{}",
+        serve_stderr(&serve)
+    );
+    tmp.child("content/_dir.toml")
+        .write_str("scripts = [\"two.rhai\"]\n")
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || body_contains(
+            serve.port, "S=two"
+        )),
+        "{}",
+        serve_stderr(&serve)
+    );
+}
+
+#[test]
+fn serve_rebuilds_when_a_collection_changes() {
+    let tmp = site("N={{ collections.writing.len() }}.");
+    let config = |extra: &str| format!("[collections.writing]\n{extra}\n");
+    tmp.child("reuben.toml")
+        .write_str(&config("folders = [\"blog\"]"))
+        .unwrap();
+    for (path, title) in [
+        ("content/blog/a.md", "A"),
+        ("content/blog/b.md", "B"),
+        ("content/blog/drafts/c.md", "C"),
+        ("content/essays/e.md", "E"),
+    ] {
+        tmp.child(path)
+            .write_str(&format!("---\ntitle: {title}\n---\nx\n"))
+            .unwrap();
+    }
+    let serve = start(tmp.path());
+    assert!(
+        body_contains(serve.port, "N=3."),
+        "{}",
+        serve_stderr(&serve)
+    );
+    for (extra, shown) in [
+        ("folders = [\"blog\", \"essays\"]", "N=4."),
+        ("folders = [\"blog\"]\nexclude = [\"blog/drafts\"]", "N=2."),
+        (
+            "folders = [\"blog\"]\nwhere = \"page.title == `A`\"",
+            "N=1.",
+        ),
+    ] {
+        tmp.child("reuben.toml").write_str(&config(extra)).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(20), || body_contains(serve.port, shown)),
+            "{extra}: {}",
+            serve_stderr(&serve)
+        );
+    }
+}
+
+#[test]
 fn serve_rebuilds_when_a_missing_include_target_appears() {
     let tmp = site("M={{ site.params.menu.name }}");
     tmp.child("reuben.toml")

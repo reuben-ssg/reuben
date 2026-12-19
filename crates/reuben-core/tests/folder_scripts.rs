@@ -378,8 +378,19 @@ fn a_bad_entry_hides_no_other_error() {
     );
     assert!(has("content/blog/broken.rhai", ""), "{messages:#?}");
     assert!(
-        has("content/blog/inner/_dir.toml: ", "already a folder script"),
+        has(
+            "content/blog/inner/_dir.toml: ",
+            "`../t.rhai` is already a folder script of `content/blog/_dir.toml`,"
+        ),
         "{messages:#?}"
+    );
+    // The outer file is named from the root, as every other path in a message.
+    assert!(
+        site.load_errors
+            .iter()
+            .any(|e| e.to_string().contains("of `content/blog/_dir.toml`,")),
+        "{:?}",
+        site.load_errors
     );
 }
 
@@ -832,5 +843,30 @@ fn explain_reports_a_folder_script_that_does_not_parse() {
             .any(|e| e.path.ends_with("content/site.rhai")),
         "{:?}",
         explained.errors
+    );
+}
+
+#[test]
+fn a_sidecar_in_a_list_with_a_bad_entry_is_reported_too() {
+    let tmp = site(&[
+        (
+            "content/blog/_dir.toml",
+            "scripts = [\"missing.rhai\", \"a.rhai\"]\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+        ("content/blog/a.rhai", "let a = 1;\n"),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let messages = load_messages(&tmp, &site);
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert!(
+        messages.iter().any(|m| m.contains("missing.rhai")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("is the sidecar of `content/blog/a.md`")),
+        "{messages:#?}"
     );
 }

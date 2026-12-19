@@ -401,6 +401,14 @@ impl Defs {
                 }
                 None => None,
             };
+            if entry.layout.is_some() && !top {
+                fail(
+                    Some("layout"),
+                    "only a collection named after a top-level folder of content/ can set `layout`, since a page's \
+                     layout comes from its top-level folder's collection"
+                        .to_string(),
+                );
+            }
             let folders: Vec<PathBuf> = match &entry.folders {
                 // The config's own checks report the bad entries.
                 Some(list) => list.iter().filter_map(|f| content_path(f).ok()).collect(),
@@ -427,14 +435,6 @@ impl Defs {
                     continue;
                 }
             };
-            if entry.layout.is_some() && !top {
-                fail(
-                    Some("layout"),
-                    "only a collection named after a top-level folder of content/ can set `layout`, since a page's \
-                     layout comes from its top-level folder's collection"
-                        .to_string(),
-                );
-            }
             let found = |field: &str,
                          path: &Path,
                          fail: &mut dyn FnMut(Option<&str>, String)|

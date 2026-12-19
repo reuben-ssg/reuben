@@ -2535,6 +2535,7 @@ fn a_page_leaving_a_collection_gets_a_note() {
         ),
         ("content/index.md", &page("")),
         ("content/blog/a.md", &page("")),
+        ("content/blog/b.md", &page("")),
         ("content/docs/d.md", &page("")),
         (
             "layouts/default.html",
@@ -2840,4 +2841,86 @@ fn a_collection_error_the_site_has_is_not_one_the_move_makes() {
     let tmp = writing_site("[collections.ghost]\nsort = \"title\"\n");
     let plan = planned(&tmp, "content/blog", "content/posts");
     assert_eq!(names(&plan.problems), ["LoadError"], "{:?}", plan.problems);
+}
+
+#[test]
+fn a_collection_left_empty_that_scripts_read_is_a_problem() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ collections.blog.len() }}\n",
+        ),
+        ("content/blog/posts/a.md", &page("")),
+    ]);
+    for (from, to) in [
+        ("content/blog/posts", "content/posts"),
+        ("content/blog/posts/a.md", "content/news/a.md"),
+    ] {
+        let plan = planned(&tmp, from, to);
+        assert_eq!(
+            names(&plan.problems),
+            ["CollectionReadBy"],
+            "{from}: {:?}",
+            plan.problems
+        );
+        assert!(
+            plan.problems[0].to_string().contains("would be gone"),
+            "{}",
+            plan.problems[0]
+        );
+    }
+    // One that keeps a member, or is set up, stays.
+    tmp.child("content/blog/b.md").write_str(&page("")).unwrap();
+    ok_plan(&tmp, "content/blog/posts", "content/posts");
+    std::fs::remove_file(tmp.path().join("content/blog/b.md")).unwrap();
+    tmp.child("reuben.toml")
+        .write_str("[collections.blog]\nsort = \"title\"\n")
+        .unwrap();
+    ok_plan(&tmp, "content/blog/posts/a.md", "content/news/a.md");
+}
+
+#[test]
+fn a_folder_script_named_twice_on_a_path_after_the_move_is_a_problem() {
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/t.rhai", "fn t() { 1 }\n"),
+        ("content/a/_dir.toml", "scripts = [\"../t.rhai\"]\n"),
+        ("content/a/p.md", &page("")),
+        ("content/b/_dir.toml", "scripts = [\"../t.rhai\"]\n"),
+        ("content/b/q.md", &page("")),
+    ]);
+    let plan = planned(&tmp, "content/a", "content/b/a");
+    assert_eq!(
+        names(&plan.problems),
+        ["ScriptTwice"],
+        "{:?}",
+        plan.problems
+    );
+    assert_eq!(
+        plan.problems[0].to_string(),
+        "content/a/_dir.toml: `scripts`: `content/t.rhai` would be a folder script of `content/b/_dir.toml` too, so it \
+         would run twice for the pages here; remove it from one of them first"
+    );
+    // Beside each other is fine.
+    ok_plan(&tmp, "content/a", "content/c");
+    // A script that moves is named at its new place.
+    let tmp = site_of(&[
+        ("content/index.md", &page("")),
+        ("content/a/t.rhai", "fn t() { 1 }\n"),
+        ("content/a/_dir.toml", "scripts = [\"t.rhai\"]\n"),
+        ("content/a/p.md", &page("")),
+        ("content/b/_dir.toml", "scripts = [\"../a/t.rhai\"]\n"),
+        ("content/b/q.md", &page("")),
+    ]);
+    let plan = planned(&tmp, "content/a", "content/b/a");
+    assert_eq!(
+        plan.problems
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>(),
+        [
+            "content/a/_dir.toml: `scripts`: `content/b/a/t.rhai` would be a folder script of `content/b/_dir.toml` \
+          too, so it would run twice for the pages here; remove it from one of them first"
+        ]
+    );
 }

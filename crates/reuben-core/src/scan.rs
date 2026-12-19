@@ -475,7 +475,7 @@ pub(crate) fn overridden_functions(
                 let whom = if page.sidecar.as_deref() == Some(file) {
                     format!("for `{}`", shown(&page.source))
                 } else {
-                    // The `_dir.toml` above the page that names it: D11 allows only one on its chain.
+                    // The `_dir.toml` above the page that names it: a script can be named only once on one folder path.
                     let named_by = site
                         .dir_scripts
                         .iter()

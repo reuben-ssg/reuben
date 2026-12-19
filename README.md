@@ -45,23 +45,23 @@ Every build checks each page for accessibility problems, on both the Markdown tr
 Findings print as warnings with the file and line that caused them.
 They never fail a build, and they fail `reuben check` only with `--fail-on-warning`.
 
-| Rule                | What it checks                                                     |
-| ------------------- | ------------------------------------------------------------------ |
-| `heading-order`     | Headings don't skip a level on the way down.                       |
-| `link-text`         | Links have text that says where they go.                           |
-| `img-alt`           | Images have an alt attribute, which may be empty for decoration.   |
-| `heading-id-unique` | No two headings on a page share an id.                             |
-| `table-header`      | Tables have a header row or column.                                |
-| `html-lang`         | The html element declares a language.                              |
-| `page-title`        | The page has a non-empty title.                                    |
-| `single-h1`         | The page has exactly one h1.                                       |
-| `main-landmark`     | The page has a main landmark.                                      |
-| `id-unique`         | No two elements on a page share an id.                             |
-| `form-label`        | Form controls have a label.                                        |
-| `link-target`       | Internal links point at a page or file that is built.              |
-| `region-name`       | Focusable regions, such as code blocks and tables, have a name.    |
-| `missing-field`     | A script reads a field that no page or data file has.              |
-| `shadowed-function` | A script function replaces a Reuben helper or Rhai built-in.       |
+| Rule                | What it checks                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------- |
+| `heading-order`     | Headings don't skip a level on the way down.                                                         |
+| `link-text`         | Links have text that says where they go.                                                             |
+| `img-alt`           | Images have an alt attribute, which may be empty for decoration.                                     |
+| `heading-id-unique` | No two headings on a page share an id.                                                               |
+| `table-header`      | Tables have a header row or column.                                                                  |
+| `html-lang`         | The html element declares a language.                                                                |
+| `page-title`        | The page has a non-empty title.                                                                      |
+| `single-h1`         | The page has exactly one h1.                                                                         |
+| `main-landmark`     | The page has a main landmark.                                                                        |
+| `id-unique`         | No two elements on a page share an id.                                                               |
+| `form-label`        | Form controls have a label.                                                                          |
+| `link-target`       | Internal links point at a page or file that is built.                                                |
+| `region-name`       | Focusable regions, such as code blocks and tables, have a name.                                      |
+| `missing-field`     | A script reads a field that no page or data file has.                                                |
+| `shadowed-function` | A script function replaces a Reuben helper, a Rhai built-in or a function an earlier script defines. |
 
 `missing-field` doesn't warn about a read the script guards, as in `if "x" in page { page.x }`, `page.x ?? default` or `page.x?.y`.
 
@@ -191,6 +191,7 @@ sort = "-date"
 
 That gives `collections.writing` beside `collections.blog` and `collections.essays`, and its tree has one child per folder.
 `where` is a Rhai expression that sees `page`, without `toc` and `collections`, and only Rhai's own functions.
+For now it can't see `site` or `data`; a later release may widen what it sees.
 A `where` or `exclude` in a folder's own entry, such as `[collections.blog]`, filters that folder's collection too.
 `page.collection` names the collection of the page's top-level folder, the one its layout comes from, even when a `where` or `exclude` leaves the page out of it.
 `page.collections` lists every collection the page is in.

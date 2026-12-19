@@ -212,6 +212,19 @@ pub enum MoveProblem {
         slashed(script)
     )]
     SidecarOntoScript { page: PathBuf, script: PathBuf },
+    /// A `_dir.toml` names a folder script that a list above its folder would name too after the move.
+    #[error(
+        "{}: `scripts`: `{}` would be a folder script of `{}` too, so it would run twice for the pages here; remove it \
+         from one of them first",
+        slashed(file),
+        slashed(script),
+        slashed(outer)
+    )]
+    ScriptTwice {
+        file: PathBuf,
+        script: PathBuf,
+        outer: PathBuf,
+    },
 }
 
 /// The message for a collection that scripts read by `name`, which the move renames to `new` or removes.
@@ -1804,11 +1817,21 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         }
         Top::Static => ((*site.collections).clone(), Vec::new()),
     };
-    // A collection that scripts read by its name mustn't lose it.
-    if side == Top::Content && is_dir {
+    // A collection that scripts read by its name mustn't lose it. One that isn't set up is only in the build while a
+    // page is in it.
+    if side == Top::Content {
+        let mut kept: HashSet<String> = HashSet::new();
+        for page in site.pages.iter().filter(|p| !p.from_static) {
+            let rel_after = renamed(&out.renames, &Path::new("content").join(&page.rel));
+            let rel_after = rel_after.strip_prefix("content").unwrap_or(&rel_after);
+            kept.extend(defs_after.keys_for(page, rel_after, &collections.config));
+        }
         for def in site.collections.iter() {
+            let survives = |d: &&crate::collections::Def| {
+                d.name == def.name && (d.configured || kept.contains(&d.key))
+            };
             // A key that can't be renamed is a problem already.
-            if defs_after.iter().any(|d| d.name == def.name)
+            if defs_after.iter().any(|d| survives(&d))
                 || collections.rename_failed.as_ref() == Some(&def.key)
             {
                 continue;
@@ -1821,7 +1844,10 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
             if !files.is_empty() {
                 problems.push(MoveProblem::CollectionReadBy {
                     name: def.name.clone(),
-                    new: defs_after.get(&key_after).map(|d| d.name.clone()),
+                    new: defs_after
+                        .get(&key_after)
+                        .filter(|d| d.configured || kept.contains(&d.key))
+                        .map(|d| d.name.clone()),
                     files,
                 });
             }
@@ -1853,6 +1879,46 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
     let dirs_now = (side == Top::Content).then(|| load_dirs(site));
     let dirs = dirs_after(site, side, is_dir, &from, &dest);
+    // A folder script that a list above a folder names already would run twice for its pages.
+    if let (Some(now), Some(after)) = (&dirs_now, &dirs) {
+        let twice = |d: &DirDefaults, renames: &[(PathBuf, PathBuf)]| {
+            let mut out: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+            let targets = |values, file: &Path| -> Vec<PathBuf> {
+                let file = file.strip_prefix(root).unwrap_or(file);
+                let file_dir = file.parent().unwrap_or(Path::new(""));
+                dirs::scripts_in(values)
+                    .into_iter()
+                    .filter_map(|entry| norm(&file_dir.join(entry)))
+                    .map(|target| renamed(renames, &target))
+                    .collect()
+            };
+            for (rel_dir, values, file) in d.files() {
+                for target in targets(values, file) {
+                    let outer = d
+                        .layers_for(rel_dir)
+                        .into_iter()
+                        .filter(|(_, f)| *f != file)
+                        .find(|(v, f)| targets(v, f).contains(&target));
+                    if let Some((_, outer)) = outer {
+                        let rel = |f: &Path| f.strip_prefix(root).unwrap_or(f).to_path_buf();
+                        out.push((rel(file), target, renamed(renames, &rel(outer))));
+                    }
+                }
+            }
+            out
+        };
+        let before = twice(now, &[]);
+        for (file, target, outer) in twice(after, &renames) {
+            if before.iter().any(|(f, _, _)| *f == file) {
+                continue;
+            }
+            problems.push(MoveProblem::ScriptTwice {
+                file,
+                script: target,
+                outer,
+            });
+        }
+    }
     // Each moved page's place afterwards, with its aliases added, and whether it is a draft there.
     let mut routed: HashMap<PathBuf, (Routed, bool)> = HashMap::new();
     for m in &moved {
