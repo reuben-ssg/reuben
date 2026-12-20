@@ -2726,6 +2726,12 @@ impl Teardown {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many pools of `jobs` threads this thread has started, for tests that a session keeps its threads.
+    pub(crate) static POOLS_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The threads every parallel step of one load and build runs on: reading sources, rendering, writing the output.
 /// It is `jobs` threads, or rayon's global pool when `jobs` is `None`.
 pub(crate) struct Pool {
@@ -2743,6 +2749,8 @@ impl Pool {
                 error: None,
             };
         };
+        #[cfg(test)]
+        POOLS_STARTED.with(|c| c.set(c.get() + 1));
         match rayon::ThreadPoolBuilder::new().num_threads(n).build() {
             Ok(pool) => Self {
                 pool: Some(pool),

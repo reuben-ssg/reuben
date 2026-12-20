@@ -143,6 +143,7 @@ An include call shares the site's `site` and `data` instead of copying them, and
 
 ### Fixed
 
+`reuben serve` no longer grows by the memory of a rebuild on every edit; it started new threads for each rebuild, each holding on to memory the rebuild had freed, so a site that reads `collections` grew without limit.
 `reuben serve` rebuilds when a dot file under `static/`, such as `.htaccess`, changes, where it waited for another edit.
 A `_dir.toml` inside a dot folder under `content/` is no longer read, so a broken one there no longer fails the build.
 

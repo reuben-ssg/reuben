@@ -184,6 +184,9 @@ pub struct Incremental {
     recyclable: Option<u64>,
     /// The generation of the last rebuild started; each rebuild takes the next one.
     generation: u64,
+    /// The `--jobs` threads every rebuild and save runs on, started once: threads started for each rebuild would
+    /// each get an allocator arena of their own, which keeps what the rebuild freed.
+    pool: Arc<Pool>,
 }
 
 /// How often the session did work that goes over every page, kept for tests.
@@ -209,6 +212,7 @@ struct Work {
 
 impl Incremental {
     pub fn new(root: &Path, load: LoadOptions, render: RenderOptions) -> Self {
+        let pool = Arc::new(Pool::new(render.jobs));
         Self {
             root: root.to_path_buf(),
             load,
@@ -227,6 +231,7 @@ impl Incremental {
             recycled: None,
             recyclable: None,
             generation: 0,
+            pool,
         }
     }
 
@@ -258,7 +263,7 @@ impl Incremental {
         let Some(state) = &self.state else {
             return Ok(false);
         };
-        let staged = Pool::new(self.render.jobs).install(|| staged_html(&state.staged));
+        let staged = self.pool.install(|| staged_html(&state.staged));
         cache::write(
             cache,
             &self.header(state.snapshot.config),
@@ -278,7 +283,7 @@ impl Incremental {
     /// that fails keeps its results, which are in memory.
     pub fn build(&mut self, out: &Path) -> Result<BuildReport, Failure> {
         let cold = self.state.is_none();
-        let pool = Pool::new(self.render.jobs);
+        let pool = Arc::clone(&self.pool);
         // In `Site::build`'s order, so a cached build fails with the same errors as a clean one.
         let staging = check_out_dir(out).and_then(|()| prepare_staging(out));
         let stage = staging.as_deref().ok().filter(|_| cold);
@@ -398,7 +403,8 @@ impl Incremental {
     /// change; their content is compared even when their size and time look the same. Other files are compared by
     /// size and time first, so a rescan after missed events needs nothing more.
     pub fn rebuild(&mut self, reported: &BTreeSet<PathBuf>) -> Rebuilt {
-        self.run(reported, None, &Pool::new(self.render.jobs)).0
+        let pool = Arc::clone(&self.pool);
+        self.run(reported, None, &pool).0
     }
 
     /// [`Incremental::rebuild`] on `pool`, a pool of `--jobs` threads for the load, the render and the analysis, as
@@ -1445,6 +1451,35 @@ mod tests {
         let third = session.rebuild(&reported);
         assert_eq!(missing_fields(&third), Vec::<String>::new());
         assert_eq!(session.scans.groups_scanned() - before, 1);
+    }
+
+    #[test]
+    fn a_session_starts_its_threads_once() {
+        // Threads started for each rebuild each get their own allocator arena, which keeps what a rebuild frees,
+        // so `serve` grew by the memory of a rebuild on every edit.
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        let render = RenderOptions {
+            drafts: false,
+            jobs: Some(2),
+        };
+        let started = || crate::site::POOLS_STARTED.with(std::cell::Cell::get);
+        let before = started();
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        assert!(session.rebuild(&BTreeSet::new()).result.is_ok());
+        write(root, "content/a.md", "---\ntitle: A\n---\nA, edited\n");
+        assert!(
+            session
+                .rebuild(&BTreeSet::from([root.join("content/a.md")]))
+                .result
+                .is_ok()
+        );
+        assert!(session.save(&tmp.path().join("cache")).unwrap());
+        session.reset();
+        assert!(session.rebuild(&BTreeSet::new()).result.is_ok());
+        assert!(session.build(&tmp.path().join("out")).is_ok());
+        assert_eq!(started() - before, 1);
     }
 
     #[test]
