@@ -1,8 +1,10 @@
-// Only `jobs::performance_cores` allows unsafe code, for one `sysctlbyname` read.
+// Only `jobs::performance_cores` and `memory::give_back` allow unsafe code, for one `sysctlbyname` read and one
+// `malloc_trim` call.
 #![deny(unsafe_code)]
 
 mod diagnostic;
 mod jobs;
+mod memory;
 mod new;
 
 use std::collections::hash_map::DefaultHasher;
@@ -880,6 +882,7 @@ fn serve(
     }
     // The output is already live, so writing the cache delays nothing.
     saver.save(&session);
+    memory::give_back();
     println!("Serving at http://{}", server.local_addr());
     let mut state = LoopState {
         watcher,
@@ -893,6 +896,7 @@ fn serve(
             Wake::Batch(batch) => batch,
             Wake::Idle => {
                 state.saver.save_pending(&session);
+                memory::give_back();
                 continue;
             }
         };
@@ -976,6 +980,8 @@ fn rebuild_and_serve(
             server.notify_error();
         }
     }
+    // After the time it prints, since the output is already live.
+    memory::give_back();
     synced.changed
 }
 
