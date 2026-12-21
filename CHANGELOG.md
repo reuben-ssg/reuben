@@ -134,8 +134,9 @@ Measured on the same 4-core Intel i7-6700 running Linux as 0.6.0, with the CPU g
 `reuben build` on a 5,000-page site, with its warnings sent to a file, takes 0.99 s and 89.0 MB at its peak, against 1.37 s and 85.1 MB for 0.6.0 (medians of five runs).
 The `build` benchmark shows no significant change at any size, so the time saved is in printing the warnings.
 On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuilds in 143 ms on the `serve_edit` benchmark, against 137 ms for 0.6.0, which criterion reports as no significant change.
-`reuben serve` reports a median of 217.5 ms for that edit, against 214.5 ms for 0.6.0, within the spread of twelve edits each.
-`reuben serve` on that site holds 202.5 MB after its first build, against 211.9 MB for 0.6.0, and 254.5 MB after four edits, against 357.8 MB (medians of three runs).
+`reuben serve` reports a median of 227 ms for that edit, against 200.5 ms for 0.6.0, with spreads of 204 ms to 264 ms and 176 ms to 261 ms across twelve edits each; an earlier run of both gave 217.5 ms and 214.5 ms.
+`reuben serve` on that site holds 197 MB after its first build, against 212 MB for 0.6.0, and 198 MB after four edits, against 353 MB (medians of three runs).
+On the same site with one page that reads `collections`, it holds 311 MB to 361 MB after eight edits, with a `where` collection or without, against 682 MB to 785 MB for 0.6.0, which grew with every edit.
 A 5,000-page site with `trailing_slash = false` builds in the same time as with slashes and peaks 2.4 MB higher, for the warnings its slash-form links now get.
 On the 10,000-page site with one page that reads `collections`, adding a collection over two folders with a `where` filter takes the build from 2.31 s and 242.3 MB at its peak to 2.43 s and 255.2 MB (medians of five runs, alternating the two).
 
