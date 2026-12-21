@@ -6,6 +6,12 @@
 
 A `serve` rebuild on a site that reads collections rebuilds only the collection entries of the pages that changed, and reuses each collection whose entries, folders and sort are unchanged, so a one-page edit no longer allocates for every page.
 
+### Fixed
+
+A module name without its extension, such as `b` in `modules = ["b"]` or `./b` in an `import`, finds `b.RHAI` or the extension in any other case when there's no `b.rhai`, and still prefers `b.rhai` when both exist.
+`serve` notices that file appearing.
+`serve` also renders a page again when a module or include whose extension isn't lowercase, such as `menu.MD`, reads something that changed.
+
 ## 0.7.0 (2026-12-21)
 
 ### Added
