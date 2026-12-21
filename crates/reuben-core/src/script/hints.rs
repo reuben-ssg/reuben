@@ -13,7 +13,7 @@ impl ScriptEngine {
         err: &rhai::EvalAltResult,
         source: &str,
         scope: &rhai::Scope<'static>,
-        page: &Path,
+        page: Option<&Path>,
     ) -> Option<String> {
         let call = missing::call(err, source)?;
         let bound = with_modules(scope, |set| {

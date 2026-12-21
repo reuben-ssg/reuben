@@ -5,7 +5,8 @@ Chips and pickle included.
 
 Reuben is a static site generator written in Rust.
 It's built on rye: [Rhai](https://rhai.rs) scripting runs inside your Markdown at build time, with access to collections and page data.
-Shared functions live in Rhai modules that a folder's `_dir.toml` binds by name, and an include sees only the values passed to it, plus `site` and `data`, so every variable a page uses can be traced back to where it was passed in.
+Shared functions live in Rhai modules that a folder's `_dir.toml` binds by name, and in folder scripts that a `_dir.toml` names.
+An include sees only the values passed to it, plus `site` and `data`, so every variable a page uses can be traced back to where it was passed in.
 
 Reuben is in early development: `reuben new`, `build`, `serve`, `check`, `explain` and `mv` work today, but anything may still change.
 
@@ -44,23 +45,23 @@ Every build checks each page for accessibility problems, on both the Markdown tr
 Findings print as warnings with the file and line that caused them.
 They never fail a build, and they fail `reuben check` only with `--fail-on-warning`.
 
-| Rule                | What it checks                                                     |
-| ------------------- | ------------------------------------------------------------------ |
-| `heading-order`     | Headings don't skip a level on the way down.                       |
-| `link-text`         | Links have text that says where they go.                           |
-| `img-alt`           | Images have an alt attribute, which may be empty for decoration.   |
-| `heading-id-unique` | No two headings on a page share an id.                             |
-| `table-header`      | Tables have a header row or column.                                |
-| `html-lang`         | The html element declares a language.                              |
-| `page-title`        | The page has a non-empty title.                                    |
-| `single-h1`         | The page has exactly one h1.                                       |
-| `main-landmark`     | The page has a main landmark.                                      |
-| `id-unique`         | No two elements on a page share an id.                             |
-| `form-label`        | Form controls have a label.                                        |
-| `link-target`       | Internal links point at a page or file that is built.              |
-| `region-name`       | Focusable regions, such as code blocks and tables, have a name.    |
-| `missing-field`     | A script reads a field that no page or data file has.              |
-| `shadowed-function` | A script function replaces a Reuben helper or Rhai built-in.       |
+| Rule                | What it checks                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------- |
+| `heading-order`     | Headings don't skip a level on the way down.                                                         |
+| `link-text`         | Links have text that says where they go.                                                             |
+| `img-alt`           | Images have an alt attribute, which may be empty for decoration.                                     |
+| `heading-id-unique` | No two headings on a page share an id.                                                               |
+| `table-header`      | Tables have a header row or column.                                                                  |
+| `html-lang`         | The html element declares a language.                                                                |
+| `page-title`        | The page has a non-empty title.                                                                      |
+| `single-h1`         | The page has exactly one h1.                                                                         |
+| `main-landmark`     | The page has a main landmark.                                                                        |
+| `id-unique`         | No two elements on a page share an id.                                                               |
+| `form-label`        | Form controls have a label.                                                                          |
+| `link-target`       | Internal links point at a page or file that is built.                                                |
+| `region-name`       | Focusable regions, such as code blocks and tables, have a name.                                      |
+| `missing-field`     | A script reads a field that no page or data file has.                                                |
+| `shadowed-function` | A script function replaces a Reuben helper, a Rhai built-in or a function an earlier script defines. |
 
 `missing-field` doesn't warn about a read the script guards, as in `if "x" in page { page.x }`, `page.x ?? default` or `page.x?.y`.
 
@@ -104,7 +105,7 @@ a11y:
 Each level adds to the ones above it, so a page skips every rule switched off in `reuben.toml`, in any `_dir.toml` on its path, and in its own front matter.
 A rule switched off at one level can't be switched back on below it.
 The script rules, `missing-field` and `shadowed-function`, work on code rather than on pages, so a `_dir.toml` or front matter `a11y.disable` covers only that page's own blocks and sidecar.
-Layouts, includes and modules follow `reuben.toml` only.
+Folder scripts, like layouts, includes and modules, follow `reuben.toml` only.
 A rule in `a11y.disable` in `reuben.toml` stays off even when `a11y.enable` lists it, and in `reuben check` too.
 An id that isn't a rule is an error, reported against the file it's in.
 
@@ -153,18 +154,19 @@ Add `--drafts` to check draft pages too, and `--env <name>` (repeatable) to chec
 
 ### `reuben explain`
 
-`reuben explain <page>` lists every name in scope for one page, such as `page.title`, `site.base_url`, collections and helpers, with its value and the file and line that set it.
+`reuben explain <page>` lists every name in scope for one page, such as `page.title`, `site.base_url`, collections, folder scripts and helpers, with its value and the file and line that set it.
 The page can be a source path like `content/blog/x.md` or `blog/x.md`, or a URL like `/blog/x/`.
 
 ```bash
 reuben explain /blog/x/
 ```
 
+Explaining a folder script itself names the `_dir.toml` files that name it, after any error in the script, since a folder script is explained through a page beneath it.
 It exits 1 if loading the site found errors, after printing them.
 
 ### `reuben mv`
 
-`reuben mv <from> <to>` moves a page, a folder or a static file and rewrites every link to it, and a moved page keeps its previous address in its `aliases`.
+`reuben mv <from> <to>` moves a page, a folder or a static file and rewrites every link to it, and the collection folders and folder scripts that name what moved; a moved page keeps its previous address in its `aliases`.
 
 ```bash
 reuben mv content/notes/hello.md content/blog/hello.md
@@ -173,6 +175,41 @@ reuben mv content/docs content/guide --dry-run
 
 It lists every problem that would break the site, such as a script naming the page by its path, and then changes nothing; `--dry-run` prints the plan without making it.
 It reads `reuben.toml` without any environment, so an `ignore` set only in a `reuben.<name>.toml` doesn't apply to it.
+
+## Collections
+
+Every top-level folder of `content/` is a collection, so the pages under `content/blog/` are `collections.blog` in scripts.
+An entry in `[collections]` can span several folders, leave some out and filter what's left:
+
+```toml
+[collections.writing]
+folders = ["blog", "essays"]
+exclude = ["blog/archived"]
+where = "page.featured == true"
+sort = "-date"
+```
+
+That gives `collections.writing` beside `collections.blog` and `collections.essays`, and its tree has one child per folder.
+`where` is a Rhai expression that sees `page`, without `toc` and `collections`, and only Rhai's own functions.
+For now it can't see `site` or `data`; a later release may widen what it sees.
+A `where` or `exclude` in a folder's own entry, such as `[collections.blog]`, filters that folder's collection too.
+`page.collection` names the collection of the page's top-level folder, the one its layout comes from, even when a `where` or `exclude` leaves the page out of it.
+`page.collections` lists every collection the page is in.
+
+## Folder scripts
+
+A `_dir.toml` can name Rhai scripts that run for every page in its folder and below it, before the page's own sidecar:
+
+```toml
+# content/blog/_dir.toml
+scripts = ["blog-helpers.rhai", "../shared/cards.rhai"]
+```
+
+Each path is relative to the `_dir.toml` and must be a `.rhai` file inside `content/`, which is never published.
+The outermost folder's scripts run first, then each inner folder's in list order, then the sidecar, and each sees the variables, functions and imports of the ones before it.
+Their functions reach the page's blocks and its layout, as a sidecar's do.
+A later function with the same name and number of parameters replaces an earlier one, and `shadowed-function` says where.
+A function keeps calling the versions defined before it, and a `private` function stays in its own script.
 
 ## Linking to pages
 

@@ -302,3 +302,42 @@ fn pages_under_a_broken_dir_toml_add_no_include_errors_or_callers() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].path.ends_with("g/_dir.toml"), "{errors:?}");
 }
+
+#[test]
+fn collection_errors_join_every_other_error() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[collections.a]\nfolders = [\"nope\"]\n[collections.b]\nfolders = [\"blog\"]\nwhere = \"page.x ==\"\n[collections.c]\nfolders = [\"blog\"]\nwhere = \"page.weight * 2 > 6\"\n[collections.d]\nwhere = \"page.y ==\"\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\n---\na\n"),
+        ("content/broken.md", "---\ntitle: B\n---\n{{ nope( }}\n"),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let text: Vec<String> = errors.errors.iter().map(ToString::to_string).collect();
+    assert_eq!(text.len(), 6, "{text:#?}");
+    // An entry with no folder still reports its `where`.
+    assert!(
+        text.iter()
+            .any(|e| e.contains("`[collections.d]` isn't a folder")),
+        "{text:#?}"
+    );
+    assert!(
+        text.iter().any(|e| e.contains("collections.d.where")),
+        "{text:#?}"
+    );
+    assert!(
+        text.iter().any(|e| e.contains("`nope` isn't a folder")),
+        "{text:#?}"
+    );
+    assert!(
+        text.iter().any(|e| e.contains("collections.b.where")),
+        "{text:#?}"
+    );
+    assert!(
+        text.iter()
+            .any(|e| e.contains("`where`") && e.contains("collection `c`")),
+        "{text:#?}"
+    );
+    assert!(text.iter().any(|e| e.contains("broken.md")), "{text:#?}");
+}

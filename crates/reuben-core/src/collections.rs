@@ -1,15 +1,576 @@
-//! Collections: each top-level `content/` folder as a sorted list of pages and a tree.
+//! Collections: each top-level `content/` folder, and each set up in `[collections]` over its `folders`, as a sorted
+//! list of pages and a tree.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rhai::{Array, Dynamic, Map};
 
 use crate::config::Config;
+use crate::doc::Span;
 use crate::error::{Error, ErrorKind};
 use crate::page::{PreBlock, extra_map, page_map};
+use crate::script::ScriptError;
 use crate::script::collection::{Collection, compare, sort_array};
 use crate::site::{Page, PageKind};
+
+/// A `folders` or `exclude` entry as a path relative to `content/`: a leading `./` and a trailing `/` are dropped, and
+/// what's left must be plain folder names separated by `/`.
+pub(crate) fn content_path(text: &str) -> Result<PathBuf, String> {
+    if text.is_empty() {
+        return Err("an entry is empty; name a folder under content/".to_string());
+    }
+    if text.starts_with('/') || text.contains('\\') {
+        return Err(format!(
+            "`{text}` must be a path relative to content/, with `/` between names and no leading `/`"
+        ));
+    }
+    let trimmed = text
+        .strip_prefix("./")
+        .unwrap_or(text)
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!(
+            "`{text}` is empty once `./` and the trailing `/` are dropped; name a folder under content/"
+        ));
+    }
+    let names: Vec<&str> = trimmed.split('/').collect();
+    if names.iter().any(|n| n.is_empty()) {
+        return Err(format!("`{text}` has an empty name between two `/`"));
+    }
+    if names.iter().any(|n| *n == "." || *n == "..") {
+        return Err(format!(
+            "`{text}` must name a folder under content/ by plain names, without `..` or `.`"
+        ));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// The collections a page is in, by index, and each `where` that failed on it: the config file and the error.
+type Found = (Vec<usize>, Vec<(PathBuf, ScriptError)>);
+
+/// One collection: an automatic one per top-level folder of `content/`, or one an entry in `[collections]` sets up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Def {
+    /// The key in `[collections]`, or the folder's name for an automatic collection.
+    pub key: String,
+    /// The name scripts use for it.
+    pub name: String,
+    /// Folders under `content/` it spans, relative to `content/`.
+    pub folders: Vec<PathBuf>,
+    /// Folders under `content/` left out of it, with everything inside them.
+    pub exclude: Vec<PathBuf>,
+    pub sort: String,
+    /// Whether an entry in `[collections]` sets it up.
+    pub configured: bool,
+    /// Its `where`, which a page must make `true` to be in it.
+    pub(crate) filter: Option<Filter>,
+}
+
+/// A collection's `where`, compiled once per load on [`filter_engine`].
+#[derive(Clone)]
+pub(crate) struct Filter {
+    src: String,
+    ast: Arc<rhai::AST>,
+    engine: Arc<rhai::Engine>,
+    /// The config file that sets it, and the line of `where` in it.
+    file: PathBuf,
+    location: Option<Span>,
+}
+
+impl std::fmt::Debug for Filter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Filter")
+            .field("src", &self.src)
+            .field("file", &self.file)
+            .field("location", &self.location)
+            .finish()
+    }
+}
+
+impl PartialEq for Filter {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.src, &self.file, self.location) == (&other.src, &other.file, other.location)
+    }
+}
+
+/// The engine `where` runs on: the script engine's limits, no `eval`, no modules, and every variable but `page` an
+/// error when the expression compiles.
+pub(crate) fn filter_engine() -> rhai::Engine {
+    let mut engine = rhai::Engine::new();
+    engine.set_max_call_levels(32);
+    engine.set_max_operations(1_000_000);
+    engine.set_max_expr_depths(64, 32);
+    engine.set_max_string_size(10_000_000);
+    engine.set_max_strings_interned(0);
+    engine.set_max_array_size(100_000);
+    engine.set_max_map_size(100_000);
+    // `print` and `debug` would write to the terminal from every page, `sleep` could stall the load and `timestamp`
+    // would let a page reused from the last load disagree with a clean one.
+    for symbol in ["eval", "print", "debug"] {
+        engine.disable_symbol(symbol);
+    }
+    engine.register_fn("sleep", |_: f64| -> RhaiResult {
+        Err(unavailable("sleep"))
+    });
+    engine.register_fn("sleep", |_: i64| -> RhaiResult {
+        Err(unavailable("sleep"))
+    });
+    engine.register_fn("timestamp", || -> RhaiResult {
+        Err(unavailable("timestamp"))
+    });
+    engine.set_strict_variables(true);
+    engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    engine
+}
+
+type RhaiResult = Result<(), Box<rhai::EvalAltResult>>;
+
+fn unavailable(name: &str) -> Box<rhai::EvalAltResult> {
+    format!("`{name}` isn't available in `where`").into()
+}
+
+/// Rhai's message with its position given within the expression, since the error itself points at the config line.
+fn where_message(message: impl std::fmt::Display, pos: rhai::Position) -> String {
+    match (pos.line(), pos.position()) {
+        (Some(1), Some(col)) => format!("{message} at position {col} of `where`"),
+        (Some(line), Some(col)) => format!("{message} at line {line}, position {col} of `where`"),
+        _ => message.to_string(),
+    }
+}
+
+/// `where` evaluations, for tests that count them.
+#[cfg(test)]
+pub(crate) static WHERE_EVALS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Filter {
+    /// The scope every `where` runs in for one page: `page`, as a constant.
+    fn scope(page: Map) -> rhai::Scope<'static> {
+        let mut scope = rhai::Scope::new();
+        scope.push_constant("page", page);
+        scope
+    }
+
+    fn compile(
+        src: &str,
+        engine: &Arc<rhai::Engine>,
+        file: PathBuf,
+        location: Option<Span>,
+    ) -> Result<Filter, String> {
+        // A variable, not a constant: the optimizer would fold reads of an empty constant map to `()`.
+        let mut scope = rhai::Scope::new();
+        scope.push("page", Map::new());
+        let ast = engine
+            .compile_expression_with_scope(&scope, src)
+            .map_err(|rhai::ParseError(kind, pos)| where_message(kind, pos))?;
+        Ok(Filter {
+            src: src.to_string(),
+            ast: Arc::new(ast),
+            engine: engine.clone(),
+            file,
+            location,
+        })
+    }
+
+    /// Whether the page `scope` holds passes; a failure is the message for every page it fails on the same way.
+    fn admits(&self, scope: &mut rhai::Scope, source: &Path) -> Result<bool, String> {
+        #[cfg(test)]
+        WHERE_EVALS.lock().unwrap().push(source.to_path_buf());
+        let _ = source;
+        let value: Dynamic =
+            self.engine
+                .eval_ast_with_scope(scope, &self.ast)
+                .map_err(|mut e| {
+                    let pos = e.take_position();
+                    where_message(e, pos)
+                })?;
+        // Without the type, so pages that give different ones are one error.
+        value
+            .as_bool()
+            .map_err(|_| "`where` must give true or false".to_string())
+    }
+}
+
+/// The collections a page is in: their keys, and the names scripts use for them, each sorted. Pages in the same
+/// collections share one copy.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Memberships {
+    pub keys: Arc<[String]>,
+    pub names: Arc<[String]>,
+    /// Each `where` that failed on the page: the config file and the error, reported when the page is in the build.
+    pub(crate) failed: Vec<(PathBuf, ScriptError)>,
+    /// The collections and the page's `draft` these were worked out for, so a page reused from the last load keeps
+    /// them without running `where` again.
+    stamp: Option<(u64, bool)>,
+}
+
+impl Def {
+    /// Whether the page at `rel`, relative to `content/`, is under one of the folders and none of the exclusions.
+    fn contains(&self, rel: &Path) -> bool {
+        self.folders.iter().any(|f| rel.starts_with(f))
+            && !self.exclude.iter().any(|e| rel.starts_with(e))
+    }
+}
+
+/// Every collection of a site, in key order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Defs(Vec<Def>);
+
+impl Defs {
+    pub fn iter(&self) -> impl Iterator<Item = &Def> {
+        self.0.iter()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Def> {
+        self.0.iter().find(|d| d.key == key)
+    }
+
+    /// Gives each page that can join a collection its [`Memberships`]: every collection with a folder the page is
+    /// under, no `exclude` it is under, and a `where` it passes. A page whose memberships were worked out for these
+    /// collections and its `draft` keeps them. A page in a folder for which `broken` is true is in no collection with a
+    /// `where`, and its failures aren't reported: its `_dir.toml` already is, and its defaults are missing.
+    pub(crate) fn assign(
+        &self,
+        pages: &mut [Page],
+        config: &Config,
+        broken: &(dyn Fn(&Path) -> bool + Sync),
+    ) {
+        use rayon::prelude::*;
+        let print = crate::incremental::snapshot::defs_print(self);
+        let found: Vec<Option<Found>> = pages
+            .par_iter()
+            .map(|page| {
+                if !joins_collection(page)
+                    || page.memberships.stamp == Some((print, page.draft_excluded))
+                {
+                    return None;
+                }
+                let broken = broken(page.rel.parent().unwrap_or(Path::new("")));
+                Some(self.found(page, config, broken))
+            })
+            .collect();
+        let mut shared: HashMap<Vec<usize>, Memberships> = HashMap::new();
+        for (page, found) in pages.iter_mut().zip(found) {
+            let Some((found, failed)) = found else {
+                if !joins_collection(page) {
+                    page.memberships = Memberships::default();
+                }
+                continue;
+            };
+            let mut memberships = shared
+                .entry(found)
+                .or_insert_with_key(|found| {
+                    let keys: Vec<String> = found.iter().map(|&i| self.0[i].key.clone()).collect();
+                    let mut names: Vec<String> =
+                        found.iter().map(|&i| self.0[i].name.clone()).collect();
+                    names.sort();
+                    Memberships {
+                        keys: keys.into(),
+                        names: names.into(),
+                        failed: Vec::new(),
+                        stamp: None,
+                    }
+                })
+                .clone();
+            memberships.failed = failed;
+            memberships.stamp = Some((print, page.draft_excluded));
+            page.memberships = memberships;
+        }
+    }
+
+    /// The keys of the collections `page` would be in at `rel`, relative to `content/`, with a `where` it fails, or
+    /// that fails on it, left out. `mv` reads this for a page's new place.
+    pub(crate) fn keys_for(&self, page: &Page, rel: &Path, config: &Config) -> Vec<String> {
+        if !joins_collection(page) {
+            return Vec::new();
+        }
+        let found = self.found_at(page, rel, config, false).0;
+        found.into_iter().map(|i| self.0[i].key.clone()).collect()
+    }
+
+    /// The collections `page` is in, by index, and each `where` that failed on it.
+    fn found(&self, page: &Page, config: &Config, broken: bool) -> Found {
+        self.found_at(page, &page.rel, config, broken)
+    }
+
+    /// [`Self::found`], for `page` at `rel` instead of its own place.
+    fn found_at(&self, page: &Page, rel: &Path, config: &Config, broken: bool) -> Found {
+        let mut scope: Option<Option<rhai::Scope>> = None;
+        let mut failed = Vec::new();
+        let mut found = Vec::new();
+        for (i, def) in self.0.iter().enumerate() {
+            if !def.contains(rel) {
+                continue;
+            }
+            let Some(filter) = &def.filter else {
+                found.push(i);
+                continue;
+            };
+            if broken {
+                continue;
+            }
+            // Front matter scripts can't see is reported on the page itself, by the build.
+            let Some(scope) = scope.get_or_insert_with(|| {
+                crate::page::where_map(page, config).ok().map(Filter::scope)
+            }) else {
+                continue;
+            };
+            match filter.admits(scope, &page.source) {
+                Ok(true) => found.push(i),
+                Ok(false) => {}
+                Err(message) => failed.push((
+                    filter.file.clone(),
+                    ScriptError {
+                        message: format!("`where` of collection `{}`: {message}", def.key),
+                        location: filter.location,
+                        stack: Vec::new(),
+                        pages: vec![page.source.clone()],
+                    },
+                )),
+            }
+        }
+        (found, failed)
+    }
+
+    /// The collections of a site whose walk of `content/` found `dirs`, every folder below it, relative to
+    /// `content/`, ignored ones left out. Each problem the config's own checks can't see is reported, and the entry
+    /// with it is left out.
+    pub(crate) fn resolve(
+        root: &Path,
+        config: &Config,
+        dirs: &BTreeSet<PathBuf>,
+    ) -> (Defs, Vec<Error>) {
+        let tops: BTreeSet<String> = dirs
+            .iter()
+            .filter(|d| d.components().count() == 1)
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        let keys: BTreeSet<&String> = tops.iter().chain(config.collections.keys()).collect();
+        let mut defs = Vec::new();
+        let mut errors = Vec::new();
+        let engine = Arc::new(filter_engine());
+        for key in keys {
+            let entry = config.collections.get(key);
+            let top = tops.contains(key);
+            let mut failed = false;
+            let mut fail = |field: Option<&str>, message: String| {
+                failed = true;
+                let at = field.map_or_else(
+                    || format!("collections.{key}"),
+                    |f| format!("collections.{key}.{f}"),
+                );
+                let message = match field {
+                    Some(f) => format!("`{}`: {message}", config.shown(&["collections", key, f])),
+                    None => message,
+                };
+                errors.push(Error::new(
+                    config.blame(root, &at),
+                    ErrorKind::Config(message),
+                ));
+            };
+            let Some(entry) = entry else {
+                defs.push(Def {
+                    key: key.clone(),
+                    name: key.clone(),
+                    folders: vec![PathBuf::from(key)],
+                    exclude: Vec::new(),
+                    sort: String::new(),
+                    configured: false,
+                    filter: None,
+                });
+                continue;
+            };
+            // Compiled first, so an entry with other problems still reports its own.
+            let filter = match &entry.filter {
+                Some(src) => {
+                    let at = format!("collections.{key}.where");
+                    let file = config.blame(root, &at);
+                    let in_file = config.source_paths.get(&at).cloned().unwrap_or(at);
+                    let line = std::fs::read_to_string(&file).ok().and_then(|text| {
+                        crate::locate::line_of(&text, crate::locate::Format::Toml, &in_file)
+                    });
+                    let location = line.map(|line| Span { line, column: 1 });
+                    match Filter::compile(src, &engine, file, location) {
+                        Ok(filter) => Some(filter),
+                        Err(message) => {
+                            fail(Some("where"), message);
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            if entry.layout.is_some() && !top {
+                fail(
+                    Some("layout"),
+                    "only a collection named after a top-level folder of content/ can set `layout`, since a page's \
+                     layout comes from its top-level folder's collection"
+                        .to_string(),
+                );
+            }
+            let folders: Vec<PathBuf> = match &entry.folders {
+                // The config's own checks report the bad entries.
+                Some(list) => list.iter().filter_map(|f| content_path(f).ok()).collect(),
+                None if top => vec![PathBuf::from(key)],
+                None => {
+                    let under = Path::new("content").join(key);
+                    // An entry an include table supplies has no `[collections.<key>]` header to point at.
+                    let included = config
+                        .source_paths
+                        .keys()
+                        .any(|k| k.starts_with(&format!("collections.{key}.")));
+                    let header = match included {
+                        true => format!("the collection `{key}` this file sets up"),
+                        false => format!("`[collections.{}]`", crate::config::dotted(&[key])),
+                    };
+                    let message = match config.ignore.ignores(&under) {
+                        Some(glob) => format!(
+                            "{header} names `{}`, which is ignored by `ignore` (`{glob}`), so the build never reads it; add `folders`",
+                            under.display()
+                        ),
+                        None => format!("{header} isn't a folder under content/; add `folders`"),
+                    };
+                    fail(None, message);
+                    continue;
+                }
+            };
+            let found = |field: &str,
+                         path: &Path,
+                         fail: &mut dyn FnMut(Option<&str>, String)|
+             -> bool {
+                let under = Path::new("content").join(path);
+                if let Some(glob) = config.ignore.ignores(&under) {
+                    fail(
+                        Some(field),
+                        format!(
+                            "`{}` is ignored by `ignore` (`{glob}`), so the build never reads it",
+                            under.display()
+                        ),
+                    );
+                    return false;
+                }
+                if !dirs.contains(path) {
+                    fail(
+                        Some(field),
+                        format!("`{}` isn't a folder under content/", path.display()),
+                    );
+                    return false;
+                }
+                true
+            };
+            let mut kept = Vec::new();
+            let mut missing = Vec::new();
+            for folder in &folders {
+                if !found("folders", folder, &mut fail) {
+                    missing.push(folder);
+                    continue;
+                }
+                if let Some(outer) = folders
+                    .iter()
+                    .find(|o| *o != folder && folder.starts_with(o))
+                {
+                    fail(
+                        Some("folders"),
+                        format!(
+                            "`{}` is inside `{}`, so its pages would be listed twice; keep only `{}`",
+                            folder.display(),
+                            outer.display(),
+                            outer.display()
+                        ),
+                    );
+                    continue;
+                }
+                kept.push(folder.clone());
+            }
+            let mut exclude = Vec::new();
+            for text in &entry.exclude {
+                let Ok(path) = content_path(text) else {
+                    continue;
+                };
+                if folders.contains(&path) {
+                    fail(
+                        Some("exclude"),
+                        format!(
+                            "`{}` leaves out the whole folder; remove it from `folders`",
+                            path.display()
+                        ),
+                    );
+                    continue;
+                }
+                // Under a folder already reported missing, it adds nothing.
+                if missing.iter().any(|f| path.starts_with(f)) {
+                    continue;
+                }
+                if !folders.iter().any(|f| path.starts_with(f)) {
+                    fail(
+                        Some("exclude"),
+                        format!(
+                            "`{}` isn't inside any of the collection's `folders`",
+                            path.display()
+                        ),
+                    );
+                    continue;
+                }
+                if found("exclude", &path, &mut fail) {
+                    exclude.push(path);
+                }
+            }
+            if failed {
+                continue;
+            }
+            defs.push(Def {
+                key: key.clone(),
+                name: entry.name.clone().unwrap_or_else(|| key.clone()),
+                folders: kept,
+                exclude,
+                sort: entry.sort.clone().unwrap_or_default(),
+                configured: true,
+                filter,
+            });
+        }
+        errors.extend(configured_clashes(root, config));
+        (Defs(defs), errors)
+    }
+}
+
+/// Two `[collections]` entries with one public name, each pair reported once on the entry that sets `name`. These
+/// are checked whether or not the entries resolve; a clash with an automatic collection depends on its pages, so the
+/// build reports those.
+fn configured_clashes(root: &Path, config: &Config) -> Vec<Error> {
+    let mut first: HashMap<&str, &String> = HashMap::new();
+    let mut errors = Vec::new();
+    for (key, entry) in &config.collections {
+        let name = entry.name.as_deref().unwrap_or(key);
+        let Some(prev) = first.get(name).copied() else {
+            first.insert(name, key);
+            continue;
+        };
+        let at = if entry.name.is_some() { key } else { prev };
+        errors.push(Error::new(
+            config.blame(root, &format!("collections.{at}.name")),
+            clash_message(name, &entry_shown(prev), &entry_shown(key)),
+        ));
+    }
+    errors
+}
+
+pub(crate) fn entry_shown(key: &str) -> String {
+    format!("`[collections.{}]`", crate::config::dotted(&[key]))
+}
+
+fn shown(def: &Def) -> String {
+    match def.configured {
+        true => entry_shown(&def.key),
+        false => format!("the folder `content/{}`", def.key),
+    }
+}
+
+pub(crate) fn clash_message(name: &str, a: &str, b: &str) -> ErrorKind {
+    ErrorKind::Config(format!(
+        "two collections are named \"{name}\": {a} and {b}; give one another `name`"
+    ))
+}
 
 /// The first folder under `content/` when the page is inside one; root-level files belong to no collection.
 pub fn collection_of(rel: &Path) -> Option<String> {
@@ -52,7 +613,7 @@ fn joins_collection(page: &Page) -> bool {
 
 /// Whether `page` is an item of some collection, so other pages may read its summary and toc.
 pub(crate) fn is_member(page: &Page) -> bool {
-    joins_collection(page) && collection_of(&page.rel).is_some()
+    !page.memberships.keys.is_empty()
 }
 
 /// The source of every page an item was built for, for tests that count them.
@@ -62,52 +623,66 @@ pub(crate) static ITEMS_BUILT: std::sync::Mutex<Vec<std::path::PathBuf>> =
 
 /// Builds every collection from the pages that are in the build. Callers exclude drafts first.
 /// A collection that can't be built is reported and left out; the others are still returned.
-pub fn build(pages: &[&Page], config: &Config) -> (Map, Vec<Error>) {
-    build_with(pages, config, true)
+pub fn build(pages: &[&Page], defs: &Defs, config: &Config) -> (Map, Vec<Error>) {
+    build_with(pages, defs, config, true)
 }
 
 /// [`build`], with each item's `toc` and `summary` left empty unless `pre_block` is set, for a render where no script
 /// can read them. With it set, a member parsed for neither yet is parsed here.
-pub(crate) fn build_with(pages: &[&Page], config: &Config, pre_block: bool) -> (Map, Vec<Error>) {
+pub(crate) fn build_with(
+    pages: &[&Page],
+    defs: &Defs,
+    config: &Config,
+    pre_block: bool,
+) -> (Map, Vec<Error>) {
     let math = config.markdown.math;
     let unread = PreBlock::default();
     let mut out = Map::new();
     let mut errors = Vec::new();
-    for (folder, group) in folders(pages) {
-        let settings = config.collections.get(&folder);
-        let name = name_of(&folder, config);
-        let sort = settings.and_then(|c| c.sort.as_deref()).unwrap_or("");
-
+    // A page in several collections is one item in each, built once.
+    let mut items: HashMap<&Path, Option<Map>> = HashMap::new();
+    let mut seen: HashMap<&str, &Def> = HashMap::new();
+    errors.extend(where_failures(pages));
+    for (def, group) in groups(pages, defs) {
         let mut entries = Vec::with_capacity(group.len());
         for page in group {
-            let early = if pre_block {
-                page.pre_block(math)
-            } else {
-                std::borrow::Cow::Borrowed(&unread)
-            };
-            #[cfg(test)]
-            ITEMS_BUILT.lock().unwrap().push(page.source.clone());
-            match page_map(page, config, &early.toc) {
-                Ok(mut map) => {
-                    map.insert("summary".into(), early.summary.clone().into());
-                    entries.push((page.rel.as_path(), map));
+            let item = items.entry(page.source.as_path()).or_insert_with(|| {
+                let early = if pre_block {
+                    page.pre_block(math)
+                } else {
+                    std::borrow::Cow::Borrowed(&unread)
+                };
+                #[cfg(test)]
+                ITEMS_BUILT.lock().unwrap().push(page.source.clone());
+                match page_map(page, config, &early.toc) {
+                    Ok(mut map) => {
+                        map.insert("summary".into(), early.summary.clone().into());
+                        Some(map)
+                    }
+                    Err(e) => {
+                        errors.push(e);
+                        None
+                    }
                 }
-                Err(e) => errors.push(e),
+            });
+            if let Some(map) = item {
+                entries.push((page.rel.as_path(), map.clone()));
             }
         }
-        let mut items: Array = entries
+        let mut list: Array = entries
             .iter()
             .map(|(_, m)| Dynamic::from(m.clone()))
             .collect();
-        sort_array(&mut items, sort);
-        let tree = tree_node(Path::new(&folder), &entries, sort);
+        sort_array(&mut list, &def.sort);
+        let tree = collection_tree(def, &entries);
 
-        if out.contains_key(name.as_str()) {
-            errors.push(duplicate_name(&name));
+        if let Some(prev) = seen.get(def.name.as_str()) {
+            errors.extend(duplicate_name(prev, def));
         } else {
+            seen.insert(def.name.as_str(), def);
             out.insert(
-                name.into(),
-                Dynamic::from(Collection::new(items, tree_map(&tree))),
+                def.name.as_str().into(),
+                Dynamic::from(Collection::new(list, tree_map(&tree))),
             );
         }
     }
@@ -116,45 +691,80 @@ pub(crate) fn build_with(pages: &[&Page], config: &Config, pre_block: bool) -> (
 
 /// The errors [`build_with`] reports, without building any item, for a render where no script can read
 /// `collections`.
-pub(crate) fn check(pages: &[&Page], config: &Config) -> Vec<Error> {
-    let mut names = std::collections::HashSet::new();
-    let mut errors = Vec::new();
-    for (folder, group) in folders(pages) {
-        errors.extend(group.iter().filter_map(|p| extra_map(p).err()));
-        let name = name_of(&folder, config);
-        if !names.insert(name.clone()) {
-            errors.push(duplicate_name(&name));
+pub(crate) fn check(pages: &[&Page], defs: &Defs) -> Vec<Error> {
+    let mut seen: HashMap<&str, &Def> = HashMap::new();
+    let mut errors: Vec<Error> = where_failures(pages).collect();
+    let mut checked = std::collections::HashSet::new();
+    for (def, group) in groups(pages, defs) {
+        for page in group {
+            if checked.insert(page.source.as_path()) {
+                errors.extend(extra_map(page).err());
+            }
+        }
+        match seen.get(def.name.as_str()) {
+            Some(prev) => errors.extend(duplicate_name(prev, def)),
+            None => {
+                seen.insert(def.name.as_str(), def);
+            }
         }
     }
     errors
 }
 
-/// Collection members grouped by folder, in folder order and in `pages` order within each.
-fn folders<'a>(pages: &[&'a Page]) -> BTreeMap<String, Vec<&'a Page>> {
-    let mut folders: BTreeMap<String, Vec<&Page>> = BTreeMap::new();
-    for page in pages.iter().filter(|p| joins_collection(p)) {
-        if let Some(folder) = collection_of(&page.rel) {
-            folders.entry(folder).or_default().push(page);
-        }
+/// Each `where` that failed on a page of the build; one that fails on several pages is merged into one error when
+/// errors are sorted.
+pub(crate) fn where_failures<'p>(pages: &'p [&Page]) -> impl Iterator<Item = Error> + 'p {
+    pages.iter().flat_map(|page| {
+        page.memberships
+            .failed
+            .iter()
+            .map(|(file, e)| Error::new(file.clone(), ErrorKind::Script(e.clone())))
+    })
+}
+
+/// Each collection that exists in this build with its members, in `pages` order: every configured collection, even
+/// with no member, and each automatic one with a member.
+fn groups<'d, 'p>(pages: &[&'p Page], defs: &'d Defs) -> Vec<(&'d Def, Vec<&'p Page>)> {
+    defs.iter()
+        .filter_map(|def| {
+            let group: Vec<&Page> = pages
+                .iter()
+                .filter(|p| p.memberships.keys.contains(&def.key))
+                .copied()
+                .collect();
+            (def.configured || !group.is_empty()).then_some((def, group))
+        })
+        .collect()
+}
+
+/// A collection's tree: its folder's, for one folder, or a node titled with its name holding each folder's, in
+/// `folders` order.
+fn collection_tree(def: &Def, entries: &[(&Path, Map)]) -> TreeNode {
+    match def.folders.as_slice() {
+        [one] => tree_node(one, entries, &def.sort),
+        many => TreeNode {
+            title: def.name.clone(),
+            url: String::new(),
+            path: String::new(),
+            is_dir: true,
+            page: None,
+            children: many
+                .iter()
+                .map(|f| tree_node(f, entries, &def.sort))
+                .collect(),
+        },
     }
-    folders
 }
 
-fn name_of(folder: &str, config: &Config) -> String {
-    config
-        .collections
-        .get(folder)
-        .and_then(|c| c.name.clone())
-        .unwrap_or_else(|| folder.to_string())
-}
-
-fn duplicate_name(name: &str) -> Error {
-    Error::new(
-        "reuben.toml",
-        ErrorKind::Config(format!(
-            "two collections are named \"{name}\"; rename one under [collections.<folder>]"
-        )),
-    )
+/// A clash between an automatic collection and another, which only the build can see; [`configured_clashes`] reports
+/// those between two entries.
+fn duplicate_name(prev: &Def, def: &Def) -> Option<Error> {
+    (!(prev.configured && def.configured)).then(|| {
+        Error::new(
+            "reuben.toml",
+            clash_message(&def.name, &shown(prev), &shown(def)),
+        )
+    })
 }
 
 struct TreeNode {
@@ -286,6 +896,8 @@ mod tests {
             redirects: None,
             front_matter_sources: Default::default(),
             draft_excluded: false,
+            memberships: Default::default(),
+            scripts: Default::default(),
             pre_block: None,
             modules: Default::default(),
             own_modules: None,
@@ -345,25 +957,28 @@ mod tests {
 
     #[test]
     fn check_reports_what_a_build_reports() {
-        let mut config = config();
-        config.collections.insert(
-            "blog".to_string(),
-            crate::config::CollectionConfig::default(),
-        );
-        let pages = [
+        // `posts` is named "blog", over the automatic collection of `blog/`: a clash only the build can see.
+        let config = config();
+        let mut pages = [
             page("posts/a.md", None, "x"),
             page("blog/b.md", None, "x"),
             page("guide/c.md", None, "x"),
         ];
+        let dirs = ["posts", "blog", "guide"].map(PathBuf::from).into();
+        let (defs, errors) = Defs::resolve(Path::new("/site"), &config, &dirs);
+        assert!(errors.is_empty(), "{errors:?}");
+        defs.assign(&mut pages, &config, &|_| false);
         let pages: Vec<&Page> = pages.iter().collect();
-        let (_, built) = build_with(&pages, &config, false);
-        let checked = check(&pages, &config);
+        let (_, built) = build_with(&pages, &defs, &config, false);
+        let checked = check(&pages, &defs);
         let messages =
             |errors: &[Error]| errors.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(messages(&checked), messages(&built));
         assert_eq!(checked.len(), 1, "{checked:?}");
         assert!(
-            checked[0].to_string().contains("named \"blog\""),
+            checked[0]
+                .to_string()
+                .contains("named \"blog\": the folder `content/blog` and `[collections.posts]`"),
             "{checked:?}"
         );
     }
@@ -376,5 +991,121 @@ mod tests {
         let p = page("index.md", None, "x");
         let map = crate::page::page_map(&p, &config(), &[]).unwrap();
         assert_eq!(map["collection"].clone().into_string().unwrap(), "");
+    }
+
+    /// What `where = src` gives on `page`: whether it admits the page, or the error.
+    fn run_where(src: &str, page: &Page) -> Result<bool, String> {
+        let engine = Arc::new(filter_engine());
+        let filter = Filter::compile(src, &engine, PathBuf::from("reuben.toml"), None)?;
+        let map = crate::page::where_map(page, &config()).unwrap();
+        filter.admits(&mut Filter::scope(map), &page.source)
+    }
+
+    fn featured(value: bool) -> Page {
+        let mut p = page("blog/a.md", None, "x");
+        p.front_matter
+            .extra
+            .insert("featured".into(), serde_json::Value::Bool(value));
+        p
+    }
+
+    #[test]
+    fn a_where_that_is_true_admits() {
+        assert_eq!(
+            run_where("page.featured == true", &featured(true)),
+            Ok(true)
+        );
+        assert_eq!(
+            run_where("page.featured == true", &featured(false)),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_missing_field_is_unit() {
+        let p = page("blog/a.md", None, "x");
+        assert_eq!(run_where("page.featured == true", &p), Ok(false));
+        assert_eq!(run_where("page.featured == ()", &p), Ok(true));
+    }
+
+    #[test]
+    fn where_sees_no_toc_or_collections() {
+        let p = page("blog/a.md", None, "# A\n");
+        assert_eq!(
+            run_where(
+                "page.toc == () && page.collections == () && page.title == \"T\"",
+                &p
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn a_statement_is_a_compile_error() {
+        assert!(run_where("let x = 1; x", &featured(true)).is_err());
+    }
+
+    #[test]
+    fn an_unknown_variable_is_a_compile_error() {
+        let e = run_where("data.x == 1", &featured(true)).unwrap_err();
+        assert!(e.contains("data"), "{e}");
+    }
+
+    #[test]
+    fn a_syntax_error_is_a_compile_error() {
+        assert!(run_where("page.x ==", &featured(true)).is_err());
+    }
+
+    #[test]
+    fn a_non_bool_is_an_error() {
+        let e = run_where("page.title", &featured(true)).unwrap_err();
+        assert_eq!(e, "`where` must give true or false");
+    }
+
+    #[test]
+    fn a_runtime_error_is_an_error() {
+        let e = run_where("page.weight * 2 > 6", &featured(true)).unwrap_err();
+        assert!(e.contains("Function not found"), "{e}");
+    }
+
+    #[test]
+    fn helpers_are_not_available() {
+        let e = run_where("url_for(\"@/a.md\") != \"\"", &featured(true)).unwrap_err();
+        assert!(e.contains("url_for"), "{e}");
+    }
+
+    #[test]
+    fn a_constant_page_is_not_folded_away() {
+        let mut p = page("blog/a.md", None, "x");
+        p.front_matter.weight = Some(5);
+        assert_eq!(run_where("page.weight * 2 > 6", &p), Ok(true));
+    }
+
+    #[test]
+    fn where_cannot_print_sleep_or_read_the_clock() {
+        for src in ["print(\"x\") == ()", "debug(1) == ()"] {
+            let e = run_where(src, &featured(true)).unwrap_err();
+            assert!(e.contains("disabled"), "{src}: {e}");
+        }
+        for (src, name) in [
+            ("sleep(1.0) == ()", "sleep"),
+            ("sleep(1) == ()", "sleep"),
+            ("Fn(\"sleep\").call(1.0) == ()", "sleep"),
+            ("timestamp() == ()", "timestamp"),
+        ] {
+            let e = run_where(src, &featured(true)).unwrap_err();
+            assert!(
+                e.contains(&format!("`{name}` isn't available")),
+                "{src}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_position_is_given_within_the_expression() {
+        let e = run_where("page.weight * 2 > 6", &featured(true)).unwrap_err();
+        assert!(e.ends_with("at position 13 of `where`"), "{e}");
+        let e = run_where("page.x ==", &featured(true)).unwrap_err();
+        assert!(e.contains("of `where`") && !e.contains("(line"), "{e}");
     }
 }

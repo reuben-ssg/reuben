@@ -480,34 +480,7 @@ impl ScriptEngine {
     /// syntax tree keeps no position for a function.
     pub(crate) fn fn_names(&self, source: &str) -> Vec<(String, usize, rhai::Position)> {
         use rhai::Token;
-        let (mut lexer, control) = self.engine.lex(std::iter::once(&source));
-        // The parser tells the lexer when an interpolation `${..}` ends and the string goes on; without that, the
-        // rest of the string would read as code. Each entry is how deep in braces an open interpolation is.
-        let mut open: Vec<usize> = Vec::new();
-        let mut all = Vec::new();
-        for (token, pos) in lexer.by_ref() {
-            match &token {
-                // The lexer gives `EOF` for ever once the source runs out.
-                Token::EOF => break,
-                Token::InterpolatedString(_) => open.push(0),
-                Token::LeftBrace | Token::MapStart => {
-                    if let Some(depth) = open.last_mut() {
-                        *depth += 1;
-                    }
-                }
-                Token::RightBrace => {
-                    if let Some(depth) = open.last_mut() {
-                        *depth = depth.saturating_sub(1);
-                        if *depth == 0 {
-                            open.pop();
-                            control.borrow_mut().is_within_text = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            all.push((token, pos));
-        }
+        let all = lexed(&self.engine, source);
         let mut tokens = all.into_iter();
         let mut found = Vec::new();
         while let Some((token, _)) = tokens.next() {
@@ -630,10 +603,13 @@ impl ScriptEngine {
                 }),
                 Err(e) => {
                     FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
-                    let hint = self.missing_hint(&e, &source, scope, page);
+                    let hint = self.missing_hint(&e, &source, scope, Some(page));
                     let mut err = runtime_error(*e, map_pos);
                     if let Some(hint) = hint {
                         err.message = hint;
+                    }
+                    if let Some(fns) = &sidecar_fns {
+                        sidecar::place_frames(&mut err, &fns.prefixes);
                     }
                     self.add_global_hint(&mut err);
                     Err(err)
@@ -800,6 +776,41 @@ fn write_value(
             value.type_name()
         ))
     }
+}
+
+/// The tokens of `source` as Rhai's lexer reads them, with their positions, up to the end. Comments are left out, and
+/// a string with interpolations is read through to its end.
+pub(crate) fn lexed(engine: &rhai::Engine, source: &str) -> Vec<(rhai::Token, rhai::Position)> {
+    use rhai::Token;
+    let (mut lexer, control) = engine.lex(std::iter::once(&source));
+    // The parser tells the lexer when an interpolation `${..}` ends and the string goes on; without that, the
+    // rest of the string would read as code. Each entry is how deep in braces an open interpolation is.
+    let mut open: Vec<usize> = Vec::new();
+    let mut all = Vec::new();
+    for (token, pos) in lexer.by_ref() {
+        match &token {
+            // The lexer gives `EOF` for ever once the source runs out.
+            Token::EOF => break,
+            Token::InterpolatedString(_) => open.push(0),
+            Token::LeftBrace | Token::MapStart => {
+                if let Some(depth) = open.last_mut() {
+                    *depth += 1;
+                }
+            }
+            Token::RightBrace => {
+                if let Some(depth) = open.last_mut() {
+                    *depth = depth.saturating_sub(1);
+                    if *depth == 0 {
+                        open.pop();
+                        control.borrow_mut().is_within_text = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        all.push((token, pos));
+    }
+    all
 }
 
 #[cfg(test)]

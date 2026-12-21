@@ -163,3 +163,94 @@ fn absolute_paths_in_the_site_work_and_errors_leave_off_the_root() {
         .success();
     assert!(tmp.path().join("content/b.md").exists());
 }
+
+#[test]
+fn a_dry_run_prints_each_entry_it_removes() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\"]\nexclude = [\"blog/drafts\", \"blog/notes\"]\n",
+        ),
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &fm("")),
+        ("content/blog/drafts/b.md", &fm("")),
+        ("content/blog/notes/c.md", &fm("")),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/blog/drafts",
+            "content/drafts",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/blog/drafts -> content/drafts\n\
+         reuben.toml:3: \"blog/drafts\" removed\n\
+         alias /blog/drafts/b/ added to content/drafts/b.md\n\
+         note: reuben.toml:3: `blog/drafts` leaves `exclude` of `writing`, since `drafts` is outside every folder of \
+         `writing`\n\
+         dry run: nothing was changed\n"
+    );
+}
+
+#[test]
+fn a_dry_run_prints_each_config_edit() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "title = \"S\"\n\n[collections.writing]\nfolders = [\"blog\"]\n",
+        ),
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &fm("")),
+        (
+            "content/blog/_dir.toml",
+            "scripts = [\"../shared/x.rhai\"]\n",
+        ),
+        ("content/shared/x.rhai", "fn x() { 1 }\n"),
+        ("content/shared/s.md", &fm("")),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/blog",
+            "content/notes/blog",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/blog -> content/notes/blog\n\
+         content/blog/_dir.toml:1: \"../shared/x.rhai\" -> \"../../shared/x.rhai\"\n\
+         reuben.toml:4: \"blog\" -> \"notes/blog\"\n\
+         alias /blog/a/ added to content/notes/blog/a.md\n\
+         dry run: nothing was changed\n"
+    );
+}
+
+#[test]
+fn only_the_path_outside_the_site_is_blamed() {
+    let tmp = two_pages();
+    let outside = TempDir::new().unwrap();
+    let stray = outside.path().join("x.md");
+    std::fs::write(&stray, "x").unwrap();
+    let assert = reuben()
+        .args(["mv", "--dry-run", "--root"])
+        .arg(tmp.path())
+        .arg(&stray)
+        .arg(tmp.path().join("content/blog/a.md"))
+        .assert()
+        .failure();
+    let (_, stderr) = output(&assert);
+    assert!(stderr.contains("x.md"), "{stderr}");
+    assert!(!stderr.contains("blog/a.md"), "{stderr}");
+}

@@ -154,6 +154,18 @@ pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
             Some(line) => format!("{}:{line}", relative(file)),
             None => relative(file),
         },
+        Source::FolderScript {
+            file,
+            line,
+            named_by,
+        } => match line {
+            Some(line) => format!(
+                "folder script {}:{line} ({})",
+                relative(file),
+                relative(named_by)
+            ),
+            None => format!("folder script {} ({})", relative(file), relative(named_by)),
+        },
         Source::Computed => "computed".to_string(),
         Source::Collection { name } => format!("collection {name}"),
         Source::Helper => "built-in".to_string(),

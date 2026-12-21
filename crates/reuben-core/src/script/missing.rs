@@ -35,8 +35,9 @@ pub(super) fn call(err: &EvalAltResult, source: &str) -> Option<Call> {
 }
 
 /// The hint that replaces Rhai's message for `call`, made from the page at `page`, or `None` when no shared module
-/// has the function with that many parameters.
-pub(super) fn hint(call: &Call, registry: &ModuleRegistry, page: &Path) -> Option<String> {
+/// has the function with that many parameters. `page` is `None` in a folder script, whose hint is the same for every
+/// page that runs it.
+pub(super) fn hint(call: &Call, registry: &ModuleRegistry, page: Option<&Path>) -> Option<String> {
     let providers = registry.providers(&call.function, call.arity);
     let shown: Vec<String> = providers
         .iter()
@@ -52,9 +53,8 @@ pub(super) fn hint(call: &Call, registry: &ModuleRegistry, page: &Path) -> Optio
         function,
         ..
     } = call;
-    let page_text = registry.site_relative(page);
     let content = registry.site_root().join("content");
-    let in_content = page.starts_with(&content);
+    let in_content = page.is_none_or(|page| page.starts_with(&content));
     let entries: Vec<String> = providers
         .iter()
         .map(|p| format!("`{}`", entry(&p.name, namespace, in_content)))
@@ -63,6 +63,12 @@ pub(super) fn hint(call: &Call, registry: &ModuleRegistry, page: &Path) -> Optio
         [rest @ .., last] if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
         _ => entries.concat(),
     };
+    let Some(page) = page else {
+        return Some(format!(
+            "`{namespace}::{function}` isn't available here: {has}, but no `_dir.toml` binds it for the pages that run this folder script; add {entries} to the `modules` of a `_dir.toml` above them"
+        ));
+    };
+    let page_text = registry.site_relative(page);
     let fix = if !in_content {
         format!("but `{page_text}` doesn't list {entries} in its front matter `modules`")
     } else if let Some(nearest) = page

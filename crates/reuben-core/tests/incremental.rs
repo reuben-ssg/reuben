@@ -1415,3 +1415,396 @@ fn a_template_pages_heading_ids_follow_an_include_edit() {
     h.write("content/t.html", "---\ntitle: T\nlayout: wrap.html\n---\n<h2 id=\"mine\">Mine</h2>{{ include(\"card.md\") }}\n");
     h.rebuild();
 }
+
+/// Pages in `blog` and `essays`, a `writing` collection over both with `blog/archived` left out, and a home page
+/// that lists it.
+fn writing() -> Vec<(&'static str, String)> {
+    let weighted =
+        |title: &str, weight: i32| format!("---\ntitle: {title}\nweight: {weight}\n---\n{title}\n");
+    vec![
+        (
+            "reuben.toml",
+            "title = \"W\"\nbase_url = \"https://x.dev/\"\n\n[collections.writing]\nfolders = [\"blog\", \"essays\"]\n\
+             exclude = [\"blog/archived\"]\nsort = \"-weight\"\n"
+                .to_string(),
+        ),
+        (
+            "content/index.md",
+            page(
+                "Home",
+                "[{{ collections.writing.map(|p| p.path + \",\") }}]{{ page.collections.len() }}\n",
+            ),
+        ),
+        ("content/blog/a.md", weighted("A", 1)),
+        ("content/blog/b.md", weighted("B", 4)),
+        ("content/blog/archived/c.md", weighted("C", 9)),
+        ("content/essays/index.md", weighted("Essays", 2)),
+        ("content/essays/d.md", weighted("D", 3)),
+        ("content/about.md", page("About", "About.\n")),
+    ]
+}
+
+fn writing_harness() -> Harness {
+    let files = writing();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    Harness::new(&refs)
+}
+
+#[test]
+fn adding_a_page_under_an_excluded_folder_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.write("content/blog/archived/z.md", &page("Z", "Z\n"));
+    h.rebuild();
+    let home = h.built("index.html").unwrap();
+    assert!(home.contains("blog/a.md"), "{home}");
+    assert!(!home.contains("archived"), "{home}");
+    h.write("content/blog/y.md", &page("Y", "Y\n"));
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("blog/y.md"));
+}
+
+#[test]
+fn moving_an_exclude_by_config_edit_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.write("content/essays/notes/f.md", &page("F", "F\n"));
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("essays/notes/f.md"));
+    h.edit(
+        "reuben.toml",
+        "exclude = [\"blog/archived\"]",
+        "exclude = [\"essays/notes\"]",
+    );
+    h.rebuild();
+    let home = h.built("index.html").unwrap();
+    assert!(home.contains("blog/archived/c.md"), "{home}");
+    assert!(!home.contains("essays/notes"), "{home}");
+}
+
+#[test]
+fn a_sort_field_of_an_extra_collection_rerenders_its_readers() {
+    let mut h = writing_harness();
+    assert!(
+        h.built("index.html")
+            .unwrap()
+            .contains("[blog/b.md,essays/d.md,essays/index.md,blog/a.md,]")
+    );
+    h.edit("content/blog/a.md", "weight: 1", "weight: 7");
+    let stats = h.rebuild();
+    assert!(stats.rendered >= 2, "the page and the home page: {stats:?}");
+    assert!(
+        h.built("index.html")
+            .unwrap()
+            .contains("[blog/a.md,blog/b.md,essays/d.md,essays/index.md,]")
+    );
+}
+
+#[test]
+fn drafting_a_folder_index_drops_its_pages_from_an_extra_collection() {
+    let mut h = writing_harness();
+    h.edit(
+        "content/essays/index.md",
+        "title: Essays",
+        "title: Essays\ndraft: true",
+    );
+    h.rebuild();
+    let home = h.built("index.html").unwrap();
+    assert!(!home.contains("essays"), "{home}");
+    h.edit(
+        "content/essays/index.md",
+        "title: Essays\ndraft: true",
+        "title: Essays",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("essays/d.md"));
+}
+
+#[test]
+fn creating_a_missing_folder_of_a_collection_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    assert!(
+        h.built("index.html").is_none(),
+        "a missing folder fails the build"
+    );
+    h.write("content/notes/n.md", &page("N", "N\n"));
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("notes/n.md"));
+    h.edit("content/about.md", "About.", "About us.");
+    h.rebuild();
+}
+
+#[test]
+fn clearing_a_missing_folder_without_a_member_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.edit(
+        "content/blog/a.md",
+        "---\nA\n",
+        "---\n[{{ page.collections }}]\n",
+    );
+    h.rebuild();
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    // A folder holding only a file the build copies, then only a draft: neither joins `writing`.
+    h.write("content/notes/pic.txt", "pic");
+    h.rebuild();
+    h.remove("content/notes/pic.txt");
+    h.rebuild();
+    h.write("content/notes/n.md", "---\ntitle: N\ndraft: true\n---\nN\n");
+    h.rebuild();
+}
+
+#[test]
+fn removing_a_folder_of_a_collection_matches_a_clean_build() {
+    let mut h = writing_harness();
+    h.write("content/notes/pic.txt", "pic");
+    h.rebuild();
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    h.remove("content/notes/pic.txt");
+    fs::remove_dir(h.path("content/notes")).unwrap();
+    h.rebuild();
+}
+
+/// A `featured` collection over `blog` with a `where`, a home page that lists it, and a page that reads nothing.
+fn featured_harness(filter: &str) -> Harness {
+    let toml = format!(
+        "title = \"F\"\nbase_url = \"https://x.dev/\"\n\n[collections.featured]\nfolders = [\"blog\"]\nwhere = {filter:?}\n"
+    );
+    let home = page(
+        "Home",
+        "[{{ collections.featured.map(|p| p.title + \",\") }}]\n",
+    );
+    Harness::new(&[
+        ("reuben.toml", toml.as_str()),
+        ("content/index.md", home.as_str()),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\nfeatured: true\nweight: 4\n---\nA\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\nfeatured: false\nweight: 5\n---\nB\n",
+        ),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\nweight: 1\n---\nBlog\n",
+        ),
+        ("content/about.md", "---\ntitle: About\n---\nAbout.\n"),
+    ])
+}
+
+#[test]
+fn a_front_matter_edit_that_flips_where_matches_a_clean_build() {
+    let mut h = featured_harness("page.featured == true");
+    assert!(h.built("index.html").unwrap().contains("[A,]"));
+    h.edit("content/blog/b.md", "featured: false", "featured: true");
+    let stats = h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[A,B,]"));
+    assert!(
+        stats.rendered < h.pages(),
+        "the about page is reused: {stats:?}"
+    );
+    h.edit("content/blog/a.md", "featured: true", "featured: false");
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[B,]"));
+}
+
+#[test]
+fn editing_where_in_config_matches_a_clean_build() {
+    let mut h = featured_harness("page.featured == true");
+    h.edit(
+        "reuben.toml",
+        "page.featured == true",
+        "page.featured == false",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[B,]"));
+}
+
+#[test]
+fn a_page_that_starts_failing_where_matches_a_clean_build() {
+    let mut h = featured_harness("page.weight * 2 > 6");
+    assert!(h.built("index.html").unwrap().contains("[A,B,]"));
+    h.edit("content/blog/b.md", "weight: 5\n", "");
+    h.rebuild();
+    assert!(
+        h.built("index.html").is_none(),
+        "the failing `where` fails the build"
+    );
+    h.edit(
+        "content/blog/b.md",
+        "featured: false",
+        "featured: false\nweight: 5",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[A,B,]"));
+}
+
+#[test]
+fn a_draft_change_reevaluates_where() {
+    for drafts in [true, false] {
+        draft_change_reevaluates_where(drafts);
+    }
+}
+
+fn draft_change_reevaluates_where(drafts: bool) {
+    let mut h = Harness::with(
+        &[
+            (
+                "reuben.toml",
+                "title = \"F\"\nbase_url = \"https://x.dev/\"\n\n[collections.live]\nfolders = [\"blog\"]\nwhere = \"page.draft == false\"\n",
+            ),
+            (
+                "content/index.md",
+                &page(
+                    "Home",
+                    "[{{ collections.live.map(|p| p.title + \",\") }}]\n",
+                ),
+            ),
+            ("content/blog/index.md", "---\ntitle: Blog\n---\nBlog\n"),
+            ("content/blog/a.md", "---\ntitle: A\n---\nA\n"),
+        ],
+        drafts,
+    );
+    assert!(h.built("index.html").unwrap().contains("[A,Blog,]"));
+    h.edit(
+        "content/blog/index.md",
+        "title: Blog",
+        "title: Blog\ndraft: true",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[]"));
+    h.edit(
+        "content/blog/index.md",
+        "title: Blog\ndraft: true",
+        "title: Blog",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("[A,Blog,]"));
+}
+
+#[test]
+fn a_page_that_joins_a_second_collection_rerenders_its_readers() {
+    let mut h = writing_harness();
+    h.write("content/notes/n.md", &page("N", "N\n"));
+    h.rebuild();
+    assert!(!h.built("index.html").unwrap().contains("notes/n.md"));
+    h.edit(
+        "reuben.toml",
+        "folders = [\"blog\", \"essays\"]",
+        "folders = [\"blog\", \"essays\", \"notes\"]",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("notes/n.md"));
+}
+
+// ----- folder scripts -----
+
+fn folder_script_site() -> Vec<(&'static str, String)> {
+    vec![
+        ("content/blog/_dir.toml", "scripts = [\"s.rhai\"]\n".into()),
+        ("content/blog/s.rhai", "let s = 1;\n".into()),
+        ("content/blog/a.md", page("A", "a {{ s }}\n")),
+        ("content/blog/b.md", page("B", "b {{ s }}\n")),
+        ("content/c.md", page("C", "c\n")),
+    ]
+}
+
+fn harness_of(files: &[(&'static str, String)]) -> Harness {
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    Harness::new(&files)
+}
+
+#[test]
+fn editing_a_folder_script_rerenders_its_pages() {
+    let mut h = harness_of(&folder_script_site());
+    h.edit("content/blog/s.rhai", "1", "2");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+    h.write("content/blog/s.rhai", "let = ;\n");
+    h.rebuild();
+    h.write("content/blog/s.rhai", "let s = 3;\n");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+}
+
+#[test]
+fn adding_a_scripts_entry_matches_a_clean_build() {
+    let mut files = folder_script_site();
+    files.push(("content/t.rhai", "let t = \"top\";\n".into()));
+    files.push(("content/d.md", page("D", "d\n")));
+    let mut h = harness_of(&files);
+    h.write("content/_dir.toml", "scripts = [\"t.rhai\"]\n");
+    h.edit("content/blog/a.md", "a {{ s }}", "a {{ s }} {{ t }}");
+    h.rebuild();
+    h.edit(
+        "content/blog/_dir.toml",
+        "[\"s.rhai\"]",
+        "[\"s.rhai\", \"../t.rhai\"]",
+    );
+    // Named twice on one chain: the build fails, then recovers once the entry goes.
+    h.rebuild();
+    h.edit("content/blog/_dir.toml", ", \"../t.rhai\"", "");
+    h.rebuild();
+}
+
+#[test]
+fn creating_a_missing_folder_script_recovers() {
+    let mut files = folder_script_site();
+    files.retain(|(p, _)| *p != "content/blog/s.rhai");
+    let mut h = harness_of(&files);
+    h.write("content/blog/s.rhai", "let s = 5;\n");
+    let stats = h.rebuild();
+    assert!(stats.rendered >= 2, "{stats:?}");
+    h.remove("content/blog/s.rhai");
+    h.rebuild();
+}
+
+#[test]
+fn a_folder_script_that_names_collections_turns_items_on() {
+    let mut files = folder_script_site();
+    files.push((
+        "content/blog/c.md",
+        page("C", "First paragraph.\n\n## Part\n\nMore.\n"),
+    ));
+    let mut h = harness_of(&files);
+    h.write(
+        "content/blog/s.rhai",
+        "let s = collections.blog.map(|p| p.title + \":\" + p.summary + \":\" + p.toc.len() + \",\");\n",
+    );
+    h.rebuild();
+    h.write("content/blog/s.rhai", "let s = 1;\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_folder_script_edit_renders_only_the_pages_that_run_it() {
+    let mut h = Harness::new(&[
+        ("content/blog/_dir.toml", "scripts = [\"s.rhai\"]\n"),
+        ("content/blog/s.rhai", "let s = 1;\n"),
+        ("content/blog/a.md", &page("A", "a\n")),
+        ("content/blog/b.md", &page("B", "b\n")),
+        ("content/c.md", &page("C", "c\n")),
+    ]);
+    h.edit("content/blog/s.rhai", "1", "2");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+    h.write("content/blog/s.rhai", "let = ;\n");
+    h.rebuild();
+    h.write("content/blog/s.rhai", "let s = 3;\n");
+    let stats = h.rebuild();
+    assert_eq!(stats.rendered, 2, "{stats:?}");
+}

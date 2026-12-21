@@ -21,7 +21,8 @@ use crate::site::{Page, Pool, Site, is_junk};
 /// The folders of the site, not its theme, that hold its own code.
 const CODE_DIRS: [&str; 3] = ["layouts", "includes", "modules"];
 
-/// One group of the site's own code: a page with its sidecar, or a single layout, include or module file.
+/// One group of the site's own code: a page with its sidecar, or a single folder script, layout, include or module
+/// file.
 #[derive(Debug, Default)]
 pub(crate) struct FileScan {
     pub reads: BTreeMap<ReadSite, FieldRead>,
@@ -44,16 +45,29 @@ pub(crate) struct ScriptFn {
     pub location: Span,
     pub name: String,
     pub params: Vec<String>,
-    /// Defined in a page's sidecar.
-    pub in_sidecar: bool,
+    /// The kind of file it's defined in.
+    pub origin: Origin,
+    /// Declared `private`, so no other script, block or layout gets it.
+    pub private: bool,
     /// The body refers to `this`, so it can be called as a method, which counts the receiver as a parameter.
     pub uses_this: bool,
+}
+
+/// Where a [`ScriptFn`] is defined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A page's sidecar.
+    Sidecar,
+    /// A folder script, which a `_dir.toml` names.
+    FolderScript,
+    /// A page, layout, include or module.
+    Other,
 }
 
 /// One group to scan.
 enum Group<'s> {
     Page(&'s Page),
-    File(PathBuf),
+    File(PathBuf, Origin),
 }
 
 impl Group<'_> {
@@ -62,7 +76,7 @@ impl Group<'_> {
             Group::Page(page) => std::iter::once(page.source.clone())
                 .chain(page.sidecar.clone())
                 .collect(),
-            Group::File(file) => vec![file.clone()],
+            Group::File(file, _) => vec![file.clone()],
         }
     }
 }
@@ -150,7 +164,7 @@ impl ScanCache {
                 }
                 None
             }
-            Group::File(file) => {
+            Group::File(file, _) => {
                 let text = read_code(file)?;
                 hash_text(&mut hasher, &text);
                 Some(text)
@@ -166,19 +180,23 @@ impl ScanCache {
         self.scanned
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        // Each file's code, and whether it's a sidecar.
-        let code: Option<Vec<(&Path, Vec<Piece>, bool)>> = match (group, &file_text) {
+        // Each file's code, and where it's from.
+        let code: Option<Vec<(&Path, Vec<Piece>, Origin)>> = match (group, &file_text) {
             (Group::Page(page), _) => page_code(site, page).and_then(|own| {
-                let mut code = vec![(page.source.as_path(), own, false)];
+                let mut code = vec![(page.source.as_path(), own, Origin::Other)];
                 if let Some((path, text)) = &sidecar {
-                    code.push((path.as_path(), file_code(site, path, text)?, true));
+                    code.push((
+                        path.as_path(),
+                        file_code(site, path, text)?,
+                        Origin::Sidecar,
+                    ));
                 }
                 Some(code)
             }),
-            (Group::File(file), Some(text)) => {
-                file_code(site, file, text).map(|c| vec![(file.as_path(), c, false)])
+            (Group::File(file, origin), Some(text)) => {
+                file_code(site, file, text).map(|c| vec![(file.as_path(), c, *origin)])
             }
-            (Group::File(_), None) => None,
+            (Group::File(..), None) => None,
         };
         let units: Option<Vec<Unit>> = code.as_ref().and_then(|code| {
             code.iter()
@@ -197,8 +215,8 @@ impl ScanCache {
                 .iter()
                 .zip(&units)
                 .filter(|((file, ..), _)| own_code(site, file))
-                .flat_map(|((file, pieces, in_sidecar), unit)| {
-                    script_fns(site, file, pieces, unit, *in_sidecar)
+                .flat_map(|((file, pieces, origin), unit)| {
+                    script_fns(site, file, pieces, unit, *origin)
                 })
                 .collect();
             Arc::new(FileScan { reads, fns })
@@ -265,6 +283,9 @@ pub(crate) fn site_findings(
         findings.extend(shadowed_functions(&fns, site.engine.natives(), |file| {
             rule_on(file, Rule::ShadowedFunction)
         }));
+        findings.extend(overridden_functions(site, &fns, |file| {
+            rule_on(file, Rule::ShadowedFunction)
+        }));
     }
     findings
 }
@@ -275,7 +296,7 @@ fn script_fns(
     file: &Path,
     pieces: &[Piece],
     unit: &Unit,
-    in_sidecar: bool,
+    origin: Origin,
 ) -> Vec<ScriptFn> {
     let mut fns = Vec::new();
     for ((source, start), (ast, _)) in pieces.iter().zip(&unit.asts) {
@@ -292,7 +313,8 @@ fn script_fns(
                 location: at.unwrap_or(*start),
                 name: def.name.to_string(),
                 params: def.params.iter().map(ToString::to_string).collect(),
-                in_sidecar,
+                origin,
+                private: def.access == rhai::FnAccess::Private,
                 uses_this: refers_to_this(ast, &def.name, def.params.len()),
             });
         }
@@ -333,8 +355,8 @@ fn in_piece(start: Span, pos: rhai::Position) -> Option<Span> {
 }
 
 /// The functions in `fns` with the name and number of parameters of a native one, which they replace: inside such a
-/// function, a call meant for the native one calls itself. A sidecar function with the name of one of Reuben's
-/// helpers isn't handed to blocks and layouts, so they get the helper instead. A switched-off file never warns.
+/// function, a call meant for the native one calls itself. A sidecar or folder script function with the name of one of
+/// Reuben's helpers isn't handed to blocks and layouts, so they get the helper instead. A switched-off file never warns.
 pub(crate) fn shadowed_functions(
     fns: &[ScriptFn],
     natives: &Natives,
@@ -359,9 +381,17 @@ pub(crate) fn shadowed_functions(
         let message = match native {
             // Blocks never get a sidecar function that clashes with a helper, whatever the native one is; the sidecar
             // keeps or drops it by its declared parameters, not by the receiver a method call adds.
-            _ if f.in_sidecar && helpers::clashes_with_helper(natives, name, declared) => format!(
-                "`{signature}` in a sidecar is hidden by Reuben's helper `{name}/{arity}`, so blocks and layouts call the helper instead; rename it"
-            ),
+            _ if f.origin != Origin::Other
+                && helpers::clashes_with_helper(natives, name, declared) =>
+            {
+                let kind = match f.origin {
+                    Origin::FolderScript => "a folder script",
+                    _ => "a sidecar",
+                };
+                format!(
+                    "`{signature}` in {kind} is hidden by Reuben's helper `{name}/{arity}`, so blocks and layouts call the helper instead; rename it"
+                )
+            }
             _ => {
                 let whose = match native {
                     Native::Helper => "Reuben's helper",
@@ -391,6 +421,99 @@ pub(crate) fn shadowed_functions(
     findings
 }
 
+/// The functions of a page's folder scripts and sidecar that replace one of the same name and number of parameters
+/// in a script that runs before them, each found once at the later definition however many pages run both. A
+/// private function goes to no other script, and one named after a helper to no block, so neither replaces nor is
+/// replaced. A switched-off file never warns.
+pub(crate) fn overridden_functions(
+    site: &Site,
+    fns: &[ScriptFn],
+    rule_on: impl Fn(&Path) -> bool,
+) -> Vec<Finding> {
+    let natives = site.engine.natives();
+    let mut by_file: HashMap<&Path, Vec<&ScriptFn>> = HashMap::new();
+    for f in fns {
+        let passed_on =
+            !f.private && !helpers::clashes_with_helper(natives, &f.name, f.params.len());
+        if passed_on {
+            by_file.entry(f.file.as_path()).or_default().push(f);
+        }
+    }
+    if by_file.is_empty() {
+        return Vec::new();
+    }
+    let shown = |p: &Path| {
+        p.strip_prefix(&site.root)
+            .unwrap_or(p)
+            .display()
+            .to_string()
+    };
+    let content = site.root.join("content");
+    // Each later definition is found once for each `_dir.toml` or sidecar's page it replaces an earlier one for.
+    let mut seen: HashSet<(&Path, &str, usize, String)> = HashSet::new();
+    let mut findings = Vec::new();
+    for page in site.pages.iter().filter(|p| !p.from_static) {
+        // Two folders can run the same scripts, so each page's chain is walked; `seen` keeps one finding each.
+        if page.scripts.is_empty() {
+            continue;
+        }
+        let mut defined: HashMap<(&str, usize), &Path> = HashMap::new();
+        for file in page
+            .scripts
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(page.sidecar.as_deref())
+        {
+            for f in by_file.get(file).into_iter().flatten() {
+                let key = (f.name.as_str(), f.params.len());
+                let Some(earlier) = defined.insert(key, file) else {
+                    continue;
+                };
+                if earlier == file || !rule_on(file) {
+                    continue;
+                }
+                let whom = if page.sidecar.as_deref() == Some(file) {
+                    format!("for `{}`", shown(&page.source))
+                } else {
+                    // The `_dir.toml` above the page that names it: a script can be named only once on one folder path.
+                    let named_by = site
+                        .dir_scripts
+                        .iter()
+                        .filter(|(dir_toml, list)| {
+                            list.iter().any(|s| s == file)
+                                && dir_toml
+                                    .parent()
+                                    .is_some_and(|d| page.source.starts_with(d))
+                        })
+                        .map(|(dir_toml, _)| dir_toml.as_path())
+                        .next()
+                        .unwrap_or(content.as_path());
+                    format!("for the pages beneath `{}`", shown(named_by))
+                };
+                if !seen.insert((file, key.0, key.1, whom.clone())) {
+                    continue;
+                }
+                findings.push(Finding {
+                        path: file.to_path_buf(),
+                        location: Some(f.location),
+                        rule: Rule::ShadowedFunction,
+                        message: format!(
+                            "`fn {}({})` here replaces the one in `{}` {whom}; rename one if both are meant to stay",
+                            f.name,
+                            f.params.join(", "),
+                            shown(earlier)
+                        ),
+                        include: None,
+                        built: None,
+                    });
+            }
+        }
+    }
+    let at = |f: &Finding| f.location.map(|l| (l.line, l.column));
+    findings.sort_by(|a, b| (&a.path, at(a), &a.message).cmp(&(&b.path, at(b), &b.message)));
+    findings
+}
+
 fn hash_text(hasher: &mut xxhash_rust::xxh3::Xxh3, text: &str) {
     hasher.update(&text.len().to_le_bytes());
     hasher.update(text.as_bytes());
@@ -413,6 +536,17 @@ fn groups(site: &Site) -> Vec<Group<'_>> {
         .filter(|p| !p.from_static && p.source.starts_with(&content))
         .map(Group::Page)
         .collect();
+    // Pages in one folder share their folder scripts, so each is one group however many pages run it.
+    let scripts: BTreeSet<&Path> = site
+        .pages
+        .iter()
+        .flat_map(|p| p.scripts.iter().map(PathBuf::as_path))
+        .collect();
+    groups.extend(
+        scripts
+            .into_iter()
+            .map(|s| Group::File(s.to_path_buf(), Origin::FolderScript)),
+    );
     // Ignored folders are pruned whole, as the content and data walks prune them.
     let ignore = &site.config.ignore;
     for dir in CODE_DIRS {
@@ -426,7 +560,7 @@ fn groups(site: &Site) -> Vec<Group<'_>> {
             .filter_entry(ignore.keeps(&site.root))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_code(e.path()) && !is_junk(e.path()))
-            .map(|e| Group::File(e.into_path()));
+            .map(|e| Group::File(e.into_path(), Origin::Other));
         groups.extend(files);
     }
     groups
@@ -1010,7 +1144,12 @@ mod tests {
             location: Span { line: 2, column: 4 },
             name: name.to_string(),
             params: params.iter().map(|s| s.to_string()).collect(),
-            in_sidecar,
+            origin: if in_sidecar {
+                Origin::Sidecar
+            } else {
+                Origin::Other
+            },
+            private: false,
             uses_this: false,
         }
     }
@@ -1183,7 +1322,7 @@ mod tests {
                     f.params.clone(),
                     f.location.line,
                     f.location.column,
-                    f.in_sidecar,
+                    f.origin == Origin::Sidecar,
                 )
             })
             .collect();
@@ -1211,6 +1350,206 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The `shadowed-function` and `missing-field` findings for the site of `files`, each as its file under the root,
+    /// its line and its message.
+    fn script_findings(files: &[(&str, &str)]) -> Vec<(String, usize, String)> {
+        let tmp = site_dir(files);
+        let lint = crate::site::LoadOptions {
+            lint: true,
+            ..Default::default()
+        };
+        let s = Site::load_with(tmp.path(), &lint).unwrap();
+        assert!(s.load_errors.is_empty(), "{:#?}", s.load_errors);
+        site_findings(&s, &Pool::new(None), &ScanCache::new(), false)
+            .into_iter()
+            .map(|f| {
+                let file = f
+                    .path
+                    .strip_prefix(tmp.path())
+                    .unwrap()
+                    .display()
+                    .to_string();
+                (file, f.location.map_or(0, |l| l.line), f.message)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_later_definition_warns() {
+        let mut files = vec![
+            (
+                "content/_dir.toml",
+                "scripts = [\"site.rhai\"]\n".to_string(),
+            ),
+            ("content/site.rhai", "fn label() { \"site\" }\n".to_string()),
+            (
+                "content/blog/_dir.toml",
+                "scripts = [\"blog.rhai\"]\n".to_string(),
+            ),
+            (
+                "content/blog/blog.rhai",
+                "\nfn label() { \"blog\" }\nprivate fn tidy() { 1 }\n".to_string(),
+            ),
+        ];
+        let names: Vec<String> = (0..20).map(|i| format!("content/blog/p{i}.md")).collect();
+        for name in &names {
+            files.push((name.as_str(), "---\ntitle: P\n---\nP\n".to_string()));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        assert_eq!(
+            script_findings(&files),
+            [(
+                "content/blog/blog.rhai".to_string(),
+                2,
+                "`fn label()` here replaces the one in `content/site.rhai` for the pages beneath `content/blog/_dir.toml`; rename one if both are meant to stay".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_shared_script_warns_for_each_folder_and_once_for_many_sidecars() {
+        let found = script_findings(&[
+            ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+            ("content/site.rhai", "fn label() { \"site\" }\n"),
+            ("content/x/_dir.toml", "scripts = [\"../shared.rhai\"]\n"),
+            ("content/y/_dir.toml", "scripts = [\"../shared.rhai\"]\n"),
+            ("content/shared.rhai", "fn label() { \"shared\" }\n"),
+            ("content/x/a.md", "---\ntitle: A\n---\nA\n"),
+            ("content/x/a.rhai", "let a = 1;\n"),
+            ("content/x/b.md", "---\ntitle: B\n---\nB\n"),
+            ("content/x/b.rhai", "let b = 1;\n"),
+            ("content/y/c.md", "---\ntitle: C\n---\nC\n"),
+        ]);
+        let whom: Vec<&str> = found
+            .iter()
+            .map(|(file, _, m)| {
+                assert_eq!(file, "content/shared.rhai");
+                m.split(" for ").nth(1).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            whom,
+            [
+                "the pages beneath `content/x/_dir.toml`; rename one if both are meant to stay",
+                "the pages beneath `content/y/_dir.toml`; rename one if both are meant to stay",
+            ]
+        );
+    }
+
+    #[test]
+    fn two_folders_running_the_same_scripts_each_warn() {
+        let found = script_findings(&[
+            ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+            ("content/site.rhai", "fn label() { \"site\" }\n"),
+            ("content/x/_dir.toml", "scripts = [\"../shared.rhai\"]\n"),
+            ("content/y/_dir.toml", "scripts = [\"../shared.rhai\"]\n"),
+            ("content/shared.rhai", "fn label() { \"shared\" }\n"),
+            ("content/x/a.md", "---\ntitle: A\n---\nA\n"),
+            ("content/y/c.md", "---\ntitle: C\n---\nC\n"),
+        ]);
+        let named: Vec<bool> = ["content/x/_dir.toml", "content/y/_dir.toml"]
+            .iter()
+            .map(|d| found.iter().any(|(.., m)| m.contains(d)))
+            .collect();
+        assert_eq!(named, [true, true], "{found:#?}");
+        assert_eq!(found.len(), 2, "{found:#?}");
+    }
+
+    #[test]
+    fn a_private_or_hidden_function_replaces_nothing() {
+        let found = script_findings(&[
+            ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+            (
+                "content/site.rhai",
+                "private fn label() { 1 }\nfn keep(a) { a }\nfn escape(s) { s }\n",
+            ),
+            ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+            (
+                "content/blog/blog.rhai",
+                "fn label() { 2 }\nprivate fn keep(a) { a }\nfn escape(s) { s }\n",
+            ),
+            ("content/blog/a.md", "---\ntitle: A\n---\nA\n"),
+        ]);
+        // The helper-named `escape`s are hidden from blocks, which is reported, but neither replaces the other.
+        assert!(
+            found.iter().all(|(.., m)| !m.contains("here replaces")),
+            "{found:#?}"
+        );
+        assert_eq!(found.len(), 2, "{found:#?}");
+    }
+
+    #[test]
+    fn a_sidecar_override_warns_under_the_pages_rules() {
+        let files = |a11y: &str| {
+            script_findings(&[
+                ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+                ("content/site.rhai", "fn label() { \"site\" }\n"),
+                ("content/a.rhai", "fn label() { \"page\" }\n"),
+                ("content/a.md", &format!("---\ntitle: A\n{a11y}---\nA\n")),
+            ])
+        };
+        assert_eq!(
+            files(""),
+            [(
+                "content/a.rhai".to_string(),
+                1,
+                "`fn label()` here replaces the one in `content/site.rhai` for `content/a.md`; rename one if both are meant to stay".to_string()
+            )]
+        );
+        assert!(files("a11y:\n  disable: [shadowed-function]\n").is_empty());
+    }
+
+    #[test]
+    fn a_folder_script_follows_the_configs_rules() {
+        let files = [
+            ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+            ("content/site.rhai", "fn label() { \"site\" }\n"),
+            (
+                "content/blog/_dir.toml",
+                "scripts = [\"blog.rhai\"]\na11y.disable = [\"shadowed-function\"]\n",
+            ),
+            (
+                "content/blog/blog.rhai",
+                "fn label() { \"blog\" }\nfn len(s) { 0 }\n",
+            ),
+            ("content/blog/a.md", "---\ntitle: A\n---\nA\n"),
+        ];
+        let found = script_findings(&files);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        let mut with_config = files.to_vec();
+        with_config.push(("reuben.toml", "[a11y]\ndisable = [\"shadowed-function\"]\n"));
+        assert!(script_findings(&with_config).is_empty());
+    }
+
+    #[test]
+    fn a_folder_script_shadowing_a_native_warns() {
+        let found = script_findings(&[
+            ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+            ("content/site.rhai", "fn len(s) { 0 }\nfn escape(s) { s }\n"),
+            ("content/a.md", "---\ntitle: A\n---\nA\n"),
+        ]);
+        let messages: Vec<&str> = found.iter().map(|(.., m)| m.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "`fn len(s)` replaces Rhai's built-in `len/1`, so inside it `len(..)` calls itself; rename it or change its number of parameters",
+                "`fn escape(s)` in a folder script is hidden by Reuben's helper `escape/1`, so blocks and layouts call the helper instead; rename it",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_field_reads_in_a_folder_script_are_checked() {
+        let found = script_findings(&[
+            ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+            ("content/site.rhai", "let t = page.titel;\n"),
+            ("content/a.md", "---\ntitle: A\n---\nA\n"),
+        ]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].0, "content/site.rhai");
+        assert!(found[0].2.contains("titel"), "{found:#?}");
     }
 
     #[test]

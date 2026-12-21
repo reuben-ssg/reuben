@@ -69,6 +69,9 @@ pub struct Page {
     pub rel: PathBuf,
     /// The sibling `<stem>.rhai`, if present.
     pub sidecar: Option<PathBuf>,
+    /// The folder scripts the `_dir.toml` files above the page name, outermost first, as paths under the site root.
+    /// Pages read in one load share one list per folder.
+    pub scripts: Arc<[PathBuf]>,
     pub route: Route,
     /// What scripts see as `page.slug`: front matter `slug`, else the file name without its date prefix.
     pub slug: String,
@@ -82,6 +85,8 @@ pub struct Page {
     pub front_matter_sources: BTreeMap<String, PathBuf>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
     pub draft_excluded: bool,
+    /// The collections the page is in.
+    pub memberships: collections::Memberships,
     /// The rules checked on this page: the config's, minus the page's own `a11y.disable`.
     pub rules: RuleSet,
     /// Parsed at load for a collection member when some script may read `collections`, so other pages can read its
@@ -121,6 +126,8 @@ pub(crate) struct LoadReuse {
     /// [`LoadOutcome::dir_sets`] of the earlier load; the pages are taken only if every `_dir.toml` binds the same
     /// modules, which can change without a `_dir.toml` changing when a module file comes or goes.
     pub dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// [`LoadOutcome::dir_scripts`] of the earlier load.
+    pub dir_scripts: HashMap<PathBuf, Arc<[PathBuf]>>,
     /// By source.
     pub pages: HashMap<PathBuf, Page>,
 }
@@ -134,6 +141,9 @@ pub(crate) struct LoadOutcome {
     pub static_walk: u64,
     /// The modules each `_dir.toml` that binds any binds, keyed by the file.
     pub dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// The folder scripts each `_dir.toml` names, keyed by the file, so a load whose lists resolve otherwise reads
+    /// every page again.
+    pub dir_scripts: HashMap<PathBuf, Arc<[PathBuf]>>,
     /// Pages taken from the [`LoadReuse`] rather than read again.
     pub reused: usize,
     /// Pages of the [`LoadReuse`] read again all the same, when it was taken from: each one's names now resolve to
@@ -185,6 +195,12 @@ pub struct Site {
     /// Folders (relative to `content/`) whose `_dir.toml` failed to load. Their pages stay in the site, but their
     /// render errors are dropped because the `_dir.toml` error already explains them.
     broken_dirs: BTreeSet<PathBuf>,
+    /// Folder scripts that don't parse, each already reported.
+    pub(crate) failed_scripts: BTreeSet<PathBuf>,
+    /// The folder scripts each `_dir.toml` names, keyed by the file, for the lists that resolved.
+    pub(crate) dir_scripts: HashMap<PathBuf, Arc<[PathBuf]>>,
+    /// Every `_dir.toml` with a `scripts` list and the files its good entries lead to, bad lists included.
+    pub(crate) script_names: ScriptNames,
     /// Markdown files under `content/` (relative to it) that failed to load. Links to them resolve, so the
     /// file's own error isn't repeated on every page that links to it.
     failed_markdown: Vec<PathBuf>,
@@ -193,6 +209,8 @@ pub struct Site {
     pub(crate) collections_named: bool,
     /// The `site` scope variable, built once from the config.
     pub(crate) site_map: rhai::Map,
+    /// Every collection, resolved from `[collections]` and the top-level folders of `content/`.
+    pub collections: Arc<collections::Defs>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -557,20 +575,33 @@ impl Site {
         if hash_walk {
             outcome.walk = walk_print(&walked);
         }
+        let (collection_defs, mut def_errors) =
+            collections::Defs::resolve(root, &config, &listing.dirs);
+        errors.append(&mut def_errors);
         let (dirs, mut dir_errors) =
             dirs::from_files(&content, walked.iter().map(|(path, _)| path.as_path()));
         errors.append(&mut dir_errors);
         errors.append(&mut walk_errors);
         let mut broken_dirs = dirs.broken().clone();
         let registry = engine.module_registry();
-        let folders = Folders::content(&dirs, registry, &mut errors, &mut broken_dirs);
+        let scripts_in = ScriptsIn {
+            root,
+            content: &content,
+            listing: &listing,
+            ignore: &config.ignore,
+            engine: &engine,
+        };
+        let mut folders =
+            Folders::content(&dirs, registry, &scripts_in, &mut errors, &mut broken_dirs);
         if hash_walk {
             outcome.dir_sets = folders.dir_sets.clone();
+            outcome.dir_scripts = folders.dir_scripts.clone();
         }
         let (mut reusable, static_walk) = reuse
             .filter(|r| {
                 r.walk == outcome.walk
                     && r.dir_sets == folders.dir_sets
+                    && r.dir_scripts == folders.dir_scripts
                     && r.config == crate::incremental::snapshot::config_print(&config)
             })
             .map_or_else(
@@ -672,7 +703,15 @@ impl Site {
                 }
             }
         }
+        sidecar_scripts(
+            &pages,
+            &folders.script_names,
+            &content,
+            &mut errors,
+            &mut broken_dirs,
+        );
         mark_draft_excluded(&mut pages, &dirs);
+        collection_defs.assign(&mut pages, &config, &|rel| dirs.folder_broken(rel));
         let content_assets = asset_rels
             .into_iter()
             .map(|rel| {
@@ -746,6 +785,9 @@ impl Site {
 
         // Pages the walks no longer reach, if any, go with the rest of the earlier load.
         drop(reusable);
+        let failed_scripts = std::mem::take(&mut folders.failed_scripts);
+        let dir_scripts = folders.dir_scripts.clone();
+        let script_names = std::mem::take(&mut folders.script_names);
 
         let theme_static_files = match config.theme.as_ref() {
             Some(theme) if theme.join("static").exists() => {
@@ -793,9 +835,13 @@ impl Site {
             engine: Arc::new(engine),
             load_errors: errors,
             broken_dirs,
+            failed_scripts,
+            dir_scripts,
+            script_names,
             failed_markdown,
             site_map: site_scope,
             collections_named,
+            collections: Arc::new(collection_defs),
         };
         Ok((site, outcome))
     }
@@ -1000,11 +1046,11 @@ impl Site {
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
         let collections = if self.collections_named {
             let (collections, mut collection_errors) =
-                collections::build_with(&pages, &self.config, true);
+                collections::build_with(&pages, &self.collections, &self.config, true);
             errors.append(&mut collection_errors);
             collections
         } else {
-            errors.extend(collections::check(&pages, &self.config));
+            errors.extend(collections::check(&pages, &self.collections));
             rhai::Map::new()
         };
 
@@ -1940,6 +1986,13 @@ impl Site {
         page.modules.iter().any(|b| registry.failed_at_load(&b.key))
     }
 
+    /// Whether `page` runs a folder script that doesn't parse. Such a page isn't rendered, as one binding a failed
+    /// module isn't, so the script's error is reported once.
+    pub(crate) fn runs_failed_script(&self, page: &Page) -> bool {
+        !self.failed_scripts.is_empty()
+            && page.scripts.iter().any(|s| self.failed_scripts.contains(s))
+    }
+
     pub(crate) fn in_broken_dir(&self, page: &Page) -> bool {
         !page.from_static
             && page
@@ -2054,7 +2107,11 @@ impl Site {
         for binding in page.modules.iter() {
             crate::incremental::record::note_file(&binding.key);
         }
-        if self.binds_failed_module(page) {
+        // So is each folder script: one that doesn't parse is reported once, on its own file.
+        for script in page.scripts.iter() {
+            crate::incremental::record::note_file(script);
+        }
+        if self.binds_failed_module(page) || self.runs_failed_script(page) {
             return Err(Failed::default());
         }
         // Rayon reuses threads, so misses left by an earlier page must not leak into this one.
@@ -2488,7 +2545,8 @@ impl Site {
     #[cfg(test)]
     pub(crate) fn render_recorded(&self) -> Vec<(PathBuf, bool, crate::incremental::record::Deps)> {
         let pages: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
-        let (collections, _) = collections::build_with(&pages, &self.config, true);
+        let (collections, _) =
+            collections::build_with(&pages, &self.collections, &self.config, true);
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
             site: &self.site_map,
@@ -2589,7 +2647,8 @@ fn built_html(output: &Output, stage: Option<&Path>, page: &Page) -> Option<Resu
 
 /// Whether any script a render may run names `collections`: a Markdown page's body when it has a block opener, a
 /// template page's body, a sidecar, any file in the site's or the theme's `layouts/` (comments and unused layouts
-/// included), or a module as it was compiled. A sidecar or layout that can't be read counts as naming it.
+/// included), a folder script, or a module as it was compiled. A script or layout that can't be read counts as naming
+/// it.
 ///
 /// When none does, no page can read another's summary or toc, because a script reaches a scope variable only by
 /// naming it: `eval` is disabled, scripts can't list their scope, `markdown()` never runs blocks so no script text
@@ -2616,8 +2675,17 @@ fn collections_named(root: &Path, config: &Config, pages: &[Page], engine: &Scri
         };
         (blocks && page.body.contains(NAME)) || page.sidecar.as_deref().is_some_and(names)
     };
+    // Pages in one folder share their folder scripts, so each is read once.
+    let in_folder_scripts = || {
+        let scripts: HashSet<&Path> = pages
+            .iter()
+            .flat_map(|p| p.scripts.iter().map(PathBuf::as_path))
+            .collect();
+        scripts.into_iter().any(names)
+    };
     engine.modules_mention(NAME)
         || pages.iter().any(in_page)
+        || in_folder_scripts()
         || [Some(root), config.theme.as_deref()]
             .into_iter()
             .flatten()
@@ -2658,6 +2726,12 @@ impl Teardown {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many pools of `jobs` threads this thread has started, for tests that a session keeps its threads.
+    pub(crate) static POOLS_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The threads every parallel step of one load and build runs on: reading sources, rendering, writing the output.
 /// It is `jobs` threads, or rayon's global pool when `jobs` is `None`.
 pub(crate) struct Pool {
@@ -2675,6 +2749,8 @@ impl Pool {
                 error: None,
             };
         };
+        #[cfg(test)]
+        POOLS_STARTED.with(|c| c.set(c.get() + 1));
         match rayon::ThreadPoolBuilder::new().num_threads(n).build() {
             Ok(pool) => Self {
                 pool: Some(pool),
@@ -2743,6 +2819,8 @@ struct Listing {
     ask: HashSet<PathBuf>,
     /// The site root and its `ignore`, so a probe never finds a sidecar the walk passed over.
     ignore: Option<(PathBuf, Ignore)>,
+    /// Every folder below the walk's top that it entered, relative to that top.
+    dirs: BTreeSet<PathBuf>,
 }
 
 impl Listing {
@@ -2830,6 +2908,11 @@ fn walk(
                     .to_path_buf();
                 files.push((path, rel));
             }
+            Ok(entry) if entry.file_type().is_dir() && entry.depth() > 0 => {
+                if let Ok(rel) = entry.path().strip_prefix(dir) {
+                    listing.dirs.insert(rel.to_path_buf());
+                }
+            }
             Ok(entry) if entry.file_type().is_symlink() => {
                 if let Some(parent) = entry.path().parent() {
                     listing.ask.insert(parent.to_path_buf());
@@ -2864,6 +2947,236 @@ impl From<Error> for LoadFailure {
     }
 }
 
+/// Each `_dir.toml` with a `scripts` list, and the files its good entries lead to through any link, whether or not
+/// the list as a whole resolved.
+pub(crate) type ScriptNames = Vec<(PathBuf, Vec<PathBuf>)>;
+
+/// What [`ScriptsIn::resolve`] found.
+struct ResolvedScripts {
+    /// The lists with no bad entry, keyed by `_dir.toml`.
+    lists: HashMap<PathBuf, Arc<[PathBuf]>>,
+    /// The scripts that don't parse.
+    failed: BTreeSet<PathBuf>,
+    names: ScriptNames,
+}
+
+/// What resolving `scripts` lists needs: the walk of `content/`, the site's `ignore`, and the engine to parse each
+/// script with.
+struct ScriptsIn<'a> {
+    root: &'a Path,
+    content: &'a Path,
+    listing: &'a Listing,
+    ignore: &'a Ignore,
+    engine: &'a ScriptEngine,
+}
+
+impl ScriptsIn<'_> {
+    /// Each `_dir.toml`'s folder scripts, keyed by the file, and the scripts that don't parse. A list with a bad entry
+    /// is reported on its `_dir.toml` and breaks its folder, so the pages beneath add no errors of their own. Its good
+    /// entries are still parsed, and still count as named for the lists below it, so one bad entry hides no other
+    /// error.
+    fn resolve(
+        &self,
+        dirs: &DirDefaults,
+        errors: &mut Vec<Error>,
+        broken_dirs: &mut BTreeSet<PathBuf>,
+    ) -> ResolvedScripts {
+        let mut lists: HashMap<PathBuf, Arc<[PathBuf]>> = HashMap::new();
+        // The scripts each list names, good or bad, as the files they resolve to, keyed by the `_dir.toml`.
+        let mut named: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+        let mut to_parse: BTreeSet<PathBuf> = BTreeSet::new();
+        // Folders come outermost first, so every list above a folder is resolved before its own.
+        for (rel_dir, values, file) in dirs.files() {
+            let entries = dirs::scripts_in(values);
+            if entries.is_empty() {
+                continue;
+            }
+            let above: Vec<(&Path, &Vec<PathBuf>)> = dirs
+                .layers_for(rel_dir)
+                .into_iter()
+                .filter(|(_, f)| *f != file)
+                .filter_map(|(_, f)| named.get_key_value(f).map(|(k, v)| (*k, v)))
+                .collect();
+            let mut good: Vec<PathBuf> = Vec::new();
+            let mut real: Vec<PathBuf> = Vec::new();
+            let mut bad = Vec::new();
+            for entry in entries {
+                match self.script(rel_dir, entry) {
+                    Err(message) => bad.push(message),
+                    Ok((_, target)) if real.contains(&target) => {
+                        bad.push(format!("`{entry}` is named twice, so it would run twice"));
+                    }
+                    Ok((path, target)) => {
+                        if let Some((outer, _)) =
+                            above.iter().find(|(_, list)| list.contains(&target))
+                        {
+                            bad.push(format!(
+                                "`{entry}` is already a folder script of `{}`, so it would run twice for the pages here",
+                                outer
+                                    .strip_prefix(self.root)
+                                    .unwrap_or(outer)
+                                    .to_string_lossy()
+                                    .replace('\\', "/")
+                            ));
+                        }
+                        to_parse.insert(path.clone());
+                        good.push(path);
+                        real.push(target);
+                    }
+                }
+            }
+            named.insert(file, real);
+            if bad.is_empty() {
+                lists.insert(file.to_path_buf(), good.into());
+            } else {
+                broken_dirs.insert(rel_dir.to_path_buf());
+                errors.extend(
+                    bad.into_iter()
+                        .map(|m| Error::new(file, ErrorKind::Config(format!("`scripts`: {m}")))),
+                );
+            }
+        }
+        let mut failed = BTreeSet::new();
+        for script in to_parse {
+            if let Err(e) = self.engine.check_script(&script) {
+                errors.push(e);
+                failed.insert(script);
+            }
+        }
+        let mut names: ScriptNames = named
+            .into_iter()
+            .map(|(file, real)| (file.to_path_buf(), real))
+            .collect();
+        names.sort();
+        ResolvedScripts {
+            lists,
+            failed,
+            names,
+        }
+    }
+
+    /// The script `entry` of the `_dir.toml` in `rel_dir` names, and the file it resolves to through any link, or why
+    /// it can't be one.
+    fn script(&self, rel_dir: &Path, entry: &str) -> Result<(PathBuf, PathBuf), String> {
+        if entry.contains('\\') {
+            return Err(format!("`{entry}` holds `\\`; separate folders with `/`"));
+        }
+        let Some(rel) = confined(&rel_dir.join(entry)) else {
+            return Err(format!(
+                "`{entry}` leads outside content/; folder scripts live under content/"
+            ));
+        };
+        let path = self.content.join(&rel);
+        let shown = Path::new("content").join(&rel);
+        if let Some(glob) = self.ignore.ignores_at(self.root, &path) {
+            return Err(format!(
+                "`{entry}` is `{}`, which is ignored by `ignore` (`{glob}`), so the build never reads it",
+                shown.display()
+            ));
+        }
+        if !path.is_symlink() {
+            if !self.listing.files.contains(&path) {
+                return Err(format!(
+                    "`{entry}` isn't a file: there's no `{}`",
+                    shown.display()
+                ));
+            }
+            return Ok((path.clone(), real_path(&path)));
+        }
+        let outside = || {
+            format!(
+                "`{entry}` is a link to a file outside content/, or to none; folder scripts live under content/"
+            )
+        };
+        let (Ok(target), Ok(content)) = (fs::canonicalize(&path), fs::canonicalize(self.content))
+        else {
+            return Err(outside());
+        };
+        let Ok(target_rel) = target.strip_prefix(&content) else {
+            return Err(outside());
+        };
+        if !target.is_file() {
+            return Err(outside());
+        }
+        let target_shown = Path::new("content").join(target_rel);
+        if let Some(glob) = self
+            .ignore
+            .ignores_at(self.root, &self.content.join(target_rel))
+        {
+            return Err(format!(
+                "`{entry}` is a link to `{}`, which is ignored by `ignore` (`{glob}`), so the build never reads it",
+                target_shown.display()
+            ));
+        }
+        Ok((path, target))
+    }
+}
+
+/// Reports each folder script that is also the sidecar of a page in `pages`, on the `_dir.toml` that names it, and
+/// breaks that folder. Only a load can tell which files are sidecars: one beside an asset isn't. Every good entry
+/// counts, in a list with a bad one too, so one error hides no other.
+fn sidecar_scripts(
+    pages: &[Page],
+    script_names: &ScriptNames,
+    content: &Path,
+    errors: &mut Vec<Error>,
+    broken_dirs: &mut BTreeSet<PathBuf>,
+) {
+    if script_names.is_empty() {
+        return;
+    }
+    let sidecars: HashMap<PathBuf, &Page> = pages
+        .iter()
+        .filter_map(|p| Some((real_path(p.sidecar.as_deref()?), p)))
+        .collect();
+    if sidecars.is_empty() {
+        return;
+    }
+    // In file order already.
+    for (file, scripts) in script_names {
+        for script in scripts {
+            let Some(page) = sidecars.get(script) else {
+                continue;
+            };
+            let shown = |p: &Path| Path::new("content").join(p.strip_prefix(content).unwrap_or(p));
+            errors.push(Error::new(
+                file,
+                ErrorKind::Config(format!(
+                    "`scripts`: `{}` is the sidecar of `{}`; a folder script can't also be a page's sidecar, so rename it",
+                    // The page's own sidecar is the same file, named as the site walk found it.
+                    shown(page.sidecar.as_deref().unwrap_or(script)).display(),
+                    Path::new("content").join(&page.rel).display()
+                )),
+            ));
+            let dir = file.parent().and_then(|d| d.strip_prefix(content).ok());
+            broken_dirs.insert(dir.unwrap_or(Path::new("")).to_path_buf());
+        }
+    }
+}
+
+/// `rel`, a path under `content/`, with `.` and `..` resolved, or `None` if it leads outside or is absolute.
+fn confined(rel: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The file `path` names once every link is followed, or `path` itself if that can't be found.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// What pages load with besides their own file: the `_dir.toml` files over them and the modules those bind.
 struct Folders<'a> {
     /// `None` under `static/`, whose pages get no folder defaults.
@@ -2875,6 +3188,14 @@ struct Folders<'a> {
     /// they're compiled with the rest, so a broken one is reported in the same run as the bad entry.
     stray: Mutex<BTreeSet<PathBuf>>,
     registry: &'a ModuleRegistry,
+    /// The folder scripts each `_dir.toml` names, keyed by the file, when every entry is good.
+    dir_scripts: HashMap<PathBuf, Arc<[PathBuf]>>,
+    /// Every page's list in one folder is one `Arc`, worked out the first time a page there asks.
+    scripts_by_dir: Mutex<HashMap<PathBuf, Arc<[PathBuf]>>>,
+    /// Folder scripts that don't parse, each reported once.
+    failed_scripts: BTreeSet<PathBuf>,
+    /// Every `_dir.toml`'s `scripts`, as the files they lead to, bad lists too.
+    script_names: ScriptNames,
 }
 
 impl<'a> Folders<'a> {
@@ -2883,6 +3204,7 @@ impl<'a> Folders<'a> {
     fn content(
         dirs: &'a DirDefaults,
         registry: &'a ModuleRegistry,
+        scripts: &ScriptsIn,
         errors: &mut Vec<Error>,
         broken_dirs: &mut BTreeSet<PathBuf>,
     ) -> Self {
@@ -2901,11 +3223,20 @@ impl<'a> Folders<'a> {
                 stray.extend(set.iter().map(|b| b.key.clone()));
             }
         }
+        let ResolvedScripts {
+            lists: dir_scripts,
+            failed: failed_scripts,
+            names: script_names,
+        } = scripts.resolve(dirs, errors, broken_dirs);
         Self {
             dirs: Some(dirs),
             dir_sets,
             stray: Mutex::new(stray),
             registry,
+            dir_scripts,
+            scripts_by_dir: Mutex::default(),
+            failed_scripts,
+            script_names,
         }
     }
 
@@ -2915,7 +3246,32 @@ impl<'a> Folders<'a> {
             dir_sets: HashMap::new(),
             stray: Mutex::default(),
             registry,
+            dir_scripts: HashMap::new(),
+            scripts_by_dir: Mutex::default(),
+            failed_scripts: BTreeSet::new(),
+            script_names: Vec::new(),
         }
+    }
+
+    /// The folder scripts of a page directly in `rel_dir`, outermost `_dir.toml` first; none under `static/`.
+    fn scripts_for(&self, rel_dir: &Path) -> Arc<[PathBuf]> {
+        let Some(dirs) = self.dirs else {
+            return Arc::default();
+        };
+        let mut cache = self
+            .scripts_by_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .entry(rel_dir.to_path_buf())
+            .or_insert_with(|| {
+                dirs.layers_for(rel_dir)
+                    .iter()
+                    .filter_map(|(_, file)| self.dir_scripts.get(*file))
+                    .flat_map(|list| list.iter().cloned())
+                    .collect()
+            })
+            .clone()
     }
 
     /// The modules of a page from `source`, beneath the `_dir.toml` files of `layers` (outermost first), whose own
@@ -3074,6 +3430,16 @@ fn load_page_from(
     let src = String::from_utf8(bytes).map_err(|_| Error::new(path, ErrorKind::NotUtf8))?;
     let mut raw = frontmatter::parse_raw(&src).map_err(|e| Error::new(path, e))?;
     let own_modules = raw.value.remove(bindings::KEY);
+    if raw.value.contains_key(dirs::SCRIPTS_KEY) {
+        return Err(Error::new(
+            path,
+            ErrorKind::Config(
+                "`scripts` names folder scripts, so it can only be set in a `_dir.toml`; rename a field of your own that uses the name"
+                    .to_string(),
+            ),
+        )
+        .into());
+    }
     let rel_dir = rel.parent().unwrap_or(Path::new(""));
     let dirs = folders.dirs;
     let mut layers = dirs.map_or_else(Vec::new, |d| d.layers_for(rel_dir));
@@ -3115,6 +3481,7 @@ fn load_page_from(
             },
     } = routed;
     let sidecar = listing.sidecar(path);
+    let scripts = folders.scripts_for(rel_dir);
     Ok(Page {
         kind,
         from_static: dirs.is_none(),
@@ -3123,6 +3490,7 @@ fn load_page_from(
         body_line: raw.body_line,
         rel: rel.to_path_buf(),
         sidecar,
+        scripts,
         front_matter,
         route,
         slug,
@@ -3130,6 +3498,7 @@ fn load_page_from(
         redirects,
         front_matter_sources: sources,
         draft_excluded: false,
+        memberships: Default::default(),
         pre_block: None,
         modules,
         own_modules: own_modules.map(Box::new),
@@ -3782,6 +4151,8 @@ mod tests {
             redirects: None,
             front_matter_sources: BTreeMap::new(),
             draft_excluded: false,
+            memberships: Default::default(),
+            scripts: Default::default(),
             pre_block: None,
             modules: ModuleSet::default(),
             own_modules: None,
@@ -4794,6 +5165,29 @@ mod tests {
         ]);
         render_site(reads.path()).unwrap();
         assert_eq!(items_built(reads.path()), 2);
+    }
+
+    #[test]
+    fn nothing_is_built_without_a_script_naming_collections() {
+        let page = "---\ntitle: T\nweight: 2\n---\n# T\n\nx\n";
+        let tmp = site_dir(&[
+            (
+                "reuben.toml",
+                "[collections.writing]\nfolders = [\"blog\", \"essays\"]\nexclude = [\"blog/archived\"]\nwhere = \"page.weight > 1\"\n",
+            ),
+            ("content/blog/a.md", page),
+            ("content/blog/archived/b.md", page),
+            ("content/essays/c.md", page),
+            ("content/index.md", "---\ntitle: H\n---\nhome\n"),
+        ]);
+        let site = Site::load(tmp.path()).unwrap();
+        site.render(&RenderOptions {
+            drafts: false,
+            jobs: None,
+        })
+        .unwrap();
+        assert_eq!(items_built(tmp.path()), 0);
+        assert!(site.pages.iter().all(|p| p.pre_block.is_none()));
     }
 
     /// Every member reads every member's summary and table of contents, so under parallel rendering some read a page

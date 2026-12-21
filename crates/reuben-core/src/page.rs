@@ -51,8 +51,9 @@ pub fn site_map(config: &Config) -> Result<Map, Error> {
 
 /// The fields every page's map has whatever its front matter: those [`page_map`] sets, and a collection item's
 /// `summary`.
-pub(crate) const COMPUTED_FIELDS: [&str; 12] = [
+pub(crate) const COMPUTED_FIELDS: [&str; 13] = [
     "collection",
+    "collections",
     "date",
     "description",
     "draft",
@@ -89,7 +90,23 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
         "collection".into(),
         collections::public_name(&page.rel, config).into(),
     );
+    let names: rhai::Array = page
+        .memberships
+        .names
+        .iter()
+        .map(|n| n.as_str().into())
+        .collect();
+    map.insert("collections".into(), names.into());
     map.insert("toc".into(), headings::toc_array(toc).into());
+    Ok(map)
+}
+
+/// The page as a collection's `where` sees it: as scripts see it, without `toc` and `collections`, which come from
+/// the body and from the collections `where` decides.
+pub(crate) fn where_map(page: &Page, config: &Config) -> Result<Map, Error> {
+    let mut map = page_map(page, config, &[])?;
+    map.remove("toc");
+    map.remove("collections");
     Ok(map)
 }
 
@@ -218,6 +235,16 @@ fn scope_with_toc(
     scope.push_constant("collections", scopes.collections.clone());
     crate::script::push_modules(&mut scope, &page.modules);
 
+    // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.
+    for script in page.scripts.iter() {
+        engine
+            .run_folder_script(&mut scope, script, &page.source)
+            .map_err(|mut e| {
+                // Every page under the folder runs the script, so its errors merge into one listing them.
+                e.pages = vec![page.source.clone()];
+                vec![Error::new(script, ErrorKind::Script(e))]
+            })?;
+    }
     if let Some(sidecar) = &page.sidecar {
         engine
             .run_file(&mut scope, sidecar, &page.source)

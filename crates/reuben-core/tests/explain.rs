@@ -162,6 +162,7 @@ fn only_names_in_the_page_scope_are_computed() {
             ("page.path", "\"blog/post.md\""),
             ("page.slug", "\"post\""),
             ("page.collection", "\"blog\""),
+            ("page.collections", "[\"blog\"]"),
             ("page.toc", "[]"),
         ]
     );
@@ -659,4 +660,367 @@ fn explaining_an_ignored_file_names_the_glob() {
     }
     // The default no longer applies once `ignore` is set, so `.b.md` is a page.
     assert!(site.explain(".b.md").is_ok());
+}
+
+#[test]
+fn a_failing_where_is_among_the_pages_errors() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"blog\"]\nwhere = \"page.weight * 2 > 6\"\n",
+        ),
+        ("content/blog/post.md", POST),
+    ]);
+    let ex = explain(&tmp, "blog/post.md");
+    assert!(
+        ex.errors
+            .iter()
+            .any(|e| e.to_string().contains("`where` of collection `w`")),
+        "{:?}",
+        ex.errors
+    );
+}
+
+// ----- folder scripts -----
+
+/// A site with a folder script at the top, one in `blog/`, and `content/blog/a.md`.
+fn scripted(extra: &[(&'static str, &'static str)]) -> TempDir {
+    let mut files = vec![
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "let who = \"site\";\nfn label() { \"site\" }\nfn common() { 1 }\nprivate fn hidden() { 0 }\n",
+        ),
+        ("content/blog/_dir.toml", "\nscripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "// blog helpers\nlet who = who + \"/blog\";\nfn label() { \"blog\" }\n",
+        ),
+        ("content/blog/a.md", POST),
+    ];
+    files.extend_from_slice(extra);
+    site(&files)
+}
+
+fn folder_script(ex: &Explanation, name: &str) -> (String, Option<usize>, String) {
+    match &entry(ex, name).source {
+        Source::FolderScript {
+            file,
+            line,
+            named_by,
+        } => (
+            file.display().to_string(),
+            *line,
+            named_by.display().to_string(),
+        ),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+#[test]
+fn folder_scripts_are_listed_for_each_page() {
+    let tmp = scripted(&[]);
+    let ex = explain(&tmp, "blog/a.md");
+    let root = tmp.path().display().to_string();
+    let scripts: Vec<(String, String, String)> = ex
+        .entries
+        .iter()
+        .filter(|e| e.name == "scripts")
+        .map(|e| match &e.source {
+            Source::FolderScript { file, named_by, .. } => (
+                e.value.clone(),
+                file.display().to_string().replace(&root, ""),
+                named_by.display().to_string().replace(&root, ""),
+            ),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    let row = |v: &str, f: &str, n: &str| (v.to_string(), f.to_string(), n.to_string());
+    assert_eq!(
+        scripts,
+        [
+            row("1 of 2", "/content/site.rhai", "/content/_dir.toml"),
+            row(
+                "2 of 2",
+                "/content/blog/blog.rhai",
+                "/content/blog/_dir.toml"
+            ),
+        ]
+    );
+    let about = explain(&scripted(&[("content/about.md", POST)]), "about.md");
+    assert_eq!(
+        about.entries.iter().filter(|e| e.name == "scripts").count(),
+        1
+    );
+}
+
+#[test]
+fn a_variable_shows_the_script_that_set_it_last() {
+    let tmp = scripted(&[]);
+    let ex = explain(&tmp, "blog/a.md");
+    assert_eq!(entry(&ex, "who").value, "\"site/blog\"");
+    let (file, line, named_by) = folder_script(&ex, "who");
+    assert!(
+        file.ends_with("content/blog/blog.rhai") && named_by.ends_with("content/blog/_dir.toml")
+    );
+    assert_eq!(line, Some(2));
+
+    let tmp = scripted(&[("content/blog/a.rhai", "\nlet who = \"page\";\n")]);
+    let ex = explain(&tmp, "blog/a.md");
+    assert_eq!(
+        entry(&ex, "who").source,
+        Source::Sidecar {
+            file: tmp.path().join("content/blog/a.rhai"),
+            line: Some(2)
+        }
+    );
+}
+
+#[test]
+fn an_overridden_function_shows_the_winner() {
+    let tmp = scripted(&[]);
+    let ex = explain(&tmp, "blog/a.md");
+    let (file, line, _) = folder_script(&ex, "label/0");
+    assert!(file.ends_with("content/blog/blog.rhai"), "{file}");
+    assert_eq!(line, Some(3));
+    assert_eq!(ex.entries.iter().filter(|e| e.name == "label/0").count(), 1);
+    let (file, line, _) = folder_script(&ex, "common/0");
+    assert!(file.ends_with("content/site.rhai"), "{file}");
+    assert_eq!(line, Some(3));
+    assert_eq!(entry(&ex, "hidden/0").value, "() (private)");
+    // A sidecar's function wins over both.
+    let tmp = scripted(&[("content/blog/a.rhai", "fn label() { \"page\" }\n")]);
+    let ex = explain(&tmp, "blog/a.md");
+    assert!(matches!(
+        &entry(&ex, "label/0").source,
+        Source::Sidecar { line: Some(1), .. }
+    ));
+}
+
+#[test]
+fn a_later_private_function_leaves_the_earlier_public_one() {
+    let tmp = scripted(&[("content/blog/a.rhai", "private fn common() { 2 }\n")]);
+    let ex = explain(&tmp, "blog/a.md");
+    assert_eq!(entry(&ex, "common/0").value, "()");
+    assert!(matches!(
+        &entry(&ex, "common/0").source,
+        Source::FolderScript { .. }
+    ));
+}
+
+#[test]
+fn page_collections_is_computed() {
+    let tmp = scripted(&[]);
+    let ex = explain(&tmp, "blog/a.md");
+    assert_eq!(entry(&ex, "page.collections").source, Source::Computed);
+}
+
+#[test]
+fn extra_collections_are_listed() {
+    let tmp = scripted(&[
+        (
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"blog\", \"essays\"]\n",
+        ),
+        ("content/essays/e.md", POST),
+    ]);
+    let ex = explain(&tmp, "blog/a.md");
+    let writing = entry(&ex, "collections.writing");
+    assert_eq!(writing.value, "2 pages");
+    assert_eq!(
+        writing.source,
+        Source::Collection {
+            name: "writing".to_string()
+        }
+    );
+}
+
+#[test]
+fn an_error_in_a_folder_script_is_shown() {
+    let tmp = scripted(&[("content/blog/blog.rhai", "let = ;\n")]);
+    let ex = explain(&tmp, "blog/a.md");
+    assert!(
+        ex.errors
+            .iter()
+            .any(|e| e.path.ends_with("content/blog/blog.rhai")),
+        "{:?}",
+        ex.errors
+    );
+}
+
+#[test]
+fn explaining_a_folder_script_names_its_dir_toml() {
+    let tmp = scripted(&[
+        (
+            "content/notes/_dir.toml",
+            "scripts = [\"../blog/blog.rhai\"]\n",
+        ),
+        ("content/notes/n.md", POST),
+    ]);
+    // Each page names the `_dir.toml` above it.
+    for (page, dir) in [
+        ("blog/a.md", "content/blog/_dir.toml"),
+        ("notes/n.md", "content/notes/_dir.toml"),
+    ] {
+        let ex = explain(&tmp, page);
+        let named: Vec<std::path::PathBuf> = ex
+            .entries
+            .iter()
+            .filter_map(|e| match &e.source {
+                Source::FolderScript { file, named_by, .. } if file.ends_with("blog/blog.rhai") => {
+                    Some(named_by.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !named.is_empty() && named.iter().all(|n| n.ends_with(dir)),
+            "{page}: {named:?}"
+        );
+    }
+    let site = Site::load(tmp.path()).unwrap();
+    for query in ["content/blog/blog.rhai", "blog/blog.rhai"] {
+        let errors = site.explain(query).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(&errors[0].kind, ErrorKind::FolderScript { named_by, .. }
+                if named_by == &["content/blog/_dir.toml", "content/notes/_dir.toml"]),
+            "{errors:?}"
+        );
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("`content/blog/_dir.toml` and `content/notes/_dir.toml` name it,"),
+            "{}",
+            errors[0]
+        );
+    }
+}
+
+#[test]
+fn explaining_a_broken_folder_script_shows_its_error_first() {
+    let tmp = scripted(&[("content/blog/blog.rhai", "let w = ;\n")]);
+    let errors = Site::load(tmp.path())
+        .unwrap()
+        .explain("blog/blog.rhai")
+        .unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].path.ends_with("content/blog/blog.rhai"),
+        "{errors:?}"
+    );
+    assert!(
+        matches!(&errors[1].kind, ErrorKind::FolderScript { .. }),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_script_named_only_by_a_failed_list_is_still_a_folder_script() {
+    let tmp = scripted(&[
+        (
+            "content/docs/_dir.toml",
+            "scripts = [\"../s.rhai\", \"nope.rhai\"]\n",
+        ),
+        ("content/notes/_dir.toml", "scripts = [\"../s.rhai\"]\n"),
+        ("content/s.rhai", "let s = 1;\n"),
+        ("content/docs/d.md", POST),
+        ("content/notes/n.md", POST),
+    ]);
+    let errors = Site::load(tmp.path())
+        .unwrap()
+        .explain("s.rhai")
+        .unwrap_err();
+    assert!(
+        errors.iter().any(
+            |e| matches!(&e.kind, ErrorKind::FolderScript { named_by, .. }
+            if named_by == &["content/docs/_dir.toml", "content/notes/_dir.toml"])
+        ),
+        "{errors:?}"
+    );
+    let tmp = scripted(&[
+        (
+            "content/docs/_dir.toml",
+            "scripts = [\"../s.rhai\", \"nope.rhai\"]\n",
+        ),
+        ("content/s.rhai", "let s = 1;\n"),
+        ("content/docs/d.md", POST),
+    ]);
+    let errors = Site::load(tmp.path())
+        .unwrap()
+        .explain("s.rhai")
+        .unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(&e.kind, ErrorKind::FolderScript { .. })),
+        "{errors:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explaining_the_target_of_a_linked_folder_script_names_its_dir_toml() {
+    let tmp = scripted(&[
+        ("content/docs/_dir.toml", "scripts = [\"link.rhai\"]\n"),
+        ("content/shared/x.rhai", "let x = 1;\n"),
+        ("content/docs/d.md", POST),
+    ]);
+    std::os::unix::fs::symlink(
+        tmp.path().join("content/shared/x.rhai"),
+        tmp.path().join("content/docs/link.rhai"),
+    )
+    .unwrap();
+    // Under a relative root only the real path shows the page path and the link's target are one file.
+    let cwd = std::env::current_dir().unwrap();
+    let up = "../".repeat(cwd.components().count() - 1);
+    let root = std::path::PathBuf::from(up).join(tmp.path().strip_prefix("/").unwrap());
+    let errors = Site::load(&root)
+        .unwrap()
+        .explain("shared/x.rhai")
+        .unwrap_err();
+    assert!(
+        errors.iter().any(
+            |e| matches!(&e.kind, ErrorKind::FolderScript { named_by, .. }
+            if named_by == &["content/docs/_dir.toml"])
+        ),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_page_beneath_a_failing_script_still_lists_its_scripts() {
+    for bad in ["let w = ;\n", "let w = page.nope.len();\n"] {
+        let tmp = scripted(&[("content/blog/blog.rhai", bad)]);
+        let ex = explain(&tmp, "blog/a.md");
+        assert!(!ex.errors.is_empty(), "{bad}");
+        let rows = ex.entries.iter().filter(|e| e.name == "scripts").count();
+        assert_eq!(rows, 2, "{bad}: {:?}", ex.entries);
+    }
+}
+
+#[test]
+fn script_names_follow_what_blocks_get() {
+    let tmp = scripted(&[
+        (
+            "content/blog/blog.rhai",
+            "who = \"changed\";\nfn escape(s) { s }\nfn inner() { let deep = 1; deep }\nlet top = 1;\nif true { let nested = 2; }\n",
+        ),
+        ("content/blog/a.rhai", "let top = 2;\n"),
+    ]);
+    let ex = explain(&tmp, "blog/a.md");
+    // A reassignment keeps the variable credited to the script that declared it.
+    assert_eq!(entry(&ex, "who").value, "\"changed\"");
+    assert!(folder_script(&ex, "who").0.ends_with("content/site.rhai"));
+    // The sidecar's `top` shadows the folder script's.
+    assert_eq!(entry(&ex, "top").value, "2");
+    assert!(matches!(&entry(&ex, "top").source, Source::Sidecar { .. }));
+    // Blocks get the helper, not the folder script's `escape`; locals stay out.
+    for hidden in ["escape/1", "deep", "nested"] {
+        assert!(
+            !ex.entries.iter().any(|e| e.name == hidden),
+            "{hidden}: {:?}",
+            ex.entries
+        );
+    }
 }

@@ -14,6 +14,9 @@ use crate::merge::{Layered, toml_to_json};
 
 const FILE_NAME: &str = "_dir.toml";
 
+/// The key in a `_dir.toml` that names its folder scripts.
+pub(crate) const SCRIPTS_KEY: &str = "scripts";
+
 #[derive(Debug, Default)]
 pub struct DirDefaults {
     /// Keyed by folder path relative to `content/`; the root folder is the empty path.
@@ -149,11 +152,57 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
             }
         }
     }
+    check_scripts(value.get(SCRIPTS_KEY)).map_err(|e| Error::new(path, ErrorKind::Config(e)))?;
     Ok(FolderFile {
         value,
         source: path.to_path_buf(),
         drafted,
     })
+}
+
+/// The shape of a `scripts` list: strings, each a `.rhai` file. Where each one leads is checked against the walk.
+fn check_scripts(value: Option<&Value>) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let Value::Array(items) = value else {
+        return Err(
+            "`scripts` must be a list of `.rhai` files, such as `scripts = [\"blog.rhai\"]`".into(),
+        );
+    };
+    for item in items {
+        let Value::String(entry) = item else {
+            return Err(format!(
+                "`scripts` holds {item}, which isn't a path; give each script as a string"
+            ));
+        };
+        if entry.is_empty() {
+            return Err("`scripts` holds an empty name; give each script's path".into());
+        }
+        let name = Path::new(entry).file_name();
+        if name.is_some_and(|n| n.eq_ignore_ascii_case(".rhai")) {
+            return Err(format!(
+                "`scripts` names `{entry}`, which has no name before `.rhai`"
+            ));
+        }
+        let rhai = Path::new(entry)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("rhai"));
+        if !rhai {
+            return Err(format!(
+                "`scripts` names `{entry}`, which isn't a `.rhai` file"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `scripts` entries of a `_dir.toml`'s values, as written; [`read_folder_file`] has checked their shape.
+pub(crate) fn scripts_in(values: &Map<String, Value>) -> Vec<&str> {
+    match values.get(SCRIPTS_KEY) {
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
 }
 
 impl DirDefaults {
@@ -166,6 +215,7 @@ impl DirDefaults {
             if let Some(file) = self.folders.get(dir) {
                 let mut value = file.value.clone();
                 value.remove(crate::script::bindings::KEY);
+                value.remove(SCRIPTS_KEY);
                 layered.merge(value, &file.source);
             }
         }
@@ -264,6 +314,41 @@ mod tests {
         assert!(l.sources["params.x"].ends_with("_dir.toml"));
         assert!(l.sources["layout"].ends_with("g/_dir.toml"));
         assert_eq!(dirs.defaults_for(Path::new("")).value["layout"], json!("a"));
+    }
+
+    #[test]
+    fn scripts_list_stays_out_of_the_defaults() {
+        let tmp = site(&[("_dir.toml", "layout = \"a\"\nscripts = [\"s.rhai\"]\n")]);
+        let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
+        assert!(errors.is_empty());
+        let l = dirs.defaults_for(Path::new(""));
+        assert_eq!(Value::Object(l.value), json!({"layout": "a"}));
+        assert_eq!(scripts_in(dirs.layers_for(Path::new(""))[0].0), ["s.rhai"]);
+    }
+
+    #[test]
+    fn a_bad_scripts_list_breaks_its_folder() {
+        for (text, words) in [
+            ("scripts = \"x.rhai\"\n", "must be a list"),
+            ("scripts = [1]\n", "holds 1"),
+            (
+                "scripts = [\"x.md\"]\n",
+                "`x.md`, which isn't a `.rhai` file",
+            ),
+        ] {
+            let tmp = site(&[("a/_dir.toml", text)]);
+            let (dirs, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
+            assert_eq!(errors.len(), 1, "{text}");
+            assert!(
+                errors[0].to_string().contains(words),
+                "{text}: {}",
+                errors[0]
+            );
+            assert!(dirs.folder_broken(Path::new("a")));
+        }
+        let tmp = site(&[("_dir.toml", "scripts = [\"X.RHAI\"]\n")]);
+        let (_, errors) = load_in(tmp.path(), tmp.path(), &Ignore::new(&[]).unwrap());
+        assert!(errors.is_empty(), "the extension is matched in any case");
     }
 
     #[test]

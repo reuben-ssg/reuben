@@ -37,7 +37,7 @@ use analysis::Unit;
 use changes::{ItemChanges, Look, Prints};
 use graph::Reads;
 use record::Deps;
-use snapshot::{Snapshot, config_print};
+use snapshot::{Snapshot, config_print, defs_print};
 
 /// What one page's last render depended on.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -107,6 +107,8 @@ struct LastLoad {
     static_walk: u64,
     /// [`crate::site::LoadOutcome::dir_sets`].
     dir_sets: HashMap<PathBuf, ModuleSet>,
+    /// [`crate::site::LoadOutcome::dir_scripts`].
+    dir_scripts: HashMap<PathBuf, std::sync::Arc<[PathBuf]>>,
     /// The pages left out of the build, which have no node, and their own files.
     unbuilt: Unbuilt,
 }
@@ -182,6 +184,9 @@ pub struct Incremental {
     recyclable: Option<u64>,
     /// The generation of the last rebuild started; each rebuild takes the next one.
     generation: u64,
+    /// The `--jobs` threads every rebuild and save runs on, started once: threads started for each rebuild would
+    /// each get an allocator arena of their own, which keeps what the rebuild freed.
+    pool: Arc<Pool>,
 }
 
 /// How often the session did work that goes over every page, kept for tests.
@@ -207,6 +212,7 @@ struct Work {
 
 impl Incremental {
     pub fn new(root: &Path, load: LoadOptions, render: RenderOptions) -> Self {
+        let pool = Arc::new(Pool::new(render.jobs));
         Self {
             root: root.to_path_buf(),
             load,
@@ -225,6 +231,7 @@ impl Incremental {
             recycled: None,
             recyclable: None,
             generation: 0,
+            pool,
         }
     }
 
@@ -256,7 +263,7 @@ impl Incremental {
         let Some(state) = &self.state else {
             return Ok(false);
         };
-        let staged = Pool::new(self.render.jobs).install(|| staged_html(&state.staged));
+        let staged = self.pool.install(|| staged_html(&state.staged));
         cache::write(
             cache,
             &self.header(state.snapshot.config),
@@ -276,7 +283,7 @@ impl Incremental {
     /// that fails keeps its results, which are in memory.
     pub fn build(&mut self, out: &Path) -> Result<BuildReport, Failure> {
         let cold = self.state.is_none();
-        let pool = Pool::new(self.render.jobs);
+        let pool = Arc::clone(&self.pool);
         // In `Site::build`'s order, so a cached build fails with the same errors as a clean one.
         let staging = check_out_dir(out).and_then(|()| prepare_staging(out));
         let stage = staging.as_deref().ok().filter(|_| cold);
@@ -396,7 +403,8 @@ impl Incremental {
     /// change; their content is compared even when their size and time look the same. Other files are compared by
     /// size and time first, so a rescan after missed events needs nothing more.
     pub fn rebuild(&mut self, reported: &BTreeSet<PathBuf>) -> Rebuilt {
-        self.run(reported, None, &Pool::new(self.render.jobs)).0
+        let pool = Arc::clone(&self.pool);
+        self.run(reported, None, &pool).0
     }
 
     /// [`Incremental::rebuild`] on `pool`, a pool of `--jobs` threads for the load, the render and the analysis, as
@@ -457,6 +465,7 @@ impl Incremental {
             outputs = p.outputs.take();
             let same = p.snapshot.config == config_hash
                 && p.snapshot.collections_named == site.collections_named
+                && p.snapshot.collections == defs_print(&site.collections)
                 && p.snapshot.code_files == code_files;
             same.then_some(p)
         });
@@ -653,6 +662,7 @@ impl Incremental {
             walk: outcome.walk,
             static_walk: outcome.static_walk,
             dir_sets: outcome.dir_sets,
+            dir_scripts: outcome.dir_scripts,
             unbuilt,
         };
         self.teardown.finish(site);
@@ -732,6 +742,7 @@ impl Incremental {
             walk: last.walk,
             static_walk: last.static_walk,
             dir_sets: last.dir_sets,
+            dir_scripts: last.dir_scripts,
             pages,
         };
         Offer {
@@ -957,20 +968,24 @@ fn own_files(site: &Site, page: &Page) -> Vec<PathBuf> {
             }
         }
     }
+    // A page's folder scripts can change while every `_dir.toml` stays the same, when a script it names comes or goes.
+    files.extend(page.scripts.iter().cloned());
     files
 }
 
 /// Whether `own` is [`own_files`] of `page`, without building that list. For one source under one root, only the
-/// sidecar can differ: the source comes first, then the sidecar if any, then a `_dir.toml` for each folder above a
-/// page under `content/`.
+/// sidecar and the folder scripts can differ: the source comes first, then the sidecar if any, then a `_dir.toml` for
+/// each folder above a page under `content/`, then the folder scripts.
 fn own_files_are(site: &Site, page: &Page, own: &[PathBuf]) -> bool {
     let folders = match page.from_static {
         true => 0,
         false => 1 + page.rel.parent().map_or(0, |p| p.components().count()),
     };
+    let scripts = page.scripts.len();
     let same = own.first() == Some(&page.source)
-        && own.len() == 1 + usize::from(page.sidecar.is_some()) + folders
-        && page.sidecar.as_ref().is_none_or(|s| own.get(1) == Some(s));
+        && own.len() == 1 + usize::from(page.sidecar.is_some()) + folders + scripts
+        && page.sidecar.as_ref().is_none_or(|s| own.get(1) == Some(s))
+        && own[own.len() - scripts..] == page.scripts[..];
     debug_assert_eq!(
         same,
         own == own_files(site, page),
@@ -981,7 +996,8 @@ fn own_files_are(site: &Site, page: &Page, own: &[PathBuf]) -> bool {
 }
 
 /// Whether a load may take a page, as the last load gave it, in place of reading it again: none of the files it was
-/// loaded from, `own` (its source, its sidecar and, under `content/`, each `_dir.toml` over it), is in `changed`.
+/// loaded from, `own` (its source, its sidecar, under `content/` each `_dir.toml` over it, and its folder scripts), is in
+/// `changed`.
 /// Every class of page qualifies, since the load checks the rest before it takes one: the config, the files the
 /// walks of `content/` and `static/` find, and the modules every `_dir.toml` binds must be as they were, and a page
 /// whose front matter binds modules must resolve its names to the same files again. Whether a page is a draft is
@@ -1435,6 +1451,69 @@ mod tests {
         let third = session.rebuild(&reported);
         assert_eq!(missing_fields(&third), Vec::<String>::new());
         assert_eq!(session.scans.groups_scanned() - before, 1);
+    }
+
+    #[test]
+    fn a_session_starts_its_threads_once() {
+        // Threads started for each rebuild each get their own allocator arena, which keeps what a rebuild frees,
+        // so `serve` grew by the memory of a rebuild on every edit.
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "content/a.md", "---\ntitle: A\n---\nA\n");
+        let render = RenderOptions {
+            drafts: false,
+            jobs: Some(2),
+        };
+        let started = || crate::site::POOLS_STARTED.with(std::cell::Cell::get);
+        let before = started();
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        assert!(session.rebuild(&BTreeSet::new()).result.is_ok());
+        write(root, "content/a.md", "---\ntitle: A\n---\nA, edited\n");
+        assert!(
+            session
+                .rebuild(&BTreeSet::from([root.join("content/a.md")]))
+                .result
+                .is_ok()
+        );
+        assert!(session.save(&tmp.path().join("cache")).unwrap());
+        session.reset();
+        assert!(session.rebuild(&BTreeSet::new()).result.is_ok());
+        assert!(session.build(&tmp.path().join("out")).is_ok());
+        assert_eq!(started() - before, 1);
+    }
+
+    #[test]
+    fn a_reused_page_keeps_its_where_result() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "reuben.toml",
+            "[collections.f]\nfolders = [\"blog\"]\nwhere = \"page.title != \\\"\\\"\"\n",
+        );
+        write(root, "content/blog/a.md", "---\ntitle: A\n---\nA\n");
+        write(root, "content/blog/b.md", "---\ntitle: B\n---\nB\n");
+        let evals = |page: &str| {
+            let path = root.join(page);
+            crate::collections::WHERE_EVALS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| **p == path)
+                .count()
+        };
+        let mut session = session(root, false);
+        session.rebuild(&BTreeSet::new());
+        let before = (evals("content/blog/a.md"), evals("content/blog/b.md"));
+        write(root, "content/blog/b.md", "---\ntitle: B\n---\nB, edited\n");
+        session.rebuild(&BTreeSet::from([root.join("content/blog/b.md")]));
+        let after = (evals("content/blog/a.md"), evals("content/blog/b.md"));
+        // A test build that reuses pages loads afresh too, to check the reused ones, so both run once more there.
+        assert_eq!(
+            (after.0 - before.0) + 1,
+            after.1 - before.1,
+            "{before:?} {after:?}"
+        );
     }
 
     /// A site with a `missing-field` read in its layout and page, and a `shadowed-function` in its page, with

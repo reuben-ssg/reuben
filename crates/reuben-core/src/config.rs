@@ -1,6 +1,6 @@
 //! Site configuration from `reuben.toml`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use reuben_a11y::{Rule, RuleSet};
@@ -136,12 +136,35 @@ impl AssetsConfig {
     }
 }
 
+impl Config {
+    /// The file that set `key`, or everything under it when that is one file; otherwise `reuben.toml` under `root`.
+    pub(crate) fn blame(&self, root: &Path, key: &str) -> PathBuf {
+        blame_in(&self.sources, key).unwrap_or_else(|| root.join("reuben.toml"))
+    }
+
+    /// The key at `parts` as the file that set it writes it, which differs for a key an include table supplied.
+    pub(crate) fn shown(&self, parts: &[&str]) -> String {
+        self.source_paths
+            .get(&parts.join("."))
+            .cloned()
+            .unwrap_or_else(|| dotted(parts))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectionConfig {
     pub name: Option<String>,
     pub layout: Option<String>,
     pub sort: Option<String>,
+    /// The folders under `content/` the collection spans; unset, the collection's own key.
+    pub folders: Option<Vec<String>>,
+    /// Folders under `content/` left out of the collection, with everything inside them.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// A Rhai expression a page must make `true` to be in the collection, as `where` in TOML.
+    #[serde(rename = "where")]
+    pub filter: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -362,6 +385,7 @@ fn finish(
             .unwrap_or(&path);
         errors.push(Error::new(blamed, ErrorKind::Config(problems.join("; "))));
     }
+    collection_checks(&layered, &source_paths, &path, &mut errors);
     let ignore = match &raw.ignore {
         None => crate::ignore::Ignore::default(),
         Some(globs) => crate::ignore::Ignore::new(globs).unwrap_or_else(|problems| {
@@ -375,6 +399,8 @@ fn finish(
         }),
     };
     if !errors.is_empty() {
+        // A config that loads has its clashes reported with the collections; one that doesn't still gets them.
+        errors.extend(raw_clashes(&layered, &path));
         return Err(errors);
     }
     Ok(Config {
@@ -486,11 +512,127 @@ fn failures(
     found
 }
 
+/// Two `[collections]` entries with one public name, read from the merged values, so an entry that fails to parse
+/// hides no clash.
+fn raw_clashes(layered: &Layered, path: &Path) -> Vec<Error> {
+    let Some(Value::Object(collections)) = layered.value.get("collections") else {
+        return Vec::new();
+    };
+    let mut first: HashMap<&str, &String> = HashMap::new();
+    let mut out = Vec::new();
+    for (key, entry) in collections {
+        let named = entry.get("name").and_then(Value::as_str);
+        let name = named.unwrap_or(key);
+        let Some(prev) = first.get(name).copied() else {
+            first.insert(name, key);
+            continue;
+        };
+        let at = if named.is_some() { key } else { prev };
+        let blamed = blame_at(layered, &format!("collections.{at}.name"))
+            .unwrap_or_else(|| path.to_path_buf());
+        out.push(Error::new(
+            blamed,
+            crate::collections::clash_message(
+                name,
+                &crate::collections::entry_shown(prev),
+                &crate::collections::entry_shown(key),
+            ),
+        ));
+    }
+    out
+}
+
+/// The checks on `[collections]` that need no files: each `folders` and `exclude` entry is a plain path under
+/// `content/`, listed once, `folders` isn't empty, and `where` isn't blank. They read the merged values directly, so
+/// a key that fails to parse elsewhere in the same entry hides none of them.
+fn collection_checks(
+    layered: &Layered,
+    source_paths: &BTreeMap<String, String>,
+    path: &Path,
+    errors: &mut Vec<Error>,
+) {
+    let Some(Value::Object(collections)) = layered.value.get("collections") else {
+        return;
+    };
+    for (key, entry) in collections {
+        let Value::Object(entry) = entry else {
+            continue;
+        };
+        let mut push = |field: &str, message: String| {
+            let at = format!("collections.{key}.{field}");
+            let shown = source_paths
+                .get(&at)
+                .cloned()
+                .unwrap_or_else(|| dotted(&["collections", key, field]));
+            let blamed = blame_at(layered, &at).unwrap_or_else(|| path.to_path_buf());
+            errors.push(Error::new(
+                blamed,
+                ErrorKind::Config(format!("`{shown}`: {message}")),
+            ));
+        };
+        for field in ["folders", "exclude"] {
+            let Some(Value::Array(items)) = entry.get(field) else {
+                continue;
+            };
+            if field == "folders" && items.is_empty() {
+                push(
+                    field,
+                    "an empty list: free-form collections aren't supported yet, so name at least one folder under content/"
+                        .to_string(),
+                );
+            }
+            let mut seen = std::collections::HashSet::new();
+            for item in items {
+                let Value::String(text) = item else {
+                    continue;
+                };
+                match crate::collections::content_path(text) {
+                    Err(problem) => push(field, problem),
+                    Ok(p) => {
+                        if !seen.insert(p) {
+                            push(field, format!("`{text}` is listed twice"));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(Value::String(filter)) = entry.get("where")
+            && filter.trim().is_empty()
+        {
+            push(
+                "where",
+                "`where` is empty; remove it or give an expression".to_string(),
+            );
+        }
+    }
+}
+
+/// `parts` as a dotted TOML key, each part quoted when it isn't a bare key.
+pub(crate) fn dotted(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| {
+            let bare = !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            match bare {
+                true => (*part).to_string(),
+                false => format!("{part:?}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// The file that set `key`, or everything under it when that is a single file.
 fn blame_at(layered: &Layered, key: &str) -> Option<PathBuf> {
+    blame_in(&layered.sources, key)
+}
+
+fn blame_in(sources: &BTreeMap<String, PathBuf>, key: &str) -> Option<PathBuf> {
     let nested = format!("{key}.");
-    let mut files = layered
-        .sources
+    let mut files = sources
         .iter()
         .filter(|(k, _)| **k == key || k.starts_with(&nested))
         .map(|(_, file)| file);
@@ -989,6 +1131,138 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+
+    fn config_errors(files: &[(&str, &str)]) -> Vec<String> {
+        let tmp = TempDir::new().unwrap();
+        for (path, text) in files {
+            tmp.child(path).write_str(text).unwrap();
+        }
+        load(tmp.path(), &[])
+            .unwrap_err()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}: {e}",
+                    e.path.strip_prefix(tmp.path()).unwrap().display()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn collection_folders_exclude_and_where_parse() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("reuben.toml")
+            .write_str("[collections.writing]\nfolders = [\"blog\", \"essays/\"]\nexclude = [\"./blog/archived\"]\nwhere = \"page.featured == true\"\n")
+            .unwrap();
+        let c = load(tmp.path(), &[]).unwrap();
+        let w = &c.collections["writing"];
+        assert_eq!(
+            w.folders.as_deref(),
+            Some(&["blog".to_string(), "essays/".to_string()][..])
+        );
+        assert_eq!(w.exclude, ["./blog/archived"]);
+        assert_eq!(w.filter.as_deref(), Some("page.featured == true"));
+    }
+
+    #[test]
+    fn empty_folders_is_an_error() {
+        let errors = config_errors(&[("reuben.toml", "[collections.w]\nfolders = []\n")]);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].contains("free-form collections aren't supported yet"),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn bad_collection_paths_are_all_reported() {
+        let errors = config_errors(&[(
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"/a\", \"../b\", \"\", \"c\", \"c/\"]\nexclude = [\"../x\"]\nsrot = \"date\"\n",
+        )]);
+        assert_eq!(errors.len(), 6, "{errors:#?}");
+        for needle in ["`/a`", "`../b`", "empty", "`c/`", "`../x`", "srot"] {
+            assert!(
+                errors.iter().any(|e| e.contains(needle)),
+                "{needle}: {errors:#?}"
+            );
+        }
+        assert!(
+            errors.iter().all(|e| e.starts_with("reuben.toml: ")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`/a`") && e.contains("no leading `/`")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`../b`") && e.contains("without `..`")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn slash_only_and_doubled_slash_entries_are_each_named() {
+        let errors = config_errors(&[(
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"/\", \"./\", \"a//b\"]\n",
+        )]);
+        assert_eq!(errors.len(), 3, "{errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`/`") && e.contains("no leading `/`")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`./`") && e.contains("empty")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`a//b`") && e.contains("empty name")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn empty_where_is_an_error() {
+        let errors = config_errors(&[(
+            "reuben.toml",
+            "[collections.w]\nfolders = [\"a\"]\nwhere = \"  \"\n",
+        )]);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].contains("`where`"), "{errors:#?}");
+    }
+
+    #[test]
+    fn a_collection_from_an_included_file_blames_it() {
+        let errors = config_errors(&[
+            (
+                "reuben.toml",
+                "[collections]\nwriting = { include = \"w.toml\" }\n",
+            ),
+            ("w.toml", "folders = [\"../b\"]\nwhere = \"\"\n"),
+        ]);
+        assert_eq!(errors.len(), 2, "{errors:#?}");
+        assert!(
+            errors.iter().all(|e| e.starts_with("w.toml: ")),
+            "{errors:#?}"
+        );
+        // Named as the included file writes it.
+        assert!(
+            errors.iter().any(|e| e.contains("`folders`")),
+            "{errors:#?}"
+        );
+    }
 
     #[test]
     fn css_config_defaults_and_validation() {

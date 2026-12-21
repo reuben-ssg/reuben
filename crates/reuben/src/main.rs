@@ -1,8 +1,10 @@
-// Only `jobs::performance_cores` allows unsafe code, for one `sysctlbyname` read.
+// Only `jobs::performance_cores` and `memory::give_back` allow unsafe code, for one `sysctlbyname` read and one
+// `malloc_trim` call.
 #![deny(unsafe_code)]
 
 mod diagnostic;
 mod jobs;
+mod memory;
 mod new;
 
 use std::collections::hash_map::DefaultHasher;
@@ -400,9 +402,11 @@ fn site_paths(root: &Path, from: &Path, to: &Path) -> (PathBuf, PathBuf) {
                 .iter()
                 .find_map(|r| p.strip_prefix(r).ok().map(Path::to_path_buf))
         };
-        if let (Some(f), Some(t)) = (inside(from), inside(to)) {
-            return (f, t);
-        }
+        // Each on its own, so only one outside the site is reported.
+        return (
+            inside(from).unwrap_or_else(|| from.to_path_buf()),
+            inside(to).unwrap_or_else(|| to.to_path_buf()),
+        );
     }
     let as_given = (from.to_path_buf(), to.to_path_buf());
     let (Ok(root), Ok(cwd)) = (root.canonicalize(), std::env::current_dir()) else {
@@ -504,11 +508,17 @@ fn move_files(from: &Path, to: &Path, root: &Path, dry_run: bool) -> ExitCode {
             .get(..e.range.start)
             .map_or(0, |t| t.matches('\n').count() + 1);
         let prev = text.get(e.range.clone()).unwrap_or("");
-        out.push_str(&format!(
-            "{}:{line}: {prev} -> {}\n",
-            slashed(&e.source),
-            e.text
-        ));
+        if e.text.is_empty() {
+            // A list item that goes, with its `,` and the line it was on.
+            let prev = prev.trim().trim_matches(',').trim();
+            out.push_str(&format!("{}:{line}: {prev} removed\n", slashed(&e.source)));
+        } else {
+            out.push_str(&format!(
+                "{}:{line}: {prev} -> {}\n",
+                slashed(&e.source),
+                e.text
+            ));
+        }
     }
     for (page, aliases) in &plan.aliases {
         for alias in aliases {
@@ -872,6 +882,7 @@ fn serve(
     }
     // The output is already live, so writing the cache delays nothing.
     saver.save(&session);
+    memory::give_back();
     println!("Serving at http://{}", server.local_addr());
     let mut state = LoopState {
         watcher,
@@ -885,6 +896,7 @@ fn serve(
             Wake::Batch(batch) => batch,
             Wake::Idle => {
                 state.saver.save_pending(&session);
+                memory::give_back();
                 continue;
             }
         };
@@ -968,6 +980,8 @@ fn rebuild_and_serve(
             server.notify_error();
         }
     }
+    // After the time it prints, since the output is already live.
+    memory::give_back();
     synced.changed
 }
 

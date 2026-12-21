@@ -369,7 +369,8 @@ pub(crate) fn item_hashes(
 
 /// Compares the items of the pages in `candidates` (sources that changed, appeared or disappeared) between the `old`
 /// snapshot and the `new` load. Every other page's item is the same in both, since an item comes only from the
-/// page's own files and the config, and a config change re-renders everything anyway.
+/// page's own files, the config and the collection definitions, and a change to either of those re-renders
+/// everything anyway.
 pub fn item_changes(
     old: &Snapshot,
     new: &Site,
@@ -393,27 +394,35 @@ pub fn item_changes(
             (Some(_), None) | (None, Some(_)) => out.membership = true,
             (Some(a), Some(b)) => {
                 let keys: BTreeSet<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
+                let mut changed = BTreeSet::new();
                 for key in keys {
                     match (a.get(key), b.get(key)) {
                         (Some(x), Some(y)) if !hash_changed(*x, *y) => {}
                         (Some(_), Some(_)) => {
-                            out.fields.insert(key.to_string());
+                            changed.insert(key.to_string());
                         }
                         _ => {
                             out.presence = true;
-                            out.fields.insert(key.to_string());
+                            changed.insert(key.to_string());
                         }
                     }
                 }
-                // The value a collection sorts by, or the page's path, decides where the item sits.
+                // The value each of its collections sorts by, or the page's path, decides where the item sits.
                 let page = new_at[source.as_path()];
-                let sort = collections::collection_of(&page.rel)
-                    .and_then(|folder| new.config.collections.get(&folder)?.sort.clone())
-                    .unwrap_or_default();
-                let sort = sort.strip_prefix('-').unwrap_or(&sort);
-                if out.fields.contains(sort) || out.fields.contains("path") {
+                let sorted_by = |key: &String| {
+                    new.collections.get(key).is_some_and(|def| {
+                        let sort = def.sort.strip_prefix('-').unwrap_or(&def.sort);
+                        changed.contains(sort)
+                    })
+                };
+                // A `where` can let a page in or leave it out on its own fields.
+                if changed.contains("path")
+                    || changed.contains("collections")
+                    || page.memberships.keys.iter().any(sorted_by)
+                {
                     out.membership = true;
                 }
+                out.fields.append(&mut changed);
             }
         }
     }

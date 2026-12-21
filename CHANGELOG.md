@@ -38,7 +38,11 @@ A moved page's previous address mentioned in such a place is a note instead, sin
 Every problem is listed in one run, and with any problem nothing changes; `--dry-run` prints the renames, link edits, aliases and notes without making them.
 A file that changed, or a destination that appeared, between planning and moving stops the move before anything is written, and a file reached through a symbolic link is never replaced.
 If a rename fails, the renames and folders made before it are undone, so the site is as it was; if an edited file can't be put in place, every other one still is, and the error names where each waiting file is.
-Paths are relative to the site root, or to the current folder when it is inside the site, or absolute inside the site, and moving into an existing folder works as `mv` does.
+Paths are relative to the site root, or to the current folder when `--root` names a site that holds it, as in `reuben mv --root ../.. hello.md ../shop/` from `content/blog`, or absolute inside the site, and moving into an existing folder works as `mv` does.
+`reuben mv` rewrites `folders` and `exclude` in `[collections]`, in whichever config file sets them, and `scripts` in each `_dir.toml`, and renames the `[collections.<folder>]` entry of a top-level folder it moves; a move that would rename a collection that scripts read by name, or leave it with no page in it, is refused, with the fix, and so is one that would name a folder script twice on one folder path.
+An `exclude` entry that the move would put outside every folder of its collection, or a `folders` entry it would put inside another one, is removed, with a note.
+A moved page that runs other folder scripts at its new place gets a note, and so does one that leaves or joins a collection set up in `[collections]` or read by name, with where it is read.
+A page can't move beside a folder script of its own name, which would become its sidecar.
 
 A table whose only key is `include`, anywhere below a config file's top level, is replaced by the TOML file it names, as in `menu = { include = "menus.toml" }` in `[params]` or `[collections]`.
 As a list item, the file's table becomes the item, or a file holding only `items = [...]` supplies several items at that point.
@@ -54,6 +58,17 @@ An environment file, and any file a glob includes, can hold `include` globs of i
 An ignored layout, include or module counts as missing, so the theme's is used; a link to an ignored page is broken, and a CSS `@import` or `load_data()` of an ignored file is an error.
 `reuben mv` refuses a move from or to an ignored path, a folder move that would ignore or stop ignoring a file inside it, and a move of a config file another config file includes, and finds mentions of what moves in every config file the site reads, each environment's included.
 `reuben explain` of an ignored file says so and names the glob.
+`[collections.<name>]` can set `folders`, a list of folders under `content/` that the collection spans (default: its own name, as before), `exclude`, subfolders of those left out with everything inside them, and `where`, a Rhai expression that a page must make `true` to be in the collection, such as `where = "page.featured == true"`.
+An entry whose name isn't a top-level folder defines an extra collection beside the automatic one per folder, so `[collections.writing] folders = ["blog", "essays"]` gives `collections.writing` alongside `collections.blog` and `collections.essays`; its tree has one child per folder.
+`where` sees only `page` for now, as scripts do, without `toc` and `collections`, and only Rhai's own functions, less `print`, `debug`, `sleep` and `timestamp`; a syntax error or another variable is a config error, and a page it fails on or that gives something other than `true` or `false` is an error, one for each way it fails, listing every page that fails that way.
+
+`scripts = ["blog-helpers.rhai"]` in a `_dir.toml` names folder scripts, relative to that folder and inside `content/`, for every page in the folder and below it.
+Unlike other lists in `_dir.toml`, `scripts` adds to the lists above it: the outermost folder's scripts run first, then each inner folder's, then the page's sidecar, and each sees the variables, functions and imports of the ones before it.
+A later function with the same name and number of parameters replaces an earlier one for the scripts after it and the page's blocks and layout, and `shadowed-function` reports it at the later definition; a function keeps calling the versions defined before it, and a `private` one passes to no later script.
+Folder scripts otherwise behave as sidecars do, so their functions reach the page's blocks and layout, and one named after a helper is hidden as a sidecar's is.
+A missing or unparsable folder script, one named twice on one folder's path, one outside `content/` or ignored, and one that is also a page's sidecar are each one error naming the `_dir.toml`, or the script for one that doesn't parse, and the pages beneath are skipped rather than reported one by one.
+A folder script that fails as it runs is one error listing every page it failed on.
+`reuben explain` lists each folder script a page runs, in order, with the `_dir.toml` that names it, and credits each variable and function to the script whose definition the page ends up with; explaining a folder script itself names the `_dir.toml` files that name it.
 
 ### Changed scripting
 
@@ -68,6 +83,9 @@ An include's missing parameter is now reported when the read runs instead of bef
 `include` in an include is no longer a map but a value of type `IncludeArgs`, so `type_of(include)` gives `"IncludeArgs"`; reading a key, `in`, `keys`, `values`, `len`, `is_empty`, `get` and passing it on with `include(name, include)` or inside a map, as in `include(name, #{ all: include })`, work as before.
 Comparing it with `==`, adding to it with `+` or `mixin`, `filter` and `to_json` no longer work on `include`.
 A function given `include`, as in `m::f(include)`, keeps the check, so a read of a parameter the call didn't pass is an error naming the function's file where it gave `()` before; test for an optional one with `"x" in p` or `p.get("x")`.
+
+`page.collections` lists the public name of every collection a page is in, sorted; a front matter field named `collections` is now replaced by it (breaking).
+A collection set up in `[collections]` now always exists in `collections`, with no pages when nothing matches, where a folder of drafts had none (breaking).
 
 ### Changed output
 
@@ -88,6 +106,7 @@ A page written to a file while another output is written inside a folder of the 
 A plain link using the other form of a page, such as `/about` for a page served at `/about/`, is now a `link-target` warning; it used to pass silently.
 Link checks also resolve pages written as `.html` files under `trailing_slash = false`.
 A link to an address that redirects, from a page's `aliases` or `prev_address`, is a `link-target` warning naming the page it redirects to, whether or not `[redirects] pages` writes a page there, so the site's own links skip the hop; a link to the address's other form, such as `/posts/hello` for `/posts/hello/`, is one too.
+Two collections with one public name are reported naming both, as in "`[collections.a]` and `[collections.b]`" or "the folder `content/blog` and `[collections.writing]`", and a clash between two `[collections]` entries is reported even beside another error in either.
 
 ### Changed config
 
@@ -101,6 +120,8 @@ Every config error is now reported in one run, where loading stopped at the firs
 An `include` glob with a `..` part or an absolute path is now an error (breaking), as is a match that leads out of the site through a link; list the files inside the site instead.
 An error about a mistyped value, `theme` or `params` names the file that set it, and the key as that file writes it.
 `--env` naming a file that doesn't exist is now an error (breaking), where it was ignored, and an environment name can't be empty, start with `.` or hold `/` or `\`.
+A `[collections.<name>]` entry whose name isn't a folder under `content/` is now an error unless it sets `folders` (breaking), where it was silently unused.
+`scripts` in a `_dir.toml` now names folder scripts and must be a list of `.rhai` paths (breaking), and `scripts` in a page's front matter is an error (breaking); rename a field of your own that used the name.
 
 ### Performance
 
@@ -110,28 +131,20 @@ An error about a mistyped value, `theme` or `params` names the file that set it,
 A load sizes its page list up front instead of growing it, which copied the pages already in it each time; on a 10,000-page site the load's page-list step takes about 2.5 ms less on every `serve` rebuild.
 
 Measured on the same 4-core Intel i7-6700 running Linux as 0.6.0, with the CPU governor set to `performance`, alternating 0.6.0 and this release.
-`reuben build` on a 5,000-page site, with its warnings sent to a file, takes 1.13 s and 84.6 MB at its peak, against 1.64 s and 84.3 MB for 0.6.0 (medians of five runs).
-The `build` benchmark shows no significant change at any size.
-On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuilds in 151 ms and 157 ms on the `serve_edit` benchmark in two rounds, against 157 ms and 162 ms for 0.6.0, which criterion reports as no significant change.
-`reuben serve` reports a median of 246 ms for that edit, against 238 ms for 0.6.0, within the spread of twelve edits each.
-`reuben serve` on that site holds 199 MB after its first build, against 213 MB for 0.6.0, and 241 MB after four edits, against 382 MB (medians of three runs).
+`reuben build` on a 5,000-page site, with its warnings sent to a file, takes 0.99 s and 89.0 MB at its peak, against 1.37 s and 85.1 MB for 0.6.0 (medians of five runs).
+The `build` benchmark shows no significant change at any size, so the time saved is in printing the warnings.
+On the 10,000-page site with about 110,000 warnings, a one-page body edit rebuilds in 143 ms on the `serve_edit` benchmark, against 137 ms for 0.6.0, which criterion reports as no significant change.
+`reuben serve` reports a median of 227 ms for that edit, against 200.5 ms for 0.6.0, with spreads of 204 ms to 264 ms and 176 ms to 261 ms across twelve edits each; an earlier run of both gave 217.5 ms and 214.5 ms.
+`reuben serve` on that site holds 197 MB after its first build, against 212 MB for 0.6.0, and 198 MB after four edits, against 353 MB (medians of three runs).
+On the same site with one page that reads `collections`, it holds 311 MB to 361 MB after eight edits, with a `where` collection or without, against 682 MB to 785 MB for 0.6.0, which grew with every edit.
+A 5,000-page site with `trailing_slash = false` builds in the same time as with slashes and peaks 2.4 MB higher, for the warnings its slash-form links now get.
+On the 10,000-page site with one page that reads `collections`, adding a collection over two folders with a `where` filter takes the build from 2.31 s and 242.3 MB at its peak to 2.43 s and 255.2 MB (medians of five runs, alternating the two).
 
 An include call shares the site's `site` and `data` instead of copying them, and a block no longer copies its page's path.
-Against the commit before the include fixes, on the same machine and governor, alternating the two: `reuben build` on a 5,000-page site takes 0.97 s and 86.7 MB at its peak, against 0.95 s and 86.3 MB (medians of five runs).
-Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages, and `reuben serve` uses 199 MB after its first build of the 10,000-page site either way.
-
-Page addresses, measured the same way against the commit before them, for a site that uses none of their features: `reuben build` on a 5,000-page site takes 0.96 s and 87.4 MB at its peak, against 0.98 s and 86.8 MB (medians of five runs).
-Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
-`reuben serve` on the 10,000-page site reports medians of 203 ms to 207 ms for a one-page edit across runs, against 201 ms to 205 ms, within the spread of the edits; it holds 247 MB after four edits, as the commit before does, and 201 MB after its first build, against 199 MB.
-The same 5,000-page site with `trailing_slash = false` builds in the same time and peaks 2.4 MB higher, for the warnings its slash-form links now get.
-The machine was busier than usual during this run, so differences under about 5% are within its noise.
-
-Redirects, measured the same way against the commit before them, for a site that uses none of their features: `reuben build` on a 5,000-page site takes 0.99 s and 87.4 MB at its peak, against 0.97 s and 87.4 MB (medians of five runs), within the spread of 0.93 s to 1.05 s across both.
-Criterion reports no significant change on the `build` benchmark at any size or on `serve_edit` at 10,000 pages.
-`reuben serve` on the 10,000-page site reports a median of 210 ms for a one-page edit, against 216.5 ms, within the spread of twelve edits each; it holds 200.7 MB after its first build either way, and 247.4 MB after four edits, against 246.8 MB (medians of three runs).
 
 ### Fixed
 
+`reuben serve` no longer grows by the memory of a rebuild on every edit, which on a site that reads `collections` went on without limit: it keeps its build threads instead of starting new ones for each rebuild, and on Linux it hands the memory a rebuild frees back to the system.
 `reuben serve` rebuilds when a dot file under `static/`, such as `.htaccess`, changes, where it waited for another edit.
 A `_dir.toml` inside a dot folder under `content/` is no longer read, so a broken one there no longer fails the build.
 
@@ -176,8 +189,11 @@ The new `mv` module plans a move with `mv::plan`, which returns a `MovePlan` of 
 `config::load`, `config::load_with` and `config::load_traced` take the environments as `&[String]` and `site::LoadOptions` has `envs: Vec<String>` in place of `env` (breaking).
 `config::load` and `config::load_with` return every error as a `Vec<Error>` (breaking), and `config::load_traced` also returns a `config::Trace` of the files read and the include targets not found.
 `Config` gained `source_paths`, each included key's path inside its file, `files`, every config file read, and `ignore`, an `ignore::Ignore`, so struct literals no longer compile.
+`config::CollectionConfig` gained `folders`, `exclude` and `filter` (`where` in TOML), so struct literals no longer compile, and `Site` gained `collections`, the resolved `collections::Defs`.
+`site::Page` gained `memberships`, a `collections::Memberships`, and `scripts`, its folder scripts, so struct literals no longer compile, and `collections::build` takes the site's `collections::Defs` (breaking).
 `data::load` and `layout::find_layout` take the site's `Ignore`, `Layouts::new` takes it too, and `dirs::load` takes the site root and the `Ignore` in place of the `content/` folder (breaking).
 `ErrorKind` gained `Ignored`.
+`explain::Source` gained `FolderScript` and `ErrorKind` gained `FolderScript` (breaking for exhaustive matches).
 
 ## 0.6.0 (2026-12-07)
 

@@ -45,5 +45,6 @@ pub mod template;
 #[doc(hidden)]
 pub mod testsite;
 pub mod theme;
+pub(crate) mod tomledit;
 
 pub use error::{Error, ErrorKind};
