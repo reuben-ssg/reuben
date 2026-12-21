@@ -328,6 +328,8 @@ struct Session<'r> {
     git: &'r lastmod::GitCache,
     /// The site's page index for the render's `drafts`, when the caller has already worked it out.
     index: Option<Arc<PageIndex>>,
+    /// The last render's collections going in, and this render's coming out.
+    collections: Mutex<Option<collections::Built>>,
 }
 
 /// What a render that ran the `link-target` check for unbuilt files (one with no errors) worked its pages' findings
@@ -379,6 +381,7 @@ pub(crate) struct Reusing<'a> {
 pub(crate) struct Kept {
     pub(crate) links: Option<LinkCache>,
     pub(crate) output: Option<KeptOutput>,
+    pub(crate) collections: Option<collections::Built>,
 }
 
 /// The output of a render with no errors that wrote nothing to a stage. The next render starts from it while the
@@ -940,6 +943,7 @@ impl Site {
             output: Mutex::new(kept.output),
             git,
             index,
+            collections: Mutex::new(kept.collections),
         };
         let result = pool
             .install(|| self.render_into(opts, stage, pool, teardown, Some(&session), Some(scans)));
@@ -954,6 +958,10 @@ impl Site {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             output: session
                 .output
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            collections: session
+                .collections
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         };
@@ -1045,9 +1053,23 @@ impl Site {
         let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
         let collections = if self.collections_named {
-            let (collections, mut collection_errors) =
-                collections::build_with(&pages, &self.collections, &self.config, true);
+            let prev = session
+                .and_then(|s| {
+                    s.collections
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                })
+                .unwrap_or_default();
+            let (collections, mut collection_errors, built) =
+                collections::build_reusing(&pages, &self.collections, &self.config, true, prev);
             errors.append(&mut collection_errors);
+            if let Some(session) = session {
+                *session
+                    .collections
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(built);
+            }
             collections
         } else {
             errors.extend(collections::check(&pages, &self.collections));

@@ -1482,6 +1482,121 @@ mod tests {
         assert_eq!(started() - before, 1);
     }
 
+    /// How many collection items have been built for pages under `root`.
+    fn items_built(root: &Path) -> usize {
+        crate::collections::ITEMS_BUILT
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with(root))
+            .count()
+    }
+
+    /// Rebuilds after the edits in `changed`, checks the result against a clean render, and returns how many
+    /// collection items the rebuild built.
+    #[track_caller]
+    fn items_rebuilt(
+        session: &mut Incremental,
+        root: &Path,
+        changed: &[&str],
+        after: &str,
+    ) -> usize {
+        let before = items_built(root);
+        let reported: BTreeSet<PathBuf> = changed.iter().map(|rel| root.join(rel)).collect();
+        let mut rebuilt = session.rebuild(&reported);
+        let built = items_built(root) - before;
+        assert_clean(&rebuilt, root, after);
+        let generation = rebuilt.generation();
+        if let Ok((_, report)) = &mut rebuilt.result {
+            session.recycle(generation, std::mem::take(&mut report.findings));
+        }
+        built
+    }
+
+    #[test]
+    fn a_rebuild_builds_collection_items_only_for_pages_that_changed() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"posts\", \"notes\"]\nsort = \"title\"\n",
+        );
+        write(
+            root,
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ collections.writing.map(|p| p.title + \":\" + p.summary).reduce(|a, b| a + \",\" + b, \"\") }}\n\n\
+             {{ collections.docs.len() }} {{ collections.writing.tree.children.len() }}\n",
+        );
+        write(
+            root,
+            "content/posts/a.md",
+            "---\ntitle: A\n---\n# A\n\nAlpha.\n",
+        );
+        write(root, "content/posts/b.md", "---\ntitle: B\n---\nBeta.\n");
+        write(root, "content/notes/c.md", "---\ntitle: C\n---\nGamma.\n");
+        write(root, "content/docs/d.md", "---\ntitle: D\n---\nDelta.\n");
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        assert_eq!(items_rebuilt(&mut session, root, &[], "the first build"), 4);
+
+        write(
+            root,
+            "content/posts/a.md",
+            "---\ntitle: A\n---\n# A\n\nAlpha, edited.\n",
+        );
+        assert_eq!(
+            items_rebuilt(&mut session, root, &["content/posts/a.md"], "a body edit"),
+            1
+        );
+
+        write(root, "content/notes/c.md", "---\ntitle: Z\n---\nGamma.\n");
+        assert_eq!(
+            items_rebuilt(&mut session, root, &["content/notes/c.md"], "a title edit"),
+            1
+        );
+
+        write(root, "content/posts/e.md", "---\ntitle: E\n---\nEpsilon.\n");
+        assert_eq!(
+            items_rebuilt(&mut session, root, &["content/posts/e.md"], "a new page"),
+            1
+        );
+
+        std::fs::remove_file(root.join("content/posts/b.md")).unwrap();
+        assert_eq!(
+            items_rebuilt(
+                &mut session,
+                root,
+                &["content/posts/b.md"],
+                "a removed page"
+            ),
+            0
+        );
+
+        write(root, "content/docs/d.md", "---\ntitle: D\n---\nDelta.\n");
+        assert_eq!(
+            items_rebuilt(
+                &mut session,
+                root,
+                &["content/docs/d.md"],
+                "a save that changes nothing"
+            ),
+            0
+        );
+
+        // `collections` on each item names the collections the page is in, so moving the page into another one
+        // changes its item.
+        write(
+            root,
+            "reuben.toml",
+            "[collections.writing]\nfolders = [\"posts\", \"notes\", \"docs\"]\nsort = \"-title\"\n",
+        );
+        assert!(items_rebuilt(&mut session, root, &["reuben.toml"], "a config edit") >= 1);
+    }
+
     #[test]
     fn a_reused_page_keeps_its_where_result() {
         let tmp = assert_fs::TempDir::new().unwrap();
