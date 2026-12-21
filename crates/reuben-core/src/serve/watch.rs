@@ -651,7 +651,15 @@ mod tests {
         let (mut watcher, _events) = Watcher::new(&root).unwrap();
         watcher.sync(Some(&cfg), &[]);
         tmp.child("modules").create_dir_all().unwrap();
-        assert!(!watcher.sync(None, &[]).changed, "no create event seen yet");
+        // The create event arrives on the watcher's own thread whenever it comes, so wait for it and take it back,
+        // rather than race it: without the signal, a sync with a broken config keeps the previous watches.
+        let started = std::time::Instant::now();
+        while !mem::take(&mut watcher.state.lock().unwrap().new_dir)
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!watcher.sync(None, &[]).changed, "no new folder signalled");
         watcher.state.lock().unwrap().new_dir = true;
         let synced = watcher.sync(None, &[]);
         assert!(synced.changed, "new modules folder");
