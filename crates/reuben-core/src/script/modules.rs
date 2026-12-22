@@ -279,7 +279,9 @@ impl ModuleRegistry {
         let real = path.canonicalize().ok()?;
         let fits = real == path
             && real.is_file()
-            && real.extension().is_some_and(|e| e == "rhai")
+            && real
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
             && std::iter::once(roots.site.clone())
                 .chain(roots.theme.as_ref().map(|t| t.join("modules")))
                 .filter_map(|dir| dir.canonicalize().ok())

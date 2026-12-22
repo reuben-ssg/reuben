@@ -116,18 +116,19 @@ fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupErr
         )));
     }
     let file = kind.file_name(name);
+    let any_case = file != name;
     let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
         .chain(roots.theme.as_ref())
         .map(|root| root.join(folder))
         .collect();
     // An ignored file falls through to the theme's, as a missing one does.
-    let ignored = |p: &Path| roots.ignore.ignores_at(&roots.site, p).is_some();
-    if let Some(dir) = dirs
+    let usable = |p: &Path| p.is_file() && roots.ignore.ignores_at(&roots.site, p).is_none();
+    if let Some((dir, path)) = dirs
         .iter()
-        .find(|d| d.join(&file).is_file() && !ignored(&d.join(&file)))
+        .find_map(|d| Some((d, pick(&d.join(&file), any_case, &usable)?)))
     {
         // A symlink in the folder may point outside it.
-        let real = canonical(&dir.join(&file))?;
+        let real = canonical(&path)?;
         if !real.starts_with(canonical(dir)?) {
             return Err(LookupError(format!(
                 "`{name}` leaves the site: {a_noun} found in `{}/` must be inside it",
@@ -144,8 +145,13 @@ fn find_bare(roots: &Roots, kind: Kind, name: &str) -> Result<PathBuf, LookupErr
         .map(|d| format!("`{}/`", d.display()))
         .collect::<Vec<_>>()
         .join(" and ");
+    let cases = if any_case {
+        ", with the extension in any case,"
+    } else {
+        ""
+    };
     Err(LookupError(format!(
-        "no {noun} `{name}`: looked for `{file}` in {looked}"
+        "no {noun} `{name}`: looked for `{file}`{cases} in {looked}"
     )))
 }
 
@@ -186,17 +192,32 @@ fn find_relative(
     else {
         return Err(leaves());
     };
-    let path = written;
+    let any_case = kind.file_name(name) != name;
+    let usable = |p: &Path| p.is_file() && roots.ignore.ignores_at(&root, p).is_none();
+    let found = pick(&written, any_case, &usable);
     // Noted whether or not it exists: a script that caught the miss renders differently once the file appears.
-    crate::incremental::record::note_file(&path);
-    if !path.is_file() || roots.ignore.ignores_at(&root, &path).is_some() {
+    crate::incremental::record::note_file(&written);
+    // Without the lowercase file, a file in another case appearing can change what the name means. With it, none
+    // can, and noting files that aren't there would have every rebuild read the page again.
+    if any_case && found.as_ref() != Some(&written) {
+        for variant in case_variants(&written) {
+            crate::incremental::record::note_file(&variant);
+        }
+    }
+    let path = found.clone().unwrap_or(written);
+    if found.is_none() {
         let is_dir =
             within_site_as_written(&roots.site, &root, base, name).is_some_and(|p| p.is_dir());
         if is_dir {
             return Err(is_a_folder(kind, name));
         }
+        let cases = if any_case {
+            ", with the extension in any case"
+        } else {
+            ""
+        };
         return Err(LookupError(format!(
-            "no {noun} `{name}`: looked for `{}`",
+            "no {noun} `{name}`: looked for `{}`{cases}",
             path.display()
         )));
     }
@@ -210,6 +231,48 @@ fn find_relative(
         return Err(leaves());
     }
     Ok(real)
+}
+
+/// `path`, ending in `.rhai`, when `usable` takes it, or else, when `any_case`, the first in sorted order beside it
+/// whose name differs only in the case of that extension, such as `b.RHAI`.
+fn pick(path: &Path, any_case: bool, usable: &impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    if usable(path) {
+        return Some(path.to_path_buf());
+    }
+    if !any_case {
+        return None;
+    }
+    let (dir, stem) = (path.parent()?, path.file_stem()?);
+    let mut others: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|p| {
+            p.file_stem() == Some(stem)
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+                && usable(p)
+        })
+        .collect();
+    others.sort();
+    others.into_iter().next()
+}
+
+/// `path`, ending in `.rhai`, with that extension in each of its sixteen cases.
+fn case_variants(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (0..16u8).map(move |mask| {
+        let ext: String = "rhai"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if mask & (1 << i) != 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        path.with_extension(ext)
+    })
 }
 
 /// `name` from the folder `dir` (which starts with the site folder as given), under the canonical site folder `root`
@@ -368,6 +431,83 @@ mod tests {
             canonical(roots.site.join("includes/warning.md"))
         );
         assert!(find(&roots, Kind::Include, "warning", None).is_err());
+    }
+
+    /// Whether `dir`'s file system tells `x.rhai` and `x.RHAI` apart.
+    fn case_sensitive(dir: &Path) -> bool {
+        std::fs::write(dir.join("probe.rhai"), "").unwrap();
+        let sensitive = !dir.join("probe.RHAI").exists();
+        std::fs::remove_file(dir.join("probe.rhai")).unwrap();
+        sensitive
+    }
+
+    #[test]
+    fn a_module_name_without_rhai_finds_the_extension_in_any_case() {
+        let (dir, roots) = site();
+        dir.child("site/modules/b.RHAI").touch().unwrap();
+        dir.child("site/modules/shop/c.Rhai").touch().unwrap();
+        dir.child("site/content/d.rHaI").touch().unwrap();
+        dir.child("site/content/page.md").touch().unwrap();
+        let found = |name: &str, from: Option<&Path>| find(&roots, Kind::Module, name, from);
+        assert!(
+            found("b", None)
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("b.rhai")
+        );
+        assert!(found("shop/c", None).is_ok());
+        let from = roots.site.join("content/page.md");
+        assert!(found("./d", Some(&from)).is_ok());
+    }
+
+    #[test]
+    fn a_module_name_without_rhai_prefers_the_lowercase_file() {
+        let (dir, roots) = site();
+        dir.child("site/modules/b.RHAI").touch().unwrap();
+        dir.child("site/content/d.RHAI").touch().unwrap();
+        dir.child("site/content/page.md").touch().unwrap();
+        if !case_sensitive(&roots.site) {
+            return;
+        }
+        dir.child("site/modules/b.rhai").touch().unwrap();
+        dir.child("site/content/d.rhai").touch().unwrap();
+        assert_eq!(
+            find(&roots, Kind::Module, "b", None).unwrap(),
+            canonical(roots.site.join("modules/b.rhai"))
+        );
+        let from = roots.site.join("content/page.md");
+        assert_eq!(
+            find(&roots, Kind::Module, "./d", Some(&from)).unwrap(),
+            canonical(roots.site.join("content/d.rhai"))
+        );
+    }
+
+    #[test]
+    fn a_site_module_in_any_case_comes_before_the_themes() {
+        let (dir, roots) = site();
+        dir.child("site/modules/b.RHAI").touch().unwrap();
+        dir.child("theme/modules/b.rhai").touch().unwrap();
+        let found = find(&roots, Kind::Module, "b", None).unwrap();
+        assert!(
+            found.starts_with(canonical(roots.site.clone())),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_ignored_lowercase_module_falls_to_another_case() {
+        let (dir, mut roots) = site();
+        dir.child("site/modules/b.RHAI").touch().unwrap();
+        if !case_sensitive(&roots.site) {
+            return;
+        }
+        dir.child("site/modules/b.rhai").touch().unwrap();
+        roots.ignore = Ignore::new(&["modules/b.rhai".to_string()]).unwrap();
+        assert_eq!(
+            find(&roots, Kind::Module, "b", None).unwrap(),
+            canonical(roots.site.join("modules/b.RHAI"))
+        );
     }
 
     #[test]

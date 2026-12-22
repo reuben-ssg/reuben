@@ -982,6 +982,78 @@ fn a_caught_relative_import_that_appears() {
 }
 
 #[test]
+fn a_caught_relative_import_that_appears_with_an_upper_case_extension() {
+    let mut h = Harness::new(&[(
+        "content/a.md",
+        &page(
+            "A",
+            "{{ try { import \"./m\" as m; m::f() } catch { \"none\" } }}\n",
+        ),
+    )]);
+    h.write("content/m.RHAI", "fn f() { \"from upper\" }\n");
+    h.rebuild();
+    // The lowercase file, once it's there too, is the one a name without the extension means.
+    h.write("content/m.rhai", "fn f() { \"from lower\" }\n");
+    h.rebuild();
+    h.remove("content/m.rhai");
+    h.rebuild();
+}
+
+#[test]
+fn a_relative_import_of_a_lowercase_module_skips_a_data_edit_it_does_not_read() {
+    let mut h = Harness::new(&[
+        ("data/menu.toml", "other = 1\n"),
+        ("content/m.rhai", "fn f() { \"m\" }\n"),
+        (
+            "content/a.md",
+            &page("A", "{{ import \"./m\" as m; m::f() }}\n"),
+        ),
+    ]);
+    h.edit("data/menu.toml", "other = 1", "other = 2");
+    assert_eq!(h.rebuild().rendered, 0, "nothing reads `data.menu`");
+}
+
+#[test]
+fn a_caught_bare_import_that_appears_with_an_upper_case_extension() {
+    let mut h = Harness::new(&[(
+        "content/a.md",
+        &page(
+            "A",
+            "{{ try { import \"m\" as m; m::f() } catch { \"none\" } }}\n",
+        ),
+    )]);
+    h.write("modules/m.RHAI", "fn f() { \"from upper\" }\n");
+    h.rebuild();
+    h.write("modules/m.rhai", "fn f() { \"from lower\" }\n");
+    h.rebuild();
+}
+
+#[test]
+fn an_upper_case_include_renders_again_when_the_data_it_reads_changes() {
+    let mut h = Harness::new(&[
+        ("data/menu.toml", "home = \"Home\"\n"),
+        ("includes/menu.MD", "{{ data.menu.home }}\n"),
+        ("content/a.md", &page("A", "{{ include(\"menu.MD\") }}\n")),
+    ]);
+    h.edit("data/menu.toml", "Home", "Start");
+    h.rebuild();
+}
+
+#[test]
+fn an_upper_case_module_renders_again_when_the_data_it_reads_changes() {
+    let mut h = Harness::new(&[
+        ("data/menu.toml", "home = \"Home\"\n"),
+        ("modules/menu.RHAI", "fn home() { data.menu.home }\n"),
+        (
+            "content/a.md",
+            &page("A", "{{ import \"menu\" as m; m::home() }}\n"),
+        ),
+    ]);
+    h.edit("data/menu.toml", "Home", "Start");
+    h.rebuild();
+}
+
+#[test]
 fn a_module_function_does_not_hide_a_native_one() {
     let mut h = Harness::new(&[
         ("modules/util.rhai", "fn get(k) { k }\n"),

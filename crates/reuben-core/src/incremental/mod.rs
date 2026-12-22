@@ -1311,7 +1311,12 @@ pub(crate) type Piece = (String, Span);
 /// The code of `file`, whose text is `text`, as the pieces Rhai parses one at a time, each with where it starts: a
 /// script whole, or each block of a Markdown or HTML file. `None` when the blocks can't be extracted.
 pub(crate) fn file_code(site: &Site, file: &Path, text: &str) -> Option<Vec<Piece>> {
-    let blocks = match file.extension().and_then(|e| e.to_str()).unwrap_or("") {
+    let ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let blocks = match ext.as_str() {
         "rhai" => return Some(vec![(text.to_string(), Span { line: 1, column: 1 })]),
         "md" => {
             let ranges = crate::page::code_ranges(text, site.config.markdown.math);
@@ -1350,7 +1355,9 @@ pub(crate) fn parse_code(site: &Site, file: &Path, code: &[Piece]) -> Option<Uni
         .iter()
         .map(|(source, span)| site.engine.parse(source).ok().map(|ast| (ast, *span)))
         .collect::<Option<Vec<_>>>()?;
-    let script = file.extension().is_some_and(|e| e == "rhai");
+    let script = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("rhai"));
     Some(Unit {
         file: file.to_path_buf(),
         asts,
@@ -1385,10 +1392,11 @@ fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads
 }
 
 pub(crate) fn is_code(file: &Path) -> bool {
-    matches!(
-        file.extension().and_then(|e| e.to_str()),
-        Some("rhai" | "md" | "html")
-    )
+    file.extension().is_some_and(|e| {
+        ["rhai", "md", "html"]
+            .iter()
+            .any(|c| e.eq_ignore_ascii_case(c))
+    })
 }
 
 #[cfg(test)]
