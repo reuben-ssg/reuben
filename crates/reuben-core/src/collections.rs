@@ -635,58 +635,156 @@ pub(crate) fn build_with(
     config: &Config,
     pre_block: bool,
 ) -> (Map, Vec<Error>) {
+    let (out, errors, _) = build_reusing(pages, defs, config, pre_block, Built::default());
+    (out, errors)
+}
+
+/// What a render's collections were built from, so the next render can take every item and every collection whose
+/// inputs are unchanged instead of building it again: on a large site that reads `collections`, building them all
+/// is most of what a one-page rebuild allocates.
+#[derive(Default)]
+pub(crate) struct Built {
+    /// Each page's item, by source, with the print of what it was built from.
+    items: HashMap<PathBuf, (u128, Map)>,
+    /// Each collection, by key, with the print of its definition and its items.
+    collections: HashMap<String, (u128, Dynamic)>,
+}
+
+impl std::fmt::Debug for Built {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Built")
+            .field("items", &self.items.len())
+            .field("collections", &self.collections.len())
+            .finish()
+    }
+}
+
+/// Feeds formatted text to a hasher, so a print needs no string.
+struct Feed<'h>(&'h mut xxhash_rust::xxh3::Xxh3Default);
+
+impl std::fmt::Write for Feed<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn print_of(args: std::fmt::Arguments<'_>) -> u128 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3Default::new();
+    let _ = std::fmt::write(&mut Feed(&mut hasher), args);
+    hasher.digest128()
+}
+
+/// The print of everything [`page_map`] reads to make `page`'s item, and the item's `summary`.
+fn item_print(page: &Page, config: &Config, early: &PreBlock) -> u128 {
+    print_of(format_args!(
+        "{:?}",
+        (
+            &page.rel,
+            &page.front_matter,
+            page.draft_excluded,
+            &page.route.url,
+            &page.slug,
+            &page.memberships.names,
+            public_name(&page.rel, config),
+            &early.toc,
+            &early.summary,
+        )
+    ))
+}
+
+/// [`build_with`], taking from `prev` each item and each collection whose print is unchanged. The collections and
+/// items built come back for the next render; a page whose item can't be made is reported each time.
+pub(crate) fn build_reusing(
+    pages: &[&Page],
+    defs: &Defs,
+    config: &Config,
+    pre_block: bool,
+    mut prev: Built,
+) -> (Map, Vec<Error>, Built) {
     let math = config.markdown.math;
     let unread = PreBlock::default();
     let mut out = Map::new();
     let mut errors = Vec::new();
+    let mut next = Built::default();
     // A page in several collections is one item in each, built once.
-    let mut items: HashMap<&Path, Option<Map>> = HashMap::new();
+    let mut items: HashMap<&Path, (u128, Option<Map>)> = HashMap::new();
     let mut seen: HashMap<&str, &Def> = HashMap::new();
     errors.extend(where_failures(pages));
     for (def, group) in groups(pages, defs) {
-        let mut entries = Vec::with_capacity(group.len());
-        for page in group {
-            let item = items.entry(page.source.as_path()).or_insert_with(|| {
+        for page in &group {
+            items.entry(page.source.as_path()).or_insert_with(|| {
                 let early = if pre_block {
                     page.pre_block(math)
                 } else {
                     std::borrow::Cow::Borrowed(&unread)
                 };
+                let print = item_print(page, config, &early);
+                if let Some((kept, map)) = prev.items.remove(&page.source)
+                    && kept == print
+                {
+                    return (print, Some(map));
+                }
                 #[cfg(test)]
                 ITEMS_BUILT.lock().unwrap().push(page.source.clone());
                 match page_map(page, config, &early.toc) {
                     Ok(mut map) => {
                         map.insert("summary".into(), early.summary.clone().into());
-                        Some(map)
+                        (print, Some(map))
                     }
                     Err(e) => {
                         errors.push(e);
-                        None
+                        (print, None)
                     }
                 }
             });
-            if let Some(map) = item {
-                entries.push((page.rel.as_path(), map.clone()));
-            }
         }
-        let mut list: Array = entries
+        let rows: Vec<(&Path, u128, Option<&Map>)> = group
             .iter()
-            .map(|(_, m)| Dynamic::from(m.clone()))
+            .map(|page| {
+                let (print, item) = &items[page.source.as_path()];
+                (page.rel.as_path(), *print, item.as_ref())
+            })
             .collect();
-        sort_array(&mut list, &def.sort);
-        let tree = collection_tree(def, &entries);
+        let shown: Vec<(&Path, Option<u128>)> = rows
+            .iter()
+            .map(|&(rel, print, item)| (rel, item.map(|_| print)))
+            .collect();
+        let print = print_of(format_args!(
+            "{:?}",
+            (&def.name, &def.folders, &def.sort, &shown)
+        ));
+        let collection = match prev.collections.remove(&def.key) {
+            Some((kept, collection)) if kept == print => collection,
+            _ => {
+                let entries: Vec<(&Path, Map)> = rows
+                    .iter()
+                    .filter_map(|&(rel, _, item)| Some((rel, item?.clone())))
+                    .collect();
+                let mut list: Array = entries
+                    .iter()
+                    .map(|(_, m)| Dynamic::from(m.clone()))
+                    .collect();
+                sort_array(&mut list, &def.sort);
+                let tree = collection_tree(def, &entries);
+                Dynamic::from(Collection::new(list, tree_map(&tree)))
+            }
+        };
 
         if let Some(prev) = seen.get(def.name.as_str()) {
             errors.extend(duplicate_name(prev, def));
         } else {
             seen.insert(def.name.as_str(), def);
-            out.insert(
-                def.name.as_str().into(),
-                Dynamic::from(Collection::new(list, tree_map(&tree))),
-            );
+            out.insert(def.name.as_str().into(), collection.clone());
         }
+        next.collections
+            .insert(def.key.clone(), (print, collection));
     }
-    (out, errors)
+    next.items = items
+        .into_iter()
+        .filter_map(|(source, (print, item))| Some((source.to_path_buf(), (print, item?))))
+        .collect();
+    (out, errors, next)
 }
 
 /// The errors [`build_with`] reports, without building any item, for a render where no script can read

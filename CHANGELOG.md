@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+A `serve` rebuild on a site that reads collections rebuilds only the collection entries of the pages that changed, and reuses each collection whose entries, folders and sort are unchanged, so a one-page edit no longer allocates for every page.
+
 ## 0.7.0 (2026-12-21)
 
 ### Added
