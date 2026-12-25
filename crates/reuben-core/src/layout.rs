@@ -121,12 +121,12 @@ impl Layouts {
     }
 }
 
-/// The ids the headings of a layout's includes and `markdown()` calls must avoid.
+/// The ids the headings of a layout's includes and `markdown()` calls must avoid. On an HTML page that is every id on
+/// the finished page, scanned only when such a heading is there.
 pub enum Taken<'a> {
-    /// A Markdown page's table of contents.
+    /// A Markdown page's: every id on the page, and its table of contents.
     Toc(&'a [TocEntry]),
-    /// Every id in the content, for an HTML page without a table of contents. It is scanned only when a heading
-    /// needs it.
+    /// An HTML page's without a table of contents: every id on the page.
     ContentIds,
     /// None, for a page that isn't HTML.
     Nothing,
@@ -173,17 +173,17 @@ pub fn render_layout(
         .iter()
         .any(|o| matches!(o, Output::Html(m) if !m.headings.is_empty()));
     if headed {
+        // The headings avoid every other id on the finished page: the layout's own markup, its other blocks' output
+        // with the content among it, and other ids in their own blocks.
         match taken {
-            Taken::Toc(toc) => {
-                headings::rename_include_headings(toc.iter().map(|e| e.id.as_str()), &mut outputs);
-            }
+            Taken::Toc(toc) => crate::template::unique_heading_ids(
+                page,
+                &extracted.text,
+                &mut outputs,
+                toc.iter().map(|e| e.id.as_str()),
+            ),
             Taken::ContentIds => {
-                let ids = scope
-                    .get("content")
-                    .and_then(|d| d.read_lock::<Html>())
-                    .map(|content| crate::check::page_ids(page, &content.markup))
-                    .unwrap_or_default();
-                headings::rename_include_headings(ids.iter().map(String::as_str), &mut outputs);
+                crate::template::unique_heading_ids(page, &extracted.text, &mut outputs, [])
             }
             Taken::Nothing => headings::rename_include_headings([], &mut outputs),
         }

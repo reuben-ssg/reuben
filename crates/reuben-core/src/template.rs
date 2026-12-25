@@ -80,8 +80,14 @@ fn substitute_by(text: &str, outputs: &[Output], write: impl Fn(&Output, &mut St
 }
 
 /// Renames the headings `markdown()` and includes wrote into `outputs`, in order, to ids nothing else in the page
-/// holds: the template's own markup, and every other id in the blocks' output, as a Markdown page's headings do.
-fn unique_heading_ids(source: &Path, text: &str, outputs: &mut [Output]) {
+/// holds: the template's or layout's own markup, and every other id in the blocks' output, as a Markdown page's
+/// headings do. `also` names ids to avoid besides.
+pub(crate) fn unique_heading_ids<'a>(
+    source: &Path,
+    text: &str,
+    outputs: &mut [Output],
+    also: impl IntoIterator<Item = &'a str>,
+) {
     if !outputs
         .iter()
         .any(|o| matches!(o, Output::Html(m) if !m.headings.is_empty()))
@@ -101,7 +107,8 @@ fn unique_heading_ids(source: &Path, text: &str, outputs: &mut [Output]) {
         }
         Output::Nothing => {}
     });
-    let taken = crate::check::page_ids(source, &others);
+    let mut taken = crate::check::page_ids(source, &others);
+    taken.extend(also.into_iter().map(str::to_string));
     crate::headings::rename_include_headings(taken.iter().map(String::as_str), outputs);
 }
 
@@ -138,7 +145,7 @@ pub fn render(
         return Err(errors);
     }
     if html {
-        unique_heading_ids(&page.source, &extracted.text, &mut outputs);
+        unique_heading_ids(&page.source, &extracted.text, &mut outputs, []);
     }
     Ok((substitute(&extracted.text, &outputs), scope))
 }
