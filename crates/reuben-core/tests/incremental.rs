@@ -1054,6 +1054,32 @@ fn an_upper_case_module_renders_again_when_the_data_it_reads_changes() {
 }
 
 #[test]
+fn a_layout_that_appears_with_an_upper_case_extension() {
+    let mut h = Harness::new(&[
+        ("layouts/default.html", "<main>{{ content }}</main>\n"),
+        ("content/a.md", "---\ntitle: A\nlayout: post\n---\nA\n"),
+    ]);
+    h.write("layouts/post.HTML", "<article>{{ content }}</article>\n");
+    h.rebuild();
+    h.edit("layouts/post.HTML", "article", "section");
+    h.rebuild();
+    h.write("layouts/post.html", "<aside>{{ content }}</aside>\n");
+    h.rebuild();
+}
+
+#[test]
+fn a_data_file_that_appears_with_an_upper_case_extension() {
+    let mut h = Harness::new(&[(
+        "content/a.md",
+        &page("A", "{{ try { data.menu.home } catch { \"none\" } }}\n"),
+    )]);
+    h.write("data/menu.TOML", "home = \"Home\"\n");
+    h.rebuild();
+    h.edit("data/menu.TOML", "Home", "Start");
+    h.rebuild();
+}
+
+#[test]
 fn a_module_function_does_not_hide_a_native_one() {
     let mut h = Harness::new(&[
         ("modules/util.rhai", "fn get(k) { k }\n"),

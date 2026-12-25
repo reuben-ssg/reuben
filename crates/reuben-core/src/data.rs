@@ -64,9 +64,9 @@ pub fn load(
     let mut plain = Layered::default();
     let mut scripts = Vec::new();
     for path in files {
-        let ext = path.extension().and_then(|e| e.to_str());
-        let is_script = ext == Some("rhai");
-        if !is_script && !matches!(ext, Some("json" | "toml" | "yaml" | "yml")) {
+        let ext = extension(&path);
+        let is_script = ext.as_deref() == Some("rhai");
+        if !is_script && !matches!(ext.as_deref(), Some("json" | "toml" | "yaml" | "yml")) {
             continue;
         }
         let keys = key_for(&dir, &path);
@@ -111,6 +111,13 @@ pub fn load(
     }
 
     (SiteData { value, sources }, errors)
+}
+
+/// `path`'s extension in lowercase, since a data file counts whatever its case.
+pub(crate) fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
 }
 
 /// `data/team/members.toml` becomes `["team", "members"]`.
@@ -169,7 +176,7 @@ fn claim(
 
 fn parse(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    match path.extension().and_then(|e| e.to_str()) {
+    match extension(path).as_deref() {
         Some("json") => serde_json::from_str(&text).map_err(|e| e.to_string()),
         Some("toml") => toml::from_str::<toml::Value>(&text)
             .map(toml_to_json)
@@ -266,5 +273,33 @@ mod tests {
         let team = d.value["team"].clone().cast::<Map>();
         assert_eq!(team["a"].as_int().unwrap(), 1);
         assert_eq!(team["b"].as_int().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_data_file_counts_whatever_the_case_of_its_extension() {
+        let dir = TempDir::new().unwrap();
+        dir.child("data/a.JSON").write_str("{\"n\": 1}").unwrap();
+        dir.child("data/b.Toml").write_str("n = 2\n").unwrap();
+        dir.child("data/c.YAML").write_str("n: 3\n").unwrap();
+        dir.child("data/d.YML").write_str("n: 4\n").unwrap();
+        dir.child("data/e.RHAI").write_str("5").unwrap();
+        let d = load_in(&dir).unwrap();
+        for (key, n) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            let map = d.value[key].clone().cast::<Map>();
+            assert_eq!(map["n"].as_int().unwrap(), n, "{key}");
+        }
+        assert_eq!(d.value["e"].as_int().unwrap(), 5);
+    }
+
+    #[test]
+    fn one_stem_in_two_cases_of_an_extension_is_an_error_naming_both() {
+        let dir = TempDir::new().unwrap();
+        dir.child("data/a.json").write_str("{}").unwrap();
+        if dir.path().join("data/a.JSON").exists() {
+            return; // a file system that doesn't tell them apart
+        }
+        dir.child("data/a.JSON").write_str("{}").unwrap();
+        let text = load_in(&dir).unwrap_err()[0].to_string();
+        assert!(text.contains("a.json") && text.contains("a.JSON"), "{text}");
     }
 }

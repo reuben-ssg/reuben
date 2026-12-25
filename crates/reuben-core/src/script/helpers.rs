@@ -286,7 +286,7 @@ fn load_data(root: &Path, ignore: &Ignore, path: &str) -> RhaiResult<Dynamic> {
     let text =
         std::fs::read_to_string(&full).map_err(|e| fail(format!("load_data(\"{path}\"): {e}")))?;
     let parse_err = |e: String| fail(format!("load_data(\"{path}\"): {e}"));
-    let value: serde_json::Value = match full.extension().and_then(|e| e.to_str()) {
+    let value: serde_json::Value = match crate::data::extension(&full).as_deref() {
         Some("json") => serde_json::from_str(&text).map_err(|e| parse_err(e.to_string()))?,
         Some("toml") => toml::from_str(&text).map_err(|e| parse_err(e.to_string()))?,
         Some("yaml" | "yml") => serde_saphyr::from_str_with_options(
@@ -329,6 +329,19 @@ mod tests {
         let engine = ScriptEngine::new(dir.path());
         let v = run(&engine, "load_data(\"data/x.json\").n").unwrap();
         assert_eq!(v.as_int().unwrap(), 1);
+    }
+
+    #[test]
+    fn load_data_reads_an_extension_in_any_case() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("data/x.JSON").write_str("{\"n\": 1}").unwrap();
+        dir.child("data/y.TOML").write_str("n = 2\n").unwrap();
+        dir.child("data/z.Yml").write_str("n: 3\n").unwrap();
+        let engine = ScriptEngine::new(dir.path());
+        for (file, n) in [("x.JSON", 1), ("y.TOML", 2), ("z.Yml", 3)] {
+            let v = run(&engine, &format!("load_data(\"data/{file}\").n")).unwrap();
+            assert_eq!(v.as_int().unwrap(), n, "{file}");
+        }
     }
 
     #[test]
