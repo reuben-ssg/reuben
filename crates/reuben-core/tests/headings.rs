@@ -332,3 +332,100 @@ fn a_plain_text_templates_layout_is_left_as_it_is() {
     );
     assert!(text.contains("<h2 id=\"usage\">Usage</h2>"), "{text}");
 }
+
+#[test]
+fn layout_include_headings_avoid_the_layouts_own_ids() {
+    for page in [
+        (
+            "content/index.md",
+            "---\ntitle: T\nlayout: wrap\n---\nText\n",
+        ),
+        (
+            "content/index.html",
+            "---\ntitle: T\nlayout: wrap\n---\n<p>Text</p>\n",
+        ),
+    ] {
+        let html = build(
+            &[
+                ("includes/usage.md", "## Notes\n"),
+                (
+                    "layouts/wrap.html",
+                    "<nav id=\"notes\"></nav>{{ content }}{{ include(\"usage.md\") }}",
+                ),
+                page,
+            ],
+            "index.html",
+        );
+        assert!(
+            html.contains("<nav id=\"notes\"></nav>"),
+            "{}: {html}",
+            page.0
+        );
+        assert!(
+            html.contains("<h2 id=\"notes-1\">Notes</h2>"),
+            "{}: {html}",
+            page.0
+        );
+    }
+}
+
+#[test]
+fn layout_include_headings_avoid_ids_from_the_layouts_other_blocks() {
+    let html = build(
+        &[
+            ("includes/box.md", "<div id=\"box\"></div>\n"),
+            ("includes/usage.md", "## Box\n"),
+            (
+                "layouts/wrap.html",
+                "{{ include(\"box.md\") }}{{ content }}{{ include(\"usage.md\") }}",
+            ),
+            (
+                "content/index.md",
+                "---\ntitle: T\nlayout: wrap\n---\nText\n",
+            ),
+        ],
+        "index.html",
+    );
+    assert!(html.contains("<div id=\"box\"></div>"), "{html}");
+    assert!(html.contains("<h2 id=\"box-1\">Box</h2>"), "{html}");
+}
+
+#[test]
+fn layout_include_headings_avoid_a_markdown_pages_html_ids() {
+    let html = build(
+        &[
+            ("includes/usage.md", "## Usage\n"),
+            (
+                "layouts/wrap.html",
+                "{{ content }}{{ include(\"usage.md\") }}",
+            ),
+            (
+                "content/index.md",
+                "---\ntitle: T\nlayout: wrap\n---\n<div id=\"usage\"></div>\n",
+            ),
+        ],
+        "index.html",
+    );
+    assert!(html.contains("<div id=\"usage\"></div>"), "{html}");
+    assert!(html.contains("<h2 id=\"usage-1\">Usage</h2>"), "{html}");
+}
+
+#[test]
+fn layout_include_headings_avoid_other_ids_in_their_own_block() {
+    let html = build(
+        &[
+            ("includes/card.md", "<div id=\"inner\"></div>\n\n## Inner\n"),
+            (
+                "layouts/wrap.html",
+                "{{ content }}{{ include(\"card.md\") }}",
+            ),
+            (
+                "content/index.md",
+                "---\ntitle: T\nlayout: wrap\n---\nText\n",
+            ),
+        ],
+        "index.html",
+    );
+    assert!(html.contains("<div id=\"inner\"></div>"), "{html}");
+    assert!(html.contains("<h2 id=\"inner-1\">Inner</h2>"), "{html}");
+}

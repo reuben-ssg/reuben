@@ -14,6 +14,7 @@ A module name without its extension, such as `b` in `modules = ["b"]` or `./b` i
 A layout name without its extension, such as `layout: post` or the default layout, finds `post.HTML` or the extension in any other case when there's no `post.html`.
 A layout name that writes the extension in another case, such as `post.HTML`, names that file instead of looking for `post.HTML.html`.
 A file in `data/` counts whatever the case of its extension, so `data/menu.JSON` sets `data.menu` instead of being skipped, and `load_data` reads `.JSON`, `.TOML`, `.YAML` and `.YML` files too.
+A heading that an include or `markdown()` writes into a layout gets an id that no other element on the finished page has, including ids in the layout's own markup, in its other blocks' output and in a Markdown page's HTML, so a layout with `<nav id="notes">` no longer repeats `notes` for an included `## Notes`.
 
 ## 0.7.0 (2026-12-21)
 
