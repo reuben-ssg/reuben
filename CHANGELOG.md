@@ -11,6 +11,9 @@ A `serve` rebuild on a site that reads collections rebuilds only the collection 
 A module name without its extension, such as `b` in `modules = ["b"]` or `./b` in an `import`, finds `b.RHAI` or the extension in any other case when there's no `b.rhai`, and still prefers `b.rhai` when both exist.
 `serve` notices that file appearing.
 `serve` also renders a page again when a module or include whose extension isn't lowercase, such as `menu.MD`, reads something that changed.
+A layout name without its extension, such as `layout: post` or the default layout, finds `post.HTML` or the extension in any other case when there's no `post.html`.
+A layout name that writes the extension in another case, such as `post.HTML`, names that file instead of looking for `post.HTML.html`.
+A file in `data/` counts whatever the case of its extension, so `data/menu.JSON` sets `data.menu` instead of being skipped, and `load_data` reads `.JSON`, `.TOML`, `.YAML` and `.YML` files too.
 
 ## 0.7.0 (2026-12-21)
 

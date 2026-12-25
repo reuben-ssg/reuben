@@ -22,26 +22,46 @@ pub fn find_layout(
     theme: Option<&Path>,
     ignore: &Ignore,
 ) -> Result<Option<PathBuf>, Error> {
-    let stem = name.map(|n| n.strip_suffix(".html").unwrap_or(n));
-    if let Some(stem) = stem
+    let spelling = name.map(spelling);
+    if let Some((exact, stem)) = spelling
         && (stem.is_empty() || stem.contains(['/', '\\']) || stem.contains(".."))
     {
+        let shown = if exact { name.unwrap_or(stem) } else { stem };
         return Err(Error::new(
             "",
-            ErrorKind::InvalidLayoutName(stem.to_string()),
+            ErrorKind::InvalidLayoutName(shown.to_string()),
         ));
     }
-    let file = format!("{}.html", stem.unwrap_or("default"));
-    let found = [Some(root), theme]
-        .into_iter()
-        .flatten()
-        .map(|dir| dir.join("layouts").join(&file))
-        // An ignored layout falls through to the theme's, as a missing one does.
-        .find(|p| p.is_file() && ignore.ignores_at(root, p).is_none());
-    match (found, stem) {
-        (Some(path), _) => Ok(Some(path)),
-        (None, None) => Ok(None),
-        (None, Some(stem)) => Err(Error::new("", ErrorKind::LayoutNotFound(stem.to_string()))),
+    let exact = spelling.is_some_and(|(exact, _)| exact);
+    let file = match (name, spelling) {
+        (Some(n), _) if exact => n.to_string(),
+        (_, stem) => format!("{}.html", stem.map_or("default", |(_, s)| s)),
+    };
+    // An ignored layout falls through to the theme's, as a missing one does.
+    let usable = |p: &Path| p.is_file() && ignore.ignores_at(root, p).is_none();
+    let found = [Some(root), theme].into_iter().flatten().find_map(|dir| {
+        crate::script::lookup::pick(&dir.join("layouts").join(&file), !exact, &usable)
+    });
+    match (found, name, spelling) {
+        (Some(path), ..) => Ok(Some(path)),
+        (None, None, _) | (None, _, None) => Ok(None),
+        (None, Some(name), Some((exact, stem))) => {
+            let shown = if exact { name } else { stem };
+            Err(Error::new("", ErrorKind::LayoutNotFound(shown.to_string())))
+        }
+    }
+}
+
+/// Whether `name` names one file exactly, and its stem.
+/// `x` and `x.html` name the same layout, which is `x.html` or, without it, `x.HTML` or the extension in another
+/// case. A name that writes the extension in another case, such as `x.HTML`, names that file.
+fn spelling(name: &str) -> (bool, &str) {
+    let exact = !name.ends_with(".html") && name.to_ascii_lowercase().ends_with(".html");
+    if exact || name.ends_with(".html") {
+        // The last five bytes are ASCII, so this cuts at a character boundary.
+        (exact, &name[..name.len() - ".html".len()])
+    } else {
+        (false, name)
     }
 }
 
@@ -53,8 +73,8 @@ pub struct Layouts {
     root: PathBuf,
     theme: Option<PathBuf>,
     ignore: Ignore,
-    /// Keyed by the layout name without `.html`; `None` is the default layout.
-    found: Mutex<HashMap<Option<String>, Found>>,
+    /// Keyed by whether the name is exact and the name, without `.html` unless exact; `None` is the default layout.
+    found: Mutex<HashMap<Option<(bool, String)>, Found>>,
     texts: Mutex<HashMap<PathBuf, Result<Arc<str>, Error>>>,
 }
 
@@ -71,8 +91,11 @@ impl Layouts {
 
     /// [`find_layout`] in this site and theme.
     pub fn find(&self, name: Option<&str>) -> Result<Option<PathBuf>, Error> {
-        // `x` and `x.html` name the same layout.
-        let key = name.map(|n| n.strip_suffix(".html").unwrap_or(n).to_owned());
+        // `x` and `x.html` name the same layout; `x.HTML` names one file, which may differ.
+        let key = name.map(|n| match spelling(n) {
+            (true, _) => (true, n.to_owned()),
+            (false, stem) => (false, stem.to_owned()),
+        });
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         let found = found
             .entry(key)
@@ -233,5 +256,100 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "late").unwrap();
         assert!(layouts.text(&path).is_err());
+    }
+
+    /// Whether `dir`'s file system tells `x.html` and `x.HTML` apart.
+    fn case_sensitive(dir: &Path) -> bool {
+        fs::write(dir.join("probe.html"), "").unwrap();
+        let sensitive = !dir.join("probe.HTML").exists();
+        fs::remove_file(dir.join("probe.html")).unwrap();
+        sensitive
+    }
+
+    #[test]
+    fn a_layout_name_finds_html_in_any_case() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("layouts/post.HTML").write_str("post").unwrap();
+        tmp.child("layouts/default.Html")
+            .write_str("default")
+            .unwrap();
+        let layouts = Layouts::new(tmp.path(), None, &Ignore::default());
+        for name in [Some("post"), Some("post.HTML"), None] {
+            let found = layouts.find(name).unwrap();
+            assert!(
+                found.as_ref().is_some_and(|p| p.is_file()),
+                "{name:?}: {found:?}"
+            );
+        }
+        let text = |name| fs::read_to_string(layouts.find(name).unwrap().unwrap()).unwrap();
+        assert_eq!(text(Some("post")), "post");
+        assert_eq!(text(None), "default");
+    }
+
+    #[test]
+    fn a_layout_name_without_html_prefers_the_lowercase_file() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("layouts/post.HTML").write_str("upper").unwrap();
+        if !case_sensitive(&tmp.path().join("layouts")) {
+            return;
+        }
+        tmp.child("layouts/post.html").write_str("lower").unwrap();
+        let layouts = Layouts::new(tmp.path(), None, &Ignore::default());
+        assert_eq!(
+            layouts.find(Some("post")).unwrap(),
+            Some(tmp.path().join("layouts/post.html"))
+        );
+        // A name with the extension names that file.
+        assert_eq!(
+            layouts.find(Some("post.HTML")).unwrap(),
+            Some(tmp.path().join("layouts/post.HTML"))
+        );
+    }
+
+    #[test]
+    fn a_site_layout_in_any_case_comes_before_the_themes() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("layouts/x.HTML").write_str("site").unwrap();
+        tmp.child("theme/layouts/x.html")
+            .write_str("theme")
+            .unwrap();
+        let theme = tmp.path().join("theme");
+        let layouts = Layouts::new(tmp.path(), Some(&theme), &Ignore::default());
+        let found = layouts.find(Some("x")).unwrap().unwrap();
+        assert!(found.starts_with(tmp.path().join("layouts")), "{found:?}");
+    }
+
+    #[test]
+    fn names_that_find_different_files_are_kept_apart() {
+        let tmp = TempDir::new().unwrap();
+        tmp.child("layouts/post.HTML").write_str("exact").unwrap();
+        tmp.child("layouts/post.HTML.html")
+            .write_str("longer")
+            .unwrap();
+        let layouts = Layouts::new(tmp.path(), None, &Ignore::default());
+        let text = |name| fs::read_to_string(layouts.find(Some(name)).unwrap().unwrap()).unwrap();
+        assert_eq!(text("post.HTML"), "exact");
+        assert_eq!(text("post.HTML.html"), "longer");
+    }
+
+    #[test]
+    fn an_exact_name_that_misses_is_named_as_written() {
+        let tmp = TempDir::new().unwrap();
+        let layouts = Layouts::new(tmp.path(), None, &Ignore::default());
+        let err = layouts.find(Some("post.HTML")).unwrap_err();
+        assert!(
+            matches!(&err.kind, ErrorKind::LayoutNotFound(n) if n == "post.HTML"),
+            "{err:?}"
+        );
+        let err = layouts.find(Some("../x.HTML")).unwrap_err();
+        assert!(
+            matches!(&err.kind, ErrorKind::InvalidLayoutName(n) if n == "../x.HTML"),
+            "{err:?}"
+        );
+        let err = layouts.find(Some("nope.html")).unwrap_err();
+        assert!(
+            matches!(&err.kind, ErrorKind::LayoutNotFound(n) if n == "nope"),
+            "{err:?}"
+        );
     }
 }

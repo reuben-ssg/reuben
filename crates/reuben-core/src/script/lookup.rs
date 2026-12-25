@@ -233,23 +233,26 @@ fn find_relative(
     Ok(real)
 }
 
-/// `path`, ending in `.rhai`, when `usable` takes it, or else, when `any_case`, the first in sorted order beside it
-/// whose name differs only in the case of that extension, such as `b.RHAI`.
-fn pick(path: &Path, any_case: bool, usable: &impl Fn(&Path) -> bool) -> Option<PathBuf> {
+/// `path` when `usable` takes it, or else, when `any_case`, the first in sorted order beside it whose name differs
+/// only in the case of its extension, such as `b.RHAI` for `b.rhai`.
+pub(crate) fn pick(
+    path: &Path,
+    any_case: bool,
+    usable: &impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     if usable(path) {
         return Some(path.to_path_buf());
     }
     if !any_case {
         return None;
     }
-    let (dir, stem) = (path.parent()?, path.file_stem()?);
+    let (dir, stem, ext) = (path.parent()?, path.file_stem()?, path.extension()?);
     let mut others: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|p| {
             p.file_stem() == Some(stem)
-                && p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
                 && usable(p)
         })
         .collect();
