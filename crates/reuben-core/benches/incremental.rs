@@ -1,8 +1,9 @@
-//! Serve benchmark: the time one `serve` rebuild takes on a 10,000-page site after a one-page body edit, and after
-//! an edit to one item on a site whose pages all come from one data file.
+//! Serve benchmark: the time one `serve` rebuild takes on a 10,000-page site after a one-page body edit, with and
+//! without a paginated index, and after an edit to one item on a site whose pages all come from one data file.
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,7 +51,11 @@ fn case(
     edited: &str,
     edit: impl Fn(&str, char) -> String,
 ) {
-    let total_pages = pages + features.generated;
+    // The paginated index lists the guides, every fourth page, and is counted with its numbered pages.
+    let listed = features.paginate.map_or(0, |size| {
+        pages.div_ceil(4).div_ceil(size.get() as usize).max(1)
+    });
+    let total_pages = pages + features.generated + listed;
     let tmp = TempDir::new().unwrap();
     testsite::generate_with(tmp.path(), pages, features).unwrap();
     for entry in walkdir::WalkDir::new(tmp.path()) {
@@ -117,6 +122,18 @@ fn serve_edit(c: &mut Criterion) {
         generated,
         "data/people.toml",
         |original, suffix| original.replacen("\"Desk 0\"", &format!("\"Desk 0{suffix}\""), 1),
+    );
+    let paginated = Features {
+        paginate: NonZeroU32::new(10),
+        ..Features::default()
+    };
+    case(
+        &mut group,
+        "10000_pages_paginated",
+        10_000,
+        paginated,
+        "content/guides/p00000.md",
+        |original, suffix| format!("{original}{suffix}"),
     );
     group.finish();
 }

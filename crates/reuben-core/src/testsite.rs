@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 const COLLECTIONS: [&str; 4] = ["guides", "notes", "posts", "refs"];
@@ -17,6 +18,9 @@ pub struct Features {
     /// How many items `data/people.toml` lists, each made into a page by the one `generate` file, on top of the plain
     /// pages; without any, neither file is written.
     pub generated: usize,
+    /// How many pages each page of `content/guides/index.md` lists, a `paginate` file over its own folder's
+    /// collection; `None` writes no such file.
+    pub paginate: Option<NonZeroU32>,
 }
 
 impl Default for Features {
@@ -25,6 +29,7 @@ impl Default for Features {
             modules: true,
             include_pages: 0,
             generated: 0,
+            paginate: None,
         }
     }
 }
@@ -135,6 +140,22 @@ pub fn generate_with(dir: &Path, pages: usize, features: Features) -> io::Result
             "---\ntitle: People\nlayout: person.html\ngenerate:\n  from: data.people\n  address: /people/:slug/\n  title: name\n---\nOne of the *team*.\n",
         )?;
     }
+    if let Some(size) = features.paginate {
+        write(
+            "layouts/list.html",
+            "<!doctype html>\n<html><body><main>{{ content }}\n\
+             <ul>{{ raw(pager.items.reduce(|s, p| s + \"<li>\" + escape(p.title) + \"</li>\", \"\")) }}</ul>\n\
+             {{ if pager.prev != \"\" { raw(\"<a href=\\\"\" + escape(pager.prev) + \"\\\">Previous</a>\") } }}\n\
+             {{ if pager.next != \"\" { raw(\"<a href=\\\"\" + escape(pager.next) + \"\\\">Next</a>\") } }}\n\
+             </main></body></html>\n",
+        )?;
+        write(
+            "content/guides/index.md",
+            &format!(
+                "---\ntitle: Guides\nlayout: list.html\npaginate:\n  from: collections.guides\n  size: {size}\n---\nEvery *guide*.\n"
+            ),
+        )?;
+    }
     Ok(())
 }
 
@@ -208,6 +229,7 @@ mod tests {
             modules: false,
             include_pages: 3,
             generated: 0,
+            paginate: None,
         };
         generate_with(tmp.path(), 8, features).unwrap();
         assert!(!tmp.path().join("modules").exists());
@@ -264,6 +286,79 @@ mod tests {
     }
 
     #[test]
+    fn a_paginated_index_adds_its_list_pages() {
+        let tmp = TempDir::new().unwrap();
+        let features = Features {
+            paginate: NonZeroU32::new(10),
+            ..Features::default()
+        };
+        // Every fourth page is a guide, so 100 pages list 25 of them: three list pages.
+        generate_with(tmp.path(), 100, features).unwrap();
+        let site = Site::load(tmp.path()).unwrap();
+        let (output, report) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .unwrap();
+        assert_eq!(report.pages_written, 100 + 3);
+        let second = text(&output, "guides/page/2/index.html");
+        assert_eq!(second.matches("<li>Page ").count(), 10, "{second}");
+        assert!(
+            second.contains("<a href=\"/guides/\">Previous</a>"),
+            "{second}"
+        );
+        assert!(
+            second.contains("<a href=\"/guides/page/3/\">Next</a>"),
+            "{second}"
+        );
+        let first = text(&output, "guides/index.html");
+        assert!(!first.contains(">Previous</a>"), "{first}");
+        let last = text(&output, "guides/page/3/index.html");
+        assert_eq!(last.matches("<li>Page ").count(), 5, "{last}");
+        assert!(!last.contains(">Next</a>"), "{last}");
+    }
+
+    #[test]
+    fn a_page_body_edit_beside_a_paginated_index_renders_that_page_alone() {
+        let tmp = TempDir::new().unwrap();
+        let features = Features {
+            paginate: NonZeroU32::new(2),
+            ..Features::default()
+        };
+        generate_with(tmp.path(), 12, features).unwrap();
+        settle_all(tmp.path());
+        let options = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(tmp.path(), Default::default(), options);
+        assert_eq!(session.rebuild(&BTreeSet::new()).stats.rendered, 12 + 2);
+        let page = tmp.path().join("content/guides/p00000.md");
+        let text = fs::read_to_string(&page).unwrap();
+        fs::write(&page, format!("{text}x")).unwrap();
+        settle(&page);
+        let rebuilt = session.rebuild(&BTreeSet::from([page]));
+        assert_eq!((rebuilt.stats.rendered, rebuilt.stats.reused), (1, 13));
+    }
+
+    /// Dates `path` back, so it doesn't count as possibly saved again while the first rebuild read it.
+    fn settle(path: &Path) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        let time = SystemTime::now() - Duration::from_secs(10);
+        file.set_modified(time).unwrap();
+    }
+
+    fn settle_all(dir: &Path) {
+        for entry in walkdir::WalkDir::new(dir) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                settle(entry.path());
+            }
+        }
+    }
+
+    #[test]
     fn a_generated_item_edit_renders_its_page_alone() {
         let tmp = TempDir::new().unwrap();
         let features = Features {
@@ -271,18 +366,7 @@ mod tests {
             ..Features::default()
         };
         generate_with(tmp.path(), 0, features).unwrap();
-        // Dated back, so no file counts as possibly saved again while the first rebuild read it.
-        let settle = |path: &Path| {
-            let file = fs::File::options().write(true).open(path).unwrap();
-            let time = SystemTime::now() - Duration::from_secs(10);
-            file.set_modified(time).unwrap();
-        };
-        for entry in walkdir::WalkDir::new(tmp.path()) {
-            let entry = entry.unwrap();
-            if entry.file_type().is_file() {
-                settle(entry.path());
-            }
-        }
+        settle_all(tmp.path());
         let options = RenderOptions {
             drafts: false,
             jobs: None,
