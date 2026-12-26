@@ -15,7 +15,7 @@ pub(crate) mod snapshot;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
@@ -883,13 +883,21 @@ impl Incremental {
         let data = changes::changed_data_keys(&state.snapshot.data, &site.data.value);
         let urls_changed = !index.has_entries(&state.snapshot.index);
         // A member's item comes only from its own files, so only a candidate's can differ from the last snapshot's.
-        let changed_members: HashMap<&Path, &Page> = site
-            .pages
-            .iter()
-            .filter(|p| p.instance.is_none() && candidates.contains(p.key().view()))
-            .map(|p| (p.source.as_path(), p))
-            .collect();
-        let member_hash = |source: &Path| match changed_members.get(source) {
+        // Built when the first page made from a member asks, as most sites have none.
+        let changed_members: OnceLock<HashMap<&Path, &Page>> = OnceLock::new();
+        let changed_member = |source: &Path| {
+            changed_members
+                .get_or_init(|| {
+                    site.pages
+                        .iter()
+                        .filter(|p| p.instance.is_none() && candidates.contains(p.key().view()))
+                        .map(|p| (p.source.as_path(), p))
+                        .collect()
+                })
+                .get(source)
+                .copied()
+        };
+        let member_hash = |source: &Path| match changed_member(source) {
             Some(page) => changes::item_hashes(site, page, drafts)
                 .as_ref()
                 .and_then(changes::item_hash),
@@ -912,13 +920,12 @@ impl Incremental {
                         return false;
                     };
                     let reads = &node.reads;
-                    let item_changed = page.instance.is_some()
-                        && changes::hash_changed(
-                            node.item_hash,
-                            changes::instance_hash(page, reads.item_key, drafts, member_hash),
-                        );
                     node.failed
-                        || item_changed
+                        || (page.instance.is_some()
+                            && changes::hash_changed(
+                                node.item_hash,
+                                changes::instance_hash(page, reads.item_key, drafts, member_hash),
+                            ))
                         || node.deps.files.iter().any(|f| changed(f))
                         || (node.deps.by_url && urls_changed)
                         || reads.data.touches(data.iter())
