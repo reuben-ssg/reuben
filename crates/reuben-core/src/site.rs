@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use reuben_a11y::{LocalLink, Rule, RuleSet};
 
-use crate::address::{Facts, Pattern, check_slug, date_prefix};
+use crate::address::{Facts, Pattern, check_slug, date_prefix, page_stem};
 use crate::assets::{self, AssetMap};
 use crate::check::{self, Finding, TreeReport};
 use crate::collections;
@@ -4173,9 +4173,10 @@ fn place(
         });
     }
 
-    let prefix = if is_index { None } else { date_prefix(&stem) };
-    let filename = prefix.map_or(stem.as_str(), |(_, rest)| rest).to_string();
-    if let Some((date, _)) = prefix
+    // Past the templates above, so `is_index` is just the stem's.
+    let (prefix, filename) = page_stem(&stem);
+    let filename = filename.to_string();
+    if let Some(date) = prefix
         && fm.date.is_none()
     {
         fm.date = Some(date.to_string());

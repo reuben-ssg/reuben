@@ -615,7 +615,7 @@ fn a_paginate_address_places_pages_2_onwards() {
 }
 
 #[test]
-fn a_paginate_address_that_does_not_expand_is_an_error_on_each_page() {
+fn a_paginate_address_that_does_not_expand_is_one_error_on_the_file() {
     let tmp = site_with(
         &[(
             "content/blog/index.md",
@@ -627,18 +627,10 @@ fn a_paginate_address_that_does_not_expand_is_an_error_on_each_page() {
         )],
         &posts(3),
     );
-    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
-    assert_has(
-        &errors,
-        "content/blog/index.md (page 2)",
-        "`paginate.address`",
-    );
-    assert_has(
-        &errors,
-        "content/blog/index.md (page 3)",
-        "`paginate.address`",
-    );
-    assert_eq!(errors.len(), 2, "{errors:#?}");
+    // Only `:number` differs between the pages, so every page fails as page 2 does.
+    let errors = all_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/blog/index.md", "`paginate.address`");
+    assert_eq!(errors.len(), 1, "{errors:#?}");
 }
 
 #[test]

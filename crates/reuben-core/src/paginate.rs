@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use rhai::Dynamic;
 
-use crate::address::{Facts, Pattern, date_prefix};
+use crate::address::{Facts, Pattern, page_stem};
 use crate::collections::Defs;
 use crate::config::Config;
 use crate::data::SiteData;
@@ -135,56 +135,65 @@ pub(crate) fn expand(
     let drafts = Split::of(all, spec.size);
 
     let pattern = spec.address.as_deref().map(Pattern::parse_paged);
-    let filename = file_name(&page.rel);
+    let written = spec.address.as_deref().unwrap_or_default();
+    let stem = page.rel.file_stem().unwrap_or_default().to_string_lossy();
+    let (_, filename) = page_stem(&stem);
+    // Where page `number` is, or why `paginate.address` can't place it; `None` when that was reported at load: a
+    // pattern that doesn't parse, or a page 1 URL that can't be followed.
+    let address_of = |number: NonZeroU32| match &pattern {
+        Some(Err(_)) => None,
+        Some(Ok(pattern)) => {
+            let facts = Facts {
+                slug: &page.slug,
+                filename,
+                title: &page.front_matter.title,
+                date: page.front_matter.date.as_deref(),
+                rel_dir: page.rel.parent().unwrap_or(Path::new("")),
+                categories: None,
+                number: Some(number),
+            };
+            Some(
+                pattern
+                    .expand(&facts)
+                    .map_err(|e| format!("`paginate.address` `{written}`: {e}")),
+            )
+        }
+        None => default_url(&page.route.url, number, config.trailing_slash).map(Ok),
+    };
     let mut urls = Vec::with_capacity(drafts.pages.get() as usize);
     urls.push(page.route.url.clone());
     let mut routes: Vec<(NonZeroU32, Route)> = Vec::new();
+    // Only `:number` differs between the pages, and it always expands, so a pattern that fails on page 2 fails on
+    // every page: it is one error on the file, and there are no numbered pages.
+    let second = NonZeroU32::MIN.saturating_add(1);
+    let expands = match (drafts.pages > NonZeroU32::MIN).then(|| address_of(second)) {
+        Some(Some(Err(message))) => {
+            errors.push(fail(None, message));
+            false
+        }
+        _ => true,
+    };
     for n in 2..=drafts.pages.get() {
         let number = NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
-        let address = match &pattern {
-            // The table was checked at load, and a pattern that doesn't parse is reported there.
-            Some(Err(_)) => None,
-            Some(Ok(pattern)) => {
-                let facts = Facts {
-                    slug: &page.slug,
-                    filename: &filename,
-                    title: &page.front_matter.title,
-                    date: page.front_matter.date.as_deref(),
-                    rel_dir: page.rel.parent().unwrap_or(Path::new("")),
-                    categories: None,
-                    number: Some(number),
-                };
-                let written = spec.address.as_deref().unwrap_or_default();
-                match pattern.expand(&facts) {
-                    Ok(address) => Some(Ok((address, written))),
-                    Err(e) => Some(Err(format!("`paginate.address` `{written}`: {e}"))),
-                }
-            }
-            // A page 1 URL that can't be followed is reported at load.
-            None => default_url(&page.route.url, number, config.trailing_slash)
-                .map(|address| Ok((address, ""))),
+        let Some(Ok(address)) = expands.then(|| address_of(number)).flatten() else {
+            urls.push(String::new());
+            continue;
         };
-        let route = address.map(|found| {
-            found.and_then(|(address, written)| {
-                let route = route_for_address(&address);
-                check_file_names(&route.file)
-                    .map(|()| route)
-                    .map_err(|e| match written {
-                        "" => format!("page {n} at `{address}`: {e}"),
-                        written => format!("`paginate.address` `{written}`: {e}"),
-                    })
-            })
-        });
-        match route {
-            Some(Ok(route)) => {
+        // A file name is checked on each page, as each page's address is its own.
+        let route = route_for_address(&address);
+        match check_file_names(&route.file) {
+            Ok(()) => {
                 urls.push(route.url.clone());
                 routes.push((number, route));
             }
-            Some(Err(message)) => {
+            Err(e) => {
                 urls.push(String::new());
+                let message = match written {
+                    "" => format!("page {n} at `{address}`: {e}"),
+                    written => format!("`paginate.address` `{written}`: {e}"),
+                };
                 errors.push(fail(Some(number), message));
             }
-            None => urls.push(String::new()),
         }
     }
 
@@ -263,20 +272,6 @@ fn default_url(page_one: &str, number: NonZeroU32, trailing_slash: bool) -> Opti
     }
 }
 
-/// What `:filename` gives for the page at `rel`: its file name without the extension or a date prefix.
-fn file_name(rel: &Path) -> String {
-    let stem = rel
-        .file_stem()
-        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-    if stem == "index" {
-        return stem;
-    }
-    match date_prefix(&stem) {
-        Some((_, rest)) => rest.to_string(),
-        None => stem,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,12 +295,5 @@ mod tests {
         assert_eq!(Split::of(10, n(10)).pages, n(1));
         assert_eq!(Split::of(11, n(10)).pages, n(2));
         assert_eq!(Split::of(25, n(10)).pages, n(3));
-    }
-
-    #[test]
-    fn filename_drops_the_extension_and_a_date_prefix() {
-        assert_eq!(file_name(Path::new("blog/2024-01-02-list.md")), "list");
-        assert_eq!(file_name(Path::new("blog/index.md")), "index");
-        assert_eq!(file_name(Path::new("archive.md")), "archive");
     }
 }

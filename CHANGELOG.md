@@ -33,7 +33,8 @@ A file is never one of its own items, so `content/blog/index.md` over `collectio
 Pages 2 onwards are in no collection, and a `generate` over the collection makes no page for them; `reuben build` and `reuben check` count them.
 A draft member counts only in a build with drafts, so a page that only it fills is built only with `--drafts`; a draft paginated file builds none of its pages without it.
 A `from` that names nothing, or a value that is neither an array nor a map, is an error naming the page and the path; a data value that failed to load reports its own error, and the file builds one page.
-A page whose `paginate.address` doesn't expand is an error on that page, named as `content/blog/index.md (page 2)`, and so is a numbered page whose address another page has, as the usual collision error.
+A `paginate.address` that doesn't expand, such as one using `:year` on a file with no `date`, is one error on the file, which then builds no numbered pages.
+A numbered page whose address another page has is the usual collision error, naming the page as `content/blog/index.md (page 2)`.
 `serve` renders a paginated file's pages again after any change to a page's files or to the data.
 A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `size` that isn't a whole number of at least 1, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
 Every such error in a site is reported in one run, beside any error in the file's other front matter.

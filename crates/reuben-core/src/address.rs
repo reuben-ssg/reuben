@@ -44,6 +44,18 @@ pub(crate) fn slugify(s: &str) -> String {
     out
 }
 
+/// What a Markdown page takes from its file's `stem`: the date of its prefix, if it has one, and what `:filename`
+/// gives, the stem without that prefix. An `index.md` is its folder's page, which no prefix dates.
+pub(crate) fn page_stem(stem: &str) -> (Option<civil::Date>, &str) {
+    if stem == "index" {
+        return (None, stem);
+    }
+    match date_prefix(stem) {
+        Some((date, rest)) => (Some(date), rest),
+        None => (None, stem),
+    }
+}
+
 /// Splits a leading `YYYY-MM-DD-` off a file stem when it is a real date followed by more text.
 pub(crate) fn date_prefix(stem: &str) -> Option<(civil::Date, &str)> {
     let head = stem.get(..11)?;
@@ -495,6 +507,15 @@ mod tests {
         assert!(Pattern::parse("/a:1/").is_ok());
         assert!(Pattern::parse("/:year/").unwrap().needs_date());
         assert!(!Pattern::parse("/:slug/").unwrap().needs_date());
+    }
+
+    #[test]
+    fn a_page_stem_loses_its_date_prefix_unless_it_is_an_index() {
+        let (date, filename) = page_stem("2024-01-02-list");
+        assert_eq!(date.map(|d| d.to_string()).as_deref(), Some("2024-01-02"));
+        assert_eq!(filename, "list");
+        assert_eq!(page_stem("index"), (None, "index"));
+        assert_eq!(page_stem("archive"), (None, "archive"));
     }
 
     #[test]
