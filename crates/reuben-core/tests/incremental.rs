@@ -1944,3 +1944,294 @@ fn a_folder_script_edit_renders_only_the_pages_that_run_it() {
     let stats = h.rebuild();
     assert_eq!(stats.rendered, 2, "{stats:?}");
 }
+
+// ----- generated pages -----
+
+/// A team page generated per item of `data.team.people`, with a key beside the list, a data file under another key,
+/// and a home page.
+fn team() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "reuben.toml",
+            "title = \"Team\"\nbase_url = \"https://x.dev/\"\n",
+        ),
+        ("layouts/default.html", "<body>{{ content }}</body>\n"),
+        (
+            "layouts/member.html",
+            "<main>{{ page.title }}: {{ content }}</main>\n",
+        ),
+        (
+            "data/team.toml",
+            "lead = \"Alice\"\n\n[[people]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"Lead\"\n\n\
+             [[people]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"Dev\"\n",
+        ),
+        ("data/other.toml", "n = 1\n"),
+        ("content/index.md", "---\ntitle: Home\n---\nHome.\n"),
+        (
+            "content/team/member.md",
+            "---\ntitle: Member\nlayout: member.html\ngenerate:\n  from: data.team.people\n  address: /team/:slug/\n  \
+             slug: id\n  title: name\n---\n{{ item.role }}\n",
+        ),
+    ]
+}
+
+/// `team` with its files replaced or added.
+fn team_with(changes: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    let mut files = team();
+    for change in changes {
+        files.retain(|(path, _)| *path != change.0);
+        files.push(*change);
+    }
+    files
+}
+
+const PEOPLE_SWAPPED: &str = "lead = \"Alice\"\n\n[[people]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"Dev\"\n\n\
+     [[people]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"Lead\"\n";
+
+impl Harness {
+    /// A clean render of the site in [`comparable`] form, for what its diagnostics say.
+    fn clean_text(&self) -> String {
+        match Site::load_and_render(&self.root, &LoadOptions::default(), &options(self.drafts)) {
+            Ok((_, result)) => comparable(&result, &self.root),
+            Err(errors) => format!("load failed: {errors:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_item_edit_renders_only_its_page() {
+    let mut h = Harness::new(&team());
+    assert_eq!(h.pages(), 3);
+    h.edit("data/team.toml", "role = \"Dev\"", "role = \"Developer\"");
+    assert_eq!(
+        h.rebuild(),
+        RebuildStats {
+            rendered: 1,
+            reused: 2
+        }
+    );
+    assert!(
+        h.built("team/bob/index.html")
+            .unwrap()
+            .contains("Developer")
+    );
+}
+
+#[test]
+fn an_item_added_at_the_front_of_an_array_renders_only_its_page() {
+    let mut h = Harness::new(&team());
+    h.edit(
+        "data/team.toml",
+        "[[people]]",
+        "[[people]]\nid = \"carol\"\nname = \"Carol\"\nrole = \"Ops\"\n\n[[people]]",
+    );
+    assert_eq!(
+        h.rebuild(),
+        RebuildStats {
+            rendered: 1,
+            reused: 3
+        },
+        "every index shifts, but no page reads `item_key`"
+    );
+    assert!(h.built("team/carol/index.html").is_some());
+}
+
+#[test]
+fn a_removed_item_takes_its_page_away() {
+    let mut h = Harness::new(&team());
+    h.edit(
+        "data/team.toml",
+        "\n\n[[people]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"Dev\"",
+        "",
+    );
+    assert_eq!(h.rebuild().rendered, 0);
+    assert!(h.built("team/bob/index.html").is_none());
+    assert!(h.built("team/alice/index.html").is_some());
+}
+
+#[test]
+fn reordering_items_renders_only_the_readers_of_item_key() {
+    let mut h = Harness::new(&team());
+    h.write("data/team.toml", PEOPLE_SWAPPED);
+    assert_eq!(h.rebuild().rendered, 0, "nothing reads `item_key`");
+    h.write(
+        "layouts/member.html",
+        "<main>{{ item_key }} {{ page.title }}: {{ content }}</main>\n",
+    );
+    assert_eq!(h.rebuild().rendered, 2);
+    h.write("data/team.toml", team()[3].1);
+    assert_eq!(h.rebuild().rendered, 2, "both indexes shift back");
+    h.edit("data/team.toml", "role = \"Dev\"", "role = \"Developer\"");
+    assert_eq!(h.rebuild().rendered, 1);
+}
+
+#[test]
+fn a_data_edit_beside_the_items_renders_only_the_item_that_changed() {
+    let mut h = Harness::new(&team());
+    h.edit("data/team.toml", "lead = \"Alice\"", "lead = \"Bob\"");
+    assert_eq!(h.rebuild().rendered, 0, "no page reads `data.team.lead`");
+    h.edit("data/team.toml", "lead = \"Bob\"", "lead = \"Alice\"");
+    h.edit("data/team.toml", "role = \"Dev\"", "role = \"Developer\"");
+    assert_eq!(h.rebuild().rendered, 1);
+}
+
+#[test]
+fn a_data_edit_under_another_key_renders_no_generated_page() {
+    let mut h = Harness::new(&team());
+    h.edit("data/other.toml", "1", "2");
+    assert_eq!(h.rebuild().rendered, 0);
+}
+
+#[test]
+fn a_generator_body_or_layout_edit_renders_all_its_pages() {
+    let mut h = Harness::new(&team());
+    h.edit(
+        "content/team/member.md",
+        "{{ item.role }}",
+        "Role: {{ item.role }}",
+    );
+    assert_eq!(h.rebuild().rendered, 2);
+    h.edit("layouts/member.html", "<main>", "<main class=\"m\">");
+    assert_eq!(h.rebuild().rendered, 2, "the home page has another layout");
+}
+
+#[test]
+fn a_page_becomes_a_generator_and_back() {
+    let mut h = Harness::new(&team());
+    h.edit("content/team/member.md", "generate:", "unused:");
+    assert_eq!(h.rebuild().rendered, 1, "a page of its own again");
+    assert!(h.built("team/alice/index.html").is_none());
+    h.edit("content/team/member.md", "unused:", "generate:");
+    assert_eq!(h.rebuild().rendered, 2);
+    assert!(h.built("team/member/index.html").is_none());
+}
+
+#[test]
+fn an_item_title_edit_moves_its_page_by_title() {
+    let mut h = Harness::new(&team_with(&[(
+        "content/team/member.md",
+        "---\ntitle: Member\nlayout: member.html\ngenerate:\n  from: data.team.people\n  address: /team/:title/\n  \
+         slug: id\n  title: name\n---\n{{ item.role }}\n",
+    )]));
+    assert!(h.built("team/bob/index.html").is_some());
+    h.edit("data/team.toml", "name = \"Bob\"", "name = \"Robert\"");
+    assert_eq!(h.rebuild().rendered, 1);
+    assert!(h.built("team/bob/index.html").is_none());
+    assert!(h.built("team/robert/index.html").is_some());
+}
+
+#[test]
+fn generated_pages_see_their_folder_collection_come_and_go() {
+    let mut h = Harness::new(&team_with(&[(
+        "layouts/member.html",
+        "<main>[{{ page.collection }}] {{ content }}</main>\n",
+    )]));
+    assert!(h.built("team/bob/index.html").unwrap().contains("[]"));
+    h.write("content/team/carol.md", "---\ntitle: Carol\n---\nCarol.\n");
+    assert_eq!(
+        h.rebuild().rendered,
+        3,
+        "carol's page and both generated pages"
+    );
+    assert!(h.built("team/bob/index.html").unwrap().contains("[team]"));
+    h.edit(
+        "content/team/carol.md",
+        "title: Carol",
+        "title: Carol\ndraft: true",
+    );
+    assert_eq!(h.rebuild().rendered, 2);
+    assert!(h.built("team/bob/index.html").unwrap().contains("[]"));
+    h.edit(
+        "content/team/carol.md",
+        "title: Carol\ndraft: true",
+        "title: Carol",
+    );
+    h.rebuild();
+    h.remove("content/team/carol.md");
+    assert_eq!(h.rebuild().rendered, 2);
+}
+
+const BROKEN_CAROL: &str = "links to `/team/carol/`, which isn't built";
+
+#[test]
+fn a_link_by_url_to_a_generated_page_breaks_and_heals_with_its_item() {
+    let mut h = Harness::new(&team_with(&[(
+        "content/links.md",
+        "---\ntitle: Links\n---\nSee [Carol](/team/carol/).\n",
+    )]));
+    assert!(h.clean_text().contains(BROKEN_CAROL), "the link is broken");
+    h.edit(
+        "data/team.toml",
+        "[[people]]",
+        "[[people]]\nid = \"carol\"\nname = \"Carol\"\nrole = \"Ops\"\n\n[[people]]",
+    );
+    h.rebuild();
+    assert!(!h.clean_text().contains(BROKEN_CAROL));
+    h.edit(
+        "data/team.toml",
+        "[[people]]\nid = \"carol\"\nname = \"Carol\"\nrole = \"Ops\"\n\n",
+        "",
+    );
+    h.rebuild();
+    assert!(h.clean_text().contains(BROKEN_CAROL));
+}
+
+#[test]
+fn a_source_link_to_a_generator_follows_its_example_address() {
+    let mut h = Harness::new(&team_with(&[(
+        "content/links.md",
+        "---\ntitle: Links\n---\nSee [the team](@/team/member.md).\n",
+    )]));
+    assert!(h.clean_text().contains("/team/alice/"));
+    h.edit("data/team.toml", "id = \"alice\"", "id = \"ann\"");
+    assert_eq!(
+        h.rebuild().rendered,
+        2,
+        "ann's page and the page with the error"
+    );
+    assert!(h.clean_text().contains("/team/ann/"));
+}
+
+/// A card generated per member of the blog collection, which no script names.
+fn cards() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "reuben.toml",
+            "title = \"Cards\"\nbase_url = \"https://x.dev/\"\n",
+        ),
+        ("layouts/default.html", "<body>{{ content }}</body>\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndescription: First\n---\nA.\n",
+        ),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
+        (
+            "content/cards/card.md",
+            "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n  title: title\n---\n\
+             {{ item.title }}: {{ item.description }}\n",
+        ),
+    ]
+}
+
+#[test]
+fn a_member_front_matter_edit_renders_its_generated_page() {
+    let mut h = Harness::new(&cards());
+    h.edit(
+        "content/blog/a.md",
+        "description: First",
+        "description: The first",
+    );
+    assert_eq!(h.rebuild().rendered, 2, "the member and its card");
+    assert!(h.built("cards/a/index.html").unwrap().contains("The first"));
+    h.edit("content/blog/b.md", "B.", "B, edited.");
+    assert_eq!(
+        h.rebuild().rendered,
+        2,
+        "with no description, the first paragraph is the item's summary"
+    );
+    h.write("content/blog/c.md", "---\ntitle: C\n---\nC.\n");
+    assert_eq!(h.rebuild().rendered, 2);
+    h.remove("content/blog/c.md");
+    assert_eq!(h.rebuild().rendered, 0);
+    assert!(h.built("cards/c/index.html").is_none());
+}

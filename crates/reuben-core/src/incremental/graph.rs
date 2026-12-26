@@ -85,7 +85,6 @@ pub struct Reads {
     pub data: DataReads,
     /// Some code names `item_key`, so a generated page depends on its item's key as well as on its item: an array
     /// item's key is its index, which an insert before it shifts.
-    #[serde(default)]
     pub item_key: bool,
     /// The property read at each site whose position is known. A read the analysis saw with two different
     /// receivers or data files is `Unknown`, and so is one the code expects may be missing: on the left of a `??`,

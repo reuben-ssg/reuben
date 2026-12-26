@@ -50,6 +50,9 @@ struct PageNode {
     /// The render failed, or reached a failure reported elsewhere. Such a page renders again next time.
     failed: bool,
     ids_now: bool,
+    /// For a generated page, [`changes::instance_hash`] as it rendered: what it took from its item. `None` for any
+    /// other page, and for an item that can't be hashed.
+    item_hash: Option<u64>,
 }
 
 /// What a rebuild did.
@@ -651,6 +654,7 @@ impl Incremental {
                 reads: Reads::nothing(),
                 failed: false,
                 ids_now: false,
+                item_hash: None,
             };
             let key = page.key();
             let same = nodes
@@ -878,16 +882,43 @@ impl Incremental {
         };
         let data = changes::changed_data_keys(&state.snapshot.data, &site.data.value);
         let urls_changed = !index.has_entries(&state.snapshot.index);
+        // A member's item comes only from its own files, so only a candidate's can differ from the last snapshot's.
+        let changed_members: HashMap<&Path, &Page> = site
+            .pages
+            .iter()
+            .filter(|p| p.instance.is_none() && candidates.contains(p.key().view()))
+            .map(|p| (p.source.as_path(), p))
+            .collect();
+        let member_hash = |source: &Path| match changed_members.get(source) {
+            Some(page) => changes::item_hashes(site, page, drafts)
+                .as_ref()
+                .and_then(changes::item_hash),
+            None => {
+                let key = PageKeyRef {
+                    source,
+                    instance: None,
+                };
+                let prev = state.snapshot.pages.get(key.view())?;
+                prev.item.as_ref().and_then(changes::item_hash)
+            }
+        };
         // A page with no node is a candidate, so every page left has one.
         let renders: Vec<bool> = pool.install(|| {
-            firsts
+            site.pages
                 .par_iter()
-                .map(|(node, candidate, _)| {
+                .zip(&firsts)
+                .map(|(page, (node, candidate, _))| {
                     let Some(node) = node.filter(|_| !candidate) else {
                         return false;
                     };
                     let reads = &node.reads;
+                    let item_changed = page.instance.is_some()
+                        && changes::hash_changed(
+                            node.item_hash,
+                            changes::instance_hash(page, reads.item_key, drafts, member_hash),
+                        );
                     node.failed
+                        || item_changed
                         || node.deps.files.iter().any(|f| changed(f))
                         || (node.deps.by_url && urls_changed)
                         || reads.data.touches(data.iter())
@@ -923,6 +954,7 @@ impl Incremental {
         let pages: HashMap<PageKeyRef<'_>, &Page> =
             site.pages.iter().map(|p| (p.key(), p)).collect();
         let registry = site.engine.module_registry();
+        let drafts = self.render.drafts;
         let mut done: Vec<(Done, &Page)> = done
             .into_iter()
             .filter_map(|d| {
@@ -973,6 +1005,16 @@ impl Incremental {
                         .staged
                         .filter(|_| !collided)
                         .map(|hash| (page.route.file.clone(), hash));
+                    let item_hash =
+                        changes::instance_hash(page, reads.item_key, drafts, |source| {
+                            let member = pages.get(&PageKeyRef {
+                                source,
+                                instance: None,
+                            })?;
+                            changes::item_hashes(site, member, drafts)
+                                .as_ref()
+                                .and_then(changes::item_hash)
+                        });
                     let node = PageNode {
                         own: own_files(site, page),
                         draft_excluded: page.draft_excluded,
@@ -980,6 +1022,7 @@ impl Incremental {
                         reads,
                         failed,
                         ids_now: d.ids_now,
+                        item_hash,
                     };
                     (d.key, node, result, written)
                 })
@@ -1506,6 +1549,43 @@ mod tests {
         let third = session.rebuild(&reported);
         assert_eq!(missing_fields(&third), Vec::<String>::new());
         assert_eq!(session.scans.groups_scanned() - before, 1);
+    }
+
+    /// An item that can't be hashed can't be compared with the last one, so its page renders on every rebuild, while
+    /// a hashable item beside it keeps its page.
+    #[test]
+    fn an_unhashable_item_renders_its_page_every_time() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "data/team.rhai",
+            "[#{ id: \"a\", f: Fn(\"to_string\") }, #{ id: \"b\" }]\n",
+        );
+        write(
+            root,
+            "content/member.md",
+            "---\ntitle: M\ngenerate:\n  from: data.team\n  address: /m/:slug/\n  slug: id\n---\n{{ item.id }}\n",
+        );
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        let first = session.rebuild(&BTreeSet::new());
+        assert!(first.result.is_ok());
+        assert_eq!(first.stats.rendered, 2);
+        for _ in 0..2 {
+            let again = session.rebuild(&BTreeSet::new());
+            assert!(again.result.is_ok());
+            assert_eq!(
+                again.stats,
+                RebuildStats {
+                    rendered: 1,
+                    reused: 1
+                }
+            );
+        }
     }
 
     #[test]

@@ -262,6 +262,43 @@ fn a_cache_from_before_pages_had_keys_starts_cold() {
     );
 }
 
+/// A cache from before generated pages kept what they took from their item has nodes without it. Whether its nodes
+/// are read in that shape or in this one, the format number keeps it from loading.
+#[test]
+fn a_cache_from_before_item_hashes_starts_cold() {
+    let (_dir, root) = site();
+    saved(&root);
+    let cache = cache_dir(&root);
+    let state = cache.join("state");
+    let good = fs::read(&state).unwrap();
+    let shaped = rewrite_header(&good, |h| {
+        h["header"]["format"] = 4.into();
+        for page in h["pages"].as_array_mut().unwrap() {
+            let node = page["node"].as_object_mut().unwrap();
+            node.remove("item_hash").unwrap();
+            node["reads"]
+                .as_object_mut()
+                .unwrap()
+                .remove("item_key")
+                .unwrap();
+        }
+    });
+    fs::write(&state, shaped).unwrap();
+    assert_cold(
+        warm_rebuild(&root, LoadOptions::default(), false, &cache),
+        "the format 4 shape",
+    );
+    fs::write(
+        &state,
+        rewrite_header(&good, |h| h["header"]["format"] = 4.into()),
+    )
+    .unwrap();
+    assert_cold(
+        warm_rebuild(&root, LoadOptions::default(), false, &cache),
+        "format 4",
+    );
+}
+
 #[test]
 fn a_config_change_while_stopped_renders_everything() {
     let (_dir, root) = site();

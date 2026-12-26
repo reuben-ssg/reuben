@@ -21,6 +21,8 @@ A plain link to a generated page's address, and to an `#anchor` on it, resolves 
 A source link to a `generate` file, such as `@/team/member.md`, is an error saying the file has no page of its own, with one of its pages' addresses as an example when it makes any.
 Accessibility and link checks run on each generated page, and each finding names its file and item, so a problem every generated page has is reported once for each.
 `sitemap.xml` lists every generated page, with its file's date.
+`serve` renders a generated page again only when its item, its folder's collection, its file and that file's sidecar, folder scripts and `_dir.toml` files, or what its code reads changed, so an edit to one item of a data list or to one collection member's page renders that item's page alone.
+A page that reads `item_key` also renders again when its key changes, as an array item's index does when an item is added or removed before it; an item that can't be compared, such as one holding a function pointer, renders its page on every rebuild.
 
 ### Changed scripting
 

@@ -12,7 +12,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::collections;
 use crate::page;
-use crate::site::{Page, PageKey, PageKeyRef, Site};
+use crate::site::{InstanceItem, Page, PageKey, PageKeyRef, Site};
 
 use super::snapshot::Snapshot;
 
@@ -316,7 +316,7 @@ fn feed_str(s: &str, hasher: &mut Xxh3Default) {
 }
 
 /// Whether two value hashes, as kept in a snapshot, say the value changed. A value of an unknown type always has.
-fn hash_changed(a: Option<u64>, b: Option<u64>) -> bool {
+pub(crate) fn hash_changed(a: Option<u64>, b: Option<u64>) -> bool {
     !matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
@@ -365,6 +365,41 @@ pub(crate) fn item_hashes(
             .map(|(k, v)| (k.to_string(), value_hash(v)))
             .collect(),
     )
+}
+
+/// One hash of a collection item's field hashes, as [`item_hashes`] gives them; `None` when a field can't be hashed.
+pub(crate) fn item_hash(fields: &BTreeMap<String, Option<u64>>) -> Option<u64> {
+    let mut hasher = Xxh3Default::new();
+    for (name, hash) in fields {
+        feed_str(name, &mut hasher);
+        hasher.update(&(*hash)?.to_le_bytes());
+    }
+    Some(hasher.digest())
+}
+
+/// The hash of everything a generated page takes from its item rather than from its file: the item, which also gives
+/// its slug, title, date and address, the name of its folder's collection, and its `item_key` when `item_key` is
+/// read, since an insert before an array item shifts its key but not its value. `member` gives a collection member's
+/// [`item_hash`] by source. `None` for a page with no item, or one whose item can't be hashed, which counts as
+/// changed every time.
+pub(crate) fn instance_hash(
+    page: &Page,
+    item_key: bool,
+    drafts: bool,
+    member: impl FnOnce(&Path) -> Option<u64>,
+) -> Option<u64> {
+    let instance = page.instance.as_deref()?;
+    let item = match &instance.item {
+        InstanceItem::Data(value) => value_hash(value)?,
+        InstanceItem::Member(source) => member(source)?,
+    };
+    let mut hasher = Xxh3Default::new();
+    hasher.update(&item.to_le_bytes());
+    feed_str(instance.collection(drafts), &mut hasher);
+    if item_key {
+        hasher.update(&value_hash(&instance.key)?.to_le_bytes());
+    }
+    Some(hasher.digest())
 }
 
 /// Compares the items of the pages in `candidates` (pages whose own files changed, that appeared or that disappeared)
