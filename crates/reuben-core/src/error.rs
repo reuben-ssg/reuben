@@ -7,6 +7,7 @@ use crate::doc::Span;
 use crate::frontmatter::FrontMatterError;
 use crate::links::LinkProblem;
 use crate::script::ScriptError;
+use crate::site::{PageKey, PageKeyRef};
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{}{}: {kind}", path.display(), Item(instance.as_deref()))]
@@ -26,7 +27,8 @@ pub struct Item<'a>(pub Option<&'a str>);
 impl std::fmt::Display for Item<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
-            Some(slug) => write!(f, " (item {slug:?})"),
+            // Quoted as written, not escaped, so the slug reads as the item names it.
+            Some(slug) => write!(f, " (item \"{slug}\")"),
             None => Ok(()),
         }
     }
@@ -97,21 +99,22 @@ pub enum ErrorKind {
     UnsplicedPlaceholder,
     #[error("file is not valid UTF-8")]
     NotUtf8,
-    #[error("builds to {}, which {} also {}", file.display(), list_paths(others), if others.len() == 1 { "builds to" } else { "build to" })]
-    OutputCollision { others: Vec<PathBuf>, file: PathBuf },
+    /// Each page is named by its source and, for one of several pages built from it, its item.
+    #[error("builds to {}, which {} also {}", file.display(), list_pages(others), if others.len() == 1 { "builds to" } else { "build to" })]
+    OutputCollision { others: Vec<PageKey>, file: PathBuf },
     #[error("builds to the file {}, but {} inside a folder of that name", file.display(), inside_phrase(inside))]
-    OutputFolderCollision { file: PathBuf, inside: Vec<PathBuf> },
-    #[error("redirects from `{from}`, which {} also redirect{} from", list_paths(others), if others.len() == 1 { "s" } else { "" })]
-    RedirectConflict { from: String, others: Vec<PathBuf> },
+    OutputFolderCollision { file: PathBuf, inside: Vec<PageKey> },
+    #[error("redirects from `{from}`, which {} also redirect{} from", list_pages(others), if others.len() == 1 { "s" } else { "" })]
+    RedirectConflict { from: String, others: Vec<PageKey> },
     #[error(
         "redirects from `{from}`, but {} from inside a folder of that name",
         redirect_inside_phrase(inside)
     )]
-    RedirectFolderConflict { from: String, inside: Vec<PathBuf> },
-    #[error("redirects from `{from}`, but {} builds to that file or to a folder clashing with it", page.display())]
-    RedirectOverPage { from: String, page: PathBuf },
-    #[error("redirects from `{from}`, but {} is at its other form, and hosts send it there", page.display())]
-    RedirectOverOtherForm { from: String, page: PathBuf },
+    RedirectFolderConflict { from: String, inside: Vec<PageKey> },
+    #[error("redirects from `{from}`, but {} builds to that file or to a folder clashing with it", page.borrowed())]
+    RedirectOverPage { from: String, page: PageKey },
+    #[error("redirects from `{from}`, but {} is at its other form, and hosts send it there", page.borrowed())]
+    RedirectOverOtherForm { from: String, page: PageKey },
     #[error("builds to {}, but `__reuben/` is reserved for the dev server", .0.display())]
     ReservedOutputPath(PathBuf),
     #[error(
@@ -120,8 +123,8 @@ pub enum ErrorKind {
     UnsafeOutputDir,
 }
 
-fn inside_phrase(sources: &[PathBuf]) -> String {
-    let names: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+fn inside_phrase(pages: &[PageKey]) -> String {
+    let names: Vec<String> = pages.iter().map(|p| p.borrowed().to_string()).collect();
     match names.as_slice() {
         [one] => format!("{one} writes"),
         [rest @ .., last] => format!("{} and {last} write", rest.join(", ")),
@@ -129,8 +132,8 @@ fn inside_phrase(sources: &[PathBuf]) -> String {
     }
 }
 
-fn redirect_inside_phrase(sources: &[PathBuf]) -> String {
-    let names: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+fn redirect_inside_phrase(pages: &[PageKey]) -> String {
+    let names: Vec<String> = pages.iter().map(|p| p.borrowed().to_string()).collect();
     match names.as_slice() {
         [one] => format!("{one} redirects"),
         [rest @ .., last] => format!("{} and {last} redirect", rest.join(", ")),
@@ -138,8 +141,8 @@ fn redirect_inside_phrase(sources: &[PathBuf]) -> String {
     }
 }
 
-fn list_paths(paths: &[PathBuf]) -> String {
-    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+fn list_pages(pages: &[PageKey]) -> String {
+    let names: Vec<String> = pages.iter().map(|p| p.borrowed().to_string()).collect();
     names.join(", ")
 }
 
@@ -269,6 +272,15 @@ impl Error {
             kind: kind.into(),
         }
     }
+
+    /// An error on the built page `page`: its source, and its item when it is one of several pages built from it.
+    pub fn on_page(page: PageKeyRef<'_>, kind: impl Into<ErrorKind>) -> Self {
+        Self {
+            path: page.source.to_path_buf(),
+            instance: page.instance.map(Box::from),
+            kind: kind.into(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -306,6 +318,12 @@ mod tests {
                 "m.md (item \"b\"): config: A"
             ]
         );
+    }
+
+    #[test]
+    fn an_item_is_shown_as_its_slug_is_written() {
+        let e = on(Some("say \"hi\" \\ é"), ErrorKind::Config("A".into()));
+        assert_eq!(e.to_string(), "m.md (item \"say \"hi\" \\ é\"): config: A");
     }
 
     #[test]

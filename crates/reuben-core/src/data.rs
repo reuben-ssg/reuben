@@ -20,6 +20,9 @@ pub struct SiteData {
     pub value: Map,
     /// The file that set each value, keyed by dotted path.
     pub sources: BTreeMap<String, PathBuf>,
+    /// The keys, from `data` down, of each file that failed to load and is reported, so a `generate` over its value
+    /// makes no pages without a second error.
+    pub failed: Vec<Vec<String>>,
 }
 
 /// Who owns a key, so a second file claiming it can name the first.
@@ -61,6 +64,7 @@ pub fn load(
     }
 
     let mut claims: BTreeMap<Vec<String>, Claim> = BTreeMap::new();
+    let mut failed = Vec::new();
     let mut plain = Layered::default();
     let mut scripts = Vec::new();
     for path in files {
@@ -77,7 +81,10 @@ pub fn load(
         } else {
             match parse(&path) {
                 Ok(value) => plain.merge(nest(&keys, value), &path),
-                Err(message) => errors.push(Error::new(&path, ErrorKind::Data(message))),
+                Err(message) => {
+                    errors.push(Error::new(&path, ErrorKind::Data(message)));
+                    failed.push(keys);
+                }
             }
         }
     }
@@ -106,11 +113,19 @@ pub fn load(
                     insert_nested(&mut value, &keys, Dynamic::from(FailedData));
                 }
                 errors.push(Error::new(&path, ErrorKind::Script(Box::new(e))));
+                failed.push(keys);
             }
         }
     }
 
-    (SiteData { value, sources }, errors)
+    (
+        SiteData {
+            value,
+            sources,
+            failed,
+        },
+        errors,
+    )
 }
 
 /// `path`'s extension in lowercase, since a data file counts whatever its case.

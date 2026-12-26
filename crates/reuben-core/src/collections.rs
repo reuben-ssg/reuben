@@ -602,8 +602,9 @@ pub fn layout_of<'a>(rel: &Path, config: &'a Config) -> Option<&'a str> {
 
 /// Markdown pages and `.html` templates under `content/` are collection members; other templates are not.
 fn joins_collection(page: &Page) -> bool {
-    // A generator is a pattern for pages, not a page.
-    if page.from_static || page.generator.is_some() {
+    // A generator is a pattern for pages, not a page, and the pages it makes join nothing, so a collection never
+    // depends on data and a generator over one can't feed back into it.
+    if page.from_static || page.generator.is_some() || page.instance.is_some() {
         return false;
     }
     match page.kind {
@@ -979,7 +980,7 @@ mod tests {
                 weight: None,
                 slug: None,
                 address: None,
-                extra: serde_json::Map::new(),
+                extra: Default::default(),
             },
             body: body.into(),
             body_line: 1,
@@ -1104,8 +1105,7 @@ mod tests {
 
     fn featured(value: bool) -> Page {
         let mut p = page("blog/a.md", None, "x");
-        p.front_matter
-            .extra
+        Arc::make_mut(&mut p.front_matter.extra)
             .insert("featured".into(), serde_json::Value::Bool(value));
         p
     }

@@ -161,6 +161,9 @@ pub struct PageIndex {
     /// The `content/` folder, which a page's source is in at its path relative to it.
     content: PathBuf,
     pages: BTreeMap<PathBuf, Target>,
+    /// The pages built from one item of their source, in key order. A source link names a file, never one of these,
+    /// but a plain URL can.
+    generated: Vec<(PageKey, Target)>,
     /// Built by the first plain link that carries a `#fragment`, so a site without one never pays for it.
     by_url: OnceLock<HashMap<String, PageKey>>,
 }
@@ -171,8 +174,16 @@ impl PageIndex {
         PageIndex {
             content: content.to_path_buf(),
             pages: entries.into_iter().collect(),
+            generated: Vec::new(),
             by_url: OnceLock::new(),
         }
+    }
+
+    /// The index with `generated`, the pages built from one item of their source, each by its key.
+    pub(crate) fn with_generated(mut self, mut generated: Vec<(PageKey, Target)>) -> Self {
+        generated.sort_by(|a, b| a.0.cmp(&b.0));
+        self.generated = generated;
+        self
     }
 
     /// The key of the page at `rel` under `content/`. A source link names a file, so the page it names is that
@@ -183,7 +194,7 @@ impl PageIndex {
 
     /// The page a plain root-relative `dest` with a `#fragment` points at, and that fragment. `base` is the path of
     /// `base_url` without its trailing slash. Links to anything else, such as static files or other sites, are `None`.
-    fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PageKey, String)> {
+    pub(crate) fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PageKey, String)> {
         let (before, fragment) = dest.split_once('#')?;
         let fragment = percent_decode(fragment);
         if fragment.is_empty() || !before.starts_with('/') || before.starts_with("//") {
@@ -198,12 +209,14 @@ impl PageIndex {
         }
         let path = percent_decode(path);
         let path = path.strip_suffix("index.html").unwrap_or(&path);
+        // Reversed, so of two pages at one URL, which is a collision reported by the build, the first is kept.
         let by_url = self.by_url.get_or_init(|| {
-            self.pages
-                .iter()
+            let entries: Vec<(PageKey, &Target)> = self.entries().collect();
+            entries
+                .into_iter()
                 .filter(|(_, t)| !t.excluded_draft)
                 .rev()
-                .map(|(rel, t)| (t.url.clone(), self.key(rel)))
+                .map(|(key, t)| (t.url.clone(), key))
                 .collect()
         });
         let target = by_url
@@ -268,20 +281,39 @@ impl PageIndex {
 
     /// Every page a link can name, with its URL, in key order.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (PageKey, &Target)> {
-        self.pages.iter().map(|(rel, t)| (self.key(rel), t))
+        let mut generated = self.generated.iter().peekable();
+        let mut pages = self
+            .pages
+            .iter()
+            .map(|(rel, t)| (self.key(rel), t))
+            .peekable();
+        std::iter::from_fn(move || match (pages.peek(), generated.peek()) {
+            (Some((key, _)), Some((made, _))) if made < key => {
+                generated.next().map(|(k, t)| (k.clone(), t))
+            }
+            (Some(_), _) => pages.next(),
+            (None, _) => generated.next().map(|(k, t)| (k.clone(), t)),
+        })
     }
 
-    /// Whether `entries` is what [`PageIndex::entries`] gives, worked out without building a key for each page.
+    /// Whether `entries` is what [`PageIndex::entries`] gives, worked out without building a key for each file's
+    /// own page. Those and the generated pages are each in key order in both, so each is compared on its own.
     pub(crate) fn has_entries(&self, entries: &[(PageKey, Target)]) -> bool {
-        entries.len() == self.pages.len()
-            && entries.iter().zip(&self.pages).all(|((key, a), (rel, b))| {
+        if entries.len() != self.pages.len() + self.generated.len() {
+            return false;
+        }
+        let mut pages = self.pages.iter();
+        let mut generated = self.generated.iter();
+        entries.iter().all(|(key, a)| match key.instance {
+            None => pages.next().is_some_and(|(rel, b)| {
                 a == b
-                    && key.instance.is_none()
                     && key
                         .source
                         .strip_prefix(&self.content)
                         .is_ok_and(|r| r == rel)
-            })
+            }),
+            Some(_) => generated.next().is_some_and(|(k, b)| k == key && a == b),
+        })
     }
 
     /// The path under `content/` of the page `key` names, for a message about a link to it.

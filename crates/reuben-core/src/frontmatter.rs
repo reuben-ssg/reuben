@@ -1,5 +1,7 @@
 //! Front matter: YAML between `---` lines or TOML between `+++` lines, only at the very start of a file.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -18,8 +20,9 @@ pub struct FrontMatter {
     pub slug: Option<Box<str>>,
     /// The page's address, or a pattern of `:token`s that gives it.
     pub address: Option<Box<str>>,
-    /// Every field Reuben doesn't recognize, passed through to templates untouched.
-    pub extra: Map<String, Value>,
+    /// Every field Reuben doesn't recognize, passed through to templates untouched. Shared, so the pages a `generate`
+    /// file makes, each with its own title and date, hold one copy.
+    pub extra: Arc<Map<String, Value>>,
 }
 
 /// `title` is optional here only so a missing title can get its own error instead of a generic one.
@@ -79,6 +82,19 @@ pub enum Source {
     Collection(Box<str>),
 }
 
+impl std::fmt::Display for Source {
+    /// As written: `data.shop.products` or `collections.blog`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Data(keys) => {
+                f.write_str("data")?;
+                keys.iter().try_for_each(|k| write!(f, ".{k}"))
+            }
+            Self::Collection(name) => write!(f, "collections.{name}"),
+        }
+    }
+}
+
 impl TryFrom<String> for Source {
     type Error = String;
 
@@ -100,7 +116,7 @@ impl TryFrom<String> for Source {
         };
         source.ok_or_else(|| {
             format!(
-                "`from` names a list as `data.<key>[.<key>…]` or `collections.<name>`, not `{written}`"
+                "`from` names a list as `data.<key>[.<key>…]` or `collections.<name>`, each key and name made of letters, digits, `_` and `-`, not `{written}`"
             )
         })
     }
@@ -281,7 +297,7 @@ pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, FrontMatterE
         weight: raw.weight,
         slug: raw.slug.map(String::into_boxed_str),
         address: raw.address.map(String::into_boxed_str),
-        extra: raw.extra,
+        extra: Arc::new(raw.extra),
     })
 }
 

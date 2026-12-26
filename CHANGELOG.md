@@ -5,7 +5,12 @@
 ### Added
 
 A `generate` table in a Markdown page's front matter makes the file a pattern for pages built from a list: `from` names the list as `data.<key>[.<key>…]` or `collections.<name>`, `address` is the pattern for each page's address, and `slug`, `title`, `date` and `prev_address` (a pattern or a list of them) are optional.
-A file with a `generate` table builds no page of its own, isn't in its folder's collection and isn't counted in "Built N pages"; the pages it makes come in a later release.
+A file with a `generate` table builds no page of its own, isn't in its folder's collection and isn't counted in "Built N pages".
+It builds one page per item instead: an array's items, a map's entries in key order, or a collection's members, each at `generate.address` with its tokens read from the item.
+An item's slug is the field `generate.slug` names, else a map entry's key, a member's slug, or a string or number item itself; `generate.title` and `generate.date` name the fields for each page's title and date, which otherwise are the file's.
+A generated page is a draft when its file or its collection member is, so `--drafts` decides whether it is built, and it joins no collection.
+A `from` that names nothing or no list, an unknown collection, and each item whose slug, title or date is missing, of the wrong type or not a valid slug or date, or whose address doesn't expand, is an error naming the file and the item, as `content/team/member.md (item "alice")`; a data file that failed to load gives its generators no pages and no second error.
+Two items that build to one file, or an item and another page, are the usual collision error, naming each by its file and item, and so is a redirect over a generated page.
 A `generate` table is an error in a `_dir.toml`, on a template, on any `index.md` and on `404.md`, and so are the file's own `address`, `slug`, `aliases` and `prev_address`; an `address` or `prev_address` from a `_dir.toml` doesn't apply to it.
 A `generate.address` that doesn't parse, that has none of `:slug`, `:title`, `:year`, `:month` and `:day`, or that uses `:categories` is an error, and so is a `generate.prev_address` pattern that doesn't parse, an unknown key in the table, and a `from` of any other form.
 Every such error in a site is reported in one run.
@@ -23,6 +28,11 @@ Every such error in a site is reported in one run.
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey`.
 `site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
 `site::Page` gains `generator`, the file's `generate` table as a `frontmatter::GenerateSpec`, whose `from` is a `frontmatter::Source`; `frontmatter::read_generate` types the table, and `error::ErrorKind` gains a `Generate` variant.
+`site::Site::pages` holds each generated page right after its file, in slug order.
+`frontmatter::FrontMatter::extra` is an `Arc<Map<String, Value>>`, shared by the pages made from one file.
+`ErrorKind::OutputCollision`, `OutputFolderCollision`, `RedirectConflict`, `RedirectFolderConflict`, `RedirectOverPage` and `RedirectOverOtherForm` name the other pages as `PageKey`s, not paths, `Error::on_page` makes an error on a page by its key, and `PageKeyRef::of_file` is the key of a file's own page.
+`data::SiteData` gains `failed`, the keys of each data file that failed to load.
+`frontmatter::Source` implements `Display` as written.
 
 ## 0.7.1 (2026-12-25)
 

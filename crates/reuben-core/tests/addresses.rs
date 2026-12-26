@@ -387,8 +387,8 @@ fn three_pages_on_one_address_are_one_error_naming_all() {
         panic!("expected one OutputCollision, got {errors:?}");
     };
     assert!(path.ends_with("content/a.md"), "{path:?}");
-    assert!(others[0].ends_with("content/b.md"), "{others:?}");
-    assert!(others[1].ends_with("content/c.md"), "{others:?}");
+    assert!(others[0].source.ends_with("content/b.md"), "{others:?}");
+    assert!(others[1].source.ends_with("content/c.md"), "{others:?}");
     assert_eq!(others.len(), 2);
     assert_eq!(file, Path::new("same/index.html"));
 }
@@ -416,7 +416,7 @@ fn a_file_colliding_with_a_folder_is_an_error() {
         };
         assert!(path.ends_with("content/b.md"), "{path:?}");
         assert_eq!(file, Path::new("x.html"));
-        assert!(inside[0].ends_with("content/a.md"), "{inside:?}");
+        assert!(inside[0].source.ends_with("content/a.md"), "{inside:?}");
     }
 }
 
@@ -515,7 +515,7 @@ fn a_file_colliding_with_a_folder_names_the_page_inside() {
     assert!(path.ends_with("static/x.html"), "{path:?}");
     assert_eq!(file, Path::new("x.html"));
     assert_eq!(inside.len(), 1, "{inside:?}");
-    assert!(inside[0].ends_with("content/a.md"), "{inside:?}");
+    assert!(inside[0].source.ends_with("content/a.md"), "{inside:?}");
     let message = errors[0].kind.to_string();
     assert!(
         message.contains("builds to the file x.html, but ")

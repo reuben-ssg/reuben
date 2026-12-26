@@ -119,7 +119,7 @@ pub(crate) fn extra_map(page: &Page) -> Result<Map, Error> {
         )
     };
     let mut map = Map::new();
-    for (key, value) in &page.front_matter.extra {
+    for (key, value) in page.front_matter.extra.iter() {
         map.insert(key.as_str().into(), to_dynamic(value).map_err(fail)?);
     }
     Ok(map)

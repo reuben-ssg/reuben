@@ -271,7 +271,7 @@ fn a_body_edit_renders_one_page() {
 }
 
 #[test]
-fn a_generate_file_edit_renders_nothing() {
+fn a_generate_file_edit_renders_only_its_pages() {
     let generator =
         "---\ntitle: Member\ngenerate:\n  from: data.team\n  address: /team/:slug/\n---\nMember.\n";
     let mut h = Harness::new(&[
@@ -279,23 +279,30 @@ fn a_generate_file_edit_renders_nothing() {
         ("content/index.md", &page("Home", "Home.")),
         ("content/team/member.md", generator),
     ]);
-    assert_eq!(h.pages(), 1);
+    // The home page and alice's; the file itself renders nothing.
+    assert_eq!(h.pages(), 2);
     h.edit("content/team/member.md", "Member.", "A member.");
-    let stats = h.rebuild();
     assert_eq!(
-        stats,
+        h.rebuild(),
         RebuildStats {
-            rendered: 0,
+            rendered: 1,
             reused: 1
         }
     );
     h.edit("content/team/member.md", "generate:", "unused:");
-    assert_eq!(h.rebuild().rendered, 1, "a page of its own again");
+    assert_eq!(
+        h.rebuild(),
+        RebuildStats {
+            rendered: 1,
+            reused: 1
+        },
+        "a page of its own again, and alice's is gone"
+    );
     h.edit("content/team/member.md", "unused:", "generate:");
     assert_eq!(
         h.rebuild(),
         RebuildStats {
-            rendered: 0,
+            rendered: 1,
             reused: 1
         }
     );

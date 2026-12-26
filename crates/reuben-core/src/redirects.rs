@@ -3,14 +3,16 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::address::Pattern;
 use crate::assets::percent_encode;
 use crate::error::{Error, ErrorKind};
 use crate::html::{escape_attr, escape_text};
 use crate::route::route_for_address;
-use crate::site::{Page, check_file_names, key_folders, output_key, same_file};
+use crate::site::{
+    Page, PageKey, PageKeyRef, check_file_names, key_folders, output_key, same_file,
+};
 
 /// An alias is one exact site-relative address, in the address syntax, whose file has plain names.
 pub(crate) fn check_alias(alias: &str) -> Result<(), String> {
@@ -104,11 +106,11 @@ fn over_other_forms(pages: &[&Page], redirects: &[Redirect]) -> Vec<Error> {
             let url = other_form(r.from)?;
             let owner = by_url.get(url.as_str())?;
             (!std::ptr::eq(*owner, r.page)).then(|| {
-                Error::new(
-                    &r.page.source,
+                Error::on_page(
+                    r.page.key(),
                     ErrorKind::RedirectOverOtherForm {
                         from: r.from.to_string(),
-                        page: owner.source.clone(),
+                        page: owner.key().owned(),
                     },
                 )
             })
@@ -135,36 +137,34 @@ fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
         by_file.entry(output_key(&r.file)).or_default().push(r);
     }
     // For each redirect file, the pages whose redirects build inside a folder of that name.
-    let mut inside: HashMap<&str, BTreeSet<&Path>> = HashMap::new();
+    let mut inside: HashMap<&str, BTreeSet<PageKeyRef<'_>>> = HashMap::new();
     // An implicit redirect writes no file, so it takes no part in folder clashes.
     let written = |group: &Vec<&Redirect>| group.iter().any(|r| !r.implicit);
     for (key, group) in &by_file {
         let names = key_folders(key).filter(|name| by_file.get(*name).is_some_and(written));
         for name in names {
-            inside.entry(name).or_default().extend(
-                group
-                    .iter()
-                    .filter(|r| !r.implicit)
-                    .map(|r| r.page.source.as_path()),
-            );
+            inside
+                .entry(name)
+                .or_default()
+                .extend(group.iter().filter(|r| !r.implicit).map(|r| r.page.key()));
         }
     }
     inside.retain(|_, pages| !pages.is_empty());
     let mut errors = Vec::new();
     for (key, mut group) in by_file.iter().map(|(k, g)| (k, g.clone())) {
         // Stable, so within a page the written spellings come first, each in `from` order.
-        group.sort_by_key(|r| (&r.page.source, r.implicit));
+        group.sort_by_key(|r| (r.page.key(), r.implicit));
         let first = group[0];
         // Spellings of one file from one page are one redirect page, not a clash.
-        let mut others: Vec<PathBuf> = group[1..]
+        let mut others: Vec<PageKey> = group[1..]
             .iter()
-            .filter(|r| r.page.source != first.page.source)
-            .map(|r| r.page.source.clone())
+            .filter(|r| r.page.key() != first.page.key())
+            .map(|r| r.page.key().owned())
             .collect();
         others.dedup();
         if !others.is_empty() {
-            errors.push(Error::new(
-                &first.page.source,
+            errors.push(Error::on_page(
+                first.page.key(),
                 ErrorKind::RedirectConflict {
                     from: first.from.to_string(),
                     others,
@@ -174,16 +174,16 @@ fn conflicts(redirects: &[Redirect]) -> Vec<Error> {
         if let Some(pages) = inside.get(key.as_ref()) {
             // `inside` has only files that a redirect writes, so there is a written one to name.
             let writer = group.iter().find(|r| !r.implicit).unwrap_or(&first);
-            errors.push(Error::new(
-                &writer.page.source,
+            errors.push(Error::on_page(
+                writer.page.key(),
                 ErrorKind::RedirectFolderConflict {
                     from: writer.from.to_string(),
-                    inside: pages.iter().map(|p| p.to_path_buf()).collect(),
+                    inside: pages.iter().map(|p| p.owned()).collect(),
                 },
             ));
         }
     }
-    errors.sort_by(|a, b| a.path.cmp(&b.path));
+    errors.sort_by(|a, b| (&a.path, &a.instance).cmp(&(&b.path, &b.instance)));
     errors
 }
 
@@ -240,6 +240,7 @@ pub(crate) fn page_html(title: &str, href: &str, canonical: &str) -> String {
 mod tests {
     use super::*;
     use assert_fs::prelude::*;
+    use std::path::Path;
 
     fn site_of(files: &[(&str, &str)]) -> assert_fs::TempDir {
         let tmp = assert_fs::TempDir::new().unwrap();
