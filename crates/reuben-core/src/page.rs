@@ -112,8 +112,8 @@ fn content_path(page: &Page) -> String {
         .join("/")
 }
 
-/// What a numbered page sees as `pager` in a build with or without `drafts`, where `collections` are the built
-/// collections; `None` for a page that isn't numbered.
+/// What one of a paginated file's pages sees as `pager` in a build with or without `drafts`, where `collections` are
+/// the built collections; `None` for any other page.
 pub(crate) fn pager_value(page: &Page, collections: &Map, drafts: bool) -> Option<Map> {
     let pager = page.pager.as_ref()?;
     Some(pager.value(&content_path(page), collections, drafts))

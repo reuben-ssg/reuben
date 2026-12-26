@@ -402,7 +402,8 @@ pub(crate) fn instance_hash(
     Some(hasher.digest())
 }
 
-/// What a numbered page's `pager` held as it rendered, for telling whether it would hold the same now.
+/// What the `pager` of one of a paginated file's pages held as it rendered, for telling whether it would hold the same
+/// now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PagerHash {
     /// The hash of every field but `total`: the page's items in order, its number, the page count and size, and
@@ -413,7 +414,7 @@ pub(crate) struct PagerHash {
 }
 
 impl PagerHash {
-    /// The hash of `pager`, a numbered page's `pager` value.
+    /// The hash of `pager`, the `pager` value of one of a paginated file's pages.
     pub(crate) fn of(pager: &Map) -> Self {
         let mut hasher = Xxh3Default::new();
         let mut hashed = true;

@@ -22,6 +22,12 @@ fn reads(scripts: &[&str]) -> Reads {
     analyse(&units.iter().collect::<Vec<_>>())
 }
 
+/// Whether `scripts`, as one paginated page's code, may read `pager.total`.
+fn reads_total(scripts: &[&str]) -> bool {
+    let units = units(scripts);
+    may_read_pager_total(&units.iter().collect::<Vec<_>>())
+}
+
 fn names(list: &[&str]) -> Fields {
     Fields::Names(list.iter().map(ToString::to_string).collect())
 }
@@ -834,7 +840,7 @@ fn only_pager_fields_named_other_than_total_leave_the_total_unread() {
         "for p in pager.items { p.total }",
         "item.total + page.title",
     ] {
-        assert!(!reads(&[script]).pager_total, "{script}");
+        assert!(!reads_total(&[script]), "{script}");
     }
     for script in [
         "pager.total",
@@ -850,8 +856,13 @@ fn only_pager_fields_named_other_than_total_leave_the_total_unread() {
         "fn f() { pager.total } f()",
         "let f = || pager.count; f.call()",
     ] {
-        assert!(reads(&[script]).pager_total, "{script}");
+        assert!(reads_total(&[script]), "{script}");
+        assert!(
+            !reads(&[script]).pager_total,
+            "{script}: only asked of a paginated page"
+        );
     }
+    assert!(reads_total(&["1", "pager.total"]), "any unit of the page");
     assert!(Reads::everything().pager_total);
     assert!(!Reads::nothing().pager_total);
 }

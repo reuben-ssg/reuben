@@ -2764,3 +2764,39 @@ fn an_aliased_list_redirects_each_page_it_gains_and_drops_each_it_loses() {
     assert_eq!(h.built("_redirects").unwrap(), two);
     assert!(h.built("posts/page/3/index.html").is_none());
 }
+
+#[test]
+fn a_collection_list_that_shows_its_total_renders_every_page_for_an_appended_item() {
+    let mut h = Harness::owned(&listed_blog("", " {{ pager.total }}"));
+    h.write("content/blog/f.md", "---\ntitle: F\n---\nF.\n");
+    assert_eq!(h.rebuild().rendered, 4, "the post and every page");
+    assert!(h.built("blog/index.html").unwrap().contains("] 6"));
+}
+
+#[test]
+fn a_total_read_through_another_name_or_file_renders_every_page() {
+    // In the layout, through a variable of its own.
+    let mut files = roster(&FIVE, "");
+    files.push((
+        "layouts/default.html",
+        "<body>{{ content }} {{ let p = pager; p.total }}</body>\n".to_string(),
+    ));
+    let mut h = Harness::owned(&files);
+    h.write(
+        "data/team.toml",
+        &people(&["Ann", "Ben", "Cat", "Dan", "Eve", "Fay"]),
+    );
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(h.built("team/index.html").unwrap().contains(" 6</body>"));
+
+    // In a sidecar function the body calls.
+    let mut files = roster(&FIVE, " {{ shown(pager) }}");
+    files.push(("content/team.rhai", "fn shown(p) { p.total }\n".to_string()));
+    let mut h = Harness::owned(&files);
+    h.write(
+        "data/team.toml",
+        &people(&["Ann", "Ben", "Cat", "Dan", "Eve", "Fay"]),
+    );
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(h.built("team/page/2/index.html").unwrap().contains("] 6"));
+}

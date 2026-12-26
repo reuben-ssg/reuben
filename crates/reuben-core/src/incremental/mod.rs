@@ -55,8 +55,8 @@ struct PageNode {
     /// For a generated page, [`changes::instance_hash`] as it rendered: what it took from its item. `None` for any
     /// other page, and for an item that can't be hashed.
     item_hash: Option<u64>,
-    /// For a numbered page, the hash of the `pager` it rendered with, which holds its items. `None` for any other
-    /// page.
+    /// For one of a paginated file's pages, the hash of the `pager` it rendered with, which holds its items. `None`
+    /// for any other page.
     pager: Option<PagerHash>,
 }
 
@@ -916,11 +916,11 @@ impl Incremental {
                 prev.item.as_ref().and_then(changes::item_hash)
             }
         };
-        // A numbered page renders again when its `pager` changes. A list of data has its items at load, so its pager is
-        // compared now; a list of a collection has them only once the render builds the collections, so a page whose
-        // collection may have changed waits for that, unless something else renders it anyway. Any change to an item,
-        // to membership or to which fields items have may move the list, as may a draft that left or joined the
-        // build, which makes its item come or go.
+        // A paginated file's page renders again when its `pager` changes. A list of data has its items at load, so
+        // its pager is compared now, when the data changed, which alone can change it; a list of a collection has
+        // them only once the render builds the collections, so a page whose collection may have changed waits for
+        // that, unless something else renders it anyway. Any change to an item, to membership or to which fields
+        // items have may move the list, as may a draft that left or joined the build, which makes its item come or go.
         let collections_changed = items.membership || items.presence || !items.fields.is_empty();
         let empty = rhai::Map::new();
         // A page with no node is a candidate, so every page left has one.
@@ -936,6 +936,7 @@ impl Incremental {
                     let pager = page.pager.as_ref().map(|p| &p.set.spec.from);
                     let render = node.failed
                         || (matches!(pager, Some(Source::Data(_)))
+                            && !data.is_empty()
                             && PagerHash::changed(
                                 node.pager,
                                 page::pager_value(page, &empty, drafts).map(|v| PagerHash::of(&v)),
@@ -1337,8 +1338,8 @@ fn code_files(site: &Site) -> BTreeSet<PathBuf> {
 struct Plan {
     all: bool,
     dirty: HashSet<PageKey>,
-    /// Numbered pages over a collection that may have changed, and nothing else to render them: each is reused only
-    /// if the `pager` the render works out for it hashes as it did.
+    /// Pages of a paginated file over a collection that may have changed, and nothing else to render them: each is
+    /// reused only if the `pager` the render works out for it hashes as it did.
     pager_pending: HashSet<PageKey>,
     /// Pages whose own files changed, that are new or gone, or whose draft state changed: the only pages whose
     /// snapshot entry can differ.
@@ -1372,7 +1373,7 @@ impl Reuse for Reuser<'_> {
         page: &Page,
         assets: &AssetMap,
         ids_now: bool,
-        pager: Option<PagerHash>,
+        pager: &dyn Fn() -> Option<PagerHash>,
     ) -> Option<Rendered> {
         let key = page.key();
         if self.plan.all
@@ -1386,7 +1387,7 @@ impl Reuse for Reuser<'_> {
             return None;
         }
         if self.plan.pager_pending.contains(key.view())
-            && PagerHash::changed(node.pager, pager, node.reads.pager_total)
+            && PagerHash::changed(node.pager, pager(), node.reads.pager_total)
         {
             return None;
         }
@@ -1529,7 +1530,10 @@ fn analyse_page(site: &Site, page: &Page, deps: &Deps, parsed: &Parsed) -> Reads
     if units.iter().all(|u| u.asts.is_empty()) {
         return Reads::nothing();
     }
-    analysis::analyse(&units)
+    let mut reads = analysis::analyse(&units);
+    // Only a paginated file's pages have a `pager`, so only theirs is looked for, sparing every other page the walk.
+    reads.pager_total = page.pager.is_some() && analysis::may_read_pager_total(&units);
+    reads
 }
 
 pub(crate) fn is_code(file: &Path) -> bool {

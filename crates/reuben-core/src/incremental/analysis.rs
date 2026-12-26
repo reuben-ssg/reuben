@@ -228,16 +228,21 @@ fn each_body_stmt(def: &FnDef, mut f: impl FnMut(&Stmt, bool)) {
 }
 
 /// Analyses `units`, all the code one page runs, as one program.
+/// [`Reads::pager_total`] is left unset, as only a paginated file's pages have a `pager`: see
+/// [`may_read_pager_total`].
 pub(crate) fn analyse(units: &[&Unit]) -> Reads {
-    let mut reads = Analyzer::run(units).finish();
-    reads.pager_total = units.iter().any(|u| may_read_pager_total(u));
-    reads
+    Analyzer::run(units).finish()
+}
+
+/// Whether code in `units` may read `pager.total`, for [`Reads::pager_total`].
+pub(crate) fn may_read_pager_total(units: &[&Unit]) -> bool {
+    units.iter().any(|u| unit_may_read_pager_total(u))
 }
 
 /// Whether code in `unit` may read `pager.total`. Only `pager` itself followed by a field named other than `total`,
 /// as in `pager.items` or `pager["urls"]`, is known not to: any other use of `pager`, such as a method call on it, an
 /// index that isn't a string, or giving it to a variable, a function or an include, may reach the total.
-fn may_read_pager_total(unit: &Unit) -> bool {
+fn unit_may_read_pager_total(unit: &Unit) -> bool {
     let mut found = false;
     for (ast, _) in &unit.asts {
         ast.walk(&mut |path: &[ASTNode]| {
@@ -460,7 +465,7 @@ impl<'a> Analyzer<'a> {
             },
             presence: self.presence,
             item_key: self.item_key,
-            // Worked out by `analyse`, from the syntax alone.
+            // Worked out apart, from the syntax alone, and only for a paginated file's pages.
             pager_total: false,
             data: if self.any_data {
                 DataReads::Any

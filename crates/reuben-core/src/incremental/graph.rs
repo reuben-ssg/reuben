@@ -86,9 +86,10 @@ pub struct Reads {
     /// Some code names `item_key`, so a generated page depends on its item's key as well as on its item: an array
     /// item's key is its index, which an insert before it shifts.
     pub item_key: bool,
-    /// Some code may read a numbered page's `pager.total`: it names `total` on `pager`, or uses `pager` in a way that
-    /// can show every field, such as printing it whole or passing it on. The total changes on every page of a list
-    /// when an item comes or goes, so only a page that may show it renders again for that alone.
+    /// Some code of one of a paginated file's pages may read `pager.total`: it names `total` on `pager`, or uses
+    /// `pager` in a way that can show every field, such as printing it whole or passing it on. The total changes on
+    /// every page of a list when an item comes or goes, so only a page that may show it renders again for that alone.
+    /// Always false for any other page, whose code is never looked at for it.
     pub pager_total: bool,
     /// The property read at each site whose position is known. A read the analysis saw with two different
     /// receivers or data files is `Unknown`, and so is one the code expects may be missing: on the left of a `??`,
