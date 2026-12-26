@@ -53,6 +53,8 @@ A change to `pager.total` alone renders only the pages whose code may read it, a
 A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `size` that isn't a whole number of at least 1, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
 Every such error in a site is reported in one run, beside any error in the file's other front matter.
 `:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address` or `generate.address`, is an error saying so.
+`reuben mv` moves a paginated file, or a folder holding one, with its numbered pages, which follow page 1 to its new address and keep their previous ones as redirects under the default pagination address.
+It moves a `generate` file, or a folder holding one, when its pages keep their addresses, and refuses a move that would give a `generate` file's pages, or the numbered pages of a file with its own `paginate.address`, new addresses with no redirect from their previous ones.
 
 ### Changed scripting
 
@@ -89,6 +91,7 @@ Every such error in a site is reported in one run, beside any error in the file'
 `frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).
 `site::Site::pages` holds each paginated file's pages 2 onwards right after its own page, in number order.
 `site::Page::redirects` on a numbered page holds the redirects to that page alone, from its file's aliases and previous address.
+`mv::MoveProblem` gains `Unredirected`, a file whose pages a move would give new addresses with no redirect from their previous ones (breaking for exhaustive matches).
 
 ## 0.7.1 (2026-12-25)
 

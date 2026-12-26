@@ -15,8 +15,8 @@ use crate::rhai_literals;
 use crate::route::route_for_address;
 use crate::script::bindings;
 use crate::site::{
-    Page, PageKind, RouteFailure, Routed, Site, content_walk_loads, is_junk, is_static_sidecar,
-    output_key, route_page, same_file,
+    Page, PageKeyRef, PageKind, RouteFailure, Routed, Site, content_walk_loads, is_junk,
+    is_static_sidecar, output_key, route_page, same_file,
 };
 use crate::{check, config, fmedit, links, redirects, splice};
 
@@ -227,6 +227,18 @@ pub enum MoveProblem {
         file: PathBuf,
         script: PathBuf,
         outer: PathBuf,
+    },
+    /// A file that makes pages would give them new addresses with no redirect from their previous ones, which `mv`
+    /// can't add: `prev` and `url` are one of them, before and after.
+    #[error(
+        "`{}` makes pages whose addresses the move changes, such as `{prev}` to `{url}`, with no redirect from them; \
+         set an address pattern that doesn't depend on the file's place, or move it by hand",
+        slashed(file)
+    )]
+    Unredirected {
+        file: PathBuf,
+        prev: String,
+        url: String,
     },
 }
 
@@ -469,8 +481,13 @@ fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -
         false => vec![from_abs.clone()],
     };
     let dirs = dirs_after(site, from_side, is_dir, &from, &dest);
-    let by_source: HashMap<&Path, &Page> =
-        site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
+    // A file's own page stands for the file: the pages made from it are made again from it where it goes.
+    let by_source: HashMap<&Path, &Page> = site
+        .pages
+        .iter()
+        .filter(|p| !p.is_derived())
+        .map(|p| (p.source.as_path(), p))
+        .collect();
     let mut out = Vec::new();
     // The destination, and each moving or would-be sidecar's, mustn't exist.
     // (what moves there, the target, and the page a sidecar target is for).
@@ -1894,8 +1911,13 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         chain
     };
 
-    let by_source: HashMap<&Path, &Page> =
-        site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
+    // A file's own page stands for the file: the pages made from it are made again from it where it goes.
+    let by_source: HashMap<&Path, &Page> = site
+        .pages
+        .iter()
+        .filter(|p| !p.is_derived())
+        .map(|p| (p.source.as_path(), p))
+        .collect();
     let dirs_now = (side == Top::Content).then(|| load_dirs(site));
     let dirs = dirs_after(site, side, is_dir, &from, &dest);
     // A folder script that a list above a folder names already would run twice for its pages.
@@ -2170,12 +2192,15 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         )
     });
     if !refused {
+        let (errors, unredirected) =
+            moved_site_errors(site, &moved, &routed, &drafted, &out.renames);
         problems.extend(
-            moved_site_errors(site, &moved, &routed, &drafted, &out.renames)
+            errors
                 .into_iter()
                 .chain(def_errors.into_iter().filter(|_| collections_placed))
                 .map(MoveProblem::WouldCollide),
         );
+        problems.extend(unredirected);
     }
     problems.extend(script_references(site, &moved, &out.renames));
     problems.extend(css_references(site, &out.renames));
@@ -2796,11 +2821,14 @@ fn moved_site_errors(
     routed: &HashMap<PathBuf, (Routed, bool)>,
     drafted: &HashMap<PathBuf, bool>,
     renames: &[(PathBuf, PathBuf)],
-) -> Vec<Error> {
+) -> (Vec<Error>, Vec<MoveProblem>) {
     let root = site.root.as_path();
     let Ok(mut after) = Site::load(root) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
+    // The pages made from a file are made again from its own page once that is placed, as the next load makes them.
+    let made_now = after.pages.iter().any(Page::is_derived);
+    after.pages.retain(|p| !p.is_derived());
     for page in &mut after.pages {
         let rel = page
             .source
@@ -2821,6 +2849,17 @@ fn moved_site_errors(
         page.route = r.placed.route.clone();
         page.redirects = r.placed.redirects.clone();
     }
+    if made_now {
+        let pages = std::mem::take(&mut after.pages);
+        after.pages = crate::generate::expand_all(
+            pages,
+            &after.data,
+            &after.collections,
+            &after.config,
+            &mut Vec::new(),
+        );
+    }
+    let unredirected = unredirected(site, &after, renames);
     for m in moved {
         let under = |p: &Path| p.components().skip(1).collect::<PathBuf>();
         let (prev, new) = (under(&m.source), under(&m.dest));
@@ -2882,10 +2921,59 @@ fn moved_site_errors(
             text
         })
         .collect();
-    errors(&after)
+    let errors = errors(&after)
         .into_iter()
         .filter(|e| !before.contains(&e.to_string()))
-        .collect()
+        .collect();
+    (errors, unredirected)
+}
+
+/// An `Unredirected` for each moved file of `site` that makes pages whose addresses in `after`, the site after
+/// `renames`, aren't their addresses now, with no redirect from those: a `generate` file's pages, and the numbered
+/// pages of a `paginate` file with its own `paginate.address`. `mv` adds aliases to a file's own page, and neither
+/// kind of page takes redirects from them.
+fn unredirected(site: &Site, after: &Site, renames: &[(PathBuf, PathBuf)]) -> Vec<MoveProblem> {
+    let root = site.root.as_path();
+    let made_after: HashMap<PageKeyRef<'_>, &Page> = after
+        .pages
+        .iter()
+        .filter(|p| p.is_derived())
+        .map(|p| (p.key(), p))
+        .collect();
+    let mut out: Vec<MoveProblem> = Vec::new();
+    // A file's pages are next to each other, so a file already reported is the last one.
+    let mut reported: Option<&Path> = None;
+    for page in site.pages.iter().filter(|p| p.is_derived()) {
+        if reported == Some(page.source.as_path()) {
+            continue;
+        }
+        let file = page.source.strip_prefix(root).unwrap_or(&page.source);
+        let dest = root.join(renamed(renames, file));
+        if dest == page.source {
+            continue;
+        }
+        let key = PageKeyRef {
+            source: &dest,
+            instance: page.key().instance,
+        };
+        let Some(moved) = made_after.get(&key) else {
+            continue;
+        };
+        let prev = page.route.url.as_str();
+        let kept = moved.route.url == prev
+            || moved.redirects.as_deref().is_some_and(|r| {
+                r.aliases.iter().any(|a| &**a == prev) || r.prev.as_deref() == Some(prev)
+            });
+        if !kept {
+            reported = Some(&page.source);
+            out.push(MoveProblem::Unredirected {
+                file: file.to_path_buf(),
+                prev: prev.to_string(),
+                url: moved.route.url.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// Where `path` (relative to the root) is after `renames`, each of which carries what's under it.
