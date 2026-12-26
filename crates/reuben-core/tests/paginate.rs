@@ -403,3 +403,45 @@ fn a_paginated_file_builds_its_own_page_at_its_usual_address_in_its_collection()
     assert!(dist(&tmp).join("blog/archive/index.html").exists());
     assert_eq!(outputs(&tmp), outputs(&plain));
 }
+
+#[test]
+fn a_paginate_address_is_checked_even_when_the_table_fails_to_type() {
+    let tmp = site_of(&[
+        ("content/blog/a.md", &fm("", "a")),
+        (
+            "content/list.md",
+            &fm(
+                "paginate:\n  from: collections.blog\n  size: 0\n  address: /x/",
+                "x",
+            ),
+        ),
+    ]);
+    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/list.md", "`size`");
+    assert_has(&errors, "content/list.md", "`/x/` has no `:number`");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+}
+
+#[test]
+fn an_html_page_one_from_a_dir_toml_address_needs_a_paginate_address() {
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "address = \"/x/:slug.html\"\n"),
+        ("content/blog/a.md", &fm("", "a")),
+        ("content/blog/list.md", &paged("")),
+    ]);
+    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/blog/list.md", "`/x/list.html`");
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+}
+
+#[test]
+fn a_page_one_without_a_trailing_slash_needs_no_paginate_address() {
+    let tmp = site_of(&[
+        ("reuben.toml", "title = \"S\"\ntrailing_slash = false\n"),
+        ("content/blog/a.md", &fm("", "a")),
+        ("content/blog/list.md", &paged("")),
+    ]);
+    let report = build(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    assert!(dist(&tmp).join("blog/list.html").exists());
+}

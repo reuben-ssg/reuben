@@ -28,7 +28,7 @@ Accessibility and link checks run on each generated page, and each finding names
 A page that reads `item_key` also renders again when its key changes, as an array item's index does when an item is added or removed before it; an item that can't be compared, such as one holding a function pointer, renders its page on every rebuild.
 A `paginate` table in a Markdown page's front matter is read and checked: `from` names the list as `generate.from` does, `size` is how many items each page shows, a whole number of at least 1, and `address`, optional, is the pattern for pages 2 onwards and must hold the new `:number` token.
 The page still builds as page 1, at its usual address and in its collection; it builds no numbered pages yet.
-A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
+A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `size` that isn't a whole number of at least 1, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
 Every such error in a site is reported in one run, beside any error in the file's other front matter.
 `:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address` or `generate.address`, is an error saying so.
 

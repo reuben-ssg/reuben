@@ -299,6 +299,25 @@ fn a_generate_error_is_reported_beside_a_front_matter_error() {
 }
 
 #[test]
+fn a_generate_address_is_checked_even_when_the_table_fails_to_type() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/", "  paginate: 3\n"),
+        ),
+    ]);
+    let errors = generate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/team/member.md", "`paginate`");
+    assert_has(
+        &errors,
+        "content/team/member.md",
+        "`generate.address` `/team/`",
+    );
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+}
+
+#[test]
 fn every_generate_error_in_a_site_is_reported_in_one_run() {
     let tmp = site_of(&[
         TEAM,

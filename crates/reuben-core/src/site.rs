@@ -3973,11 +3973,11 @@ pub(crate) fn route_page(
     // Only the page's own, as a `_dir.toml` can't set it.
     let generate = own
         .get("generate")
-        .map(|table| check_generator(kind, path, rel, own, frontmatter::read_generate(table)));
-    let paginate = own.get("paginate").map(|table| {
-        let generate = own.contains_key("generate");
-        check_paginate(kind, path, rel, generate, frontmatter::read_paginate(table))
-    });
+        .map(|table| check_generator(kind, path, rel, own, table));
+    let has_generate = own.contains_key("generate");
+    let paginate = own
+        .get("paginate")
+        .map(|table| check_paginate(kind, path, rel, has_generate, table));
     // The tables' problems, which are reported whatever else fails.
     let mut table_errors = Vec::new();
     let generate =
@@ -4271,7 +4271,7 @@ fn place(
     })
 }
 
-/// Checks a file whose own front matter has a `generate` table, `spec` as it was read: the file is a pattern for pages,
+/// Checks a file whose own front matter has a `generate` table, `table` as written: the file is a pattern for pages,
 /// not a page, so its own `address`, `slug`, `aliases` and `prev_address` are errors. Every problem with the file and
 /// the table is returned. Only the file's own front matter is read, so its problems are found even when the merged
 /// front matter doesn't type.
@@ -4280,7 +4280,7 @@ fn check_generator(
     path: &Path,
     rel: &Path,
     own: &serde_json::Map<String, serde_json::Value>,
-    spec: Result<GenerateSpec, String>,
+    table: &serde_json::Value,
 ) -> Result<GenerateSpec, Vec<Error>> {
     let fail = |message: String| Error::new(path, ErrorKind::Generate(message));
     let mut errors = Vec::new();
@@ -4325,15 +4325,29 @@ fn check_generator(
             )));
         }
     }
-    let spec = match spec {
+    let spec = match frontmatter::read_generate(table) {
         Ok(spec) => Some(spec),
         Err(e) => {
             errors.push(fail(e));
             None
         }
     };
-    if let Some(spec) = &spec {
-        let written = &spec.address;
+    // A table that doesn't type still has its patterns checked, so each of its problems is reported in one run.
+    let address = spec
+        .as_ref()
+        .map(|s| &*s.address)
+        .or_else(|| table.get("address").and_then(serde_json::Value::as_str));
+    let prev_address: Vec<&str> = match &spec {
+        Some(spec) => spec.prev_address.iter().flatten().map(|p| &**p).collect(),
+        None => match table.get("prev_address") {
+            Some(serde_json::Value::String(one)) => vec![one.as_str()],
+            Some(serde_json::Value::Array(items)) => {
+                items.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        },
+    };
+    if let Some(written) = address {
         match Pattern::parse(written) {
             Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
                 "`generate.address` `{written}` uses `:categories`, which reads front matter an item doesn't have"
@@ -4344,16 +4358,16 @@ fn check_generator(
             Ok(_) => {}
             Err(e) => errors.push(fail(format!("`generate.address`: {e}"))),
         }
-        for written in spec.prev_address.iter().flatten() {
-            if let Err(e) = Pattern::parse(written) {
-                errors.push(fail(format!("`generate.prev_address`: {e}")));
-            }
+    }
+    for written in prev_address {
+        if let Err(e) = Pattern::parse(written) {
+            errors.push(fail(format!("`generate.prev_address`: {e}")));
         }
     }
     spec.filter(|_| errors.is_empty()).ok_or(errors)
 }
 
-/// Checks a file whose own front matter has a `paginate` table, `spec` as it was read: the file's own page is page 1,
+/// Checks a file whose own front matter has a `paginate` table, `table` as written: the file's own page is page 1,
 /// so it must be a Markdown page that can be numbered, and `generate`, set too, is an error. Every problem with the file
 /// and the table is returned, from the file's own front matter alone, as for [`check_generator`]. Whether pages 2
 /// onwards have an address needs page 1's, which [`check_paged_url`] checks once the page is placed.
@@ -4362,7 +4376,7 @@ fn check_paginate(
     path: &Path,
     rel: &Path,
     generate: bool,
-    spec: Result<PaginateSpec, String>,
+    table: &serde_json::Value,
 ) -> Result<PaginateSpec, Vec<Error>> {
     let fail = |message: String| Error::new(path, ErrorKind::Paginate(message));
     let mut errors = Vec::new();
@@ -4381,14 +4395,19 @@ fn check_paginate(
                 .to_string(),
         ));
     }
-    let spec = match spec {
+    let spec = match frontmatter::read_paginate(table) {
         Ok(spec) => Some(spec),
         Err(e) => {
             errors.push(fail(e));
             None
         }
     };
-    if let Some(written) = spec.as_ref().and_then(|s| s.address.as_deref()) {
+    // A table that doesn't type still has its address checked, so each of its problems is reported in one run.
+    let address = match &spec {
+        Some(spec) => spec.address.as_deref(),
+        None => table.get("address").and_then(serde_json::Value::as_str),
+    };
+    if let Some(written) = address {
         match Pattern::parse_paged(written) {
             Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
                 "`paginate.address` `{written}` can't use `:categories`"
