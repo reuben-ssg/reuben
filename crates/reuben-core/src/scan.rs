@@ -535,8 +535,9 @@ fn groups(site: &Site) -> Vec<Group<'_>> {
     let mut groups: Vec<Group<'_>> = site
         .pages
         .iter()
-        // A generated page's code is its generator's, which is in the pages too.
-        .filter(|p| !p.from_static && p.instance.is_none() && p.source.starts_with(&content))
+        // A generated page's code is its generator's, and a numbered page's is its file's first, which are in the pages
+        // too.
+        .filter(|p| !p.from_static && !p.is_derived() && p.source.starts_with(&content))
         .map(Group::Page)
         .collect();
     // Pages in one folder share their folder scripts, so each is one group however many pages run it.

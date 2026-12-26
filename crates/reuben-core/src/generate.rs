@@ -14,7 +14,7 @@ use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{GenerateSpec, Source};
 use crate::route::route_for_address;
 use crate::script::FailedData;
-use crate::site::{Instance, InstanceItem, Page, check_file_names};
+use crate::site::{Instance, InstanceId, InstanceItem, Page, check_file_names};
 
 /// `pages` with the pages each `generate` file among them makes right after it, in slug order, and every problem
 /// with a source or an item added to `errors`.
@@ -146,7 +146,7 @@ impl Expansion<'_> {
     /// An error on the generator, or on the page of the item with `slug`.
     fn fail(&self, slug: Option<&str>, message: String) -> Error {
         Error {
-            instance: slug.map(Box::from),
+            instance: slug.map(|slug| Box::new(InstanceId::Item(slug.into()))),
             ..Error::new(&self.generator.source, ErrorKind::Generate(message))
         }
     }
@@ -390,6 +390,7 @@ impl Expansion<'_> {
             // Only a file's own page is reused by a later load, and the generator stands for its pages there.
             own_modules: None,
             generator: None,
+            pager: None,
         });
     }
 }

@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use crate::doc::{Document, Fill, Node, NodeKind, Span};
 use crate::error::Item;
 use crate::incremental::record::{self, LinkSeen};
-use crate::site::{PageKey, PageKeyRef};
+use crate::site::{InstanceId, PageKey, PageKeyRef};
 
 /// A link destination that names a Markdown source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,11 +52,11 @@ pub enum LinkProblem {
         /// The address of one of the pages it makes, when it makes any.
         example: Option<String>,
     },
-    #[error("links to `#{fragment}` on `{}`{}, which has no such id", slashed(.target), Item(.item.as_deref()))]
+    #[error("links to `#{fragment}` on `{}`{}, which has no such id", slashed(.target), Item::from(.item))]
     NoAnchor {
         target: PathBuf,
-        /// The target's item, when it is one of several pages built from `target`.
-        item: Option<Box<str>>,
+        /// The target's item or number, when it is one of several pages built from `target`.
+        item: Option<InstanceId>,
         fragment: String,
     },
 }
@@ -188,8 +188,8 @@ pub struct PageIndex {
     /// The `content/` folder, which a page's source is in at its path relative to it.
     content: PathBuf,
     pages: BTreeMap<PathBuf, Target>,
-    /// The pages built from one item of their source, in key order. A source link names a file, never one of these,
-    /// but a plain URL can.
+    /// The pages built from their source other than its own page (one per item, or its numbered pages after the
+    /// first), in key order. A source link names a file, never one of these, but a plain URL can.
     generated: Vec<(PageKey, Target)>,
     /// The files that make pages instead of being one, which a source link may name only to be told so.
     generators: BTreeMap<PathBuf, Generator>,
@@ -209,7 +209,7 @@ impl PageIndex {
         }
     }
 
-    /// The index with `generated`, the pages built from one item of their source, each by its key.
+    /// The index with `generated`, the pages built from their source other than its own page, each by its key.
     pub(crate) fn with_generated(mut self, mut generated: Vec<(PageKey, Target)>) -> Self {
         generated.sort_by(|a, b| a.0.cmp(&b.0));
         self.generated = generated;
@@ -759,7 +759,7 @@ mod tests {
         assert!(!index.has_entries(&moved));
         assert!(!index.has_entries(&entries[1..]));
         let mut item = entries.clone();
-        item[2].0.instance = Some("x".into());
+        item[2].0.instance = Some(InstanceId::Item("x".into()));
         assert!(!index.has_entries(&item));
         assert_eq!(index.rel_of(entries[2].0.borrowed()), Path::new("c.md"));
     }
@@ -989,7 +989,7 @@ mod tests {
         assert_eq!(
             LinkProblem::NoAnchor {
                 target: PathBuf::from("a/b.md"),
-                item: Some("x".into()),
+                item: Some(InstanceId::Item("x".into())),
                 fragment: "zz".into()
             }
             .to_string(),

@@ -53,6 +53,10 @@ A page that reads `item_key` also renders again when its key changes, as an arra
 `check::tree_pass`, `check::html_pass` and `check::unbuilt_links` take the page as a `PageKeyRef` instead of its source path (breaking), and so does `layout::render_layout`.
 `links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, the target page's item (breaking for exhaustive matches and patterns).
 `links::Generator` is such a file as a link sees it.
+`site::InstanceId` tells apart the pages built from one source: `Item`, by the slug of the page's item, or `Page`, by its number from 2 for a file split into numbered pages, where page 1 is the file's own page and numbered pages sort by number.
+`PageKey::instance`, `check::Finding::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`, instead of a slug (breaking).
+`error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form (breaking), and shows a numbered page as ` (page 2)`.
+`site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.
 
 ## 0.7.1 (2026-12-25)
 

@@ -12,16 +12,16 @@ use reuben_a11y::{
 
 use crate::doc::{Document, Fill, Node, NodeKind, Origin, Span};
 use crate::html;
-use crate::site::PageKeyRef;
+use crate::site::{InstanceId, InstanceRef, PageKeyRef};
 use crate::splice::{Markup, Output};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Finding {
     /// The page's source file.
     pub path: PathBuf,
-    /// The page's item, when it is one of several pages built from `path`; `None` otherwise.
+    /// The page's item or number, when it is one of several pages built from `path`; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<Box<str>>,
+    pub instance: Option<InstanceId>,
     /// The line in `path` the problem is traced to. `None` for HTML-pass findings, which have `built` instead; a
     /// missing anchor on a plain link has a location and no `built`.
     pub location: Option<Span>,
@@ -39,7 +39,7 @@ impl Finding {
     pub fn page(&self) -> PageKeyRef<'_> {
         PageKeyRef {
             source: &self.path,
-            instance: self.instance.as_deref(),
+            instance: self.instance.as_ref().map(InstanceId::borrowed),
         }
     }
 }
@@ -179,7 +179,7 @@ pub fn tree_pass(
         .into_iter()
         .map(|f| Finding {
             path: page.source.to_path_buf(),
-            instance: page.instance.map(Box::from),
+            instance: page.instance.map(InstanceRef::owned),
             location: Some(f.at.span),
             rule: f.rule,
             message: f.message,
@@ -218,7 +218,7 @@ pub fn html_pass(
         .into_iter()
         .map(|f| Finding {
             path: page.source.to_path_buf(),
-            instance: page.instance.map(Box::from),
+            instance: page.instance.map(InstanceRef::owned),
             location: None,
             rule: f.rule,
             message: f.message,
@@ -312,7 +312,7 @@ pub fn unbuilt_links<'r>(
             };
             Some(Finding {
                 path: page.source.to_path_buf(),
-                instance: page.instance.map(Box::from),
+                instance: page.instance.map(InstanceRef::owned),
                 location: None,
                 rule: Rule::LinkTarget,
                 message,
@@ -934,38 +934,57 @@ mod tests {
         );
     }
 
-    /// One problem on every page built from a source is a finding on each page, kept next to the others of its page.
-    #[test]
-    fn sort_keeps_findings_that_differ_only_by_instance() {
-        let finding = |instance: Option<&str>, line: usize| Finding {
+    fn finding(instance: Option<InstanceId>, line: usize) -> Finding {
+        Finding {
             path: "m.md".into(),
-            instance: instance.map(Into::into),
+            instance,
             location: Some(Span { line, column: 1 }),
             rule: Rule::LinkText,
             message: "x".into(),
             include: None,
             built: None,
-        };
+        }
+    }
+
+    /// One problem on every page built from a source is a finding on each page, kept next to the others of its page.
+    #[test]
+    fn sort_keeps_findings_that_differ_only_by_instance() {
+        let item = |slug: &str| Some(InstanceId::Item(slug.into()));
         let mut all = vec![
-            finding(Some("b"), 1),
-            finding(Some("a"), 2),
+            finding(item("b"), 1),
+            finding(item("a"), 2),
             finding(None, 3),
-            finding(Some("a"), 1),
-            finding(Some("b"), 1),
+            finding(item("a"), 1),
+            finding(item("b"), 1),
         ];
         sort(&mut all);
         let order: Vec<_> = all
             .iter()
-            .map(|f| (f.instance.as_deref(), f.location.map(|s| s.line)))
+            .map(|f| (f.instance.clone(), f.location.map(|s| s.line)))
             .collect();
         assert_eq!(
             order,
             [
                 (None, Some(3)),
-                (Some("a"), Some(1)),
-                (Some("a"), Some(2)),
-                (Some("b"), Some(1))
+                (item("a"), Some(1)),
+                (item("a"), Some(2)),
+                (item("b"), Some(1))
             ]
         );
+    }
+
+    /// The pages of one paginated file are told apart by number, and in number order.
+    #[test]
+    fn sort_keeps_findings_that_differ_only_by_page_number() {
+        let page = |n: u32| Some(InstanceId::Page(std::num::NonZeroU32::new(n).unwrap()));
+        let mut all = vec![
+            finding(page(10), 1),
+            finding(page(2), 1),
+            finding(None, 1),
+            finding(page(2), 1),
+        ];
+        sort(&mut all);
+        let order: Vec<_> = all.iter().map(|f| f.instance.clone()).collect();
+        assert_eq!(order, [None, page(2), page(10)]);
     }
 }

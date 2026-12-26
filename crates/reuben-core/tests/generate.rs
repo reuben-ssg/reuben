@@ -4,7 +4,7 @@
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_core::error::{Error, ErrorKind, Item};
-use reuben_core::site::{BuildOptions, BuildReport, Failure, Site};
+use reuben_core::site::{BuildOptions, BuildReport, Failure, InstanceRef, Site};
 
 fn site_of(files: &[(&str, &str)]) -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -73,7 +73,7 @@ fn generate_errors(tmp: &TempDir, errors: &[Error]) -> Vec<String> {
 fn shown(tmp: &TempDir, e: &Error) -> String {
     let path = e.path.strip_prefix(tmp.path()).unwrap_or(&e.path);
     let path = path.to_string_lossy().replace('\\', "/");
-    format!("{path}{}: {}", Item(e.instance.as_deref()), e.kind)
+    format!("{path}{}: {}", Item::from(&e.instance), e.kind)
 }
 
 fn has(errors: &[String], path: &str, words: &str) -> bool {
@@ -574,7 +574,7 @@ fn the_pages_of_a_generate_file_follow_it_in_slug_order() {
         .iter()
         .map(|p| {
             let rel = p.rel.to_string_lossy().replace('\\', "/");
-            format!("{rel}{}", Item(p.instance.as_deref().map(|i| &*i.slug)))
+            format!("{rel}{}", Item(p.key().instance))
         })
         .collect();
     assert_eq!(
@@ -870,7 +870,7 @@ fn a_redirect_over_a_generated_page_names_its_item() {
         panic!("{:#?}", failure.errors);
     };
     assert!(page.source.ends_with("content/team/member.md"), "{page:?}");
-    assert_eq!(page.instance.as_deref(), Some("bob"));
+    assert_eq!(page.borrowed().instance, Some(InstanceRef::Item("bob")));
 }
 
 #[test]
@@ -1041,7 +1041,7 @@ fn script_errors(tmp: &TempDir, errors: &[Error]) -> Vec<String> {
                     .iter()
                     .map(|p| {
                         let path = p.source.strip_prefix(tmp.path()).unwrap_or(&p.source);
-                        format!("{}{}", path.display(), Item(p.instance.as_deref()))
+                        format!("{}{}", path.display(), Item::from(&p.instance))
                     })
                     .collect();
                 Some(format!("{} [{}]", shown(tmp, e), pages.join(", ")))

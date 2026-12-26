@@ -282,10 +282,10 @@ fn scope_with_toc(
     Ok(scope)
 }
 
-/// Names a generated page as the one that ran into `e`, so the same error from each of its source's pages merges into
-/// one listing them.
+/// Names a generated or numbered page as the one that ran into `e`, so the same error from each of its source's pages
+/// merges into one listing them. Every numbered page is named, the first too, as each is one of several.
 fn generated_page_ran(e: &mut crate::script::ScriptError, page: &Page) {
-    if page.instance.is_some() {
+    if page.instance.is_some() || page.pager.is_some() {
         e.pages = vec![page.key().owned()];
     }
 }

@@ -4,7 +4,7 @@ use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_a11y::Rule;
 use reuben_core::ErrorKind;
-use reuben_core::site::{BuildOptions, BuildReport, Failure, Site};
+use reuben_core::site::{BuildOptions, BuildReport, Failure, InstanceRef, Site};
 
 fn site_of(files: &[(&str, &str)]) -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -781,11 +781,11 @@ fn a_link_on_a_generated_page_to_its_own_anchor_is_checked_against_that_page() {
         ),
     ]);
     let report = build_report(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
-    let found: Vec<(Option<&str>, &str)> = report
+    let found: Vec<(Option<InstanceRef>, &str)> = report
         .findings
         .iter()
         .filter(|f| f.rule == Rule::LinkTarget)
-        .map(|f| (f.instance.as_deref(), f.message.as_str()))
+        .map(|f| (f.page().instance, f.message.as_str()))
         .collect();
     assert_eq!(found, [], "{:#?}", report.findings);
 }

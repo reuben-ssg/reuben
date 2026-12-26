@@ -705,7 +705,7 @@ impl Incremental {
         let unbuilt = unbuilt_after(&site, &built, last_unbuilt, started);
         let config = site.config.clone();
         let mut pages = std::mem::take(&mut site.pages);
-        pages.retain(|p| p.instance.is_none());
+        pages.retain(|p| !p.is_derived());
         let load = LastLoad {
             pages,
             walk: outcome.walk,
@@ -890,7 +890,7 @@ impl Incremental {
                 .get_or_init(|| {
                     site.pages
                         .iter()
-                        .filter(|p| p.instance.is_none() && candidates.contains(p.key().view()))
+                        .filter(|p| !p.is_derived() && candidates.contains(p.key().view()))
                         .map(|p| (p.source.as_path(), p))
                         .collect()
                 })

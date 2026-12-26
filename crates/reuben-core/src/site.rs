@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -104,6 +105,16 @@ pub struct Page {
     /// The file's `generate` table, when it is a pattern for pages rather than a page: it has an empty route and is
     /// never rendered, listed, linked to or counted itself.
     pub generator: Option<Arc<GenerateSpec>>,
+    /// Where the page falls among the numbered pages of its file, when the file is split into several; `None` for a
+    /// file that is one page.
+    pub(crate) pager: Option<PagerRef>,
+}
+
+/// A page's place among the numbered pages its file is split into.
+#[derive(Debug, Clone)]
+pub(crate) struct PagerRef {
+    /// 1 for the file's own page.
+    pub number: NonZeroU32,
 }
 
 /// The item of data a page was built from, which tells it apart from the other pages built from its source.
@@ -142,22 +153,63 @@ pub enum InstanceItem {
     Member(PathBuf),
 }
 
-/// Which built page something belongs to: its source file and, for one of several pages built from that file, the
-/// slug of its item. A file's own page has no instance. Ordered by source first, so the pages of one file sort
-/// together, after the file's own page, and a site whose pages all have none keeps the order of their sources.
+/// Which built page something belongs to: its source file and, for one of several pages built from that file, what
+/// tells it apart from the others. A file's own page has no instance. Ordered by source first, so the pages of one
+/// file sort together, after the file's own page, and a site whose pages all have none keeps the order of their
+/// sources.
 ///
 /// Maps keyed by it are looked up with a [`PageKeyRef`] through [`KeyView`], without building a key.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PageKey {
     pub source: PathBuf,
-    pub instance: Option<Box<str>>,
+    pub instance: Option<InstanceId>,
+}
+
+/// What tells one of several pages built from a source apart from the others.
+///
+/// Derived order: a source's pages are either all items or all numbered, so how the two compare never matters, and
+/// numbered pages sort by number, page 2 before page 10.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum InstanceId {
+    /// A page built from one item of data, by the item's slug.
+    Item(Box<str>),
+    /// A numbered page of a file split into several, from 2: page 1 is the file's own page.
+    Page(NonZeroU32),
+}
+
+/// An [`InstanceId`] borrowed from a page or a key. It compares and hashes as the owned form does, so maps keyed by
+/// [`PageKey`] can be looked up with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InstanceRef<'a> {
+    Item(&'a str),
+    Page(NonZeroU32),
+}
+
+impl InstanceId {
+    pub fn borrowed(&self) -> InstanceRef<'_> {
+        match self {
+            Self::Item(slug) => InstanceRef::Item(slug),
+            Self::Page(n) => InstanceRef::Page(*n),
+        }
+    }
+}
+
+impl InstanceRef<'_> {
+    pub fn owned(self) -> InstanceId {
+        match self {
+            Self::Item(slug) => InstanceId::Item(slug.into()),
+            Self::Page(n) => InstanceId::Page(n),
+        }
+    }
 }
 
 /// A [`PageKey`] borrowed from a page or another key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageKeyRef<'a> {
     pub source: &'a Path,
-    pub instance: Option<&'a str>,
+    pub instance: Option<InstanceRef<'a>>,
 }
 
 impl PageKey {
@@ -172,7 +224,7 @@ impl PageKey {
     pub fn borrowed(&self) -> PageKeyRef<'_> {
         PageKeyRef {
             source: &self.source,
-            instance: self.instance.as_deref(),
+            instance: self.instance.as_ref().map(InstanceId::borrowed),
         }
     }
 }
@@ -189,7 +241,7 @@ impl<'a> PageKeyRef<'a> {
     pub fn owned(self) -> PageKey {
         PageKey {
             source: self.source.to_path_buf(),
-            instance: self.instance.map(Box::from),
+            instance: self.instance.map(InstanceRef::owned),
         }
     }
 
@@ -338,12 +390,24 @@ pub(crate) struct LoadOutcome {
 }
 
 impl Page {
-    /// The page's identity among the built pages.
+    /// The page's identity among the built pages: its item's slug, else its number when it isn't its file's first
+    /// page, else nothing.
     pub fn key(&self) -> PageKeyRef<'_> {
+        let instance = match (&self.instance, &self.pager) {
+            (Some(i), _) => Some(InstanceRef::Item(&i.slug)),
+            (None, Some(pager)) if pager.number.get() > 1 => Some(InstanceRef::Page(pager.number)),
+            (None, _) => None,
+        };
         PageKeyRef {
             source: &self.source,
-            instance: self.instance.as_deref().map(|i| &*i.slug),
+            instance,
         }
+    }
+
+    /// Built from its file rather than being the file's own page: a page of an item, or a numbered page after the
+    /// first. These are the pages a later load makes again rather than reusing, and that join no collection.
+    pub fn is_derived(&self) -> bool {
+        self.key().instance.is_some()
     }
 
     /// The table of contents before blocks run and the summary: the ones parsed at load, or else parsed now.
@@ -1078,20 +1142,20 @@ impl Site {
             .pages
             .iter()
             .filter(linkable)
-            .filter(|p| p.instance.is_some())
+            .filter(|p| p.is_derived())
             .map(|p| (p.key().owned(), target(p)))
             .collect();
         let loaded = self
             .pages
             .iter()
             .filter(linkable)
-            .filter(|p| p.instance.is_none())
+            .filter(|p| !p.is_derived())
             .map(|p| (p.rel.clone(), target(p)));
         debug_assert!(
-            self.pages.windows(2).all(|w| w[1].instance.is_none()
+            self.pages.windows(2).all(|w| !w[1].is_derived()
                 || (w[0].source == w[1].source
-                    && (w[0].generator.is_some() || w[0].instance.is_some()))),
-            "a generator's pages follow it"
+                    && (w[0].generator.is_some() || w[0].pager.is_some() || w[0].is_derived()))),
+            "a generator's pages follow it, and a file's numbered pages follow its first"
         );
         // Written as a link to it would be, so the advice can be followed as given.
         let base = check::base_path(&self.config.base_url);
@@ -1105,7 +1169,7 @@ impl Site {
             .map(|(at, p)| {
                 let example = self.pages[at + 1..]
                     .iter()
-                    .take_while(|made| made.source == p.source && made.instance.is_some())
+                    .take_while(|made| made.source == p.source && made.is_derived())
                     .find(|made| !excluded(made))
                     .map(|made| format!("{base}{}", made.route.url));
                 let excluded_draft = excluded(p);
@@ -1483,7 +1547,7 @@ impl Site {
                     && k.pages.len() == non_css().count()
                     && k.pages.iter().zip(non_css()).all(|((key, f), p)| {
                         key.source.as_os_str() == p.source.as_os_str()
-                            && key.instance.as_deref() == p.key().instance
+                            && key.borrowed().instance == p.key().instance
                             && f.as_os_str() == p.route.file.as_os_str()
                     })
             });
@@ -1858,7 +1922,7 @@ impl Site {
                     if missing && anchor.plain {
                         found.push(Finding {
                             path: e.page.source.clone(),
-                            instance: e.page.key().instance.map(Box::from),
+                            instance: e.page.key().instance.map(InstanceRef::owned),
                             location: Some(anchor.location),
                             rule: Rule::LinkTarget,
                             message: problem().to_string(),
@@ -1867,7 +1931,7 @@ impl Site {
                         });
                     } else if missing {
                         errors.push(Error {
-                            instance: e.page.key().instance.map(Box::from),
+                            instance: e.page.key().instance.map(|i| Box::new(i.owned())),
                             ..Error::new(
                                 &e.page.source,
                                 ErrorKind::Link {
@@ -1966,7 +2030,7 @@ impl Site {
                     && last.pages.iter().zip(&order).all(|(key, &i)| {
                         let page = entries[i].page.key();
                         key.source.as_os_str() == page.source.as_os_str()
-                            && key.instance.as_deref() == page.instance
+                            && key.borrowed().instance == page.instance
                     })
                     && last.keys.iter().eq(output.files.keys())
                     && last.redirects == redirect_targets
@@ -3848,6 +3912,7 @@ fn load_page_from(
         rules,
         instance: None,
         generator,
+        pager: None,
     })
 }
 
@@ -4649,6 +4714,7 @@ mod tests {
             rules: RuleSet::all(),
             instance: None,
             generator: None,
+            pager: None,
         }
     }
 
@@ -4686,6 +4752,37 @@ mod tests {
             "/s/static/side.css (item \"alice\")"
         );
         assert_eq!(own.key().to_string(), "/s/static/side.css");
+    }
+
+    #[test]
+    fn numbered_pages_sort_by_number_after_the_files_own_page() {
+        let numbered = |n: u32| {
+            let mut page = static_template(None);
+            page.pager = Some(PagerRef {
+                number: NonZeroU32::new(n).unwrap(),
+            });
+            page
+        };
+        let (own, first, second, tenth) = (
+            static_template(None),
+            numbered(1),
+            numbered(2),
+            numbered(10),
+        );
+        // Page 1 is the file's own page.
+        assert_eq!(first.key(), own.key());
+        assert!(!first.is_derived() && !own.is_derived());
+        assert!(second.is_derived() && tenth.is_derived());
+        let mut keys = vec![tenth.key(), own.key(), second.key()];
+        keys.sort();
+        assert_eq!(keys, [own.key(), second.key(), tenth.key()]);
+        let mut owned: Vec<PageKey> = keys.iter().map(|k| k.owned()).collect();
+        owned.reverse();
+        owned.sort();
+        assert!(owned.iter().map(PageKey::borrowed).eq(keys.iter().copied()));
+        let set: HashSet<PageKey> = owned.into_iter().collect();
+        assert!(keys.iter().all(|k| set.contains(k.view())));
+        assert_eq!(second.key().to_string(), "/s/static/side.css (page 2)");
     }
 
     #[test]
@@ -5113,7 +5210,7 @@ mod tests {
             .iter()
             .map(|(k, t)| {
                 let rel = k.source.strip_prefix(tmp.path()).unwrap();
-                format!("{}{} {}", rel.display(), Item(k.instance.as_deref()), t.url)
+                format!("{}{} {}", rel.display(), Item::from(&k.instance), t.url)
             })
             .collect();
         let member = Path::new("content").join("team").join("member.md");
@@ -5135,7 +5232,7 @@ mod tests {
             index.plain_anchor("/team/bob/#top", "").map(|(key, _)| key),
             Some(PageKey {
                 source: tmp.path().join(&member),
-                instance: Some("bob".into()),
+                instance: Some(InstanceId::Item("bob".into())),
             })
         );
     }
