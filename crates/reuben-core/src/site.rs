@@ -1492,8 +1492,7 @@ impl Site {
         errors.extend(pool.error.clone());
         // What the `pager` of one of a paginated file's pages holds, which for a list of a collection is known only
         // now, with the collections built. Worked out only for a page that is waiting for it or that renders.
-        let pager_hash =
-            |p: &Page| page::pager_value(p, &collections, opts.drafts).map(|v| PagerHash::of(&v));
+        let pager_hash = |p: &Page| page::pager_hash(p, &collections, opts.drafts);
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
         // as empty. Each result comes with whether it was reused.
         let render_all =

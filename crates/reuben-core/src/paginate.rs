@@ -83,58 +83,108 @@ impl Split {
     }
 }
 
+/// The fields of a page's `pager` but its items, in a build with or without drafts.
+pub(crate) struct Fields<'a> {
+    pub number: usize,
+    pub count: usize,
+    pub size: usize,
+    pub total: usize,
+    /// Every page's URL, page 1's first.
+    pub urls: &'a [String],
+}
+
+impl Fields<'_> {
+    /// Page `n`'s URL, or `""` when there is no page `n`, as for page 1's previous page.
+    pub(crate) fn url(&self, n: usize) -> &str {
+        n.checked_sub(1)
+            .and_then(|i| self.urls.get(i))
+            .map_or("", String::as_str)
+    }
+}
+
 impl PagerRef {
     /// What the page sees as `pager` in a build with or without `drafts`. A collection source's items are the
     /// collection's built items, from `collections`, in its sort order and without the file's own item, whose `path`
     /// is `path`: a list never lists itself.
     pub(crate) fn value(&self, path: &str, collections: &Map, drafts: bool) -> Map {
-        let set = &*self.set;
-        let split = set.split(drafts);
-        let count = split.pages.get() as usize;
-        let number = self.number.get() as usize;
-        let size = set.spec.size.get() as usize;
-        let urls = &set.urls[..count.min(set.urls.len())];
-        // Page `n`'s URL, or `""` when there is no page `n`, as for page 1's previous page.
-        let url = |n: usize| -> Dynamic {
-            n.checked_sub(1)
-                .and_then(|i| urls.get(i))
-                .map_or_else(String::new, Clone::clone)
-                .into()
-        };
-        let start = (number - 1).saturating_mul(size);
-        let items: Array = match &set.spec.from {
-            Source::Data(_) => set.items.iter().skip(start).take(size).cloned().collect(),
-            // The built list can be shorter than the count at load, as a member whose item fails to build is left out
-            // of it and reported on its own account.
-            Source::Collection(name) => collections
-                .get(name.as_ref())
-                .and_then(|c| c.read_lock::<Collection>())
-                .map(|c| {
-                    let list = c.pages();
-                    let own = set.own_item(list, path, drafts);
-                    let (range, skip) = window(list.len(), own, start, size);
-                    range
-                        .filter(|&i| Some(i) != skip)
-                        .map(|i| list[i].clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        let int = |n: usize| Dynamic::from_int(rhai::INT::try_from(n).unwrap_or(rhai::INT::MAX));
+        let fields = self.fields(drafts);
+        let items: Array = self.with_items(path, collections, drafts, |_, items| {
+            items.cloned().collect()
+        });
+        let int = |n: usize| Dynamic::from_int(int(n));
+        let url = |n: usize| Dynamic::from(fields.url(n).to_string());
         let mut map = Map::new();
         map.insert("items".into(), items.into());
-        map.insert("number".into(), int(number));
-        map.insert("count".into(), int(count));
-        map.insert("size".into(), int(size));
-        map.insert("total".into(), int(split.items));
-        map.insert("prev".into(), url(number - 1));
-        map.insert("next".into(), url(number + 1));
+        map.insert("number".into(), int(fields.number));
+        map.insert("count".into(), int(fields.count));
+        map.insert("size".into(), int(fields.size));
+        map.insert("total".into(), int(fields.total));
+        map.insert("prev".into(), url(fields.number - 1));
+        map.insert("next".into(), url(fields.number + 1));
         map.insert("first".into(), url(1));
-        map.insert("last".into(), url(count));
-        let urls: Array = urls.iter().map(|u| u.clone().into()).collect();
+        map.insert("last".into(), url(fields.count));
+        let urls: Array = fields.urls.iter().map(|u| u.clone().into()).collect();
         map.insert("urls".into(), urls.into());
         map
     }
+
+    /// The page's `pager` fields but its items, in a build with or without `drafts`.
+    pub(crate) fn fields(&self, drafts: bool) -> Fields<'_> {
+        let set = &*self.set;
+        let split = set.split(drafts);
+        let count = split.pages.get() as usize;
+        Fields {
+            number: self.number.get() as usize,
+            count,
+            size: set.spec.size.get() as usize,
+            total: split.items,
+            urls: &set.urls[..count.min(set.urls.len())],
+        }
+    }
+
+    /// Calls `f` with how many items the page shows and the items themselves, in order, as [`PagerRef::value`] lists
+    /// them, without copying them.
+    pub(crate) fn with_items<R>(
+        &self,
+        path: &str,
+        collections: &Map,
+        drafts: bool,
+        f: impl FnOnce(usize, &mut dyn Iterator<Item = &Dynamic>) -> R,
+    ) -> R {
+        let set = &*self.set;
+        let size = set.spec.size.get() as usize;
+        let start = (self.number.get() as usize - 1).saturating_mul(size);
+        match &set.spec.from {
+            Source::Data(_) => {
+                let items = set.items.get(start..).unwrap_or_default();
+                let items = &items[..size.min(items.len())];
+                f(items.len(), &mut items.iter())
+            }
+            // The built list can be shorter than the count at load, as a member whose item fails to build is left out
+            // of it and reported on its own account.
+            Source::Collection(name) => {
+                let collection = collections
+                    .get(name.as_ref())
+                    .and_then(|c| c.read_lock::<Collection>());
+                let Some(collection) = collection else {
+                    return f(0, &mut std::iter::empty());
+                };
+                let list = collection.pages();
+                let own = set.own_item(list, path, drafts);
+                let (range, skip) = window(list.len(), own, start, size);
+                let len = range.len() - usize::from(skip.is_some_and(|s| range.contains(&s)));
+                f(
+                    len,
+                    &mut range.filter(|&i| Some(i) != skip).map(|i| &list[i]),
+                )
+            }
+        }
+    }
+}
+
+/// `n` as a script integer.
+pub(crate) fn int(n: usize) -> rhai::INT {
+    rhai::INT::try_from(n).unwrap_or(rhai::INT::MAX)
 }
 
 impl PagerSet {

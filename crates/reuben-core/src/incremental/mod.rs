@@ -939,7 +939,7 @@ impl Incremental {
                             && !data.is_empty()
                             && PagerHash::changed(
                                 node.pager,
-                                page::pager_value(page, &empty, drafts).map(|v| PagerHash::of(&v)),
+                                page::pager_hash(page, &empty, drafts),
                                 reads.pager_total,
                             ))
                         || (page.instance.is_some()

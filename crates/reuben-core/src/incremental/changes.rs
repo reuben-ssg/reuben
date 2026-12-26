@@ -12,7 +12,8 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::collections;
 use crate::page;
-use crate::site::{InstanceItem, Page, PageKey, PageKeyRef, Site};
+use crate::paginate;
+use crate::site::{InstanceItem, Page, PageKey, PageKeyRef, PagerRef, Site};
 
 use super::snapshot::Snapshot;
 
@@ -414,7 +415,57 @@ pub(crate) struct PagerHash {
 }
 
 impl PagerHash {
-    /// The hash of `pager`, the `pager` value of one of a paginated file's pages.
+    /// The hash of what `pager` gives one of a paginated file's pages as `pager` in a build with or without `drafts`,
+    /// the same as hashing that value field by field, but from the items where they are rather than a copy of them.
+    /// `path` and `collections` are as [`PagerRef::value`] takes them.
+    pub(crate) fn of_pager(pager: &PagerRef, path: &str, collections: &Map, drafts: bool) -> Self {
+        let fields = pager.fields(drafts);
+        let mut hasher = Xxh3Default::new();
+        let int = |name: &str, n: usize, hasher: &mut Xxh3Default| {
+            feed_str(name, hasher);
+            hasher.update(&[2]);
+            hasher.update(&paginate::int(n).to_le_bytes());
+        };
+        let url = |name: &str, n: usize, hasher: &mut Xxh3Default| {
+            feed_str(name, hasher);
+            feed_str(fields.url(n), hasher);
+        };
+        // The value's fields in its map's order, `total` left out.
+        int("count", fields.count, &mut hasher);
+        url("first", 1, &mut hasher);
+        feed_str("items", &mut hasher);
+        let hashed = pager.with_items(path, collections, drafts, |len, items| {
+            hasher.update(&[6]);
+            hasher.update(&(len as u64).to_le_bytes());
+            for item in items {
+                if !feed(item, &mut hasher) {
+                    return false;
+                }
+            }
+            true
+        });
+        if hashed {
+            url("last", fields.count, &mut hasher);
+            url("next", fields.number + 1, &mut hasher);
+            int("number", fields.number, &mut hasher);
+            url("prev", fields.number - 1, &mut hasher);
+            int("size", fields.size, &mut hasher);
+            feed_str("urls", &mut hasher);
+            hasher.update(&[6]);
+            hasher.update(&(fields.urls.len() as u64).to_le_bytes());
+            for url in fields.urls {
+                feed_str(url, &mut hasher);
+            }
+        }
+        Self {
+            rest: hashed.then(|| hasher.digest()),
+            total: paginate::int(fields.total),
+        }
+    }
+
+    /// The hash of `pager`, the `pager` value of one of a paginated file's pages, which [`PagerHash::of_pager`] must
+    /// agree with.
+    #[cfg(test)]
     pub(crate) fn of(pager: &Map) -> Self {
         let mut hasher = Xxh3Default::new();
         let mut hashed = true;
@@ -591,5 +642,67 @@ mod tests {
         prints.take(&path, SystemTime::now());
         assert!(!prints.changed(&path, false));
         assert!(!prints.changed(&path, false));
+    }
+
+    /// A pager hashed in place hashes the same bytes as the `pager` value its page sees, on every page, for a list of
+    /// data and of a collection, with and without drafts.
+    #[test]
+    fn a_pager_hashes_as_its_value_does() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write(
+            "data/items.toml",
+            "list = [{ a = 1, b = [\"x\", 2.5] }, { a = 2 }, \"three\", 4, true]\n",
+        );
+        write(
+            "content/index.md",
+            "---\ntitle: Home\npaginate:\n  from: data.items.list\n  size: 2\n---\n",
+        );
+        write(
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 1\n---\n",
+        );
+        for n in 1..=3 {
+            write(
+                &format!("content/blog/{n}.md"),
+                &format!("---\ntitle: P{n}\ndraft: {}\n---\n", n == 3),
+            );
+        }
+        let site = Site::load(dir.path()).unwrap();
+        // The file's own item first, which the first page steps over.
+        let mut blog: rhai::Array =
+            vec![Map::from_iter([("path".into(), "blog/index.md".into())]).into()];
+        for n in 1..=3 {
+            let mut item = Map::new();
+            item.insert("title".into(), format!("P{n}").into());
+            item.insert("path".into(), format!("blog/{n}.md").into());
+            blog.push(item.into());
+        }
+        let blog = crate::script::collection::Collection::new(blog, Map::new());
+        let collections = Map::from_iter([("blog".into(), Dynamic::from(blog))]);
+        let paged: Vec<&Page> = site.pages.iter().filter(|p| p.pager.is_some()).collect();
+        assert_eq!(
+            paged.len(),
+            3 + 3,
+            "{:?}",
+            site.pages.iter().map(|p| p.key()).collect::<Vec<_>>()
+        );
+        for page in paged {
+            for drafts in [false, true] {
+                for collections in [&collections, &Map::new()] {
+                    let value = page::pager_value(page, collections, drafts).unwrap();
+                    assert_eq!(
+                        page::pager_hash(page, collections, drafts),
+                        Some(PagerHash::of(&value)),
+                        "{:?} {drafts}",
+                        page.key()
+                    );
+                }
+            }
+        }
     }
 }

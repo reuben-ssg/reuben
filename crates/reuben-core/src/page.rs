@@ -14,7 +14,9 @@ use crate::collections;
 use crate::config::Config;
 use crate::doc::Document;
 use crate::error::{Error, ErrorKind};
+use crate::frontmatter::Source;
 use crate::headings::{self, TocEntry};
+use crate::incremental::changes::PagerHash;
 use crate::links::{self, AnchorRequest, PageIndex};
 use crate::markdown;
 use crate::math;
@@ -117,6 +119,18 @@ fn content_path(page: &Page) -> String {
 pub(crate) fn pager_value(page: &Page, collections: &Map, drafts: bool) -> Option<Map> {
     let pager = page.pager.as_ref()?;
     Some(pager.value(&content_path(page), collections, drafts))
+}
+
+/// The hash of what [`pager_value`] gives, worked out from the page's items where they are; `None` for a page that
+/// isn't paginated.
+pub(crate) fn pager_hash(page: &Page, collections: &Map, drafts: bool) -> Option<PagerHash> {
+    let pager = page.pager.as_ref()?;
+    // Only a collection source looks for the file's own item by its path.
+    let path = match &pager.set.spec.from {
+        Source::Collection(_) => content_path(page),
+        Source::Data(_) => String::new(),
+    };
+    Some(PagerHash::of_pager(pager, &path, collections, drafts))
 }
 
 /// The page as a collection's `where` sees it: as scripts see it, without `toc` and `collections`, which come from
