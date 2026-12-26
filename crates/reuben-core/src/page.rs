@@ -274,9 +274,20 @@ fn scope_with_toc(
     if let Some(sidecar) = &page.sidecar {
         engine
             .run_file(&mut scope, sidecar, &page.source)
-            .map_err(|e| vec![Error::new(sidecar, ErrorKind::Script(Box::new(e)))])?;
+            .map_err(|mut e| {
+                generated_page_ran(&mut e, page);
+                vec![Error::new(sidecar, ErrorKind::Script(Box::new(e)))]
+            })?;
     }
     Ok(scope)
+}
+
+/// Names a generated page as the one that ran into `e`, so the same error from each of its source's pages merges into
+/// one listing them.
+fn generated_page_ran(e: &mut crate::script::ScriptError, page: &Page) {
+    if page.instance.is_some() {
+        e.pages = vec![page.key().owned()];
+    }
 }
 
 /// What `render_body` produces. `scope` is for the layout, which sees sidecar and setup variables. `outputs` are the
@@ -348,9 +359,10 @@ pub fn render_body(
     for block in &extracted.blocks {
         match engine.eval_block(&mut scope, block, &page.source, &page.source, Escape::Html) {
             Ok(out) => outputs.push(out),
-            Err(e) => {
+            Err(mut e) => {
                 failed = true;
                 if !crate::script::failed_on_include() {
+                    generated_page_ran(&mut e, page);
                     errors.push(Error::new(&page.source, ErrorKind::Script(Box::new(e))));
                 }
                 outputs.push(Output::Nothing);

@@ -1010,6 +1010,98 @@ fn blocks_scripts_and_the_layout_see_the_item_and_its_key() {
     );
 }
 
+/// The site's script errors, each as `<path under the site>: <message> [<pages that ran into it>]`.
+fn script_errors(tmp: &TempDir, errors: &[Error]) -> Vec<String> {
+    errors
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ErrorKind::Script(script) => {
+                let pages: Vec<String> = script
+                    .pages
+                    .iter()
+                    .map(|p| {
+                        let path = p.source.strip_prefix(tmp.path()).unwrap_or(&p.source);
+                        format!("{}{}", path.display(), Item(p.instance.as_deref()))
+                    })
+                    .collect();
+                Some(format!("{} [{}]", shown(tmp, e), pages.join(", ")))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A team of two where only alice has a role.
+const TEAM_ROLE_FOR_ALICE: (&str, &str) = (
+    "data/team.toml",
+    "[alice]\nname = \"Alice\"\nrole = \"Editor\"\n\n[bob]\nname = \"Bob\"\n",
+);
+
+#[test]
+fn a_block_error_on_one_generated_page_names_its_item() {
+    let tmp = site_of(&[
+        TEAM_ROLE_FOR_ALICE,
+        (
+            "content/team/member.md",
+            &fm(
+                "generate:\n  from: data.team\n  address: /team/:slug/",
+                "{{ item.role.to_upper() }}",
+            ),
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = script_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].starts_with("content/team/member.md: ")
+            && errors[0].ends_with(" [content/team/member.md (item \"bob\")]"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_sidecar_error_on_one_generated_page_names_its_item() {
+    let tmp = site_of(&[
+        TEAM_ROLE_FOR_ALICE,
+        ("content/team/member.md", &generator("/team/:slug/", "")),
+        (
+            "content/team/member.rhai",
+            "let upper = item.role.to_upper();\n",
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = script_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].starts_with("content/team/member.rhai: ")
+            && errors[0].ends_with(" [content/team/member.md (item \"bob\")]"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_block_error_on_every_generated_page_is_one_error_naming_each_item() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &fm(
+                "generate:\n  from: data.team\n  address: /team/:slug/",
+                "{{ item.role.to_upper() }}",
+            ),
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = script_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].ends_with(
+            " [content/team/member.md (item \"alice\"), content/team/member.md (item \"bob\")]"
+        ),
+        "{errors:#?}"
+    );
+}
+
 #[test]
 fn an_include_sees_the_item_only_when_it_is_passed() {
     let tmp = team_site(
