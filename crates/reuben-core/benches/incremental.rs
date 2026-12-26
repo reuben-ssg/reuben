@@ -1,5 +1,6 @@
 //! Serve benchmark: the time one `serve` rebuild takes on a 10,000-page site after a one-page body edit, with and
-//! without a paginated index, and after an edit to one item on a site whose pages all come from one data file.
+//! without a paginated index, after an edit to the title of a page the index lists, and after an edit to one item on a
+//! site whose pages all come from one data file.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -41,14 +42,15 @@ fn rebuild_and_recycle(session: &mut Incremental, reported: &BTreeSet<PathBuf>) 
     rebuilt
 }
 
-/// Times the rebuild after an edit to `edited`, a file whose change one page depends on: `edit` gives its text from
-/// the original and a suffix that alternates, so each write differs from the last.
+/// Times the rebuild after an edit to `edited`, a file whose change `renders` pages depend on: `edit` gives its text
+/// from the original and a suffix that alternates, so each write differs from the last.
 fn case(
     group: &mut BenchmarkGroup<'_, WallTime>,
     name: &str,
     pages: usize,
     features: Features,
     edited: &str,
+    renders: usize,
     edit: impl Fn(&str, char) -> String,
 ) {
     // The paginated index lists the guides, every fourth page, and is counted with its numbered pages.
@@ -92,8 +94,8 @@ fn case(
                 let start = Instant::now();
                 let rebuilt = rebuild_and_recycle(&mut session, &reported);
                 total += start.elapsed();
-                assert_eq!(rebuilt.stats.rendered, 1);
-                assert_eq!(rebuilt.stats.reused, total_pages - 1);
+                assert_eq!(rebuilt.stats.rendered, renders);
+                assert_eq!(rebuilt.stats.reused, total_pages - renders);
             }
             total
         });
@@ -109,6 +111,7 @@ fn serve_edit(c: &mut Criterion) {
         10_000,
         Features::default(),
         "content/guides/p00000.md",
+        1,
         |original, suffix| format!("{original}{suffix}"),
     );
     let generated = Features {
@@ -121,6 +124,7 @@ fn serve_edit(c: &mut Criterion) {
         0,
         generated,
         "data/people.toml",
+        1,
         |original, suffix| original.replacen("\"Desk 0\"", &format!("\"Desk 0{suffix}\""), 1),
     );
     let paginated = Features {
@@ -133,7 +137,20 @@ fn serve_edit(c: &mut Criterion) {
         10_000,
         paginated,
         "content/guides/p00000.md",
+        1,
         |original, suffix| format!("{original}{suffix}"),
+    );
+    // The guide's item changes, so the index page listing it waits for the built collection and renders too.
+    case(
+        &mut group,
+        "10000_pages_paginated_title",
+        10_000,
+        paginated,
+        "content/guides/p00000.md",
+        2,
+        |original, suffix| {
+            original.replacen("title: Page 0\n", &format!("title: Page 0{suffix}\n"), 1)
+        },
     );
     group.finish();
 }

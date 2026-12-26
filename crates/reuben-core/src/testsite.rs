@@ -342,6 +342,50 @@ mod tests {
         assert_eq!((rebuilt.stats.rendered, rebuilt.stats.reused), (1, 13));
     }
 
+    #[test]
+    fn a_guide_title_edit_renders_that_guide_and_the_list_page_showing_it() {
+        let tmp = TempDir::new().unwrap();
+        let features = Features {
+            paginate: NonZeroU32::new(2),
+            ..Features::default()
+        };
+        // Pages 0, 4 and 8 are the guides: two on the index's first page, one on its second.
+        generate_with(tmp.path(), 12, features).unwrap();
+        settle_all(tmp.path());
+        let options = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(tmp.path(), Default::default(), options);
+        assert_eq!(session.rebuild(&BTreeSet::new()).stats.rendered, 12 + 2);
+        for (guide, list) in [
+            ("p00000", "guides/index.html"),
+            ("p00008", "guides/page/2/index.html"),
+        ] {
+            let page = tmp.path().join(format!("content/guides/{guide}.md"));
+            let source = fs::read_to_string(&page).unwrap();
+            let title = format!(
+                "title: Page {}",
+                guide[1..].trim_start_matches('0').max("0")
+            );
+            assert!(source.contains(&title), "{source}");
+            fs::write(
+                &page,
+                source.replacen(&title, &format!("{title} edited"), 1),
+            )
+            .unwrap();
+            settle(&page);
+            let rebuilt = session.rebuild(&BTreeSet::from([page]));
+            assert_eq!(
+                (rebuilt.stats.rendered, rebuilt.stats.reused),
+                (2, 12),
+                "{guide}"
+            );
+            let (output, _) = rebuilt.result.as_ref().unwrap();
+            assert!(text(output, list).contains("edited</li>"), "{guide}");
+        }
+    }
+
     /// Dates `path` back, so it doesn't count as possibly saved again while the first rebuild read it.
     fn settle(path: &Path) {
         let file = fs::File::options().write(true).open(path).unwrap();
