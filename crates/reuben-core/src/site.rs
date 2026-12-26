@@ -28,7 +28,7 @@ use crate::frontmatter::{self, FrontMatter, GenerateSpec};
 use crate::ignore::Ignore;
 use crate::lastmod;
 use crate::layout::Layouts;
-use crate::links::{AnchorRequest, LinkProblem, PageIndex, Target};
+use crate::links::{AnchorRequest, Generator, LinkProblem, PageIndex, Target};
 use crate::output::{Output, OutputFile, Stage, check_out_dir, finish_atomic, prepare_staging};
 use crate::page::{Failed, PreBlock};
 use crate::redirects;
@@ -1059,12 +1059,21 @@ impl Site {
 
     /// Every Markdown page a link can name, drafts included but marked as excluded unless `drafts` is set.
     pub(crate) fn page_index(&self, drafts: bool) -> PageIndex {
-        let linkable =
-            |p: &&Page| p.kind == PageKind::Markdown && !p.from_static && p.generator.is_none();
+        let content = self.root.join("content");
+        let markdown = |p: &&Page| p.kind == PageKind::Markdown && !p.from_static;
+        let linkable = |p: &&Page| markdown(p) && p.generator.is_none();
+        let excluded = |p: &Page| p.draft_excluded && !drafts;
         let target = |p: &Page| Target {
             url: p.route.url.clone(),
-            excluded_draft: p.draft_excluded && !drafts,
+            excluded_draft: excluded(p),
         };
+        debug_assert!(
+            self.pages
+                .iter()
+                .filter(markdown)
+                .all(|p| content.join(&p.rel) == p.source),
+            "a content page's source is its path under content/"
+        );
         let generated: Vec<(PageKey, Target)> = self
             .pages
             .iter()
@@ -1078,6 +1087,38 @@ impl Site {
             .filter(linkable)
             .filter(|p| p.instance.is_none())
             .map(|p| (p.rel.clone(), target(p)));
+        // A generator's pages follow it in `self.pages`, in slug order, so its first built one is the example.
+        let generators = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| markdown(p) && p.generator.is_some())
+            .map(|(at, p)| {
+                let example = self.pages[at + 1..]
+                    .iter()
+                    .take_while(|made| made.source == p.source && made.instance.is_some())
+                    .find(|made| !excluded(made))
+                    .map(|made| made.route.url.clone());
+                let excluded_draft = excluded(p);
+                (
+                    p.rel.clone(),
+                    Generator {
+                        example,
+                        excluded_draft,
+                    },
+                )
+            });
+        let failed_generators = self
+            .failed_markdown
+            .iter()
+            .filter(|(_, generator)| *generator)
+            .map(|(rel, _)| {
+                let none = Generator {
+                    example: None,
+                    excluded_draft: false,
+                };
+                (rel.clone(), none)
+            });
         let failed = self
             .failed_markdown
             .iter()
@@ -1091,7 +1132,9 @@ impl Site {
                     },
                 )
             });
-        PageIndex::new(&self.root.join("content"), loaded.chain(failed)).with_generated(generated)
+        PageIndex::new(&content, loaded.chain(failed))
+            .with_generated(generated)
+            .with_generators(generators.chain(failed_generators))
     }
 
     /// A page's table of contents before blocks run and its summary, as other pages read them from its collection
@@ -1798,6 +1841,7 @@ impl Site {
                         .is_some_and(|ids| !ids.contains(&anchor.fragment));
                     let problem = || LinkProblem::NoAnchor {
                         target: index.rel_of(anchor.target.borrowed()).to_path_buf(),
+                        item: anchor.target.instance.clone(),
                         fragment: anchor.fragment.clone(),
                     };
                     if missing && anchor.plain {
@@ -1866,7 +1910,7 @@ impl Site {
                         checked += 1;
                     }
                     check::unbuilt_links(
-                        &e.page.source,
+                        e.page.key(),
                         &e.page.route.file,
                         &e.page.route.url,
                         &base,
@@ -2468,7 +2512,7 @@ impl Site {
                     .layout
                     .as_deref()
                     .or_else(|| collections::layout_of(&page.rel, &self.config));
-                let tree = check::tree_pass(&page.source, &page.rules, &doc, &outputs);
+                let tree = check::tree_pass(page.key(), &page.rules, &doc, &outputs);
                 (
                     html::render_opts(&doc, &html::HtmlOptions::from(&self.config.markdown)),
                     scope,
@@ -2884,7 +2928,7 @@ fn check_html(
         };
     }
     let report = check::html_pass(
-        &page.source,
+        page.key(),
         &page.route.file,
         html,
         &page.rules,
@@ -4970,13 +5014,7 @@ mod tests {
         page.kind = PageKind::Markdown;
         page.rules = rules;
         let html = "<html><body><p id=a></p><p id=a></p><input><a href=\"/x/\">x</a></body></html>";
-        let full = check::html_pass(
-            &page.source,
-            &page.route.file,
-            html,
-            &rules,
-            &HashSet::new(),
-        );
+        let full = check::html_pass(page.key(), &page.route.file, html, &rules, &HashSet::new());
         let skipped = check_html(&page, html, None, Vec::new(), false);
         assert_eq!(*skipped.findings, full.findings);
         assert_eq!(*skipped.links, full.links);
@@ -5306,7 +5344,10 @@ mod tests {
             .iter()
             .map(|e| match &e.kind {
                 ErrorKind::Link {
-                    problem: LinkProblem::NoAnchor { target, fragment },
+                    problem:
+                        LinkProblem::NoAnchor {
+                            target, fragment, ..
+                        },
                     ..
                 } => (
                     e.path.clone(),

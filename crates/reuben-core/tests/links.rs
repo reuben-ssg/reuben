@@ -724,3 +724,115 @@ fn a_quoted_attribute_left_open_at_the_end_doesnt_stop_the_build() {
         let _ = build(&tmp);
     }
 }
+
+const TEAM: (&str, &str) = (
+    "data/team.toml",
+    "[alice]\nname = \"Alice\"\n\n[bob]\nname = \"Bob\"\n",
+);
+
+/// A page for each member of `data.team` at `/team/<slug>/`, with a heading named after the member.
+fn member(body: &str) -> String {
+    format!(
+        "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n---\n{{{{ markdown(\"## \" + item.name) }}}}\n\n{body}\n"
+    )
+}
+
+#[test]
+fn plain_links_to_a_generated_page_resolve_and_check_its_own_anchors() {
+    let tmp = site_of(&[
+        TEAM,
+        ("content/team/member.md", &member("")),
+        (
+            "content/index.md",
+            &page(
+                "[a](/team/alice/)\n\n[a](/team/alice/#alice)\n\n[b](/team/bob/#bob)\n\n[no](/team/alice/#bob)",
+            ),
+        ),
+    ]);
+    let report = build_report(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert_eq!(
+        link_target_findings(&report),
+        [(
+            10,
+            1,
+            "links to `#bob` on `team/member.md` (item \"alice\"), which has no such id"
+                .to_string()
+        )],
+        "{:#?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.rule != Rule::LinkTarget || f.location.is_some()),
+        "{:#?}",
+        report.findings
+    );
+}
+
+#[test]
+fn a_link_on_a_generated_page_to_its_own_anchor_is_checked_against_that_page() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &member("[me](/team/alice/#alice)"),
+        ),
+    ]);
+    let report = build_report(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let found: Vec<(Option<&str>, &str)> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::LinkTarget)
+        .map(|f| (f.instance.as_deref(), f.message.as_str()))
+        .collect();
+    assert_eq!(found, [], "{:#?}", report.findings);
+}
+
+#[test]
+fn a_source_link_to_a_generate_file_says_it_has_no_page_of_its_own() {
+    let tmp = site_of(&[
+        TEAM,
+        ("content/team/member.md", &member("")),
+        (
+            "content/team/index.md",
+            &page("[r](member.md) [s](@/team/member.md#x)"),
+        ),
+        ("data/none.toml", ""),
+        (
+            "content/empty.md",
+            "---\ntitle: E\ngenerate:\n  from: data.none\n  address: /none/:slug/\n---\nx\n",
+        ),
+        ("content/other.md", &page("[e](empty.md)")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let messages: Vec<String> = failure
+        .errors
+        .iter()
+        .filter(|e| matches!(e.kind, ErrorKind::Link { .. }))
+        .map(|e| {
+            let path = e.path.strip_prefix(tmp.path()).unwrap().to_string_lossy();
+            format!("{path}: {}", e.kind)
+        })
+        .collect();
+    let makes = "makes pages but has no page of its own";
+    let team = "content/team/index.md: ";
+    assert_eq!(messages.len(), 3, "{messages:#?}");
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.starts_with(team)
+                && m.contains(&format!("`team/member.md`, which {makes}"))
+                && m.contains("such as `/team/alice/`"))
+            .count(),
+        2,
+        "{messages:#?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.starts_with("content/other.md: ")
+            && m.contains(&format!("`empty.md`, which {makes}"))
+            && !m.contains("such as")),
+        "{messages:#?}"
+    );
+}

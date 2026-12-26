@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::doc::{Document, Fill, Node, NodeKind, Span};
+use crate::error::Item;
 use crate::incremental::record::{self, LinkSeen};
 use crate::site::{PageKey, PageKeyRef};
 
@@ -45,8 +46,19 @@ pub enum LinkProblem {
     OutsideContent { link: String },
     #[error("link `{link}` must name a .md file")]
     NotMarkdown { link: String },
-    #[error("links to `#{fragment}` on `{}`, which has no such id", slashed(.target))]
-    NoAnchor { target: PathBuf, fragment: String },
+    #[error("links to `{}`, which makes pages but has no page of its own; link to the address of a page it makes{}", slashed(.target), such_as(.example))]
+    Generator {
+        target: PathBuf,
+        /// The address of one of the pages it makes, when it makes any.
+        example: Option<String>,
+    },
+    #[error("links to `#{fragment}` on `{}`{}, which has no such id", slashed(.target), Item(.item.as_deref()))]
+    NoAnchor {
+        target: PathBuf,
+        /// The target's item, when it is one of several pages built from `target`.
+        item: Option<Box<str>>,
+        fragment: String,
+    },
 }
 
 fn slashed(path: &Path) -> String {
@@ -54,6 +66,13 @@ fn slashed(path: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+fn such_as(example: &Option<String>) -> String {
+    example
+        .as_ref()
+        .map(|url| format!(", such as `{url}`"))
+        .unwrap_or_default()
 }
 
 fn did_you_mean(suggestion: &Option<PathBuf>) -> String {
@@ -68,6 +87,14 @@ fn did_you_mean(suggestion: &Option<PathBuf>) -> String {
 pub struct Target {
     /// The site-relative route URL.
     pub url: String,
+    pub excluded_draft: bool,
+}
+
+/// A file that makes pages from its source instead of being one, keyed elsewhere by its path under `content/`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Generator {
+    /// The URL of the first page it makes that is built, if any is.
+    pub example: Option<String>,
     pub excluded_draft: bool,
 }
 
@@ -164,6 +191,8 @@ pub struct PageIndex {
     /// The pages built from one item of their source, in key order. A source link names a file, never one of these,
     /// but a plain URL can.
     generated: Vec<(PageKey, Target)>,
+    /// The files that make pages instead of being one, which a source link may name only to be told so.
+    generators: BTreeMap<PathBuf, Generator>,
     /// Built by the first plain link that carries a `#fragment`, so a site without one never pays for it.
     by_url: OnceLock<HashMap<String, PageKey>>,
 }
@@ -175,6 +204,7 @@ impl PageIndex {
             content: content.to_path_buf(),
             pages: entries.into_iter().collect(),
             generated: Vec::new(),
+            generators: BTreeMap::new(),
             by_url: OnceLock::new(),
         }
     }
@@ -183,6 +213,16 @@ impl PageIndex {
     pub(crate) fn with_generated(mut self, mut generated: Vec<(PageKey, Target)>) -> Self {
         generated.sort_by(|a, b| a.0.cmp(&b.0));
         self.generated = generated;
+        self
+    }
+
+    /// The index with `generators`, the files that make pages instead of being one, each by its path under
+    /// `content/`.
+    pub(crate) fn with_generators(
+        mut self,
+        generators: impl IntoIterator<Item = (PathBuf, Generator)>,
+    ) -> Self {
+        self.generators = generators.into_iter().collect();
         self
     }
 
@@ -264,18 +304,26 @@ impl PageIndex {
         }
         let target: PathBuf = parts.iter().collect();
         let found = self.pages.get(&target);
-        let suggestion = found.is_none().then(|| self.suggest(&target)).flatten();
+        let generator = self.generators.get(&target);
+        let suggestion = (found.is_none() && generator.is_none())
+            .then(|| self.suggest(&target))
+            .flatten();
         if record::recording() {
-            record::note_link(&target, LinkSeen::new(found, suggestion.clone()));
+            record::note_link(&target, LinkSeen::new(found, generator, suggestion.clone()));
         }
-        match found {
-            Some(t) if t.excluded_draft => Err(LinkProblem::Draft { target }),
-            Some(t) => Ok(Resolved {
+        match (found, generator) {
+            (Some(t), _) if t.excluded_draft => Err(LinkProblem::Draft { target }),
+            (Some(t), _) => Ok(Resolved {
                 route_url: t.url.clone(),
                 target,
                 suffix: link.suffix.clone(),
             }),
-            None => Err(LinkProblem::Missing { target, suggestion }),
+            (None, Some(g)) if g.excluded_draft => Err(LinkProblem::Draft { target }),
+            (None, Some(g)) => Err(LinkProblem::Generator {
+                target,
+                example: g.example.clone(),
+            }),
+            (None, None) => Err(LinkProblem::Missing { target, suggestion }),
         }
     }
 
@@ -324,7 +372,13 @@ impl PageIndex {
     /// What a link to `rel` sees now, to compare with what an earlier render's link saw.
     pub(crate) fn seen(&self, rel: &Path) -> LinkSeen {
         let found = self.pages.get(rel);
-        LinkSeen::new(found, found.is_none().then(|| self.suggest(rel)).flatten())
+        let generator = self.generators.get(rel);
+        let missing = found.is_none() && generator.is_none();
+        LinkSeen::new(
+            found,
+            generator,
+            missing.then(|| self.suggest(rel)).flatten(),
+        )
     }
 
     fn suggest(&self, target: &Path) -> Option<PathBuf> {
@@ -926,10 +980,38 @@ mod tests {
         assert_eq!(
             LinkProblem::NoAnchor {
                 target: PathBuf::from("a/b.md"),
+                item: None,
                 fragment: "zz".into()
             }
             .to_string(),
             "links to `#zz` on `a/b.md`, which has no such id"
+        );
+        assert_eq!(
+            LinkProblem::NoAnchor {
+                target: PathBuf::from("a/b.md"),
+                item: Some("x".into()),
+                fragment: "zz".into()
+            }
+            .to_string(),
+            "links to `#zz` on `a/b.md` (item \"x\"), which has no such id"
+        );
+        assert_eq!(
+            LinkProblem::Generator {
+                target: PathBuf::from("team/member.md"),
+                example: Some("/team/alice/".into()),
+            }
+            .to_string(),
+            "links to `team/member.md`, which makes pages but has no page of its own; link to the address of a page \
+             it makes, such as `/team/alice/`"
+        );
+        assert_eq!(
+            LinkProblem::Generator {
+                target: PathBuf::from("team/member.md"),
+                example: None,
+            }
+            .to_string(),
+            "links to `team/member.md`, which makes pages but has no page of its own; link to the address of a page \
+             it makes"
         );
     }
 }

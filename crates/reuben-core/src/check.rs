@@ -149,8 +149,13 @@ pub struct TreeReport {
     pub has_h1: bool,
 }
 
-/// Runs the tree-pass rules over a page's final body tree.
-pub fn tree_pass(source: &Path, rules: &RuleSet, doc: &Document, outputs: &[Output]) -> TreeReport {
+/// Runs the tree-pass rules over the final body tree of `page`.
+pub fn tree_pass(
+    page: PageKeyRef<'_>,
+    rules: &RuleSet,
+    doc: &Document,
+    outputs: &[Output],
+) -> TreeReport {
     let items = tree_items(doc, outputs);
     let has_h1 = items
         .iter()
@@ -173,8 +178,8 @@ pub fn tree_pass(source: &Path, rules: &RuleSet, doc: &Document, outputs: &[Outp
     let findings = check_tree(&items, rules)
         .into_iter()
         .map(|f| Finding {
-            path: source.to_path_buf(),
-            instance: None,
+            path: page.source.to_path_buf(),
+            instance: page.instance.map(Box::from),
             location: Some(f.at.span),
             rule: f.rule,
             message: f.message,
@@ -197,23 +202,23 @@ pub struct HtmlReport {
     pub ids: HashSet<String>,
 }
 
-/// Runs the HTML-pass rules over a page's finished HTML. `built` is the output file the HTML is written to.
+/// Runs the HTML-pass rules over the finished HTML of `page`. `built` is the output file the HTML is written to.
 pub fn html_pass(
-    source: &Path,
+    page: PageKeyRef<'_>,
     built: &Path,
     html: &str,
     rules: &RuleSet,
     reported_ids: &HashSet<String>,
 ) -> HtmlReport {
     #[cfg(test)]
-    HTML_SCANS.lock().unwrap().push(source.to_path_buf());
+    HTML_SCANS.lock().unwrap().push(page.source.to_path_buf());
     let report = check_page(html, rules, reported_ids);
     let findings = report
         .findings
         .into_iter()
         .map(|f| Finding {
-            path: source.to_path_buf(),
-            instance: None,
+            path: page.source.to_path_buf(),
+            instance: page.instance.map(Box::from),
             location: None,
             rule: f.rule,
             message: f.message,
@@ -258,11 +263,11 @@ pub fn base_path(base_url: &str) -> String {
     out
 }
 
-/// A `link-target` finding for each of a page's links that no built file answers.
+/// A `link-target` finding for each of the links of `page` that no built file answers.
 /// `page_url` is the page's URL without the base path; `built_exists` says whether an output file exists, and
 /// `redirected` gives the URL of the page an output file redirects to, which a link should name instead.
 pub fn unbuilt_links<'r>(
-    source: &Path,
+    page: PageKeyRef<'_>,
     built: &Path,
     page_url: &str,
     base_path: &str,
@@ -306,8 +311,8 @@ pub fn unbuilt_links<'r>(
                 }
             };
             Some(Finding {
-                path: source.to_path_buf(),
-                instance: None,
+                path: page.source.to_path_buf(),
+                instance: page.instance.map(Box::from),
                 location: None,
                 rule: Rule::LinkTarget,
                 message,
@@ -807,7 +812,10 @@ mod tests {
         ];
         let built = ["2019/hello.html", "blog/hello/index.html", "index.html"];
         let found = unbuilt_links(
-            Path::new("content/index.md"),
+            PageKeyRef {
+                source: Path::new("content/index.md"),
+                instance: None,
+            },
             Path::new("index.html"),
             "/",
             "/",

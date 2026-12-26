@@ -468,7 +468,7 @@ fn a_date_prefixed_generate_file_gets_no_dated_warning() {
 }
 
 #[test]
-fn a_source_link_to_a_generate_file_gets_no_made_up_address() {
+fn a_source_link_to_a_generate_file_says_it_makes_pages() {
     for member in [
         generator("/team/:slug/", ""),
         // A file that fails to load as a generator is no page either.
@@ -488,7 +488,10 @@ fn a_source_link_to_a_generate_file_gets_no_made_up_address() {
                 .errors
                 .iter()
                 .any(|e| e.path.ends_with("content/index.md")
-                    && matches!(e.kind, ErrorKind::Link { .. })),
+                    && matches!(e.kind, ErrorKind::Link { .. })
+                    && e.kind.to_string().contains(
+                        "`team/member.md`, which makes pages but has no page of its own"
+                    )),
             "{:#?}",
             failure.errors
         );

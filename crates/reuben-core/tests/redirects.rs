@@ -1235,3 +1235,38 @@ fn an_alias_of_a_static_index_files_other_form_is_an_error() {
     ]);
     build(&tmp).unwrap();
 }
+
+#[test]
+fn an_alias_of_a_generated_pages_address_is_the_clash_error_naming_its_item() {
+    let tmp = site_of(&[
+        ("data/team.toml", "[alice]\n\n[bob]\n"),
+        (
+            "content/team/member.md",
+            &fm("generate:\n  from: data.team\n  address: /team/:slug/", "m"),
+        ),
+        (
+            "content/about.md",
+            &fm("aliases: [/team/bob/, /team/bob]", "a"),
+        ),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let shown: Vec<String> = errors
+        .iter()
+        .map(|e| {
+            let path = e.path.strip_prefix(tmp.path()).unwrap().display();
+            let kind = e
+                .kind
+                .to_string()
+                .replace(&*tmp.path().to_string_lossy(), "");
+            format!("{path}: {kind}")
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "content/about.md: redirects from `/team/bob/`, but /content/team/member.md (item \"bob\") builds to that file or to a folder clashing with it",
+            "content/about.md: redirects from `/team/bob`, but /content/team/member.md (item \"bob\") is at its other form, and hosts send it there",
+        ],
+        "{errors:#?}"
+    );
+}

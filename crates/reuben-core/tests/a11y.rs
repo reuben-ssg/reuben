@@ -511,3 +511,44 @@ fn include_file_output_names_the_include_line() {
         ]
     );
 }
+
+#[test]
+fn each_generated_page_is_checked_and_named_by_its_item() {
+    let tmp = site(&[
+        ("data/team.toml", "[alice]\n[bob]\n"),
+        (
+            "layouts/bare.html",
+            "<html><body>{{ content }}</body></html>\n",
+        ),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\nlayout: bare.html\ngenerate:\n  from: data.team\n  address: /team/:slug/\n---\n![](/a.png)\n\n[Gone](/nope/)\n",
+        ),
+        ("static/a.png", "png"),
+    ]);
+    let all = findings(&tmp);
+    let shown: Vec<(String, Option<&str>, Rule)> = all
+        .iter()
+        .map(|f| (names(&f.path), f.instance.as_deref(), f.rule))
+        .collect();
+    let mut expected = Vec::new();
+    for item in ["alice", "bob"] {
+        for rule in [
+            Rule::ImgAlt,
+            Rule::HtmlLang,
+            Rule::PageTitle,
+            Rule::SingleH1,
+            Rule::MainLandmark,
+            Rule::LinkTarget,
+        ] {
+            expected.push(("member.md".to_string(), Some(item), rule));
+        }
+    }
+    let mut sorted = shown.clone();
+    sorted.sort_by_key(|(_, item, rule)| (*item, rule.id()));
+    expected.sort_by_key(|(_, item, rule)| (*item, rule.id()));
+    assert_eq!(sorted, expected, "{all:#?}");
+    // A page's findings are a run of the list, in page order.
+    let items: Vec<Option<&str>> = shown.iter().map(|(_, item, _)| *item).collect();
+    assert!(items.is_sorted(), "{all:#?}");
+}

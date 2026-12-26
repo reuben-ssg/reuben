@@ -119,3 +119,51 @@ fn sitemap_uses_each_pages_form() {
     assert!(locs.contains(&"https://e.x/blog/hello"), "{locs:?}");
     assert!(locs.contains(&"https://e.x/x/"), "{locs:?}");
 }
+
+#[test]
+fn sitemap_lists_every_generated_page_with_its_files_date() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("sitemap = true\nbase_url = \"https://x.dev/\"\n")
+        .unwrap();
+    tmp.child("data/team.toml")
+        .write_str("[alice]\n\n[bob]\n")
+        .unwrap();
+    tmp.child("content/index.md")
+        .write_str(&page("Home", ""))
+        .unwrap();
+    let member = tmp.child("content/team/member.md");
+    member
+        .write_str(&page(
+            "Member",
+            "generate:\n  from: data.team\n  address: /team/:slug/\n",
+        ))
+        .unwrap();
+    // 2001-02-03, so the generated pages' date can only be their file's.
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_201_600);
+    fs::File::options()
+        .write(true)
+        .open(member.path())
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap();
+    let xml = fs::read_to_string(tmp.path().join("dist/sitemap.xml")).unwrap();
+    let entries: Vec<&str> = xml.split("<url>").skip(1).collect();
+    assert_eq!(entries.len(), 3, "{xml}");
+    for url in ["https://x.dev/team/alice/", "https://x.dev/team/bob/"] {
+        let entry = entries
+            .iter()
+            .find(|e| e.contains(&format!("<loc>{url}</loc>")))
+            .unwrap_or_else(|| panic!("no {url} in {xml}"));
+        assert!(entry.contains("<lastmod>2001-02-03</lastmod>"), "{xml}");
+    }
+    assert!(!xml.contains("member"), "{xml}");
+}
