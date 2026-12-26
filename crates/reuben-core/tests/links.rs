@@ -870,3 +870,60 @@ fn a_source_link_to_a_generate_file_offers_an_address_with_the_base_path() {
         report.findings
     );
 }
+
+/// A list of three pages over `data.nums`, each with a heading of its number, so page `n` has the id `page-n`.
+const NUMS: (&str, &str) = ("data/nums.toml", "list = [1, 2, 3]\n");
+
+fn numbered_list(body: &str) -> String {
+    format!(
+        "---\ntitle: T\npaginate:\n  from: data.nums.list\n  size: 1\n---\n{{{{ markdown(\"## Page \" + pager.number) }}}}\n\n{body}\n"
+    )
+}
+
+#[test]
+fn plain_links_to_a_numbered_page_resolve_and_check_its_own_ids() {
+    let tmp = site_of(&[
+        NUMS,
+        ("content/blog/index.md", &numbered_list("")),
+        (
+            "content/index.md",
+            &page(
+                "[a](/blog/page/2/)\n\n[a](/blog/page/2/#page-2)\n\n[b](/blog/page/3/#page-3)\n\n[no](/blog/page/2/#page-3)\n\n[one](@/blog/index.md#page-1)",
+            ),
+        ),
+    ]);
+    let report = build_report(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert_eq!(
+        link_target_findings(&report),
+        [(
+            10,
+            1,
+            "links to `#page-3` on `blog/index.md` (page 2), which has no such id".to_string()
+        )],
+        "{:#?}",
+        report.findings
+    );
+    // A source link to the file is its page 1.
+    let html = built(&tmp, "index.html");
+    assert!(html.contains("href=\"/blog/#page-1\""), "{html}");
+}
+
+#[test]
+fn a_link_on_a_numbered_page_to_its_own_id_is_checked_against_that_page() {
+    let tmp = site_of(&[
+        NUMS,
+        (
+            "content/blog/index.md",
+            &numbered_list("[me](/blog/page/2/#page-2)"),
+        ),
+    ]);
+    let report = build_report(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let found: Vec<(Option<InstanceRef>, &str)> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::LinkTarget)
+        .map(|f| (f.page().instance, f.message.as_str()))
+        .collect();
+    // Every page links to page 2's id, which page 2 has though pages 1 and 3 don't.
+    assert_eq!(found, [], "{:#?}", report.findings);
+}

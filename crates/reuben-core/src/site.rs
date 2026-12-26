@@ -1805,6 +1805,19 @@ impl Site {
                     name(p),
                 ));
             }
+            // Only the default address says where a paginated file's pages 2 onwards were under an alias.
+            if let Some(pager) = &p.pager
+                && pager.number == NonZeroU32::MIN
+                && pager.set.spec.address.is_some()
+                && !r.aliases.is_empty()
+                && pager.set.split(opts.drafts).pages > NonZeroU32::MIN
+            {
+                warnings.push(format!(
+                    "{} has `aliases` and its own `paginate.address`, so only page 1 gets a redirect; \
+                     pages 2 onwards get none",
+                    name(p),
+                ));
+            }
             // An alias or previous address that is the page's own file only as macOS or Windows reads it gets no
             // redirect: its page would replace the page there, and a rule could send the page to itself on a host
             // that ignores case.

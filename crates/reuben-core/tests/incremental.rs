@@ -2298,7 +2298,7 @@ fn paged_blog() -> Vec<(&'static str, &'static str)> {
             "content/blog/index.md",
             "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\n\
              [{{ pager.number }}/{{ pager.count }}/{{ pager.total }}/{{ pager.last }}: \
-             {{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}]\n",
+             {{ pager.items.reduce(|s, p| s + p.title + p.draft + \",\", \"\") }}]\n",
         ),
         ("content/blog/a.md", "---\ntitle: A\n---\nA.\n"),
         ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
@@ -2313,22 +2313,49 @@ fn toggling_a_members_draft_moves_the_paginated_pages_items() {
     for drafts in [false, true] {
         let mut h = Harness::with(&paged_blog(), drafts);
         let page2 = h.built("blog/page/2/index.html").unwrap();
-        assert!(page2.contains("[2/3/5//blog/page/3/: C,D,]"), "{page2}");
+        assert!(
+            page2.contains("[2/3/5//blog/page/3/: Cfalse,Dfalse,]"),
+            "{page2}"
+        );
         h.edit("content/blog/b.md", "title: B", "title: B\ndraft: true");
         h.rebuild();
+        let page1 = h.built("blog/index.html").unwrap();
         let page2 = h.built("blog/page/2/index.html").unwrap();
         let page3 = h.built("blog/page/3/index.html");
         if drafts {
-            assert!(page2.contains("[2/3/5//blog/page/3/: C,D,]"), "{page2}");
+            // B stays listed, now as a draft, so only a page 1 rendered again shows it.
+            assert!(
+                page1.contains("[1/3/5//blog/page/3/: Afalse,Btrue,]"),
+                "{page1}"
+            );
+            assert!(
+                page2.contains("[2/3/5//blog/page/3/: Cfalse,Dfalse,]"),
+                "{page2}"
+            );
             assert!(page3.is_some());
         } else {
-            assert!(page2.contains("[2/2/4//blog/page/2/: D,E,]"), "{page2}");
+            assert!(
+                page1.contains("[1/2/4//blog/page/2/: Afalse,Cfalse,]"),
+                "{page1}"
+            );
+            assert!(
+                page2.contains("[2/2/4//blog/page/2/: Dfalse,Efalse,]"),
+                "{page2}"
+            );
             assert!(page3.is_none());
         }
         h.edit("content/blog/b.md", "\ndraft: true", "");
         h.rebuild();
+        let page1 = h.built("blog/index.html").unwrap();
+        assert!(
+            page1.contains("[1/3/5//blog/page/3/: Afalse,Bfalse,]"),
+            "{page1}"
+        );
         let page2 = h.built("blog/page/2/index.html").unwrap();
-        assert!(page2.contains("[2/3/5//blog/page/3/: C,D,]"), "{page2}");
+        assert!(
+            page2.contains("[2/3/5//blog/page/3/: Cfalse,Dfalse,]"),
+            "{page2}"
+        );
         assert!(h.built("blog/page/3/index.html").is_some());
     }
 }

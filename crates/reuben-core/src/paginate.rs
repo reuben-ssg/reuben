@@ -17,7 +17,7 @@ use crate::frontmatter::{PaginateSpec, Source};
 use crate::generate::{Item, collection, with_list};
 use crate::route::{Route, route_for_address};
 use crate::script::collection::Collection;
-use crate::site::{InstanceId, Page, PagerRef, check_file_names};
+use crate::site::{InstanceId, Page, PageRedirects, PagerRef, check_file_names, same_file};
 
 /// What every page of one paginated file shares: its list and how it splits, in a build with drafts and one without.
 #[derive(Debug)]
@@ -37,7 +37,8 @@ pub(crate) struct PagerSet {
     /// because a draft member gives them items.
     pub draft_excluded: bool,
     /// Where a collection source's built list holds the file's own item, in a build without drafts and one with
-    /// them, found by the first page that renders so the others needn't search the list.
+    /// them, found by the first page that renders so the others needn't search the list. A set lives for one load,
+    /// whose memberships are fixed, so a file whose item isn't in the list stays out of it for the set's life.
     own_item: [OnceLock<Option<usize>>; 2],
 }
 
@@ -88,7 +89,7 @@ impl PagerRef {
     /// is `path`: a list never lists itself.
     pub(crate) fn value(&self, path: &str, collections: &Map, drafts: bool) -> Map {
         let set = &*self.set;
-        let split = if drafts { set.drafts } else { set.published };
+        let split = set.split(drafts);
         let count = split.pages.get() as usize;
         let number = self.number.get() as usize;
         let size = set.spec.size.get() as usize;
@@ -137,8 +138,15 @@ impl PagerRef {
 }
 
 impl PagerSet {
+    /// The split in a build with or without `drafts`.
+    pub(crate) fn split(&self, drafts: bool) -> Split {
+        if drafts { self.drafts } else { self.published }
+    }
+
     /// Where `list`, a collection source's built items, holds the file's own item, whose `path` is `path`. The place
     /// found first is checked before it is used again, and the list searched afresh if it no longer holds the item.
+    /// That the item isn't in the list is trusted without a search: whether the file is a member is fixed when the
+    /// set is made at load, and the set doesn't outlive that load.
     fn own_item(&self, list: &Array, path: &str, drafts: bool) -> Option<usize> {
         let search = || list.iter().position(|item| is_at(item, path));
         let cell = &self.own_item[usize::from(drafts)];
@@ -312,7 +320,14 @@ pub(crate) fn expand(
     });
     let made = routes
         .into_iter()
-        .map(|(number, route)| numbered(page, &set, number, route))
+        .map(|(number, route)| {
+            let redirects = spec
+                .address
+                .is_none()
+                .then(|| numbered_aliases(page, number, config.trailing_slash))
+                .flatten();
+            numbered(page, &set, number, route, redirects)
+        })
         .collect();
     let first = PagerRef {
         set,
@@ -321,9 +336,44 @@ pub(crate) fn expand(
     Some((first, made, errors))
 }
 
-/// Page `number` of `page`'s file: a copy of `page` at `route`, sharing its parts. It shows the collections `page`
-/// is in without being an item of any, and a page past those a build without drafts has is a draft.
-fn numbered(page: &Page, set: &Arc<PagerSet>, number: NonZeroU32, route: Route) -> Page {
+/// Page `number`'s redirects under the default address: from each alias of page 1 the address page `number` had when
+/// the list was there, so a list that moved keeps every page's address. Each is the page's own, so a page that only
+/// a build with drafts has takes its redirects with it. `None` without aliases, and without an alias that numbers:
+/// one ending in `.html`, like such a page 1, has no default address for its pages.
+fn numbered_aliases(
+    page: &Page,
+    number: NonZeroU32,
+    trailing_slash: bool,
+) -> Option<Box<PageRedirects>> {
+    let aliases: Box<[Box<str>]> = page
+        .redirects
+        .as_deref()?
+        .aliases
+        .iter()
+        // An alias that is page 1's own file in some spelling redirects nothing, as page 1 is warned of.
+        .filter(|alias| !same_file(&route_for_address(alias).file, &page.route.file))
+        .filter_map(|alias| default_url(alias, number, trailing_slash))
+        .map(String::into_boxed_str)
+        .collect();
+    (!aliases.is_empty()).then(|| {
+        Box::new(PageRedirects {
+            aliases,
+            prev: None,
+            prev_unknown: None,
+        })
+    })
+}
+
+/// Page `number` of `page`'s file: a copy of `page` at `route`, sharing its parts, with `redirects` of its own. It
+/// shows the collections `page` is in without being an item of any, and a page past those a build without drafts has
+/// is a draft.
+fn numbered(
+    page: &Page,
+    set: &Arc<PagerSet>,
+    number: NonZeroU32,
+    route: Route,
+    redirects: Option<Box<PageRedirects>>,
+) -> Page {
     Page {
         kind: page.kind,
         from_static: page.from_static,
@@ -336,9 +386,9 @@ fn numbered(page: &Page, set: &Arc<PagerSet>, number: NonZeroU32, route: Route) 
         scripts: Arc::clone(&page.scripts),
         route,
         slug: page.slug.clone(),
-        // The file's 0.6 URL and its redirects are page 1's.
+        // The file's 0.6 URL and its `prev_address` are page 1's.
         dated: false,
-        redirects: None,
+        redirects,
         front_matter_sources: Arc::clone(&page.front_matter_sources),
         draft_excluded: page.draft_excluded || number > set.published.pages,
         memberships: page.memberships.names_only(),
@@ -357,8 +407,8 @@ fn numbered(page: &Page, set: &Arc<PagerSet>, number: NonZeroU32, route: Route) 
     }
 }
 
-/// Where page `number` is when `paginate.address` doesn't say: under page 1's URL, in its form. `None` for a page 1
-/// URL ending in `.html`, which has no form to follow.
+/// Where page `number` is when `paginate.address` doesn't say: under `page_one`, page 1's URL or one it had, in its
+/// form. `None` for one ending in `.html`, which has no form to follow.
 fn default_url(page_one: &str, number: NonZeroU32, trailing_slash: bool) -> Option<String> {
     if page_one == "/" {
         // The home page is at `/` whatever the setting, so the setting gives the form.

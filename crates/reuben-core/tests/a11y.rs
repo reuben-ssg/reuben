@@ -552,3 +552,45 @@ fn each_generated_page_is_checked_and_named_by_its_item() {
     let items: Vec<Option<InstanceRef>> = shown.iter().map(|(_, item, _)| *item).collect();
     assert!(items.is_sorted(), "{all:#?}");
 }
+
+#[test]
+fn each_numbered_page_is_checked_and_named_by_its_number() {
+    let tmp = site(&[
+        ("data/nums.toml", "list = [1, 2, 3]\n"),
+        (
+            "layouts/bare.html",
+            "<html><body>{{ content }}</body></html>\n",
+        ),
+        (
+            "content/list.md",
+            "---\ntitle: T\nlayout: bare.html\npaginate:\n  from: data.nums.list\n  size: 1\n---\n![](/a.png)\n\n[Gone](/nope/)\n",
+        ),
+        ("static/a.png", "png"),
+    ]);
+    let all = findings(&tmp);
+    let shown: Vec<(String, Option<InstanceRef>, Rule)> = all
+        .iter()
+        .map(|f| (names(&f.path), f.page().instance, f.rule))
+        .collect();
+    let mut expected = Vec::new();
+    for page in [None, Some(2), Some(3)] {
+        let instance = page.map(|n| InstanceRef::Page(std::num::NonZeroU32::new(n).unwrap()));
+        for rule in [
+            Rule::ImgAlt,
+            Rule::HtmlLang,
+            Rule::PageTitle,
+            Rule::SingleH1,
+            Rule::MainLandmark,
+            Rule::LinkTarget,
+        ] {
+            expected.push(("list.md".to_string(), instance, rule));
+        }
+    }
+    let mut sorted = shown.clone();
+    sorted.sort_by_key(|(_, page, rule)| (*page, rule.id()));
+    expected.sort_by_key(|(_, page, rule)| (*page, rule.id()));
+    assert_eq!(sorted, expected, "{all:#?}");
+    // A page's findings are a run of the list, in page order.
+    let pages: Vec<Option<InstanceRef>> = shown.iter().map(|(_, page, _)| *page).collect();
+    assert!(pages.is_sorted(), "{all:#?}");
+}
