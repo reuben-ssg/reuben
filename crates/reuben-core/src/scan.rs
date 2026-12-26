@@ -535,7 +535,8 @@ fn groups(site: &Site) -> Vec<Group<'_>> {
     let mut groups: Vec<Group<'_>> = site
         .pages
         .iter()
-        .filter(|p| !p.from_static && p.source.starts_with(&content))
+        // A generated page's code is its generator's, which is in the pages too.
+        .filter(|p| !p.from_static && p.instance.is_none() && p.source.starts_with(&content))
         .map(Group::Page)
         .collect();
     // Pages in one folder share their folder scripts, so each is one group however many pages run it.
@@ -1120,6 +1121,25 @@ mod tests {
         assert_eq!(again.reads, scan.reads);
         let second = cache.entry(&[root.join("content/p.md"), root.join("content/p.rhai")]);
         assert!(std::sync::Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+    }
+
+    #[test]
+    fn a_generate_file_is_scanned_once_however_many_pages_it_makes() {
+        let tmp = site_dir(&[
+            ("data/team.toml", "[alice]\n\n[bob]\n\n[carol]\n"),
+            (
+                "content/team/member.md",
+                "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n---\n{{ page.titel }}\n",
+            ),
+            ("content/team/member.rhai", "let x = page.colour;\n"),
+        ]);
+        let s = Site::load(tmp.path()).unwrap();
+        assert_eq!(s.pages.len(), 4);
+        let cache = ScanCache::new();
+        let scan = cache.scan(&s, &Pool::new(None));
+        assert_eq!(cache.groups_scanned(), 1);
+        let names: Vec<&str> = scan.reads.values().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["titel", "colour"]);
     }
 
     #[test]
