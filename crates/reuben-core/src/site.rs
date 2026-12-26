@@ -1685,7 +1685,9 @@ impl Site {
                             }
                     })
                     .collect();
-                let sources: Vec<&Path> = listed.iter().map(|p| p.source.as_path()).collect();
+                let mut sources: Vec<&Path> = listed.iter().map(|p| p.source.as_path()).collect();
+                // The pages of a generate file share its source and follow one another.
+                sources.dedup();
                 let dates = match session {
                     Some(session) => session.git.source_dates(&self.root, &sources),
                     None => lastmod::source_dates(&self.root, &sources),

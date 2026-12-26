@@ -167,3 +167,26 @@ fn sitemap_lists_every_generated_page_with_its_files_date() {
     }
     assert!(!xml.contains("member"), "{xml}");
 }
+
+#[test]
+fn each_generated_page_is_listed_with_its_generators_date() {
+    let (tmp, _) = build(
+        "sitemap = true\nbase_url = \"https://x.dev/\"\n",
+        &[
+            ("data/team.toml", "[alice]\n\n[bob]\n"),
+            (
+                "content/team/member.md",
+                &page(
+                    "T",
+                    "generate:\n  from: data.team\n  address: /team/:slug/\n",
+                ),
+            ),
+        ],
+    );
+    let xml = fs::read_to_string(tmp.path().join("dist/sitemap.xml")).unwrap();
+    for url in ["https://x.dev/team/alice/", "https://x.dev/team/bob/"] {
+        assert!(xml.contains(&format!("<loc>{url}</loc>")), "{xml}");
+    }
+    assert_eq!(xml.matches("<url>").count(), 2, "{xml}");
+    assert_eq!(xml.matches("<lastmod>").count(), 2, "{xml}");
+}
