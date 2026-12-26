@@ -815,6 +815,18 @@ fn item_is_a_root_that_records_no_reads() {
 }
 
 #[test]
+fn pager_is_a_root_that_records_no_reads() {
+    let r = reads(&["`${pager.number} ${pager.items[0].title} ${pager[\"urls\"]}`"]);
+    assert!(!r.collections);
+    assert_eq!(r.fields, names(&[]));
+    assert!(!r.presence);
+    assert_eq!(r.data, keys(&[]));
+    assert!(!r.item_key);
+    // A paginated page's items are read through its pager, not through `collections`, so no read of one is checked.
+    assert_eq!(read_at(&r, 1, 35).receiver, Receiver::Unknown);
+}
+
+#[test]
 fn naming_item_key_makes_a_reader_of_it() {
     assert!(reads(&["item_key"]).item_key);
     assert!(reads(&["fn f(k) { k } `${f(item_key)}`"]).item_key);

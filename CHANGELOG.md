@@ -35,6 +35,12 @@ A draft member counts only in a build with drafts, so a page that only it fills 
 A `from` that names nothing, or a value that is neither an array nor a map, is an error naming the page and the path; a data value that failed to load reports its own error, and the file builds one page.
 A `paginate.address` that doesn't expand, such as one using `:year` on a file with no `date`, is one error on the file, which then builds no numbered pages.
 A numbered page whose address another page has is the usual collision error, naming the page as `content/blog/index.md (page 2)`.
+Every page of a paginated file, page 1 included, sees `pager` in its blocks, sidecar, folder scripts and layout: `items`, the page's items, each as `generate` gives `item` (a collection's in its `sort` order, as `collections.<name>.pages` lists them); `number`, from 1; `count`, how many pages there are; `size`; `total`, how many items there are; `prev` and `next`, the neighbouring pages' URLs, or `""` at either end; `first` and `last`; and `urls`, every page's URL in order.
+With `--drafts`, a draft member counts in `pager.total`, `pager.count`, `pager.last` and `pager.urls`.
+Between a file's pages only `page.url` and `pager` change: `page.title`, `page.draft`, `page.collection`, `page.collections` and `page.toc` are page 1's, so a page that only a draft member fills still shows its file's own `draft`.
+A page that isn't paginated has no `pager`, and naming it is the usual unknown-variable error.
+A script error that several pages of a paginated file run into is reported once, listing each page, as `content/blog/index.md (page 2)`.
+The `missing-field` check never warns about a field read through `pager`, as it never does through `item`.
 `serve` renders a paginated file's pages again after any change to a page's files or to the data.
 A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `size` that isn't a whole number of at least 1, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
 Every such error in a site is reported in one run, beside any error in the file's other front matter.

@@ -72,19 +72,19 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
     let fm = &page.front_matter;
     let mut map = extra_map(page)?;
     map.insert("title".into(), fm.title.clone().into());
-    map.insert("draft".into(), page.draft_excluded.into());
+    // A numbered page may be left out of a build without drafts only because a draft member fills it, and still
+    // shows its file's own `draft`.
+    let draft = page
+        .pager
+        .as_ref()
+        .map_or(page.draft_excluded, |p| p.set.draft_excluded);
+    map.insert("draft".into(), draft.into());
     map.insert("description".into(), opt(fm.description.clone()));
     map.insert("date".into(), opt(fm.date.clone()));
     map.insert("layout".into(), opt(fm.layout.clone()));
     map.insert("weight".into(), opt(fm.weight));
     map.insert("url".into(), page.route.url.clone().into());
-    let path = page
-        .rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
-    map.insert("path".into(), path.into());
+    map.insert("path".into(), content_path(page).into());
     map.insert("slug".into(), page.slug.clone().into());
     // A draft is in a build only with drafts. A page that isn't one may be in either, so its scope sets the build's.
     let collection = match &page.instance {
@@ -101,6 +101,15 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
     map.insert("collections".into(), names.into());
     map.insert("toc".into(), headings::toc_array(toc).into());
     Ok(map)
+}
+
+/// The page's path under `content/`, `/`-separated, as scripts see it in `page.path`.
+fn content_path(page: &Page) -> String {
+    page.rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The page as a collection's `where` sees it: as scripts see it, without `toc` and `collections`, which come from
@@ -258,6 +267,10 @@ fn scope_with_toc(
         };
         scope.push_constant("item", item);
         scope.push_constant("item_key", instance.key.clone());
+    }
+    if let Some(pager) = &page.pager {
+        let value = pager.value(&content_path(page), scopes.collections, scopes.drafts);
+        scope.push_constant("pager", value);
     }
     crate::script::push_modules(&mut scope, &page.modules);
 

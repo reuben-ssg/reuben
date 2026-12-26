@@ -25,6 +25,11 @@ impl Collection {
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
+
+    /// The items, in the collection's sort order.
+    pub(crate) fn pages(&self) -> &Array {
+        &self.pages
+    }
 }
 
 impl IntoIterator for Collection {

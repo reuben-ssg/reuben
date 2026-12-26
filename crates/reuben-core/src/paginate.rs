@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 
-use rhai::Dynamic;
+use rhai::{Array, Dynamic, Map};
 
 use crate::address::{Facts, Pattern, page_stem};
 use crate::collections::Defs;
@@ -15,11 +15,10 @@ use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{PaginateSpec, Source};
 use crate::generate::{Item, collection, with_list};
 use crate::route::{Route, route_for_address};
+use crate::script::collection::Collection;
 use crate::site::{InstanceId, Page, PagerRef, check_file_names};
 
 /// What every page of one paginated file shares: its list and how it splits, in a build with drafts and one without.
-// Most of it is for the pages' `pager` value as they render, which nothing reads yet.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct PagerSet {
     pub spec: Arc<PaginateSpec>,
@@ -60,7 +59,6 @@ impl PagerSet {
 }
 
 /// How many items a list has and how many pages they fill.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Split {
     pub items: usize,
@@ -77,6 +75,72 @@ impl Split {
             pages: NonZeroU32::new(pages).unwrap_or(NonZeroU32::MIN),
         }
     }
+}
+
+impl PagerRef {
+    /// What the page sees as `pager` in a build with or without `drafts`. A collection source's items are the
+    /// collection's built items, from `collections`, in its sort order and without the file's own item, whose `path`
+    /// is `path`: a list never lists itself.
+    pub(crate) fn value(&self, path: &str, collections: &Map, drafts: bool) -> Map {
+        let set = &*self.set;
+        let split = if drafts { set.drafts } else { set.published };
+        let count = split.pages.get() as usize;
+        let number = self.number.get() as usize;
+        let size = set.spec.size.get() as usize;
+        let urls = &set.urls[..count.min(set.urls.len())];
+        // Page `n`'s URL, or `""` when there is no page `n`, as for page 1's previous page.
+        let url = |n: usize| -> Dynamic {
+            n.checked_sub(1)
+                .and_then(|i| urls.get(i))
+                .map_or_else(String::new, Clone::clone)
+                .into()
+        };
+        let start = (number - 1).saturating_mul(size);
+        let items: Array = match &set.spec.from {
+            Source::Data(_) => set.items.iter().skip(start).take(size).cloned().collect(),
+            // The built list can be shorter than the count at load, as a member whose item fails to build is left out
+            // of it and reported on its own account.
+            Source::Collection(name) => collections
+                .get(name.as_ref())
+                .and_then(|c| c.read_lock::<Collection>())
+                .map(|c| {
+                    c.pages()
+                        .iter()
+                        .filter(|item| !is_at(item, path))
+                        .skip(start)
+                        .take(size)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let int = |n: usize| Dynamic::from_int(rhai::INT::try_from(n).unwrap_or(rhai::INT::MAX));
+        let mut map = Map::new();
+        map.insert("items".into(), items.into());
+        map.insert("number".into(), int(number));
+        map.insert("count".into(), int(count));
+        map.insert("size".into(), int(size));
+        map.insert("total".into(), int(split.items));
+        map.insert("prev".into(), url(number - 1));
+        map.insert("next".into(), url(number + 1));
+        map.insert("first".into(), url(1));
+        map.insert("last".into(), url(count));
+        let urls: Array = urls.iter().map(|u| u.clone().into()).collect();
+        map.insert("urls".into(), urls.into());
+        map
+    }
+}
+
+/// Whether the collection item `item` is the page whose `path` is `path`.
+fn is_at(item: &Dynamic, path: &str) -> bool {
+    item.read_lock::<Map>()
+        .and_then(|m| {
+            m.get("path").and_then(|p| {
+                p.read_lock::<rhai::ImmutableString>()
+                    .map(|p| p.as_str() == path)
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Page 1's pager, and pages 2 onwards of `page`, in number order, with every problem with the source or an

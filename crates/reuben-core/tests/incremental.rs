@@ -2264,3 +2264,28 @@ fn a_paginated_files_pages_render_after_any_change_and_come_and_go_with_its_list
     assert!(h.built("blog/page/3/index.html").is_none());
     assert!(h.built("blog/page/2/index.html").is_some());
 }
+
+#[test]
+fn a_member_title_edit_shows_on_the_paginated_page_that_lists_it() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"Blog\"\n"),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\n\
+             [{{ pager.number }}/{{ pager.count }}: {{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}]\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\n---\nA.\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
+        ("content/blog/c.md", "---\ntitle: C\n---\nC.\n"),
+    ]);
+    let page2 = h.built("blog/page/2/index.html").unwrap();
+    assert!(page2.contains("[2/2: C,]"), "{page2}");
+    h.edit("content/blog/c.md", "title: C", "title: See");
+    h.rebuild();
+    let page2 = h.built("blog/page/2/index.html").unwrap();
+    assert!(page2.contains("[2/2: See,]"), "{page2}");
+    h.edit("content/blog/a.md", "title: A", "title: Ay");
+    h.rebuild();
+    let page1 = h.built("blog/index.html").unwrap();
+    assert!(page1.contains("[1/2: Ay,B,]"), "{page1}");
+}

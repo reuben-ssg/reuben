@@ -844,3 +844,347 @@ fn a_numbered_page_that_collides_with_a_page_is_named_by_number() {
     );
     assert_eq!(errors.len(), 1, "{errors:#?}");
 }
+
+// ----- what a paginated page sees -----
+
+/// Every page's `pager` and the titles of its items, as a layout prints them.
+const PAGER_LAYOUT: &str = "Page {{ pager.number }} of {{ pager.count }} \
+    | prev={{ pager.prev }} | next={{ pager.next }} | first={{ pager.first }} | last={{ pager.last }} \
+    | size={{ pager.size }} | total={{ pager.total }} \
+    | urls={{ pager.urls.reduce(|s, u| s + u + \" \", \"\") }}\
+    | items={{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}\n{{ content }}";
+
+#[test]
+fn a_layout_numbers_every_page_and_links_its_neighbours() {
+    let tmp = site_with(
+        &[
+            ("layouts/list.html", PAGER_LAYOUT),
+            (
+                "content/blog/index.md",
+                &list("collections.blog", 10, "layout: list"),
+            ),
+        ],
+        &posts(25),
+    );
+    built(&tmp);
+    let titles = |from: usize, to: usize| -> String {
+        (from..=to).map(|i| format!("Post {i:02},")).collect()
+    };
+    let urls = "urls=/blog/ /blog/page/2/ /blog/page/3/ ";
+    let expected = [
+        (
+            "blog/index.html",
+            format!(
+                "Page 1 of 3 | prev= | next=/blog/page/2/ | first=/blog/ | last=/blog/page/3/ \
+                | size=10 | total=25 | {urls}| items={}\n",
+                titles(1, 10)
+            ),
+        ),
+        (
+            "blog/page/2/index.html",
+            format!(
+                "Page 2 of 3 | prev=/blog/ | next=/blog/page/3/ | first=/blog/ | last=/blog/page/3/ \
+                | size=10 | total=25 | {urls}| items={}\n",
+                titles(11, 20)
+            ),
+        ),
+        (
+            "blog/page/3/index.html",
+            format!(
+                "Page 3 of 3 | prev=/blog/page/2/ | next= | first=/blog/ | last=/blog/page/3/ \
+                | size=10 | total=25 | {urls}| items={}\n",
+                titles(21, 25)
+            ),
+        ),
+    ];
+    for (rel, want) in expected {
+        let got = read(&tmp, rel);
+        assert!(got.starts_with(&want), "{rel}:\n{got}\nwant:\n{want}");
+    }
+}
+
+/// The titles a page shows after `label=`, split at commas.
+fn shown_titles(html: &str, label: &str) -> Vec<String> {
+    let start = html.find(&format!("{label}=")).unwrap() + label.len() + 1;
+    let rest = &html[start..];
+    let end = rest.find(']').unwrap();
+    rest[..end]
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_collections_items_come_in_its_sort_order_as_its_pages_list_them() {
+    for (sort, first) in [("title", "Post 01"), ("-title", "Post 07")] {
+        let config =
+            format!("title = \"S\"\n[collections.blog]\nfolders = [\"blog\"]\nsort = \"{sort}\"\n");
+        let body = "[pager={{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}]\
+            [all={{ collections.blog.pages.filter(|p| p.path != page.path).reduce(|s, p| s + p.title + \",\", \"\") }}]";
+        let tmp = site_with(
+            &[
+                ("reuben.toml", &config),
+                (
+                    "content/blog/index.md",
+                    &format!(
+                        "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 3\n---\n{body}\n"
+                    ),
+                ),
+            ],
+            &posts(7),
+        );
+        built(&tmp);
+        let pages = [
+            "blog/index.html",
+            "blog/page/2/index.html",
+            "blog/page/3/index.html",
+        ];
+        let all = shown_titles(&read(&tmp, pages[0]), "all");
+        assert_eq!(all.len(), 7, "{sort}: {all:?}");
+        assert_eq!(all[0], first, "{sort}: {all:?}");
+        for (rel, slice) in pages.iter().zip(all.chunks(3)) {
+            assert_eq!(
+                shown_titles(&read(&tmp, rel), "pager"),
+                slice,
+                "{sort}: {rel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_data_maps_items_arrive_sorted_by_key() {
+    let tmp = site_of(&[
+        (
+            "data/items.toml",
+            "[map]\nc = \"three\"\na = \"one\"\nb = \"two\"\n",
+        ),
+        (
+            "content/list.md",
+            &fm(
+                "paginate:\n  from: data.items.map\n  size: 2",
+                "[{{ pager.items.reduce(|s, v| s + v + \",\", \"\") }}]",
+            ),
+        ),
+    ]);
+    built(&tmp);
+    assert!(read(&tmp, "list/index.html").contains("[one,two,]"));
+    assert!(read(&tmp, "list/page/2/index.html").contains("[three,]"));
+}
+
+#[test]
+fn a_draft_member_counts_in_the_pager_only_with_drafts() {
+    let mut files = posts(4);
+    files.push((
+        "content/blog/post-05.md".to_string(),
+        "---\ntitle: Post 05\ndraft: true\n---\npost 5\n".to_string(),
+    ));
+    let body = "[{{ pager.number }}/{{ pager.count }}/{{ pager.total }}/{{ pager.urls.len() }}/{{ pager.last }}]\
+        [{{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}]";
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &fm("paginate:\n  from: collections.blog\n  size: 2", body),
+        )],
+        &files,
+    );
+    built(&tmp);
+    let page2 = read(&tmp, "blog/page/2/index.html");
+    assert!(
+        page2.contains("[2/2/4/2//blog/page/2/][Post 03,Post 04,]"),
+        "{page2}"
+    );
+
+    std::fs::remove_dir_all(dist(&tmp)).unwrap();
+    built_with(&tmp, true);
+    let page2 = read(&tmp, "blog/page/2/index.html");
+    assert!(
+        page2.contains("[2/3/5/3//blog/page/3/][Post 03,Post 04,]"),
+        "{page2}"
+    );
+    let page3 = read(&tmp, "blog/page/3/index.html");
+    assert!(
+        page3.contains("[3/3/5/3//blog/page/3/][Post 05,]"),
+        "{page3}"
+    );
+}
+
+#[test]
+fn only_page_url_and_pager_differ_between_pages() {
+    let mut files = posts(4);
+    files.push((
+        "content/blog/post-05.md".to_string(),
+        "---\ntitle: Post 05\ndraft: true\n---\npost 5\n".to_string(),
+    ));
+    let body = "[{{ page.title }}|{{ page.draft }}|{{ page.collection }}|{{ page.collections.reduce(|s, n| s + n + \";\", \"\") }}|{{ page.url }}|{{ page.slug }}|{{ page.path }}]";
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &fm("paginate:\n  from: collections.blog\n  size: 2", body),
+        )],
+        &files,
+    );
+    built(&tmp);
+    let one = read(&tmp, "blog/index.html");
+    assert!(
+        one.contains("[T|false|blog|blog;|/blog/|blog|blog/index.md]"),
+        "{one}"
+    );
+    let two = read(&tmp, "blog/page/2/index.html");
+    assert!(
+        two.contains("[T|false|blog|blog;|/blog/page/2/|blog|blog/index.md]"),
+        "{two}"
+    );
+
+    // Page 3 exists only because of the draft member, and still shows the file's own `draft`.
+    std::fs::remove_dir_all(dist(&tmp)).unwrap();
+    built_with(&tmp, true);
+    let three = read(&tmp, "blog/page/3/index.html");
+    assert!(
+        three.contains("[T|false|blog|blog;|/blog/page/3/|blog|blog/index.md]"),
+        "{three}"
+    );
+}
+
+#[test]
+fn a_draft_paginated_files_pages_all_show_its_draft() {
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &fm(
+                "draft: true\npaginate:\n  from: collections.blog\n  size: 2",
+                "[draft={{ page.draft }}]",
+            ),
+        )],
+        &posts(3),
+    );
+    built_with(&tmp, true);
+    for rel in ["blog/index.html", "blog/page/2/index.html"] {
+        assert!(read(&tmp, rel).contains("[draft=true]"), "{rel}");
+    }
+}
+
+#[test]
+fn sidecar_and_folder_script_functions_read_the_pager() {
+    let tmp = site_with(
+        &[
+            ("content/list/_dir.toml", "scripts = [\"list.rhai\"]\n"),
+            (
+                "content/list/list.rhai",
+                "const COUNT = pager.count;\nfn count() { global::COUNT }\n",
+            ),
+            (
+                "content/list/index.rhai",
+                "const NUMBER = pager.number;\nfn number() { global::NUMBER }\nlet firsts = pager.items[0].title;\n",
+            ),
+            (
+                "content/list/index.md",
+                &fm(
+                    "paginate:\n  from: collections.blog\n  size: 2",
+                    "[{{ number() }} of {{ count() }}: {{ firsts }}]",
+                ),
+            ),
+        ],
+        &posts(3),
+    );
+    built(&tmp);
+    let one = read(&tmp, "list/index.html");
+    assert!(one.contains("[1 of 2: Post 01]"), "{one}");
+    let two = read(&tmp, "list/page/2/index.html");
+    assert!(two.contains("[2 of 2: Post 03]"), "{two}");
+}
+
+#[test]
+fn a_page_that_is_not_paginated_has_no_pager() {
+    let tmp = site_of(&[("content/plain.md", &fm("", "{{ pager.number }}"))]);
+    let errors = all_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/plain.md", "Variable not found: pager");
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+}
+
+/// The site's script errors, each as `<path under the site>: <message> [<pages that ran into it>]`.
+fn script_errors(tmp: &TempDir, errors: &[Error]) -> Vec<String> {
+    errors
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ErrorKind::Script(script) => {
+                let pages: Vec<String> = script.pages.iter().map(|p| shown_key(tmp, p)).collect();
+                Some(format!("{} [{}]", shown(tmp, e), pages.join(", ")))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_block_or_sidecar_error_every_page_hits_is_one_error_listing_each_page() {
+    let each =
+        " [content/blog/index.md, content/blog/index.md (page 2), content/blog/index.md (page 3)]";
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &list("collections.blog", 1, "").replace("list", "{{ pager.nope.to_upper() }}"),
+        )],
+        &posts(3),
+    );
+    let failure = build(&tmp).unwrap_err();
+    let errors = script_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].starts_with("content/blog/index.md: ") && errors[0].ends_with(each),
+        "{errors:#?}"
+    );
+
+    let tmp = site_with(
+        &[
+            ("content/blog/index.md", &list("collections.blog", 1, "")),
+            (
+                "content/blog/index.rhai",
+                "let x = pager.nope.to_upper();\n",
+            ),
+        ],
+        &posts(3),
+    );
+    let failure = build(&tmp).unwrap_err();
+    let errors = script_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].starts_with("content/blog/index.rhai: ") && errors[0].ends_with(each),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn reads_through_the_pager_never_warn_of_a_missing_field() {
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &fm(
+                "paginate:\n  from: collections.blog\n  size: 2",
+                "[{{ pager.items.reduce(|s, p| s + p.title + p.nope, \"\") }}{{ pager.urls.len() }}{{ page.nope }}]",
+            ),
+        )],
+        &posts(3),
+    );
+    // `reuben check` checks the page's own fields, once for the file, and none read through `pager`.
+    let load = LoadOptions {
+        lint: true,
+        ..Default::default()
+    };
+    let render = RenderOptions {
+        drafts: false,
+        jobs: None,
+    };
+    let site = Site::load_with(tmp.path(), &load).unwrap();
+    let (_, report) = site
+        .render(&render)
+        .unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let missing: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == reuben_a11y::Rule::MissingField)
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(missing, ["no page has a field named `nope`"]);
+}

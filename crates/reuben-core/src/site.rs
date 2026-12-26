@@ -116,8 +116,6 @@ pub struct Page {
 #[derive(Debug, Clone)]
 pub(crate) struct PagerRef {
     /// What all the file's pages share.
-    // For the page's `pager` value as it renders, which nothing reads yet.
-    #[allow(dead_code)]
     pub set: Arc<crate::paginate::PagerSet>,
     /// 1 for the file's own page.
     pub number: NonZeroU32,
