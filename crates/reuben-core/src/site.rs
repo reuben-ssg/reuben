@@ -115,9 +115,22 @@ pub struct Instance {
     pub item: InstanceItem,
     /// What scripts see as `item_key`: the map key, the array index, or the member's path under `content/`.
     pub key: rhai::Dynamic,
-    /// What scripts see as `page.collection`: the public name of the source's top-level folder's collection when
-    /// that collection exists, else `""`. Shared by the pages of one source.
+    /// What scripts see as `page.collection` in a build with drafts: the public name of the source's top-level
+    /// folder's collection when that collection exists, else `""`. Shared by the pages of one source.
     pub collection: Arc<str>,
+    /// The collection exists only through drafts, so a build without them has none and gives `""`.
+    pub collection_drafts_only: bool,
+}
+
+impl Instance {
+    /// What scripts see as `page.collection` in a build that includes drafts or not.
+    pub fn collection(&self, drafts: bool) -> &str {
+        if self.collection_drafts_only && !drafts {
+            ""
+        } else {
+            &self.collection
+        }
+    }
 }
 
 /// The value a generated page's `item` comes from.
@@ -1291,6 +1304,7 @@ impl Site {
             collections: &collections,
             pages: &index,
             items: &items,
+            drafts: opts.drafts,
         };
         let stager = stage.map(|dir| Stage::new(dir.to_path_buf()));
         let layouts = Layouts::new(
@@ -2809,6 +2823,7 @@ impl Site {
             collections: &collections,
             pages: &index,
             items: &items,
+            drafts: false,
         };
         let assets = self.asset_map(false);
         let layouts = Layouts::new(
@@ -4566,6 +4581,7 @@ mod tests {
                 item: InstanceItem::Data(slug.into()),
                 key: slug.into(),
                 collection: "".into(),
+                collection_drafts_only: false,
             }));
             page
         };

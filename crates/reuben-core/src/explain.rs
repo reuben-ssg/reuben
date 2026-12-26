@@ -133,6 +133,7 @@ impl Site {
                 collections: &collections,
                 pages: &index,
                 items: &items,
+                drafts: found.draft_excluded,
             };
             let assets = self.asset_map(true);
             let (built, reached_failed) = watch_failed_modules(|| {

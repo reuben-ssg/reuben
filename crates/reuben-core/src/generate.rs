@@ -69,7 +69,7 @@ pub(crate) fn expand(
     let Ok(pattern) = Pattern::parse(&spec.address) else {
         return (Vec::new(), Vec::new());
     };
-    let folder_collection =
+    let (folder_collection, collection_drafts_only) =
         crate::collections::public_name_if_built(&generator.rel, pages, defs, config);
     let mut expansion = Expansion {
         generator,
@@ -77,6 +77,7 @@ pub(crate) fn expand(
         pattern,
         config,
         collection: folder_collection.into(),
+        collection_drafts_only,
         made: Vec::new(),
         errors: Vec::new(),
         slugs: HashMap::new(),
@@ -132,8 +133,9 @@ struct Expansion<'g> {
     spec: &'g GenerateSpec,
     pattern: Pattern,
     config: &'g Config,
-    /// The generated pages' `page.collection`.
+    /// The generated pages' `page.collection`, and whether its collection exists only through drafts.
     collection: Arc<str>,
+    collection_drafts_only: bool,
     made: Vec<Page>,
     errors: Vec<Error>,
     /// Each slug made so far, with the item that has it.
@@ -374,6 +376,7 @@ impl Expansion<'_> {
                 item: value,
                 key,
                 collection: Arc::clone(&self.collection),
+                collection_drafts_only: self.collection_drafts_only,
             })),
             slug,
             dated: false,

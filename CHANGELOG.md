@@ -10,7 +10,7 @@ It builds one page per item instead: an array's items, a map's entries in key or
 An item's slug is the field `generate.slug` names, else a map entry's key, a member's slug, or a string or number item itself; `generate.title` and `generate.date` name the fields for each page's title and date, which otherwise are the file's.
 A generated page is a draft when its file or its collection member is, so `--drafts` decides whether it is built, and it joins no collection.
 Its blocks, sidecar, folder scripts and layout see `item`, the item itself (for a collection, the member as `collections.<name>.pages` lists it, `summary` included), and `item_key`, its map key, its array index from 0, or the member's path under `content/`; an include sees them only when they are passed to it.
-Its `page.title`, `page.date`, `page.slug` and `page.url` are its own and `page.path` is its file's; `page.collection` is its folder's collection when the config sets that collection up or a page that isn't a draft is in it, else `""`, and `page.collections` is empty.
+Its `page.title`, `page.date`, `page.slug` and `page.url` are its own and `page.path` is its file's; `page.collection` is its folder's collection when that collection exists in the build (the config sets it up, or a page in the build is in it, so a folder of drafts has one only with `--drafts`), else `""`, and `page.collections` is empty.
 A `from` that names nothing or no list, an unknown collection, and each item whose slug, title or date is missing, of the wrong type or not a valid slug or date, whose title is empty, or whose address doesn't expand, is an error naming the file and the item, as `content/team/member.md (item "alice")`; a data file that failed to load gives its generators no pages and no second error.
 An item with no usable slug has its title and date checked too, and an item whose slug another item already has is an error naming that slug, and builds no page.
 Two items that build to one file, or an item and another page, are the usual collision error, naming each by its file and item, and so is a redirect over a generated page.
@@ -30,8 +30,8 @@ Every such error in a site is reported in one run.
 `ErrorKind::Script` holds a `Box<ScriptError>`, and `ScriptError::pages` lists `PageKey`s.
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey`.
 `site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
-`site::Instance` holds the item as a `site::InstanceItem`, its `key` and the page's `collection`.
-`page::SiteScopes` gains `items`, the render's `collections::Built`, which a page generated from a collection's member takes its item from; `collections::Built::default()` is empty.
+`site::Instance` holds the item as a `site::InstanceItem`, its `key` and the page's `collection`, which `Instance::collection` gives for a build with or without drafts.
+`page::SiteScopes` gains `items`, the render's `collections::Built`, which a page generated from a collection's member takes its item from (`collections::Built::default()` is empty), and `drafts`, whether the render includes drafts.
 `site::Page` gains `generator`, the file's `generate` table as a `frontmatter::GenerateSpec`, whose `from` is a `frontmatter::Source`; `frontmatter::read_generate` types the table, and `error::ErrorKind` gains a `Generate` variant.
 `site::Site::pages` holds each generated page right after its file, in slug order.
 `frontmatter::FrontMatter::extra` is an `Arc<Map<String, Value>>`, shared by the pages made from one file.

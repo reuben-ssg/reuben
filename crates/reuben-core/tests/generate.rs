@@ -1239,3 +1239,22 @@ fn explain_does_not_take_the_item_for_a_script_variable() {
     assert!(!names.contains(&"item"), "{names:?}");
     assert!(!names.contains(&"item_key"), "{names:?}");
 }
+
+#[test]
+fn a_folder_of_drafts_has_a_collection_only_in_a_build_with_drafts() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &fm(
+                "generate:\n  from: data.team\n  address: /team/:slug/",
+                "[{{ page.collection }}]",
+            ),
+        ),
+        ("content/team/lead.md", &fm("draft: true", "lead")),
+    ]);
+    built(&tmp);
+    assert!(read(&tmp, "team/alice/index.html").contains("[]"));
+    build_with(&tmp, true).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert!(read(&tmp, "team/alice/index.html").contains("[team]"));
+}

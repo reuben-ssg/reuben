@@ -86,8 +86,9 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
         .join("/");
     map.insert("path".into(), path.into());
     map.insert("slug".into(), page.slug.clone().into());
+    // A draft is in a build only with drafts. A page that isn't one may be in either, so its scope sets the build's.
     let collection = match &page.instance {
-        Some(instance) => (*instance.collection).into(),
+        Some(instance) => instance.collection(page.draft_excluded).into(),
         None => collections::public_name(&page.rel, config),
     };
     map.insert("collection".into(), collection.into());
@@ -211,6 +212,8 @@ pub struct SiteScopes<'a> {
     /// The collection items built for the render, which a page generated from a collection's member takes its
     /// `item` from.
     pub items: &'a collections::Built,
+    /// The render includes drafts.
+    pub drafts: bool,
 }
 
 /// The scope for a page or template: its constants, then the sidecar script's variables.
@@ -233,7 +236,14 @@ fn scope_with_toc(
     toc: &[TocEntry],
 ) -> Result<Scope<'static>, Vec<Error>> {
     let mut scope = Scope::new();
-    scope.push_constant("page", page_map(page, config, toc).map_err(|e| vec![e])?);
+    let mut map = page_map(page, config, toc).map_err(|e| vec![e])?;
+    if let Some(instance) = &page.instance {
+        map.insert(
+            "collection".into(),
+            instance.collection(scopes.drafts).into(),
+        );
+    }
+    scope.push_constant("page", map);
     scope.push_constant("site", scopes.site.clone());
     scope.push_constant("data", scopes.data.clone());
     scope.push_constant("collections", scopes.collections.clone());

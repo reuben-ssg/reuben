@@ -592,27 +592,28 @@ pub fn public_name(rel: &Path, config: &Config) -> String {
 }
 
 /// [`public_name`] for a page that is in no collection itself, such as one a `generate` file makes: `""` unless the
-/// collection of its top-level folder exists, because the config sets it up or a page that isn't a draft is in it.
+/// collection of its top-level folder exists, because the config sets it up or a page is in it. The flag says it
+/// exists only through drafts, so only in a build with drafts.
 pub(crate) fn public_name_if_built(
     rel: &Path,
     pages: &[Page],
     defs: &Defs,
     config: &Config,
-) -> String {
+) -> (String, bool) {
     let Some(folder) = collection_of(rel) else {
-        return String::new();
+        return (String::new(), false);
     };
-    let built = defs.iter().any(|def| {
-        def.key == folder
-            && (def.configured
-                || pages
-                    .iter()
-                    .any(|p| !p.draft_excluded && p.memberships.keys.contains(&def.key)))
-    });
-    if built {
-        public_name(rel, config)
+    let Some(def) = defs.iter().find(|def| def.key == folder) else {
+        return (String::new(), false);
+    };
+    let mut members = pages
+        .iter()
+        .filter(|p| p.memberships.keys.contains(&def.key));
+    let published = def.configured || members.clone().any(|p| !p.draft_excluded);
+    if published || members.next().is_some() {
+        (public_name(rel, config), !published)
     } else {
-        String::new()
+        (String::new(), false)
     }
 }
 
