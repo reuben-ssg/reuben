@@ -318,6 +318,31 @@ fn a_generate_address_is_checked_even_when_the_table_fails_to_type() {
 }
 
 #[test]
+fn a_generate_prev_address_is_checked_even_when_the_table_fails_to_type() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/one.md",
+            &generator("/a/:slug/", "  prev_address: crew/:slug/\n  paginate: 3\n"),
+        ),
+        (
+            "content/team/list.md",
+            &generator(
+                "/b/:slug/",
+                "  prev_address: [/crew/:slug/, /x/:nope/]\n  paginate: 3\n",
+            ),
+        ),
+    ]);
+    let errors = generate_errors(&tmp, &build(&tmp).unwrap_err());
+    for file in ["content/team/one.md", "content/team/list.md"] {
+        assert_has(&errors, file, "`paginate`");
+    }
+    assert_has(&errors, "content/team/one.md", "must start with `/`");
+    assert_has(&errors, "content/team/list.md", "`:nope`");
+    assert_eq!(errors.len(), 4, "{errors:#?}");
+}
+
+#[test]
 fn every_generate_error_in_a_site_is_reported_in_one_run() {
     let tmp = site_of(&[
         TEAM,
