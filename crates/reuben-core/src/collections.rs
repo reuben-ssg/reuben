@@ -602,7 +602,8 @@ pub fn layout_of<'a>(rel: &Path, config: &'a Config) -> Option<&'a str> {
 
 /// Markdown pages and `.html` templates under `content/` are collection members; other templates are not.
 fn joins_collection(page: &Page) -> bool {
-    if page.from_static {
+    // A generator is a pattern for pages, not a page.
+    if page.from_static || page.generator.is_some() {
         return false;
     }
     match page.kind {
@@ -1001,6 +1002,7 @@ mod tests {
             own_modules: None,
             rules: reuben_a11y::RuleSet::all(),
             instance: None,
+            generator: None,
         }
     }
 

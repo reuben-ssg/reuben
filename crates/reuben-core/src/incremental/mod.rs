@@ -587,7 +587,17 @@ impl Incremental {
             .filter(|p| crate::css::is_partial_css(&p.route.file))
             .map(Page::key)
             .collect();
-        let pages = built.iter().filter(|k| !partials.contains(*k)).count();
+        // A generator is in the build, so it keeps a node, but it renders nothing, so it isn't counted.
+        let generators: HashSet<PageKeyRef<'_>> = site
+            .pages
+            .iter()
+            .filter(|p| p.generator.is_some())
+            .map(Page::key)
+            .collect();
+        let pages = built
+            .iter()
+            .filter(|k| !partials.contains(*k) && !generators.contains(*k))
+            .count();
         let rendered = done
             .iter()
             .filter(|d| {
@@ -626,6 +636,36 @@ impl Incremental {
                 .get(&key)
                 .is_some_and(|prev| prev.own == node.own && prev.deps.files == node.deps.files);
             nodes.insert(key, node);
+        }
+        // A generator in the build never renders, so its node holds only its own files, for the next load to see
+        // whether it can take the generator as it is. A new node's files are printed now, as a rendered page's are.
+        for page in site
+            .pages
+            .iter()
+            .filter(|p| p.generator.is_some() && built.contains(&p.key()))
+        {
+            let node = PageNode {
+                own: own_files(&site, page),
+                draft_excluded: page.draft_excluded,
+                deps: Deps::default(),
+                reads: Reads::nothing(),
+                failed: false,
+                ids_now: false,
+            };
+            let key = page.key();
+            let same = nodes
+                .get(key.view())
+                .is_some_and(|prev| prev.own == node.own && prev.deps.files == node.deps.files);
+            if !same {
+                same_files = false;
+                for file in &node.own {
+                    self.prints.take(file, started);
+                }
+            }
+            // It may have rendered as a page of its own last time.
+            results.remove(key.view());
+            prev_staged.remove(key.view());
+            nodes.insert(key.owned(), node);
         }
         // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back. Results
         // and staged pages are only ever kept for pages with nodes, so they lose something only when nodes do.
@@ -787,6 +827,11 @@ impl Incremental {
                 .par_iter()
                 .map(|page| {
                     let node = state.nodes.get(page.key().view());
+                    // A generator never renders and has no snapshot entry; a change to its own files reaches the
+                    // pages it makes through theirs.
+                    if page.generator.is_some() {
+                        return (node, false, false);
+                    }
                     let own_changed = match node {
                         Some(node) => {
                             !own_files_are(site, page, &node.own)
@@ -810,10 +855,16 @@ impl Incremental {
                 dirty.insert(page.key().owned());
             }
         }
-        // Pages are distinct, so when as many have a snapshot entry as there are entries, none is gone.
+        // Pages are distinct, so when as many have a snapshot entry as there are entries, none is gone. A page that
+        // became a generator is gone, as generators have no entry.
         let known = firsts.iter().filter(|(_, _, known)| *known).count();
         if known != state.snapshot.pages.len() {
-            let new_keys: HashSet<PageKeyRef<'_>> = site.pages.iter().map(Page::key).collect();
+            let new_keys: HashSet<PageKeyRef<'_>> = site
+                .pages
+                .iter()
+                .filter(|p| p.generator.is_none())
+                .map(Page::key)
+                .collect();
             for key in state.snapshot.pages.keys() {
                 if !new_keys.contains(&key.borrowed()) {
                     candidates.insert(key.clone());

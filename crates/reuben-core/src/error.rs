@@ -74,6 +74,9 @@ pub enum ErrorKind {
     /// A bad `address` or `slug`, reported on the file that set it or on the page.
     #[error("{0}")]
     Address(String),
+    /// A bad `generate` table, or one where it can't be set, reported on the file that holds it.
+    #[error("{0}")]
+    Generate(String),
     #[error("layout `{0}` not found in the site or its theme")]
     LayoutNotFound(String),
     #[error("invalid layout name `{0}`: a layout is a plain file name in `layouts/`")]
@@ -173,6 +176,7 @@ impl Clone for ErrorKind {
             Self::Data(s) => Self::Data(s.clone()),
             Self::UnknownRule(s) => Self::UnknownRule(s.clone()),
             Self::Address(s) => Self::Address(s.clone()),
+            Self::Generate(s) => Self::Generate(s.clone()),
             Self::LayoutNotFound(s) => Self::LayoutNotFound(s.clone()),
             Self::InvalidLayoutName(s) => Self::InvalidLayoutName(s.clone()),
             Self::PageNotFound(s) => Self::PageNotFound(s.clone()),

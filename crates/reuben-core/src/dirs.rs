@@ -136,6 +136,15 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
             ),
         ));
     }
+    if value.contains_key("generate") {
+        return Err(Error::new(
+            path,
+            ErrorKind::Generate(
+                "`generate` makes its file a pattern for pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
+                    .to_string(),
+            ),
+        ));
+    }
     // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
     for key in ["address", "prev_address"] {
         match value.get(key) {

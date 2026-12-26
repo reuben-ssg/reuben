@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+A `generate` table in a Markdown page's front matter makes the file a pattern for pages built from a list: `from` names the list as `data.<key>[.<key>…]` or `collections.<name>`, `address` is the pattern for each page's address, and `slug`, `title`, `date` and `prev_address` (a pattern or a list of them) are optional.
+A file with a `generate` table builds no page of its own, isn't in its folder's collection and isn't counted in "Built N pages"; the pages it makes come in a later release.
+A `generate` table is an error in a `_dir.toml`, on a template, on any `index.md` and on `404.md`, and so are the file's own `address`, `slug`, `aliases` and `prev_address`; an `address` or `prev_address` from a `_dir.toml` doesn't apply to it.
+A `generate.address` that doesn't parse, that has none of `:slug`, `:title`, `:year`, `:month` and `:day`, or that uses `:categories` is an error, and so is a `generate.prev_address` pattern that doesn't parse, an unknown key in the table, and a `from` of any other form.
+Every such error in a site is reported in one run.
+
+### Changed scripting
+
+`generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
+
 ### Library API
 
 `site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
@@ -9,6 +21,8 @@
 `Error` and `check::Finding` gain `instance`, the item of the page they are on, shown after the path as ` (item "alice")` through `error::Item`.
 `ErrorKind::Script` holds a `Box<ScriptError>`, and `ScriptError::pages` lists `PageKey`s.
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey`.
+`site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
+`site::Page` gains `generator`, the file's `generate` table as a `frontmatter::GenerateSpec`, whose `from` is a `frontmatter::Source`; `frontmatter::read_generate` types the table, and `error::ErrorKind` gains a `Generate` variant.
 
 ## 0.7.1 (2026-12-25)
 

@@ -235,7 +235,7 @@ impl Harness {
         let site = Site::load(&self.root).unwrap();
         site.pages
             .iter()
-            .filter(|p| self.drafts || !p.draft_excluded)
+            .filter(|p| (self.drafts || !p.draft_excluded) && p.generator.is_none())
             .count()
     }
 }
@@ -268,6 +268,37 @@ fn a_body_edit_renders_one_page() {
     h.edit("content/blog/one.md", "Later text.", "Edited later text.");
     let stats = h.rebuild();
     assert_eq!(stats.rendered, 1, "{stats:?}");
+}
+
+#[test]
+fn a_generate_file_edit_renders_nothing() {
+    let generator =
+        "---\ntitle: Member\ngenerate:\n  from: data.team\n  address: /team/:slug/\n---\nMember.\n";
+    let mut h = Harness::new(&[
+        ("data/team.toml", "[alice]\nname = \"Alice\"\n"),
+        ("content/index.md", &page("Home", "Home.")),
+        ("content/team/member.md", generator),
+    ]);
+    assert_eq!(h.pages(), 1);
+    h.edit("content/team/member.md", "Member.", "A member.");
+    let stats = h.rebuild();
+    assert_eq!(
+        stats,
+        RebuildStats {
+            rendered: 0,
+            reused: 1
+        }
+    );
+    h.edit("content/team/member.md", "generate:", "unused:");
+    assert_eq!(h.rebuild().rendered, 1, "a page of its own again");
+    h.edit("content/team/member.md", "unused:", "generate:");
+    assert_eq!(
+        h.rebuild(),
+        RebuildStats {
+            rendered: 0,
+            reused: 1
+        }
+    );
 }
 
 #[test]

@@ -21,7 +21,8 @@ pub(crate) struct Snapshot {
     pub collections: u64,
     /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
     pub code_files: BTreeSet<PathBuf>,
-    /// Keyed by page. A list of pairs in the cache, as its JSON has no keys but strings.
+    /// Keyed by page, generators left out as they render nothing. A list of pairs in the cache, as its JSON has no
+    /// keys but strings.
     #[serde(with = "super::cache::pairs")]
     pub pages: BTreeMap<PageKey, SnapPage>,
     /// Each top-level `data` key with the hash of its value.
@@ -88,7 +89,7 @@ impl Snapshot {
                 let mut pages = old.pages;
                 let mut gone: BTreeSet<PageKeyRef<'_>> =
                     recompute.iter().map(PageKey::borrowed).collect();
-                for page in &site.pages {
+                for page in site.pages.iter().filter(|p| p.generator.is_none()) {
                     let key = page.key();
                     if recompute.contains(key.view()) {
                         gone.remove(&key);
@@ -103,6 +104,7 @@ impl Snapshot {
             None => site
                 .pages
                 .iter()
+                .filter(|p| p.generator.is_none())
                 .map(|page| (page.key().owned(), entry(page)))
                 .collect(),
         };

@@ -42,8 +42,97 @@ struct RawFrontMatter {
     _aliases: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "prev_address")]
     _prev_address: Option<serde::de::IgnoredAny>,
+    /// Makes the file a pattern for pages, which the site reads with [`read_generate`], so kept out of `extra` too.
+    #[serde(default, rename = "generate")]
+    _generate: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+/// A page's `generate` table: the list to make one page per item of, and how each item's page is placed and named.
+/// The file holding it is the pattern for those pages and has no page of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerateSpec {
+    pub from: Source,
+    /// A pattern for each page's address, in the syntax of front matter `address`.
+    pub address: Box<str>,
+    /// The item field whose value is the item's slug.
+    pub slug: Option<Box<str>>,
+    /// The item field that is each page's title.
+    pub title: Option<Box<str>>,
+    /// The item field that is each page's date.
+    pub date: Option<Box<str>>,
+    /// Patterns for each page's previous addresses; written as one pattern or a list of them.
+    #[serde(default, deserialize_with = "patterns")]
+    pub prev_address: Option<Vec<Box<str>>>,
+}
+
+/// The list a `generate` table makes pages from. It is a path rather than an expression, so what a generator reads
+/// is known without running a script.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Source {
+    /// A value under `data`, by its keys from `data` down: `data.shop.products` is `["shop", "products"]`.
+    Data(Box<[Box<str>]>),
+    /// A collection, by its public name.
+    Collection(Box<str>),
+}
+
+impl TryFrom<String> for Source {
+    type Error = String;
+
+    fn try_from(written: String) -> Result<Self, String> {
+        let name = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        };
+        let mut parts = written.split('.');
+        let root = parts.next().unwrap_or_default();
+        let rest: Vec<&str> = parts.collect();
+        let source = match (root, rest.as_slice()) {
+            ("data", keys) if !keys.is_empty() && keys.iter().all(|k| name(k)) => {
+                Some(Self::Data(keys.iter().map(|k| Box::from(*k)).collect()))
+            }
+            ("collections", [one]) if name(one) => Some(Self::Collection(Box::from(*one))),
+            _ => None,
+        };
+        source.ok_or_else(|| {
+            format!(
+                "`from` names a list as `data.<key>[.<key>…]` or `collections.<name>`, not `{written}`"
+            )
+        })
+    }
+}
+
+/// `prev_address` as one pattern or a list of them.
+fn patterns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Box<str>>>, D::Error> {
+    let wrong =
+        || serde::de::Error::custom("`prev_address` must be a pattern or a list of patterns");
+    match Value::deserialize(d)? {
+        Value::String(one) => Ok(Some(vec![one.into_boxed_str()])),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(s) => Ok(s.into_boxed_str()),
+                _ => Err(wrong()),
+            })
+            .collect::<Result<_, _>>()
+            .map(Some),
+        _ => Err(wrong()),
+    }
+}
+
+/// Types a page's `generate` value. The message names the key, as it becomes the page's error.
+pub fn read_generate(value: &Value) -> Result<GenerateSpec, String> {
+    if !value.is_object() {
+        return Err(
+            "`generate` makes one page per item of a list, so it must be a table with `from` and `address`; rename a field of your own that uses the name"
+                .to_string(),
+        );
+    }
+    GenerateSpec::deserialize(value).map_err(|e| format!("`generate`: {e}"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -307,6 +396,66 @@ mod raw_tests {
         assert_eq!(p.front_matter.slug.as_deref(), Some("s"));
         assert_eq!(p.front_matter.address.as_deref(), Some("/a/"));
         assert!(p.front_matter.extra.is_empty());
+    }
+
+    #[test]
+    fn generate_is_reserved() {
+        let p = parse("---\ntitle: Hi\ngenerate: {from: data.team, address: /t/:slug/}\n---\n")
+            .unwrap();
+        assert!(p.front_matter.extra.is_empty());
+    }
+
+    #[test]
+    fn generate_reads_its_source_and_previous_addresses() {
+        let spec = |v: Value| read_generate(&v);
+        let read = spec(json!({"from": "data.shop.products", "address": "/p/:slug/"})).unwrap();
+        assert_eq!(
+            read.from,
+            Source::Data(vec!["shop".into(), "products".into()].into())
+        );
+        assert_eq!(read.prev_address, None);
+        let read = spec(json!({
+            "from": "collections.blog",
+            "address": "/b/:slug/",
+            "slug": "id",
+            "title": "name",
+            "date": "released",
+            "prev_address": "/x/:slug/",
+        }))
+        .unwrap();
+        assert_eq!(read.from, Source::Collection("blog".into()));
+        assert_eq!(
+            (
+                read.slug.as_deref(),
+                read.title.as_deref(),
+                read.date.as_deref()
+            ),
+            (Some("id"), Some("name"), Some("released"))
+        );
+        assert_eq!(read.prev_address, Some(vec!["/x/:slug/".into()]));
+        let read = spec(json!({"from": "data.t", "address": "/t/:slug/", "prev_address": ["/a/:slug/", "/b/:slug/"]}))
+            .unwrap();
+        assert_eq!(
+            read.prev_address,
+            Some(vec!["/a/:slug/".into(), "/b/:slug/".into()])
+        );
+        for from in [
+            "data",
+            "data.",
+            "data.a..b",
+            "collections",
+            "collections.a.b",
+            "site.t",
+            "data.t.len()",
+        ] {
+            let e = spec(json!({"from": from, "address": "/t/:slug/"})).unwrap_err();
+            assert!(e.contains("`collections.<name>`"), "{from}: {e}");
+        }
+        let e = spec(json!({"from": "data.t", "address": "/t/:slug/", "prev_address": [1]}))
+            .unwrap_err();
+        assert!(e.contains("`prev_address`"), "{e}");
+        let e = spec(json!(true)).unwrap_err();
+        assert!(e.contains("`generate`"), "{e}");
     }
 
     #[test]

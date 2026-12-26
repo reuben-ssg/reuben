@@ -24,7 +24,7 @@ use crate::css::{self, CssInput, CssJob, CssTemplates, is_css, is_partial_css};
 use crate::data::{self, SiteData};
 use crate::dirs::{self, DirDefaults};
 use crate::error::{Error, ErrorKind, Item};
-use crate::frontmatter::{self, FrontMatter};
+use crate::frontmatter::{self, FrontMatter, GenerateSpec};
 use crate::ignore::Ignore;
 use crate::lastmod;
 use crate::layout::Layouts;
@@ -101,6 +101,9 @@ pub struct Page {
     /// The item the page was built from, when it is one of several pages built from its source; `None` for a page
     /// that is its file's only one.
     pub instance: Option<Arc<Instance>>,
+    /// The file's `generate` table, when it is a pattern for pages rather than a page: it has an empty route and is
+    /// never rendered, listed, linked to or counted itself.
+    pub generator: Option<Arc<GenerateSpec>>,
 }
 
 /// The item of data a page was built from, which tells it apart from the other pages built from its source.
@@ -352,9 +355,10 @@ pub struct Site {
     pub(crate) dir_scripts: HashMap<PathBuf, Arc<[PathBuf]>>,
     /// Every `_dir.toml` with a `scripts` list and the files its good entries lead to, bad lists included.
     pub(crate) script_names: ScriptNames,
-    /// Markdown files under `content/` (relative to it) that failed to load. Links to them resolve, so the
-    /// file's own error isn't repeated on every page that links to it.
-    failed_markdown: Vec<PathBuf>,
+    /// Markdown files under `content/` (relative to it) that failed to load, each with whether its front matter has a
+    /// `generate` table. Links to the others resolve, so the file's own error isn't repeated on every page that links
+    /// to it; a generator has no address of its own to resolve to.
+    failed_markdown: Vec<(PathBuf, bool)>,
     /// Some script may read `collections`, so members' summaries and tocs were parsed at load. See
     /// [`collections_named`].
     pub(crate) collections_named: bool,
@@ -846,7 +850,7 @@ impl Site {
                 Ok(None) => asset_rels.push(rel),
                 Err(f) => {
                     if is_markdown {
-                        failed_markdown.push(rel.clone());
+                        failed_markdown.push((rel.clone(), f.generator));
                     }
                     errors.extend(f.errors);
                     // The broken `_dir.toml` is already reported, and without its defaults a page would only add
@@ -1005,7 +1009,7 @@ impl Site {
         let loaded = self
             .pages
             .iter()
-            .filter(|p| p.kind == PageKind::Markdown && !p.from_static)
+            .filter(|p| p.kind == PageKind::Markdown && !p.from_static && p.generator.is_none())
             .map(|p| {
                 (
                     p.rel.clone(),
@@ -1015,15 +1019,19 @@ impl Site {
                     },
                 )
             });
-        let failed = self.failed_markdown.iter().map(|rel| {
-            (
-                rel.clone(),
-                Target {
-                    url: default_route(rel, self.config.trailing_slash).url,
-                    excluded_draft: false,
-                },
-            )
-        });
+        let failed = self
+            .failed_markdown
+            .iter()
+            .filter(|(_, generator)| !generator)
+            .map(|(rel, _)| {
+                (
+                    rel.clone(),
+                    Target {
+                        url: default_route(rel, self.config.trailing_slash).url,
+                        excluded_draft: false,
+                    },
+                )
+            });
         PageIndex::new(&self.root.join("content"), loaded.chain(failed))
     }
 
@@ -1185,11 +1193,13 @@ impl Site {
         session: Option<&Session<'_>>,
         scans: Option<&ScanCache>,
     ) -> Result<(Output, BuildReport), Failure> {
-        // Each page with its position in `self.pages`, which the merge's order comes from.
+        // Each page with its position in `self.pages`, which the merge's order comes from. A generator is a pattern
+        // for pages, not one, so it is in neither list.
         let (indexed, left_out): (Vec<Positioned>, Vec<Positioned>) = self
             .pages
             .iter()
             .enumerate()
+            .filter(|(_, p)| p.generator.is_none())
             .partition(|(_, p)| opts.drafts || !p.draft_excluded);
         let pages: Vec<&Page> = indexed.iter().map(|&(_, p)| p).collect();
         let drafts: Vec<&Page> = left_out.iter().map(|&(_, p)| p).collect();
@@ -2721,7 +2731,11 @@ impl Site {
     /// returns each page's source, whether it rendered, and what it resolved.
     #[cfg(test)]
     pub(crate) fn render_recorded(&self) -> Vec<(PathBuf, bool, crate::incremental::record::Deps)> {
-        let pages: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
+        let pages: Vec<&Page> = self
+            .pages
+            .iter()
+            .filter(|p| !p.draft_excluded && p.generator.is_none())
+            .collect();
         let (collections, _) =
             collections::build_with(&pages, &self.collections, &self.config, true);
         let index = Arc::new(self.page_index(false));
@@ -3113,6 +3127,8 @@ fn walk(
 struct LoadFailure {
     errors: Vec<Error>,
     from_defaults: Vec<Error>,
+    /// The file's own front matter has a `generate` table.
+    generator: bool,
 }
 
 impl From<Error> for LoadFailure {
@@ -3120,6 +3136,7 @@ impl From<Error> for LoadFailure {
         Self {
             errors: vec![error],
             from_defaults: Vec::new(),
+            generator: false,
         }
     }
 }
@@ -3607,15 +3624,22 @@ fn load_page_from(
     let src = String::from_utf8(bytes).map_err(|_| Error::new(path, ErrorKind::NotUtf8))?;
     let mut raw = frontmatter::parse_raw(&src).map_err(|e| Error::new(path, e))?;
     let own_modules = raw.value.remove(bindings::KEY);
+    let generator = raw
+        .value
+        .get("generate")
+        .is_some_and(serde_json::Value::is_object);
     if raw.value.contains_key(dirs::SCRIPTS_KEY) {
-        return Err(Error::new(
-            path,
-            ErrorKind::Config(
-                "`scripts` names folder scripts, so it can only be set in a `_dir.toml`; rename a field of your own that uses the name"
-                    .to_string(),
-            ),
-        )
-        .into());
+        return Err(LoadFailure {
+            generator,
+            ..Error::new(
+                path,
+                ErrorKind::Config(
+                    "`scripts` names folder scripts, so it can only be set in a `_dir.toml`; rename a field of your own that uses the name"
+                        .to_string(),
+                ),
+            )
+            .into()
+        });
     }
     let rel_dir = rel.parent().unwrap_or(Path::new(""));
     let dirs = folders.dirs;
@@ -3631,6 +3655,7 @@ fn load_page_from(
             return Err(LoadFailure {
                 errors,
                 from_defaults: Vec::new(),
+                generator,
             });
         }
         (routed, rules, modules) => {
@@ -3643,12 +3668,14 @@ fn load_page_from(
             return Err(LoadFailure {
                 errors,
                 from_defaults,
+                generator,
             });
         }
     };
     let Routed {
         front_matter,
         sources,
+        generator,
         placed:
             Placed {
                 route,
@@ -3681,6 +3708,7 @@ fn load_page_from(
         own_modules: own_modules.map(Box::new),
         rules,
         instance: None,
+        generator,
     })
 }
 
@@ -3689,6 +3717,8 @@ pub(crate) struct Routed {
     pub front_matter: FrontMatter,
     pub sources: BTreeMap<String, PathBuf>,
     pub placed: Placed,
+    /// The page's `generate` table, when it has one.
+    pub generator: Option<Arc<GenerateSpec>>,
 }
 
 /// Why a page couldn't be routed: its merged front matter doesn't type, or placing it failed.
@@ -3727,26 +3757,40 @@ pub(crate) fn route_page(
     let own_aliases = own.get("aliases");
     // Cloned rather than removed, which would reorder the page's other fields.
     let prev_address = merged.value.get("prev_address").cloned();
+    // Only the page's own, as a `_dir.toml` can't set it.
+    let generate = own.get("generate").map(frontmatter::read_generate);
     let mut front_matter = frontmatter::from_value(merged.value)
         .map_err(|e| RouteFailure::FrontMatter(Error::new(path, e)))?;
     let mut sources = merged.sources;
-    let placed = place(
-        kind,
-        path,
-        rel,
-        &mut front_matter,
-        &mut sources,
-        RedirectFields {
-            aliases: own_aliases,
-            prev_address: prev_address.as_ref(),
-        },
-        trailing_slash,
-    )
-    .map_err(RouteFailure::Place)?;
+    let (placed, generator) = match generate {
+        None => {
+            let placed = place(
+                kind,
+                path,
+                rel,
+                &mut front_matter,
+                &mut sources,
+                RedirectFields {
+                    aliases: own_aliases,
+                    prev_address: prev_address.as_ref(),
+                },
+                trailing_slash,
+            )
+            .map_err(RouteFailure::Place)?;
+            (placed, None)
+        }
+        Some(spec) => {
+            let (placed, spec) =
+                place_generator(kind, path, rel, own, &mut front_matter, &mut sources, spec)
+                    .map_err(RouteFailure::Place)?;
+            (placed, Some(Arc::new(spec)))
+        }
+    };
     Ok(Routed {
         front_matter,
         sources,
         placed,
+        generator,
     })
 }
 
@@ -3983,6 +4027,110 @@ fn place(
         dated,
         redirects: page_redirects(aliases, prev, prev_unknown),
     })
+}
+
+/// Places a file whose own front matter has a `generate` table, `spec` as it was read. The file is a pattern for
+/// pages, not a page, so it gets an empty route: an inherited `address` or `prev_address` doesn't apply to it, and its
+/// own `address`, `slug`, `aliases` and `prev_address` are errors. A date prefix still fills a missing `date`, which
+/// its pages fall back on. Every problem with the file and the table is returned.
+fn place_generator(
+    kind: PageKind,
+    path: &Path,
+    rel: &Path,
+    own: &serde_json::Map<String, serde_json::Value>,
+    fm: &mut FrontMatter,
+    sources: &mut BTreeMap<String, PathBuf>,
+    spec: Result<GenerateSpec, String>,
+) -> Result<(Placed, GenerateSpec), Vec<Error>> {
+    let fail = |message: String| Error::new(path, ErrorKind::Generate(message));
+    let mut errors = Vec::new();
+    let stem = rel
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    if matches!(kind, PageKind::Template { .. }) {
+        errors.push(fail(
+            "`generate` applies to Markdown pages only; a template is one file".to_string(),
+        ));
+    } else if stem == "index" {
+        errors.push(fail(
+            "`generate` can't be set on an `index.md`: a folder's landing page is one page"
+                .to_string(),
+        ));
+    } else if rel == Path::new("404.md") {
+        errors.push(fail(
+            "`404.md` is the one not-found page, so it can't set `generate`".to_string(),
+        ));
+    }
+    for (key, does, instead) in [
+        (
+            "address",
+            "places",
+            "; set `generate.address` for the pages it makes",
+        ),
+        (
+            "slug",
+            "names",
+            "; set `generate.slug` to the item field that names each page",
+        ),
+        ("aliases", "redirect to", ""),
+        (
+            "prev_address",
+            "redirects to",
+            "; set `generate.prev_address` for the pages it makes",
+        ),
+    ] {
+        if own.contains_key(key) {
+            errors.push(fail(format!(
+                "`{key}` {does} the file's own page, which a `generate` file doesn't have{instead}"
+            )));
+        }
+    }
+    let spec = match spec {
+        Ok(spec) => Some(spec),
+        Err(e) => {
+            errors.push(fail(e));
+            None
+        }
+    };
+    if let Some(spec) = &spec {
+        let written = &spec.address;
+        match Pattern::parse(written) {
+            Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
+                "`generate.address` `{written}` uses `:categories`, which reads front matter an item doesn't have"
+            ))),
+            Ok(pattern) if !pattern.reads_item() => errors.push(fail(format!(
+                "`generate.address` `{written}` has none of `:slug`, `:title`, `:year`, `:month` or `:day`, so every page would share it"
+            ))),
+            Ok(_) => {}
+            Err(e) => errors.push(fail(format!("`generate.address`: {e}"))),
+        }
+        for written in spec.prev_address.iter().flatten() {
+            if let Err(e) = Pattern::parse(written) {
+                errors.push(fail(format!("`generate.prev_address`: {e}")));
+            }
+        }
+    }
+    let Some(spec) = spec.filter(|_| errors.is_empty()) else {
+        return Err(errors);
+    };
+    let prefix = date_prefix(&stem);
+    if let Some((date, _)) = prefix
+        && fm.date.is_none()
+    {
+        fm.date = Some(date.to_string());
+        sources.insert("date".into(), path.to_path_buf());
+    }
+    let slug = prefix.map_or(stem.as_str(), |(_, rest)| rest).to_string();
+    let placed = Placed {
+        route: Route {
+            url: String::new(),
+            file: PathBuf::new(),
+        },
+        slug,
+        dated: false,
+        redirects: None,
+    };
+    Ok((placed, spec))
 }
 
 /// A page's own `aliases`, each checked; every problem is returned.
@@ -4336,6 +4484,7 @@ mod tests {
             own_modules: None,
             rules: RuleSet::all(),
             instance: None,
+            generator: None,
         }
     }
 
