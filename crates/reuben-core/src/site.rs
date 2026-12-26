@@ -1087,6 +1087,15 @@ impl Site {
             .filter(linkable)
             .filter(|p| p.instance.is_none())
             .map(|p| (p.rel.clone(), target(p)));
+        debug_assert!(
+            self.pages.windows(2).all(|w| w[1].instance.is_none()
+                || (w[0].source == w[1].source
+                    && (w[0].generator.is_some() || w[0].instance.is_some()))),
+            "a generator's pages follow it"
+        );
+        // Written as a link to it would be, so the advice can be followed as given.
+        let base = check::base_path(&self.config.base_url);
+        let base = base.trim_end_matches('/');
         // A generator's pages follow it in `self.pages`, in slug order, so its first built one is the example.
         let generators = self
             .pages
@@ -1098,7 +1107,7 @@ impl Site {
                     .iter()
                     .take_while(|made| made.source == p.source && made.instance.is_some())
                     .find(|made| !excluded(made))
-                    .map(|made| made.route.url.clone());
+                    .map(|made| format!("{base}{}", made.route.url));
                 let excluded_draft = excluded(p);
                 (
                     p.rel.clone(),

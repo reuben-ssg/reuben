@@ -836,3 +836,37 @@ fn a_source_link_to_a_generate_file_says_it_has_no_page_of_its_own() {
         "{messages:#?}"
     );
 }
+
+#[test]
+fn a_source_link_to_a_generate_file_offers_an_address_with_the_base_path() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "reuben.toml",
+            "title = \"S\"\nbase_url = \"https://x.dev/docs/\"\n",
+        ),
+        ("content/team/member.md", &member("")),
+        ("content/index.md", &page("[m](@/team/member.md)")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let messages: Vec<String> = failure
+        .errors
+        .iter()
+        .filter(|e| matches!(e.kind, ErrorKind::Link { .. }))
+        .map(|e| e.kind.to_string())
+        .collect();
+    assert!(
+        matches!(messages.as_slice(), [m] if m.contains("such as `/docs/team/alice/`")),
+        "{messages:#?}"
+    );
+    // The advice, followed as given, is a link that is built.
+    tmp.child("content/index.md")
+        .write_str(&page("[m](/docs/team/alice/)"))
+        .unwrap();
+    let report = build_report(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert!(
+        report.findings.iter().all(|f| f.rule != Rule::LinkTarget),
+        "{:#?}",
+        report.findings
+    );
+}

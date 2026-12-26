@@ -93,7 +93,7 @@ pub struct Target {
 /// A file that makes pages from its source instead of being one, keyed elsewhere by its path under `content/`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Generator {
-    /// The URL of the first page it makes that is built, if any is.
+    /// The URL of the first page it makes that is built, with `base_url`'s path, if any is.
     pub example: Option<String>,
     pub excluded_draft: bool,
 }
