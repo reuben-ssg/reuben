@@ -910,6 +910,9 @@ impl Incremental {
                 prev.item.as_ref().and_then(changes::item_hash)
             }
         };
+        // Which items a paginated page holds, and how many pages its file makes, aren't tracked, so its pages render
+        // whenever a page's own files or the data changed, either of which can move its list.
+        let lists_may_differ = !candidates.is_empty() || !data.is_empty();
         // A page with no node is a candidate, so every page left has one.
         let renders: Vec<bool> = pool.install(|| {
             site.pages
@@ -921,6 +924,7 @@ impl Incremental {
                     };
                     let reads = &node.reads;
                     node.failed
+                        || (page.pager.is_some() && lists_may_differ)
                         || (page.instance.is_some()
                             && changes::hash_changed(
                                 node.item_hash,

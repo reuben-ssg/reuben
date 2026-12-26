@@ -205,6 +205,20 @@ pub struct Memberships {
     stamp: Option<(u64, bool)>,
 }
 
+impl Memberships {
+    /// The memberships of a page that shows the collections of the page these are for without being in them: it has
+    /// none of their keys, so it is never an item and repeats no `where` failure, and their names, which
+    /// `page.collections` reads.
+    pub(crate) fn names_only(&self) -> Self {
+        Memberships {
+            keys: Arc::from([]),
+            names: Arc::clone(&self.names),
+            failed: Vec::new(),
+            stamp: None,
+        }
+    }
+}
+
 impl Def {
     /// Whether the page at `rel`, relative to `content/`, is under one of the folders and none of the exclusions.
     fn contains(&self, rel: &Path) -> bool {

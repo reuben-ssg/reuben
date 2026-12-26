@@ -2235,3 +2235,32 @@ fn a_member_front_matter_edit_renders_its_generated_page() {
     assert_eq!(h.rebuild().rendered, 0);
     assert!(h.built("cards/c/index.html").is_none());
 }
+
+// ----- paginated pages -----
+
+#[test]
+fn a_paginated_files_pages_render_after_any_change_and_come_and_go_with_its_list() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"Blog\"\n"),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\nList.\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\n---\nA.\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
+        ("content/blog/c.md", "---\ntitle: C\n---\nC.\n"),
+    ]);
+    assert_eq!(h.pages(), 5);
+    assert!(h.built("blog/page/2/index.html").is_some());
+    // Which items the list's pages hold isn't tracked, so each renders after any change.
+    h.edit("content/blog/a.md", "A.", "A, edited.");
+    assert_eq!(h.rebuild().rendered, 3);
+    h.write("content/blog/d.md", "---\ntitle: D\n---\nD.\n");
+    h.write("content/blog/e.md", "---\ntitle: E\n---\nE.\n");
+    h.rebuild();
+    assert!(h.built("blog/page/3/index.html").is_some());
+    h.remove("content/blog/e.md");
+    h.rebuild();
+    assert!(h.built("blog/page/3/index.html").is_none());
+    assert!(h.built("blog/page/2/index.html").is_some());
+}

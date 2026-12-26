@@ -99,24 +99,26 @@ pub struct Page {
     /// The `modules` value of the page's own front matter, if it has one, whose names were resolved against the
     /// site's modules. Kept so a later load can resolve them again before it takes the page.
     pub(crate) own_modules: Option<Box<serde_json::Value>>,
-    /// The item the page was built from, when it is one of several pages built from its source; `None` for a page
-    /// that is its file's only one.
+    /// The item the page was built from, when it is one of the pages a `generate` file makes; `None` for a file's own
+    /// page and for its numbered pages, which [`Page::key`] tells apart by number.
     pub instance: Option<Arc<Instance>>,
     /// The file's `generate` table, when it is a pattern for pages rather than a page: it has an empty route and is
     /// never rendered, listed, linked to or counted itself.
     pub generator: Option<Arc<GenerateSpec>>,
-    /// The file's `paginate` table, on its own page (page 1), which the numbered pages are made from.
-    // Read and checked at load; nothing makes the numbered pages from it yet.
-    #[allow(dead_code)]
+    /// The file's `paginate` table, on its own page (page 1), which the numbered pages are made from at each load.
     pub(crate) paginate: Option<Arc<PaginateSpec>>,
-    /// Where the page falls among the numbered pages of its file, when the file is split into several; `None` for a
-    /// file that is one page.
+    /// Where the page falls among the numbered pages of its file, when the file has a `paginate` table, even if its
+    /// list fills one page; `None` otherwise.
     pub(crate) pager: Option<PagerRef>,
 }
 
 /// A page's place among the numbered pages its file is split into.
 #[derive(Debug, Clone)]
 pub(crate) struct PagerRef {
+    /// What all the file's pages share.
+    // For the page's `pager` value as it renders, which nothing reads yet.
+    #[allow(dead_code)]
+    pub set: Arc<crate::paginate::PagerSet>,
     /// 1 for the file's own page.
     pub number: NonZeroU32,
 }
@@ -1071,12 +1073,16 @@ impl Site {
         // Collection items carry each member's summary and toc before blocks run, which takes a parse of its own.
         // Only a script that names `collections` can read them, so without one the items go without and each page
         // is parsed only when it renders.
-        // A generator over a collection gives each page its member's item, which is built at render.
+        // A generator over a collection gives each page its member's item, and a paginated file over one gives each
+        // page its members' items, which are built at render.
         let collections_named = collections_named(root, &config, &pages, &engine)
             || pages.iter().any(|p| {
-                p.generator
-                    .as_deref()
-                    .is_some_and(|g| matches!(g.from, frontmatter::Source::Collection(_)))
+                let generated = p.generator.as_deref().map(|g| &g.from);
+                let paginated = p.paginate.as_deref().map(|s| &s.from);
+                generated
+                    .into_iter()
+                    .chain(paginated)
+                    .any(|from| matches!(from, frontmatter::Source::Collection(_)))
             });
         // A reused page keeps the summary it was given, worked out from the same body under the same config, and
         // loses one that this load wouldn't give it.
@@ -1093,7 +1099,10 @@ impl Site {
             }
         }
         // After the scans above, which the pages made here would only repeat, as they share their file's text.
-        if pages.iter().any(|p| p.generator.is_some()) {
+        if pages
+            .iter()
+            .any(|p| p.generator.is_some() || p.paginate.is_some())
+        {
             pages = crate::generate::expand_all(
                 pages,
                 &site_data,
@@ -4868,6 +4877,7 @@ mod tests {
         let numbered = |n: u32| {
             let mut page = static_template(None);
             page.pager = Some(PagerRef {
+                set: crate::paginate::PagerSet::empty(),
                 number: NonZeroU32::new(n).unwrap(),
             });
             page

@@ -1,9 +1,12 @@
-//! A page's `paginate` table: where it may appear, what it may hold, and that the file's own page still builds as page 1.
+//! A page's `paginate` table: where it may appear, what it may hold, that the file's own page still builds as page 1,
+//! and the numbered pages it makes after it.
 
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_core::error::{Error, ErrorKind, Item};
-use reuben_core::site::{BuildOptions, BuildReport, Failure, Site};
+use reuben_core::site::{
+    BuildOptions, BuildReport, Failure, LoadOptions, PageKey, RenderOptions, Site,
+};
 
 fn site_of(files: &[(&str, &str)]) -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -60,6 +63,12 @@ fn shown(tmp: &TempDir, e: &Error) -> String {
     let path = e.path.strip_prefix(tmp.path()).unwrap_or(&e.path);
     let path = path.to_string_lossy().replace('\\', "/");
     format!("{path}{}: {}", Item::from(&e.instance), e.kind)
+}
+
+fn shown_key(tmp: &TempDir, key: &PageKey) -> String {
+    let path = key.source.strip_prefix(tmp.path()).unwrap_or(&key.source);
+    let path = path.to_string_lossy().replace('\\', "/");
+    format!("{path}{}", Item::from(&key.instance))
 }
 
 #[track_caller]
@@ -401,7 +410,21 @@ fn a_paginated_file_builds_its_own_page_at_its_usual_address_in_its_collection()
     let home = std::fs::read_to_string(dist(&tmp).join("index.html")).unwrap();
     assert!(home.contains("[Archive]"), "{home}");
     assert!(dist(&tmp).join("blog/archive/index.html").exists());
-    assert_eq!(outputs(&tmp), outputs(&plain));
+    // Every page 1 is as it was, and the numbered pages are the only others.
+    let mut paged = outputs(&tmp);
+    for (rel, bytes) in outputs(&plain) {
+        assert_eq!(paged.remove(&rel), Some(bytes), "{rel}");
+    }
+    let numbered: Vec<&str> = paged.keys().map(String::as_str).collect();
+    assert_eq!(
+        numbered,
+        [
+            "blog/archive/page/2/index.html",
+            "blog/page/2/index.html",
+            "page/2/index.html",
+            "page/3/index.html"
+        ]
+    );
 }
 
 #[test]
@@ -444,4 +467,388 @@ fn a_page_one_without_a_trailing_slash_needs_no_paginate_address() {
     let report = build(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
     assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
     assert!(dist(&tmp).join("blog/list.html").exists());
+}
+
+// ----- the numbered pages -----
+
+fn build_with(tmp: &TempDir, drafts: bool) -> Result<BuildReport, Failure> {
+    Site::load(tmp.path())?.build(&BuildOptions {
+        drafts,
+        out: tmp.path().join("dist"),
+        jobs: None,
+    })
+}
+
+fn built_with(tmp: &TempDir, drafts: bool) -> BuildReport {
+    build_with(tmp, drafts).unwrap_or_else(|f| panic!("{:#?}", f.errors))
+}
+
+fn built(tmp: &TempDir) -> BuildReport {
+    built_with(tmp, false)
+}
+
+/// The output file at `rel` under `dist/`.
+fn read(tmp: &TempDir, rel: &str) -> String {
+    let path = dist(tmp).join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn written(tmp: &TempDir, rel: &str) -> bool {
+    dist(tmp).join(rel).exists()
+}
+
+/// `count` posts under `content/blog/`, `post-01.md` onwards, each titled `Post NN`.
+fn posts(count: usize) -> Vec<(String, String)> {
+    (1..=count)
+        .map(|i| {
+            (
+                format!("content/blog/post-{i:02}.md"),
+                format!("---\ntitle: Post {i:02}\n---\npost {i}\n"),
+            )
+        })
+        .collect()
+}
+
+/// A site of `files` and `more`.
+fn site_with(files: &[(&str, &str)], more: &[(String, String)]) -> TempDir {
+    let tmp = site_of(files);
+    for (path, text) in more {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+/// A page over `from` with `size` items a page, and `more` as extra lines in the table.
+fn list(from: &str, size: u32, more: &str) -> String {
+    fm(
+        &format!("paginate:\n  from: {from}\n  size: {size}\n{more}"),
+        "list",
+    )
+}
+
+#[test]
+fn a_from_that_names_nothing_or_no_list_is_an_error_naming_the_page_and_the_path() {
+    let tmp = site_of(&[
+        ("data/site.toml", "name = \"S\"\n"),
+        ("content/blog/a.md", &fm("", "a")),
+        ("content/missing.md", &list("data.nope", 2, "")),
+        ("content/deeper.md", &list("data.site.nope", 2, "")),
+        ("content/text.md", &list("data.site.name", 2, "")),
+        ("content/none.md", &list("collections.nope", 2, "")),
+    ]);
+    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/missing.md", "`data.nope`");
+    assert_has(&errors, "content/deeper.md", "`data.site.nope`");
+    assert_has(&errors, "content/text.md", "`data.site.name` is text");
+    assert_has(&errors, "content/none.md", "no collection `nope`");
+    assert_has(&errors, "content/none.md", "`blog`");
+    assert_eq!(errors.len(), 4, "{errors:#?}");
+}
+
+#[test]
+fn twenty_five_posts_by_ten_make_three_pages_with_none_at_page_1() {
+    let tmp = site_with(
+        &[("content/blog/index.md", &list("collections.blog", 10, ""))],
+        &posts(25),
+    );
+    let report = built(&tmp);
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    assert_eq!(report.pages_written, 25 + 3);
+    for rel in [
+        "blog/index.html",
+        "blog/page/2/index.html",
+        "blog/page/3/index.html",
+    ] {
+        assert!(read(&tmp, rel).contains("list"), "{rel}");
+    }
+    assert!(!written(&tmp, "blog/page/1/index.html"));
+    assert!(!written(&tmp, "blog/page/4/index.html"));
+}
+
+#[test]
+fn the_home_page_and_pages_without_a_trailing_slash_number_in_page_1s_form() {
+    let files = |config: &str| {
+        site_with(
+            &[
+                ("reuben.toml", config),
+                ("content/index.md", &list("collections.blog", 2, "")),
+                ("content/blog/index.md", &list("collections.blog", 2, "")),
+            ],
+            &posts(3),
+        )
+    };
+    let tmp = files("title = \"S\"\n");
+    built(&tmp);
+    assert!(written(&tmp, "page/2/index.html"));
+    assert!(written(&tmp, "blog/page/2/index.html"));
+    assert!(!written(&tmp, "page/3/index.html"));
+
+    let tmp = files("title = \"S\"\ntrailing_slash = false\n");
+    let report = built(&tmp);
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    assert!(written(&tmp, "blog.html"));
+    assert!(written(&tmp, "blog/page/2.html"));
+    assert!(written(&tmp, "index.html"));
+    assert!(written(&tmp, "page/2.html"));
+    assert_eq!(report.pages_written, 3 + 4);
+}
+
+#[test]
+fn a_paginate_address_places_pages_2_onwards() {
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &list(
+                "collections.blog",
+                1,
+                "  address: /archive/:section/:number/\n",
+            ),
+        )],
+        &posts(3),
+    );
+    built(&tmp);
+    assert!(written(&tmp, "blog/index.html"));
+    assert!(written(&tmp, "archive/blog/2/index.html"));
+    assert!(written(&tmp, "archive/blog/3/index.html"));
+    assert!(!written(&tmp, "archive/blog/1/index.html"));
+    assert!(!written(&tmp, "blog/page/2/index.html"));
+}
+
+#[test]
+fn a_paginate_address_that_does_not_expand_is_an_error_on_each_page() {
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &list(
+                "collections.blog",
+                1,
+                "  address: /archive/:year/:number/\n",
+            ),
+        )],
+        &posts(3),
+    );
+    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(
+        &errors,
+        "content/blog/index.md (page 2)",
+        "`paginate.address`",
+    );
+    assert_has(
+        &errors,
+        "content/blog/index.md (page 3)",
+        "`paginate.address`",
+    );
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+}
+
+#[test]
+fn a_data_array_or_map_is_split_into_pages_and_an_empty_one_is_one_page() {
+    let tmp = site_of(&[
+        (
+            "data/items.toml",
+            "list = [1, 2, 3, 4, 5]\nempty = []\n[map]\na = 1\nb = 2\nc = 3\n[none]\n",
+        ),
+        ("content/array.md", &list("data.items.list", 2, "")),
+        ("content/map.md", &list("data.items.map", 2, "")),
+        ("content/empty.md", &list("data.items.empty", 2, "")),
+        ("content/none.md", &list("data.items.none", 2, "")),
+    ]);
+    let report = built(&tmp);
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    assert!(written(&tmp, "array/page/2/index.html"));
+    assert!(written(&tmp, "array/page/3/index.html"));
+    assert!(!written(&tmp, "array/page/4/index.html"));
+    assert!(written(&tmp, "map/page/2/index.html"));
+    assert!(!written(&tmp, "map/page/3/index.html"));
+    assert!(written(&tmp, "empty/index.html"));
+    assert!(!written(&tmp, "empty/page"));
+    assert!(written(&tmp, "none/index.html"));
+    assert!(!written(&tmp, "none/page"));
+    assert_eq!(report.pages_written, 3 + 2 + 1 + 1);
+}
+
+#[test]
+fn a_data_script_that_fails_reports_its_own_error_only() {
+    let tmp = site_of(&[
+        ("data/items.rhai", "throw \"no items today\";"),
+        ("content/list.md", &list("data.items", 2, "")),
+    ]);
+    let errors = all_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].starts_with("data/items.rhai"), "{errors:#?}");
+    assert!(errors[0].contains("no items today"), "{errors:#?}");
+}
+
+#[test]
+fn a_draft_member_counts_only_in_a_build_with_drafts() {
+    let mut files = posts(4);
+    files.push((
+        "content/blog/post-05.md".to_string(),
+        "---\ntitle: Post 05\ndraft: true\n---\npost 5\n".to_string(),
+    ));
+    let tmp = site_with(
+        &[("content/blog/index.md", &list("collections.blog", 2, ""))],
+        &files,
+    );
+    let report = built(&tmp);
+    assert!(written(&tmp, "blog/page/2/index.html"));
+    assert!(!written(&tmp, "blog/page/3/index.html"));
+    assert_eq!(report.pages_written, 4 + 2);
+
+    std::fs::remove_dir_all(dist(&tmp)).unwrap();
+    let report = built_with(&tmp, true);
+    assert!(written(&tmp, "blog/page/2/index.html"));
+    assert!(written(&tmp, "blog/page/3/index.html"));
+    assert_eq!(report.pages_written, 5 + 3);
+}
+
+#[test]
+fn a_draft_paginated_file_writes_none_of_its_pages_without_drafts() {
+    let tmp = site_with(
+        &[(
+            "content/blog/index.md",
+            &fm(
+                "draft: true\npaginate:\n  from: collections.blog\n  size: 1",
+                "list",
+            ),
+        )],
+        &posts(3),
+    );
+    built(&tmp);
+    assert!(!written(&tmp, "blog/index.html"));
+    assert!(!written(&tmp, "blog/page"));
+    std::fs::remove_dir_all(dist(&tmp)).unwrap();
+    built_with(&tmp, true);
+    assert!(written(&tmp, "blog/page/3/index.html"));
+}
+
+#[test]
+fn a_file_is_not_one_of_its_own_items_but_stays_in_its_collection() {
+    // Two posts and the list itself: without the list among its items, two items a page make one page.
+    let tmp = site_with(
+        &[
+            ("content/blog/index.md", &list("collections.blog", 2, "")),
+            (
+                "content/index.md",
+                "---\ntitle: Home\n---\n[{{ collections.blog.pages.len() }}]\n",
+            ),
+        ],
+        &posts(2),
+    );
+    built(&tmp);
+    assert!(!written(&tmp, "blog/page/2/index.html"));
+    let home = read(&tmp, "index.html");
+    assert!(home.contains("[3]"), "{home}");
+}
+
+#[test]
+fn pages_2_onwards_join_no_collection_and_every_page_is_counted() {
+    let home = "---\ntitle: Home\n---\n\
+        [{{ collections.blog.pages.len() }}]\
+        [{{ let t = collections.blog.tree; t.title + \"|\" + t.url + \"|\" + t.children.reduce(|s, n| s + n.url + \",\", \"\") }}]\n";
+    let site = |table: &str| {
+        site_with(
+            &[
+                ("content/index.md", home),
+                (
+                    "content/blog/index.md",
+                    &format!("---\ntitle: Blog\n{table}---\nlist\n"),
+                ),
+            ],
+            &posts(5),
+        )
+    };
+    let plain = site("");
+    let plain_report = built(&plain);
+    let tmp = site("paginate:\n  from: collections.blog\n  size: 2\n");
+    let report = built(&tmp);
+    assert_eq!(read(&tmp, "index.html"), read(&plain, "index.html"));
+    assert!(read(&tmp, "index.html").contains("[6]"));
+    assert_eq!(report.pages_written, plain_report.pages_written + 2);
+
+    // `reuben check` renders without writing, and counts the same pages.
+    let load = LoadOptions {
+        envs: Vec::new(),
+        lint: true,
+    };
+    let render = RenderOptions {
+        drafts: false,
+        jobs: None,
+    };
+    let (_, rendered) = Site::load_and_render(tmp.path(), &load, &render).unwrap();
+    let (_, checked) = rendered.unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert_eq!(checked.pages_written, report.pages_written);
+}
+
+#[test]
+fn a_generate_over_a_paginated_collection_makes_no_page_for_the_numbered_pages() {
+    let tmp = site_with(
+        &[
+            ("content/blog/index.md", &list("collections.blog", 2, "")),
+            (
+                "content/cards/card.md",
+                &fm(
+                    "generate:\n  from: collections.blog\n  address: /cards/:slug/",
+                    "card",
+                ),
+            ),
+        ],
+        &posts(5),
+    );
+    let report = built(&tmp);
+    assert!(written(&tmp, "blog/page/3/index.html"));
+    // One card per post and one for the list's own page, which is a member of `blog`.
+    assert!(written(&tmp, "cards/post-05/index.html"));
+    assert!(written(&tmp, "cards/blog/index.html"));
+    assert_eq!(report.pages_written, 5 + 3 + 6);
+}
+
+#[test]
+fn a_member_that_fails_is_reported_alone_and_the_pages_still_render() {
+    // The `where` fails on the post without a `rank`, which is reported on it; the list renders without it.
+    let ranked = |i: usize| format!("---\ntitle: Post {i}\nrank: 1\n---\npost\n");
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "title = \"S\"\n[collections.blog]\nfolders = [\"blog\"]\nwhere = \"page.rank * 2 > 0\"\n",
+        ),
+        (
+            "content/blog/index.md",
+            &fm(
+                "rank: 1\npaginate:\n  from: collections.blog\n  size: 2",
+                "list",
+            ),
+        ),
+        ("content/blog/post-1.md", &ranked(1)),
+        ("content/blog/post-2.md", &ranked(2)),
+        ("content/blog/post-3.md", &fm("", "unranked")),
+        ("content/blog/post-4.md", &ranked(4)),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = all_errors(&tmp, &failure);
+    assert_has(&errors, "reuben.toml", "`where` of collection `blog`");
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    let ErrorKind::Script(e) = &failure.errors[0].kind else {
+        panic!("{errors:#?}");
+    };
+    let on: Vec<String> = e.pages.iter().map(|k| shown_key(&tmp, k)).collect();
+    assert_eq!(on, ["content/blog/post-3.md"]);
+}
+
+#[test]
+fn a_numbered_page_that_collides_with_a_page_is_named_by_number() {
+    let tmp = site_with(
+        &[
+            ("content/blog/index.md", &list("collections.blog", 2, "")),
+            ("content/blog/page/2.md", &fm("", "hand-written")),
+        ],
+        &posts(3),
+    );
+    let errors = all_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(
+        &errors,
+        "content/blog/index.md (page 2)",
+        "content/blog/page/2.md",
+    );
+    assert_eq!(errors.len(), 1, "{errors:#?}");
 }

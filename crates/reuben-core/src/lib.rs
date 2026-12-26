@@ -33,6 +33,7 @@ pub mod merge;
 pub mod mv;
 pub mod output;
 pub mod page;
+pub(crate) mod paginate;
 pub(crate) mod redirects;
 pub(crate) mod rhai_literals;
 pub mod route;

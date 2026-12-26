@@ -27,7 +27,14 @@ Accessibility and link checks run on each generated page, and each finding names
 `serve` renders a generated page again only when its item, its folder's collection, its file and that file's sidecar, folder scripts and `_dir.toml` files, or what its code reads changed, so an edit to one item of a data list or to one collection member's page renders that item's page alone.
 A page that reads `item_key` also renders again when its key changes, as an array item's index does when an item is added or removed before it; an item that can't be compared, such as one holding a function pointer, renders its page on every rebuild.
 A `paginate` table in a Markdown page's front matter is read and checked: `from` names the list as `generate.from` does, `size` is how many items each page shows, a whole number of at least 1, and `address`, optional, is the pattern for pages 2 onwards and must hold the new `:number` token.
-The page still builds as page 1, at its usual address and in its collection; it builds no numbered pages yet.
+The page still builds as page 1, at its usual address and in its collection, and its list is split into pages of `size` items, with one page for an empty list.
+Pages 2 onwards follow page 1's address, so `/blog/` gives `/blog/page/2/`, `/blog` (with `trailing_slash = false`) gives `/blog/page/2`, written as `blog/page/2.html`, and the home page gives `/page/2/` or `/page/2`; `paginate.address`, if set, places them instead, and no page is built at `page/1/`.
+A file is never one of its own items, so `content/blog/index.md` over `collections.blog` leaves itself out of its list, and stays in the collection everywhere else.
+Pages 2 onwards are in no collection, and a `generate` over the collection makes no page for them; `reuben build` and `reuben check` count them.
+A draft member counts only in a build with drafts, so a page that only it fills is built only with `--drafts`; a draft paginated file builds none of its pages without it.
+A `from` that names nothing, or a value that is neither an array nor a map, is an error naming the page and the path; a data value that failed to load reports its own error, and the file builds one page.
+A page whose `paginate.address` doesn't expand is an error on that page, named as `content/blog/index.md (page 2)`, and so is a numbered page whose address another page has, as the usual collision error.
+`serve` renders a paginated file's pages again after any change to a page's files or to the data.
 A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `size` that isn't a whole number of at least 1, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
 Every such error in a site is reported in one run, beside any error in the file's other front matter.
 `:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address` or `generate.address`, is an error saying so.
@@ -64,6 +71,7 @@ Every such error in a site is reported in one run, beside any error in the file'
 `error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form (breaking), and shows a numbered page as ` (page 2)`.
 `site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.
 `frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).
+`site::Site::pages` holds each paginated file's pages 2 onwards right after its own page, in number order.
 
 ## 0.7.1 (2026-12-25)
 

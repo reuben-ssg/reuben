@@ -14,42 +14,74 @@ use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{GenerateSpec, Source};
 use crate::route::route_for_address;
 use crate::script::FailedData;
-use crate::site::{Instance, InstanceId, InstanceItem, Page, check_file_names};
+use crate::site::{Instance, InstanceId, InstanceItem, Page, PagerRef, check_file_names};
 
-/// `pages` with the pages each `generate` file among them makes right after it, in slug order, and every problem
-/// with a source or an item added to `errors`.
+/// `pages` with the pages each `generate` file among them makes right after it, in slug order, and the numbered
+/// pages of each `paginate` file right after its own page, in number order, which gets its pager; every problem with
+/// a source, an item or an address is added to `errors`. Every file is expanded from the pages as loaded, so neither
+/// kind sees the pages the other makes.
 pub(crate) fn expand_all(
-    pages: Vec<Page>,
+    mut pages: Vec<Page>,
     data: &SiteData,
     defs: &Defs,
     config: &Config,
     errors: &mut Vec<Error>,
 ) -> Vec<Page> {
     use rayon::prelude::*;
-    let made: Vec<(usize, Vec<Page>, Vec<Error>)> = pages
+    let made: Vec<Expanded> = pages
         .par_iter()
         .enumerate()
-        .filter(|(_, p)| p.generator.is_some())
-        .map(|(i, generator)| {
-            let (made, errors) = expand(generator, data, &pages, defs, config);
-            (i, made, errors)
+        .filter(|(_, p)| p.generator.is_some() || p.paginate.is_some())
+        .map(|(at, page)| {
+            if let Some((pager, pages, errors)) =
+                crate::paginate::expand(page, data, &pages, defs, config)
+            {
+                return Expanded {
+                    at,
+                    pager: Some(pager),
+                    pages,
+                    errors,
+                };
+            }
+            let (pages, errors) = expand(page, data, &pages, defs, config);
+            Expanded {
+                at,
+                pager: None,
+                pages,
+                errors,
+            }
         })
         .collect();
-    let count: usize = made.iter().map(|(_, made, _)| made.len()).sum();
+    // Set on every load, so a page 1 taken from an earlier load never keeps the pager it had there.
+    for made in &made {
+        if let Some(pager) = &made.pager {
+            pages[made.at].pager = Some(pager.clone());
+        }
+    }
+    let count: usize = made.iter().map(|made| made.pages.len()).sum();
     if count == 0 {
-        errors.extend(made.into_iter().flat_map(|(_, _, found)| found));
+        errors.extend(made.into_iter().flat_map(|made| made.errors));
         return pages;
     }
     let mut out = Vec::with_capacity(pages.len() + count);
     let mut made = made.into_iter().peekable();
     for (i, page) in pages.into_iter().enumerate() {
         out.push(page);
-        if let Some((_, pages, found)) = made.next_if(|(at, _, _)| *at == i) {
-            out.extend(pages);
-            errors.extend(found);
+        if let Some(made) = made.next_if(|made| made.at == i) {
+            out.extend(made.pages);
+            errors.extend(made.errors);
         }
     }
     out
+}
+
+/// What expanding the page at `at` gave: page 1's pager when it is paginated, the pages to insert after it, and the
+/// problems found.
+struct Expanded {
+    at: usize,
+    pager: Option<PagerRef>,
+    pages: Vec<Page>,
+    errors: Vec<Error>,
 }
 
 /// The pages `generator` makes, one per item of its source, and every problem with the source or an item. `pages`
@@ -99,8 +131,8 @@ pub(crate) fn expand(
     (made, errors)
 }
 
-/// One item of a `generate` source.
-enum Item<'a> {
+/// One item of a `generate` or `paginate` source.
+pub(crate) enum Item<'a> {
     /// A map's entry: its key and value.
     Entry(&'a str, &'a Dynamic),
     /// An array's item: its index and value.
@@ -399,7 +431,7 @@ impl Expansion<'_> {
 
 /// Calls `f` with the items of the value at `keys` under `data`, unless the value comes from a data file that failed
 /// to load, whose own error explains it.
-fn with_list(
+pub(crate) fn with_list(
     keys: &[Box<str>],
     data: &SiteData,
     f: impl FnOnce(Vec<Item<'_>>),
@@ -491,7 +523,11 @@ fn dotted(keys: &[Box<str>]) -> String {
 
 /// The members of the collection whose public name is `name`, in the order of `pages`, drafts included. A
 /// collection is known when the config sets it up or a page is in it.
-fn collection<'p>(name: &str, pages: &'p [Page], defs: &Defs) -> Result<Vec<&'p Page>, String> {
+pub(crate) fn collection<'p>(
+    name: &str,
+    pages: &'p [Page],
+    defs: &Defs,
+) -> Result<Vec<&'p Page>, String> {
     let members = |def: &Def| {
         pages
             .iter()
