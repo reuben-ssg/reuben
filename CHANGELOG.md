@@ -38,9 +38,9 @@ A numbered page whose address another page has is the usual collision error, nam
 A plain link to a numbered page's address, and to an `#anchor` on it, resolves and is checked against that page's own ids, and a source link to the file, such as `@/blog/index.md`, is to page 1.
 Accessibility and link checks run on each numbered page, and each finding names its page, so a problem every page has is reported once for each.
 `sitemap.xml` lists every numbered page, with its file's date.
-A paginated file's `aliases` and `prev_address` redirect to page 1; with the default pagination address, each alias also redirects its own numbered addresses, such as `/posts/page/2/` for `/posts/`, to the pages there, so a list that moved keeps every page's address.
+A paginated file's `aliases` and `prev_address` redirect to page 1; with the default pagination address, each alias and the previous address also redirect their own numbered addresses, such as `/posts/page/2/` for `/posts/`, to the pages there, so a list that moved keeps every page's address.
 A numbered page that only `--drafts` builds gets its redirect only then, and an alias ending in `.html` redirects page 1 alone, as such an address has no numbered form.
-With a `paginate.address` of its own, a file's aliases redirect page 1 alone, and `reuben build` and `reuben check` warn that pages 2 onwards get none.
+With a `paginate.address` of its own, a file's aliases and previous address redirect page 1 alone, and `reuben build` and `reuben check` warn that pages 2 onwards get none.
 A numbered page's redirect onto another page's address is the usual redirect error, naming the page as `content/blog/index.md (page 2)`.
 Every page of a paginated file, page 1 included, sees `pager` in its blocks, sidecar, folder scripts and layout: `items`, the page's items, each as `generate` gives `item` (a collection's in its `sort` order, as `collections.<name>.pages` lists them); `number`, from 1; `count`, how many pages there are; `size`; `total`, how many items there are; `prev` and `next`, the neighbouring pages' URLs, or `""` at either end; `first` and `last`; and `urls`, every page's URL in order.
 With `--drafts`, a draft member counts in `pager.total`, `pager.count`, `pager.last` and `pager.urls`.
@@ -86,7 +86,7 @@ Every such error in a site is reported in one run, beside any error in the file'
 `site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.
 `frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).
 `site::Site::pages` holds each paginated file's pages 2 onwards right after its own page, in number order.
-`site::Page::redirects` on a numbered page holds the redirects to that page alone, from its file's aliases.
+`site::Page::redirects` on a numbered page holds the redirects to that page alone, from its file's aliases and previous address.
 
 ## 0.7.1 (2026-12-25)
 

@@ -1805,15 +1805,22 @@ impl Site {
                     name(p),
                 ));
             }
-            // Only the default address says where a paginated file's pages 2 onwards were under an alias.
+            // Only the default address says where a paginated file's pages 2 onwards were under an alias or a
+            // previous address.
+            let redirected = match (r.aliases.is_empty(), r.prev.is_some()) {
+                (false, false) => Some("`aliases`"),
+                (true, true) => Some("`prev_address`"),
+                (false, true) => Some("`aliases` and `prev_address`"),
+                (true, false) => None,
+            };
             if let Some(pager) = &p.pager
+                && let Some(redirected) = redirected
                 && pager.number == NonZeroU32::MIN
                 && pager.set.spec.address.is_some()
-                && !r.aliases.is_empty()
                 && pager.set.split(opts.drafts).pages > NonZeroU32::MIN
             {
                 warnings.push(format!(
-                    "{} has `aliases` and its own `paginate.address`, so only page 1 gets a redirect; \
+                    "{} has {redirected} and its own `paginate.address`, so only page 1 gets a redirect; \
                      pages 2 onwards get none",
                     name(p),
                 ));

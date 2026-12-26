@@ -1311,7 +1311,7 @@ fn build_report_with(tmp: &TempDir, drafts: bool) -> reuben_core::site::BuildRep
 }
 
 #[test]
-fn each_alias_of_a_paginated_file_redirects_every_page_and_prev_address_page_1() {
+fn each_alias_and_the_prev_address_of_a_paginated_file_redirect_every_page() {
     let tmp = site_with(
         &numbered(
             3,
@@ -1323,7 +1323,7 @@ fn each_alias_of_a_paginated_file_redirects_every_page_and_prev_address_page_1()
     assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
     assert_eq!(
         read(&tmp, "_redirects"),
-        "/archive/ /blog/ 301\n\
+        "/archive/ /blog/ 301\n/archive/page/2/ /blog/page/2/ 301\n/archive/page/3/ /blog/page/3/ 301\n\
          /feed /blog/ 301\n/feed/page/2 /blog/page/2/ 301\n/feed/page/3 /blog/page/3/ 301\n\
          /posts/ /blog/ 301\n/posts/page/2/ /blog/page/2/ 301\n/posts/page/3/ /blog/page/3/ 301\n"
     );
@@ -1335,7 +1335,10 @@ fn each_alias_of_a_paginated_file_redirects_every_page_and_prev_address_page_1()
         read(&tmp, "feed/page/3.html"),
         moved("T", "/blog/page/3/", "/blog/page/3/")
     );
-    assert!(!tmp.path().join("dist/archive/page").exists());
+    assert_eq!(
+        read(&tmp, "archive/page/3/index.html"),
+        moved("T", "/blog/page/3/", "/blog/page/3/")
+    );
 }
 
 #[test]
@@ -1401,6 +1404,28 @@ fn a_paginate_address_of_its_own_redirects_page_1_only_and_warns() {
           pages 2 onwards get none"
         ]
     );
+
+    // A previous address numbers as an alias does, so it is warned of too.
+    for (front, has) in [
+        ("prev_address: /archive/", "`prev_address`"),
+        (
+            "aliases: [\"/posts/\"]\nprev_address: /archive/",
+            "`aliases` and `prev_address`",
+        ),
+    ] {
+        let tmp = site_with(
+            &numbered(3, &format!("  address: /blog/:number/\n{front}")),
+            &[],
+        );
+        assert_eq!(
+            build_report(&tmp).warnings,
+            [format!(
+                "content/blog/index.md has {has} and its own `paginate.address`, so only page 1 gets a redirect; \
+                 pages 2 onwards get none"
+            )],
+            "{front}"
+        );
+    }
 
     // Without aliases, or without a page 2, there is nothing to say.
     for front in [

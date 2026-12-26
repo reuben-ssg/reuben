@@ -324,7 +324,7 @@ pub(crate) fn expand(
             let redirects = spec
                 .address
                 .is_none()
-                .then(|| numbered_aliases(page, number, config.trailing_slash))
+                .then(|| numbered_redirects(page, number, config.trailing_slash))
                 .flatten();
             numbered(page, &set, number, route, redirects)
         })
@@ -336,29 +336,33 @@ pub(crate) fn expand(
     Some((first, made, errors))
 }
 
-/// Page `number`'s redirects under the default address: from each alias of page 1 the address page `number` had when
-/// the list was there, so a list that moved keeps every page's address. Each is the page's own, so a page that only
-/// a build with drafts has takes its redirects with it. `None` without aliases, and without an alias that numbers:
-/// one ending in `.html`, like such a page 1, has no default address for its pages.
-fn numbered_aliases(
+/// Page `number`'s redirects under the default address: from each alias of page 1, and from its previous address, the
+/// address page `number` had when the list was there, so a list that moved keeps every page's address. Each is the
+/// page's own, so a page that only a build with drafts has takes its redirects with it. `None` without an alias or a
+/// previous address that numbers: one ending in `.html`, like such a page 1, has no default address for its pages.
+fn numbered_redirects(
     page: &Page,
     number: NonZeroU32,
     trailing_slash: bool,
 ) -> Option<Box<PageRedirects>> {
-    let aliases: Box<[Box<str>]> = page
-        .redirects
-        .as_deref()?
+    let redirects = page.redirects.as_deref()?;
+    // A redirect from page 1's own file in some spelling redirects nothing, as page 1 is warned of.
+    let numbered = |from: &str| {
+        (!same_file(&route_for_address(from).file, &page.route.file))
+            .then(|| default_url(from, number, trailing_slash))
+            .flatten()
+            .map(String::into_boxed_str)
+    };
+    let aliases: Box<[Box<str>]> = redirects
         .aliases
         .iter()
-        // An alias that is page 1's own file in some spelling redirects nothing, as page 1 is warned of.
-        .filter(|alias| !same_file(&route_for_address(alias).file, &page.route.file))
-        .filter_map(|alias| default_url(alias, number, trailing_slash))
-        .map(String::into_boxed_str)
+        .filter_map(|alias| numbered(alias))
         .collect();
-    (!aliases.is_empty()).then(|| {
+    let prev = redirects.prev.as_deref().and_then(numbered);
+    (!aliases.is_empty() || prev.is_some()).then(|| {
         Box::new(PageRedirects {
             aliases,
-            prev: None,
+            prev,
             prev_unknown: None,
         })
     })
