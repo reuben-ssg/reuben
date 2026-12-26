@@ -402,6 +402,52 @@ pub(crate) fn instance_hash(
     Some(hasher.digest())
 }
 
+/// What a numbered page's `pager` held as it rendered, for telling whether it would hold the same now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PagerHash {
+    /// The hash of every field but `total`: the page's items in order, its number, the page count and size, and
+    /// every page's URL. `None` when an item can't be hashed, which counts as changed every time.
+    rest: Option<u64>,
+    /// `pager.total`, apart, as an item that comes or goes changes it on every page while most pages show none of it.
+    total: rhai::INT,
+}
+
+impl PagerHash {
+    /// The hash of `pager`, a numbered page's `pager` value.
+    pub(crate) fn of(pager: &Map) -> Self {
+        let mut hasher = Xxh3Default::new();
+        let mut hashed = true;
+        let mut total = 0;
+        for (name, value) in pager.iter() {
+            if name.as_str() == "total" {
+                total = value.as_int().unwrap_or_default();
+                continue;
+            }
+            feed_str(name, &mut hasher);
+            hashed &= feed(value, &mut hasher);
+            if !hashed {
+                break;
+            }
+        }
+        Self {
+            rest: hashed.then(|| hasher.digest()),
+            total,
+        }
+    }
+
+    /// Whether a page whose `pager` hashed to `prev` when it rendered would see another `pager` now, as `now`; a
+    /// change to the total counts only when `total` says the page may read it. A page with no hash, or one that
+    /// can't be hashed, would.
+    pub(crate) fn changed(prev: Option<Self>, now: Option<Self>, total: bool) -> bool {
+        match (prev, now) {
+            (Some(prev), Some(now)) => {
+                hash_changed(prev.rest, now.rest) || (total && prev.total != now.total)
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Compares the items of the pages in `candidates` (pages whose own files changed, that appeared or that disappeared)
 /// between the `old` snapshot and the `new` load. Every other page's item is the same in both, since an item comes
 /// only from the page's own files, the config and the collection definitions, and a change to either of those

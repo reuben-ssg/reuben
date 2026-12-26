@@ -827,6 +827,36 @@ fn pager_is_a_root_that_records_no_reads() {
 }
 
 #[test]
+fn only_pager_fields_named_other_than_total_leave_the_total_unread() {
+    for script in [
+        "`${pager.number} ${pager.items[0].title} ${pager[\"urls\"]} ${pager.items.len()}`",
+        "pager?.last",
+        "for p in pager.items { p.total }",
+        "item.total + page.title",
+    ] {
+        assert!(!reads(&[script]).pager_total, "{script}");
+    }
+    for script in [
+        "pager.total",
+        "pager?.total",
+        "pager[\"total\"]",
+        "let p = pager; p.count",
+        "`${pager}`",
+        "pager.keys()",
+        "let k = \"count\"; pager[k]",
+        "fn f(p) { p.count } f(pager)",
+        "#{ p: pager }",
+        "\"total\" in pager",
+        "fn f() { pager.total } f()",
+        "let f = || pager.count; f.call()",
+    ] {
+        assert!(reads(&[script]).pager_total, "{script}");
+    }
+    assert!(Reads::everything().pager_total);
+    assert!(!Reads::nothing().pager_total);
+}
+
+#[test]
 fn naming_item_key_makes_a_reader_of_it() {
     assert!(reads(&["item_key"]).item_key);
     assert!(reads(&["fn f(k) { k } `${f(item_key)}`"]).item_key);

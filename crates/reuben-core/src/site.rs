@@ -27,6 +27,7 @@ use crate::dirs::{self, DirDefaults};
 use crate::error::{Error, ErrorKind, Item};
 use crate::frontmatter::{self, FrontMatter, GenerateSpec, PaginateSpec};
 use crate::ignore::Ignore;
+use crate::incremental::changes::PagerHash;
 use crate::lastmod;
 use crate::layout::Layouts;
 use crate::links::{AnchorRequest, Generator, LinkProblem, PageIndex, Target};
@@ -558,8 +559,15 @@ pub(crate) struct Rendered {
 /// Gives a render earlier results for pages whose inputs haven't changed.
 pub(crate) trait Reuse: Sync {
     /// The stored result of `page`, if it can stand for a fresh render. `assets` is the map the page would render
-    /// with, and `ids_now` whether its ids would be collected now because another file may replace its output.
-    fn reuse(&self, page: &Page, assets: &AssetMap, ids_now: bool) -> Option<Rendered>;
+    /// with, `ids_now` whether its ids would be collected now because another file may replace its output, and
+    /// `pager` the hash of the `pager` a numbered page would see.
+    fn reuse(
+        &self,
+        page: &Page,
+        assets: &AssetMap,
+        ids_now: bool,
+        pager: Option<PagerHash>,
+    ) -> Option<Rendered>;
 }
 
 /// One page a render rendered rather than reused.
@@ -572,6 +580,8 @@ pub(crate) struct Done {
     pub ids_now: bool,
     /// The hash of the HTML when the page was written to the stage, and `result`'s text left empty.
     pub staged: Option<u64>,
+    /// For a numbered page, the hash of the `pager` it saw.
+    pub pager: Option<PagerHash>,
 }
 
 /// A render that reuses what it can, and collects what it rendered.
@@ -1480,6 +1490,10 @@ impl Site {
                 stage_one(page, checked, Some(html))
             };
         errors.extend(pool.error.clone());
+        // What a numbered page's `pager` holds, which for a list of a collection is known only now, with the
+        // collections built.
+        let pager_hash =
+            |p: &Page| page::pager_value(p, &collections, opts.drafts).map(|v| PagerHash::of(&v));
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
         // as empty. Each result comes with whether it was reused.
         let render_all =
@@ -1494,10 +1508,12 @@ impl Site {
                 };
                 // Pages whose stored result still stands are reused, and staged like a fresh one; the rest render while
                 // recording.
+                let pagers: Vec<Option<PagerHash>> = batch.iter().map(|p| pager_hash(p)).collect();
                 let mut results: Vec<Option<(Result<Rendered, Failed>, bool)>> = batch
                     .iter()
-                    .map(|p| {
-                        let reused = session.reuse.reuse(p, assets, ids_now(p))?;
+                    .zip(&pagers)
+                    .map(|(p, pager)| {
+                        let reused = session.reuse.reuse(p, assets, ids_now(p), *pager)?;
                         Some((stage_one(p, reused, None).map(|(done, _)| done), true))
                     })
                     .collect();
@@ -1527,6 +1543,7 @@ impl Site {
                         deps,
                         ids_now: ids_now(page),
                         staged: result.as_ref().ok().and_then(|(_, hash)| *hash),
+                        pager: pagers[i],
                     });
                     results[i] = Some((result.map(|(done, _)| done), false));
                 }
@@ -4986,7 +5003,13 @@ mod tests {
     struct Stored(HashMap<PageKey, Rendered>);
 
     impl Reuse for Stored {
-        fn reuse(&self, page: &Page, _: &AssetMap, _: bool) -> Option<Rendered> {
+        fn reuse(
+            &self,
+            page: &Page,
+            _: &AssetMap,
+            _: bool,
+            _: Option<PagerHash>,
+        ) -> Option<Rendered> {
             self.0.get(page.key().view()).cloned()
         }
     }
@@ -5101,7 +5124,7 @@ mod tests {
         let index = site.pages.iter().find(|p| p.rel == Path::new("index.md"));
         let index = index.unwrap();
         let reused = stored
-            .reuse(index, &AssetMap::new(false, "/"), false)
+            .reuse(index, &AssetMap::new(false, "/"), false, None)
             .unwrap();
         let kept = &stored.0[index.key().view()];
         assert!(Arc::ptr_eq(&reused.html, &kept.html));

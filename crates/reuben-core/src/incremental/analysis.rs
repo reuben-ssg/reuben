@@ -229,7 +229,52 @@ fn each_body_stmt(def: &FnDef, mut f: impl FnMut(&Stmt, bool)) {
 
 /// Analyses `units`, all the code one page runs, as one program.
 pub(crate) fn analyse(units: &[&Unit]) -> Reads {
-    Analyzer::run(units).finish()
+    let mut reads = Analyzer::run(units).finish();
+    reads.pager_total = units.iter().any(|u| may_read_pager_total(u));
+    reads
+}
+
+/// Whether code in `unit` may read `pager.total`. Only `pager` itself followed by a field named other than `total`,
+/// as in `pager.items` or `pager["urls"]`, is known not to: any other use of `pager`, such as a method call on it, an
+/// index that isn't a string, or giving it to a variable, a function or an include, may reach the total.
+fn may_read_pager_total(unit: &Unit) -> bool {
+    let mut found = false;
+    for (ast, _) in &unit.asts {
+        ast.walk(&mut |path: &[ASTNode]| {
+            if let [.., parent, ASTNode::Expr(var @ Expr::Variable(name, ..))] = path
+                && name.1 == "pager"
+            {
+                found |= !names_other_field(parent, var);
+            }
+            !found
+        });
+        if found {
+            break;
+        }
+    }
+    found
+}
+
+/// Whether `parent` reads a field of `var` by a name other than `total`.
+fn names_other_field(parent: &ASTNode, var: &Expr) -> bool {
+    let (chain, index) = match parent {
+        ASTNode::Expr(Expr::Dot(chain, ..)) => (chain, false),
+        ASTNode::Expr(Expr::Index(chain, ..)) => (chain, true),
+        _ => return false,
+    };
+    if !std::ptr::eq(&chain.lhs, var) {
+        return false;
+    }
+    // A chain nests to the right, each step's own name on its left.
+    let mut step = &chain.rhs;
+    while let Expr::Dot(next, ..) | Expr::Index(next, ..) = step {
+        step = &next.lhs;
+    }
+    match (step, index) {
+        (Expr::Property(prop, _), false) => prop.2 != "total",
+        (Expr::StringConstant(key, _), true) => key.as_str() != "total",
+        _ => false,
+    }
 }
 
 /// Why `units` analyse to a wildcard, for tests.
@@ -415,6 +460,8 @@ impl<'a> Analyzer<'a> {
             },
             presence: self.presence,
             item_key: self.item_key,
+            // Worked out by `analyse`, from the syntax alone.
+            pager_total: false,
             data: if self.any_data {
                 DataReads::Any
             } else {

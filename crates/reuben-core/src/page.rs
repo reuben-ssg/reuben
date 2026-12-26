@@ -112,6 +112,13 @@ fn content_path(page: &Page) -> String {
         .join("/")
 }
 
+/// What a numbered page sees as `pager` in a build with or without `drafts`, where `collections` are the built
+/// collections; `None` for a page that isn't numbered.
+pub(crate) fn pager_value(page: &Page, collections: &Map, drafts: bool) -> Option<Map> {
+    let pager = page.pager.as_ref()?;
+    Some(pager.value(&content_path(page), collections, drafts))
+}
+
 /// The page as a collection's `where` sees it: as scripts see it, without `toc` and `collections`, which come from
 /// the body and from the collections `where` decides.
 pub(crate) fn where_map(page: &Page, config: &Config) -> Result<Map, Error> {
@@ -268,8 +275,7 @@ fn scope_with_toc(
         scope.push_constant("item", item);
         scope.push_constant("item_key", instance.key.clone());
     }
-    if let Some(pager) = &page.pager {
-        let value = pager.value(&content_path(page), scopes.collections, scopes.drafts);
+    if let Some(value) = pager_value(page, scopes.collections, scopes.drafts) {
         scope.push_constant("pager", value);
     }
     crate::script::push_modules(&mut scope, &page.modules);

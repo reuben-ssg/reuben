@@ -1,4 +1,5 @@
 use std::fs;
+use std::num::NonZeroU32;
 
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
@@ -914,7 +915,7 @@ fn a_link_on_a_numbered_page_to_its_own_id_is_checked_against_that_page() {
         NUMS,
         (
             "content/blog/index.md",
-            &numbered_list("[me](/blog/page/2/#page-2)"),
+            &numbered_list("[me](/blog/page/2/#page-2)\n\n[first](/blog/#page-2)"),
         ),
     ]);
     let report = build_report(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
@@ -924,6 +925,14 @@ fn a_link_on_a_numbered_page_to_its_own_id_is_checked_against_that_page() {
         .filter(|f| f.rule == Rule::LinkTarget)
         .map(|f| (f.page().instance, f.message.as_str()))
         .collect();
-    // Every page links to page 2's id, which page 2 has though pages 1 and 3 don't.
-    assert_eq!(found, [], "{:#?}", report.findings);
+    // Every page links to page 2's id, which page 2 has though pages 1 and 3 don't, so that link is checked against
+    // page 2 alone; and to it on page 1, which hasn't, so each page's links are checked and found wanting.
+    let page = |n| Some(InstanceRef::Page(NonZeroU32::new(n).unwrap()));
+    let wrong = "links to `#page-2` on `blog/index.md`, which has no such id";
+    assert_eq!(
+        found,
+        [(None, wrong), (page(2), wrong), (page(3), wrong)],
+        "{:#?}",
+        report.findings
+    );
 }

@@ -24,9 +24,11 @@ use crate::check::Finding;
 use crate::config::Config;
 use crate::doc::Span;
 use crate::error::Error;
+use crate::frontmatter::Source;
 use crate::lastmod::GitCache;
 use crate::links::PageIndex;
 use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of, prepare_staging};
+use crate::page;
 use crate::scan::ScanCache;
 use crate::script::bindings::ModuleSet;
 use crate::site::{
@@ -34,7 +36,7 @@ use crate::site::{
     Pool, RenderOptions, RenderResult, Rendered, Reuse, Reusing, Site, Teardown,
 };
 use analysis::Unit;
-use changes::{ItemChanges, Look, Prints};
+use changes::{ItemChanges, Look, PagerHash, Prints};
 use graph::Reads;
 use record::Deps;
 use snapshot::{Snapshot, config_print, defs_print};
@@ -53,6 +55,9 @@ struct PageNode {
     /// For a generated page, [`changes::instance_hash`] as it rendered: what it took from its item. `None` for any
     /// other page, and for an item that can't be hashed.
     item_hash: Option<u64>,
+    /// For a numbered page, the hash of the `pager` it rendered with, which holds its items. `None` for any other
+    /// page.
+    pager: Option<PagerHash>,
 }
 
 /// What a rebuild did.
@@ -655,6 +660,7 @@ impl Incremental {
                 failed: false,
                 ids_now: false,
                 item_hash: None,
+                pager: None,
             };
             let key = page.key();
             let same = nodes
@@ -910,23 +916,31 @@ impl Incremental {
                 prev.item.as_ref().and_then(changes::item_hash)
             }
         };
-        // Which items a paginated page holds, and how many pages its file makes, aren't tracked, so its pages render
-        // whenever any collection item or the data changed, either of which can move its list. A draft left out of
-        // the build has no node and is a candidate on every rebuild, so candidates alone would render them each time.
-        let lists_may_differ =
-            !data.is_empty() || items.membership || items.presence || !items.fields.is_empty();
+        // A numbered page renders again when its `pager` changes. A list of data has its items at load, so its pager is
+        // compared now; a list of a collection has them only once the render builds the collections, so a page whose
+        // collection may have changed waits for that, unless something else renders it anyway. Any change to an item,
+        // to membership or to which fields items have may move the list, as may a draft that left or joined the
+        // build, which makes its item come or go.
+        let collections_changed = items.membership || items.presence || !items.fields.is_empty();
+        let empty = rhai::Map::new();
         // A page with no node is a candidate, so every page left has one.
-        let renders: Vec<bool> = pool.install(|| {
+        let renders: Vec<(bool, bool)> = pool.install(|| {
             site.pages
                 .par_iter()
                 .zip(&firsts)
                 .map(|(page, (node, candidate, _))| {
                     let Some(node) = node.filter(|_| !candidate) else {
-                        return false;
+                        return (false, false);
                     };
                     let reads = &node.reads;
-                    node.failed
-                        || (page.pager.is_some() && lists_may_differ)
+                    let pager = page.pager.as_ref().map(|p| &p.set.spec.from);
+                    let render = node.failed
+                        || (matches!(pager, Some(Source::Data(_)))
+                            && PagerHash::changed(
+                                node.pager,
+                                page::pager_value(page, &empty, drafts).map(|v| PagerHash::of(&v)),
+                                reads.pager_total,
+                            ))
                         || (page.instance.is_some()
                             && changes::hash_changed(
                                 node.item_hash,
@@ -938,18 +952,26 @@ impl Incremental {
                         || (reads.collections
                             && (items.membership
                                 || reads.fields.touches(items.fields.iter())
-                                || (reads.presence && items.presence)))
+                                || (reads.presence && items.presence)));
+                    let pending = !render
+                        && collections_changed
+                        && matches!(pager, Some(Source::Collection(_)));
+                    (render, pending)
                 })
                 .collect()
         });
-        for (page, render) in site.pages.iter().zip(renders) {
+        let mut pager_pending = HashSet::new();
+        for (page, (render, pending)) in site.pages.iter().zip(renders) {
             if render {
                 dirty.insert(page.key().owned());
+            } else if pending {
+                pager_pending.insert(page.key().owned());
             }
         }
         Plan {
             all: false,
             dirty,
+            pager_pending,
             candidates,
         }
     }
@@ -1036,6 +1058,7 @@ impl Incremental {
                         failed,
                         ids_now: d.ids_now,
                         item_hash,
+                        pager: d.pager,
                     };
                     (d.key, node, result, written)
                 })
@@ -1314,6 +1337,9 @@ fn code_files(site: &Site) -> BTreeSet<PathBuf> {
 struct Plan {
     all: bool,
     dirty: HashSet<PageKey>,
+    /// Numbered pages over a collection that may have changed, and nothing else to render them: each is reused only
+    /// if the `pager` the render works out for it hashes as it did.
+    pager_pending: HashSet<PageKey>,
     /// Pages whose own files changed, that are new or gone, or whose draft state changed: the only pages whose
     /// snapshot entry can differ.
     candidates: BTreeSet<PageKey>,
@@ -1324,6 +1350,7 @@ impl Plan {
         Self {
             all: true,
             dirty: HashSet::new(),
+            pager_pending: HashSet::new(),
             candidates: BTreeSet::new(),
         }
     }
@@ -1340,7 +1367,13 @@ struct Reuser<'a> {
 }
 
 impl Reuse for Reuser<'_> {
-    fn reuse(&self, page: &Page, assets: &AssetMap, ids_now: bool) -> Option<Rendered> {
+    fn reuse(
+        &self,
+        page: &Page,
+        assets: &AssetMap,
+        ids_now: bool,
+        pager: Option<PagerHash>,
+    ) -> Option<Rendered> {
         let key = page.key();
         if self.plan.all
             || self.plan.dirty.contains(key.view())
@@ -1350,6 +1383,11 @@ impl Reuse for Reuser<'_> {
         }
         let node = self.nodes.get(key.view())?;
         if node.ids_now != ids_now {
+            return None;
+        }
+        if self.plan.pager_pending.contains(key.view())
+            && PagerHash::changed(node.pager, pager, node.reads.pager_total)
+        {
             return None;
         }
         // An `asset()` name or a source link that now resolves differently.
