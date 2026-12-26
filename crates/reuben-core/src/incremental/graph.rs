@@ -83,6 +83,10 @@ pub struct Reads {
     /// It depends on which fields an item has (`len`, `keys`), not only on their values.
     pub presence: bool,
     pub data: DataReads,
+    /// Some code names `item_key`, so a generated page depends on its item's key as well as on its item: an array
+    /// item's key is its index, which an insert before it shifts.
+    #[serde(default)]
+    pub item_key: bool,
     /// The property read at each site whose position is known. A read the analysis saw with two different
     /// receivers or data files is `Unknown`, and so is one the code expects may be missing: on the left of a `??`,
     /// followed by `?.` or `?[`, or of a name the same file tests for with `"name" in x` or `x.contains("name")` on
@@ -102,6 +106,7 @@ impl Reads {
             fields: Fields::Any,
             presence: true,
             data: DataReads::Any,
+            item_key: true,
             receivers: BTreeMap::new(),
         }
     }
@@ -113,6 +118,7 @@ impl Reads {
             fields: Fields::Names(BTreeSet::new()),
             presence: false,
             data: DataReads::Keys(BTreeSet::new()),
+            item_key: false,
             receivers: BTreeMap::new(),
         }
     }

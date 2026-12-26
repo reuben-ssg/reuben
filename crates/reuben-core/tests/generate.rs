@@ -947,3 +947,295 @@ fn every_item_and_source_error_in_a_site_is_reported_in_one_run() {
         "{collisions:#?}"
     );
 }
+
+// ----- what a generated page sees -----
+
+/// A team of two with roles, and `content/team/member.md` making a page for each, with `front` as extra front matter
+/// lines, `body` as its body, and `files` added.
+fn team_site(front: &str, body: &str, files: &[(&str, &str)]) -> TempDir {
+    let member = fm(
+        &format!("generate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n{front}"),
+        body,
+    );
+    let team = (
+        "data/team.toml",
+        "[alice]\nname = \"Alice\"\nrole = \"Editor\"\n\n[bob]\nname = \"Bob\"\nrole = \"Painter\"\n",
+    );
+    let all: Vec<(&str, &str)> = [team, ("content/team/member.md", member.as_str())]
+        .into_iter()
+        .chain(files.iter().copied())
+        .collect();
+    site_of(&all)
+}
+
+#[test]
+fn blocks_scripts_and_the_layout_see_the_item_and_its_key() {
+    let tmp = team_site(
+        "layout: member",
+        "block={{ item.role }}/{{ item_key }}/{{ page.title }}/{{ role() }}/{{ who() }}/{{ upper }}",
+        &[
+            ("content/team/_dir.toml", "scripts = [\"team.rhai\"]\n"),
+            (
+                "content/team/team.rhai",
+                "const WHO = item.name;\nfn who() { global::WHO }\n",
+            ),
+            (
+                "content/team/member.rhai",
+                "const ROLE = item.role;\nfn role() { global::ROLE }\nlet upper = item.role.to_upper();\n",
+            ),
+            (
+                "layouts/member.html",
+                "layout={{ item.role }}/{{ item_key }}/{{ page.title }}/{{ role() }}/{{ who() }} {{ content }}",
+            ),
+        ],
+    );
+    built(&tmp);
+    let alice = read(&tmp, "team/alice/index.html");
+    assert!(
+        alice.contains("layout=Editor/alice/Alice/Editor/Alice "),
+        "{alice}"
+    );
+    assert!(
+        alice.contains("block=Editor/alice/Alice/Editor/Alice/EDITOR"),
+        "{alice}"
+    );
+    let bob = read(&tmp, "team/bob/index.html");
+    assert!(bob.contains("layout=Painter/bob/Bob/Painter/Bob "), "{bob}");
+    assert!(
+        bob.contains("block=Painter/bob/Bob/Painter/Bob/PAINTER"),
+        "{bob}"
+    );
+}
+
+#[test]
+fn an_include_sees_the_item_only_when_it_is_passed() {
+    let tmp = team_site(
+        "",
+        "{{ include(\"card.md\", #{ person: item }) }}",
+        &[("includes/card.md", "card={{ include.person.role }}\n")],
+    );
+    built(&tmp);
+    assert!(read(&tmp, "team/alice/index.html").contains("card=Editor"));
+    assert!(read(&tmp, "team/bob/index.html").contains("card=Painter"));
+
+    let tmp = team_site(
+        "",
+        "{{ include(\"peek.md\") }}",
+        &[("includes/peek.md", "{{ item.role }}\n")],
+    );
+    let failure = build(&tmp).unwrap_err();
+    let errors: Vec<String> = failure.errors.iter().map(|e| shown(&tmp, e)).collect();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("includes/peek.md: ") && e.contains("Variable not found: item")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn an_array_item_is_its_value_and_its_key_is_its_index() {
+    let tmp = site_of(&[
+        ("data/tags.json", r#"["rust", "web"]"#),
+        (
+            "content/tags/tag.md",
+            &fm(
+                "generate:\n  from: data.tags\n  address: /tags/:slug/",
+                "[{{ item }}:{{ item_key }}:{{ type_of(item_key) }}]",
+            ),
+        ),
+    ]);
+    built(&tmp);
+    assert!(read(&tmp, "tags/rust/index.html").contains("[rust:0:i64]"));
+    assert!(read(&tmp, "tags/web/index.html").contains("[web:1:i64]"));
+}
+
+#[test]
+fn a_collection_item_is_the_members_item_and_its_key_is_its_path() {
+    let tmp = site_of(&[
+        (
+            "content/blog/first.md",
+            "---\ntitle: First\ntopic: rust\n---\nThe first post.\n",
+        ),
+        (
+            "content/blog/second.md",
+            "---\ntitle: Second\ndescription: Two.\ntopic: web\n---\nsecond\n",
+        ),
+        (
+            "content/cards/card.md",
+            &fm(
+                "generate:\n  from: collections.blog\n  address: /cards/:slug/",
+                "[{{ item.title }}|{{ item.topic }}|{{ item.summary }}|{{ item.url }}|{{ item_key }}]",
+            ),
+        ),
+    ]);
+    built(&tmp);
+    let first = read(&tmp, "cards/first/index.html");
+    assert!(
+        first.contains("[First|rust|The first post.|/blog/first/|blog/first.md]"),
+        "{first}"
+    );
+    let second = read(&tmp, "cards/second/index.html");
+    assert!(
+        second.contains("[Second|web|Two.|/blog/second/|blog/second.md]"),
+        "{second}"
+    );
+}
+
+#[test]
+fn each_generated_page_has_its_own_heading_ids_and_toc() {
+    let tmp = team_site(
+        "layout: toc",
+        "# Top\n\n{{ markdown(\"## \" + item.name) }}\n\nbefore={{ page.toc.map(|e| e.id).reduce(|s, id| s + \",\" + id, \"\") }}",
+        &[(
+            "layouts/toc.html",
+            "toc={{ page.toc.map(|e| e.id).reduce(|s, id| s + \",\" + id, \"\") }} {{ content }}",
+        )],
+    );
+    built(&tmp);
+    let alice = read(&tmp, "team/alice/index.html");
+    assert!(alice.contains("toc=,top,alice "), "{alice}");
+    assert!(alice.contains("id=\"alice\""), "{alice}");
+    assert!(alice.contains("before=,top<"), "{alice}");
+    let bob = read(&tmp, "team/bob/index.html");
+    assert!(bob.contains("toc=,top,bob "), "{bob}");
+    assert!(bob.contains("id=\"bob\""), "{bob}");
+    assert!(!bob.contains("alice"), "{bob}");
+}
+
+#[test]
+fn a_page_that_is_not_generated_has_no_item() {
+    let tmp = site_of(&[
+        TEAM,
+        ("content/about.md", &fm("", "{{ item.name }}")),
+        ("content/key.md", &fm("", "{{ item_key }}")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors: Vec<String> = failure.errors.iter().map(|e| shown(&tmp, e)).collect();
+    assert_has(&errors, "content/about.md", "Variable not found: item");
+    assert_has(&errors, "content/key.md", "Variable not found: item_key");
+}
+
+#[test]
+fn a_generated_page_is_in_its_folders_collection_only_when_it_exists() {
+    let body = "[{{ page.collection }}|{{ page.collections.len() }}]";
+    let generate = "generate:\n  from: data.team\n  address: /:section/:slug/";
+    let tmp = site_of(&[
+        TEAM,
+        ("content/team/member.md", &fm(generate, body)),
+        ("content/crew/member.md", &fm(generate, body)),
+        ("content/crew/lead.md", &fm("", "lead")),
+        ("content/staff/member.md", &fm(generate, body)),
+        ("reuben.toml", "[collections.staff]\nname = \"people\"\n"),
+    ]);
+    built(&tmp);
+    assert!(read(&tmp, "team/alice/index.html").contains("[|0]"));
+    assert!(read(&tmp, "crew/alice/index.html").contains("[crew|0]"));
+    assert!(read(&tmp, "staff/alice/index.html").contains("[people|0]"));
+}
+
+#[test]
+fn an_item_without_a_slug_still_has_its_title_and_date_checked() {
+    let tmp = site_of(&[
+        ("data/people.json", r#"[{"name": true, "when": 5}]"#),
+        (
+            "content/p/person.md",
+            &generator_over(
+                "data.people",
+                "/p/:slug/",
+                "  slug: id\n  title: name\n  date: when\n",
+            ),
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = generate_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    for words in ["`id`", "`name`", "`when`"] {
+        assert!(
+            errors.iter().any(|e| e
+                .starts_with("content/p/person.md: item [0] of `data.people`: ")
+                && e.contains(words)),
+            "{words} in {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_dropped_duplicate_slug_is_named_by_its_item() {
+    let tmp = site_of(&[
+        (
+            "data/people.json",
+            r#"[{"id": "x", "name": "A"}, {"id": "x", "name": "B"}]"#,
+        ),
+        (
+            "content/p/person.md",
+            &generator_over("data.people", "/p/:slug/", "  slug: id\n"),
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = generate_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_has(&errors, "content/p/person.md (item \"x\")", "[1]");
+    assert_has(&errors, "content/p/person.md (item \"x\")", "[0]");
+}
+
+#[test]
+fn an_empty_title_from_data_is_an_error_for_its_item() {
+    let tmp = site_of(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\n\n[bob]\nname = \"  \"\n",
+        ),
+        (
+            "content/team/member.md",
+            &generator_over("data.team", "/team/:slug/", "  title: name\n"),
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = generate_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert_has(&errors, "content/team/member.md (item \"bob\")", "`name`");
+}
+
+#[test]
+fn the_missing_field_check_reads_nothing_into_the_item() {
+    let tmp = team_site(
+        "layout: member",
+        "{{ item.role }} {{ item_key }} {{ page.titel }}",
+        &[
+            ("reuben.toml", "[a11y]\nenable = [\"missing-field\"]\n"),
+            (
+                "layouts/member.html",
+                "{{ item.nickname }} {{ item[\"role\"] }} {{ item_key }} {{ content }}",
+            ),
+        ],
+    );
+    let report = built(&tmp);
+    let missing: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule == reuben_a11y::Rule::MissingField)
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(missing.len(), 1, "{missing:#?}");
+    assert!(missing[0].contains("`titel`"), "{missing:#?}");
+}
+
+#[test]
+fn explain_does_not_take_the_item_for_a_script_variable() {
+    let tmp = team_site(
+        "",
+        "{{ greeting }}",
+        &[(
+            "content/team/member.rhai",
+            "let greeting = \"Hi \" + item.name;\n",
+        )],
+    );
+    let site = Site::load(tmp.path()).unwrap();
+    let explained = site.explain("/team/bob/").unwrap();
+    assert!(explained.errors.is_empty(), "{:#?}", explained.errors);
+    let names: Vec<&str> = explained.entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"greeting"), "{names:?}");
+    assert!(!names.contains(&"item"), "{names:?}");
+    assert!(!names.contains(&"item_key"), "{names:?}");
+}

@@ -14,7 +14,7 @@ use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{GenerateSpec, Source};
 use crate::route::route_for_address;
 use crate::script::FailedData;
-use crate::site::{Instance, Page, check_file_names};
+use crate::site::{Instance, InstanceItem, Page, check_file_names};
 
 /// `pages` with the pages each `generate` file among them makes right after it, in slug order, and every problem
 /// with a source or an item added to `errors`.
@@ -40,7 +40,7 @@ pub(crate) fn expand_all(
         errors.extend(made.into_iter().flat_map(|(_, _, found)| found));
         return pages;
     }
-    let mut out = Vec::with_capacity((pages.len() + count).next_power_of_two());
+    let mut out = Vec::with_capacity(pages.len() + count);
     let mut made = made.into_iter().peekable();
     for (i, page) in pages.into_iter().enumerate() {
         out.push(page);
@@ -69,11 +69,14 @@ pub(crate) fn expand(
     let Ok(pattern) = Pattern::parse(&spec.address) else {
         return (Vec::new(), Vec::new());
     };
+    let folder_collection =
+        crate::collections::public_name_if_built(&generator.rel, pages, defs, config);
     let mut expansion = Expansion {
         generator,
         spec,
         pattern,
         config,
+        collection: folder_collection.into(),
         made: Vec::new(),
         errors: Vec::new(),
         slugs: HashMap::new(),
@@ -129,6 +132,8 @@ struct Expansion<'g> {
     spec: &'g GenerateSpec,
     pattern: Pattern,
     config: &'g Config,
+    /// The generated pages' `page.collection`.
+    collection: Arc<str>,
     made: Vec<Page>,
     errors: Vec<Error>,
     /// Each slug made so far, with the item that has it.
@@ -210,35 +215,39 @@ impl Expansion<'_> {
                 }),
             },
         };
-        let slug = match slug.and_then(|s| check_slug(&s).map(|()| s)) {
-            Ok(slug) => slug,
-            Err(message) => {
-                let e = self.fail(None, unnamed(message));
+        let slug = slug.and_then(|s| check_slug(&s).map(|()| s));
+        if let Ok(slug) = &slug {
+            if let Some(prev) = self.slugs.get(slug) {
+                let message = unnamed(format!(
+                    "it has the same slug as item {prev}; each item needs a slug of its own"
+                ));
+                let e = self.fail(Some(slug), message);
                 self.errors.push(e);
                 return;
             }
-        };
-        if let Some(prev) = self.slugs.get(&slug) {
-            let message = unnamed(format!(
-                "it has the slug \"{slug}\", as item {prev} does; each item needs a slug of its own"
-            ));
-            let e = self.fail(None, message);
-            self.errors.push(e);
-            return;
+            self.slugs.insert(slug.clone(), item.label());
         }
-        self.slugs.insert(slug.clone(), item.label());
 
         let mut problems = Vec::new();
         let title = match &spec.title {
             None => Some(self.generator.front_matter.title.clone()),
             Some(name) => match field(name) {
-                Field::Value(v) => text(&v).or_else(|| {
-                    problems.push(format!(
-                        "the item's `{name}` is {}, but `generate.title` takes text or a number",
-                        kind(&v)
-                    ));
-                    None
-                }),
+                Field::Value(v) => match text(&v) {
+                    Some(title) if title.trim().is_empty() => {
+                        problems.push(format!(
+                            "the item's `{name}` is empty text, but each page needs a title"
+                        ));
+                        None
+                    }
+                    Some(title) => Some(title),
+                    None => {
+                        problems.push(format!(
+                            "the item's `{name}` is {}, but `generate.title` takes text or a number",
+                            kind(&v)
+                        ));
+                        None
+                    }
+                },
                 Field::Missing => {
                     problems.push(format!(
                         "the item has no field `{name}`, which `generate.title` names"
@@ -288,6 +297,17 @@ impl Expansion<'_> {
                 }
             },
         };
+        // An item without a slug has its other problems reported too, named as its slug problem is.
+        let slug = match slug {
+            Ok(slug) => slug,
+            Err(message) => {
+                for message in std::iter::once(message).chain(problems) {
+                    let e = self.fail(None, unnamed(message));
+                    self.errors.push(e);
+                }
+                return;
+            }
+        };
         let (Some(title), Some(date)) = (title, date) else {
             for message in problems {
                 let e = self.fail(Some(&slug), message);
@@ -318,9 +338,22 @@ impl Expansion<'_> {
                 return;
             }
         };
-        let draft = match item {
-            Item::Member(page) => page.draft_excluded,
-            _ => false,
+        let (value, key, draft) = match item {
+            Item::Entry(key, value) => (
+                InstanceItem::Data((*value).clone()),
+                Dynamic::from(key.to_string()),
+                false,
+            ),
+            Item::Indexed(i, value) => (
+                InstanceItem::Data((*value).clone()),
+                Dynamic::from(i64::try_from(*i).unwrap_or(i64::MAX)),
+                false,
+            ),
+            Item::Member(page) => (
+                InstanceItem::Member(page.source.clone()),
+                Dynamic::from(page.rel.to_string_lossy().replace('\\', "/")),
+                page.draft_excluded,
+            ),
         };
         let mut front_matter = generator.front_matter.clone();
         front_matter.title = title;
@@ -338,6 +371,9 @@ impl Expansion<'_> {
             route,
             instance: Some(Arc::new(Instance {
                 slug: slug.as_str().into(),
+                item: value,
+                key,
+                collection: Arc::clone(&self.collection),
             })),
             slug,
             dated: false,
@@ -348,7 +384,8 @@ impl Expansion<'_> {
             rules: generator.rules,
             pre_block: generator.pre_block.clone(),
             modules: generator.modules.clone(),
-            own_modules: generator.own_modules.clone(),
+            // Only a file's own page is reused by a later load, and the generator stands for its pages there.
+            own_modules: None,
             generator: None,
         });
     }

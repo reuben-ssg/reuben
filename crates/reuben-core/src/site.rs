@@ -107,10 +107,26 @@ pub struct Page {
 }
 
 /// The item of data a page was built from, which tells it apart from the other pages built from its source.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Instance {
     /// The item's slug, unique among the pages of one source.
     pub slug: Box<str>,
+    /// What scripts see as `item`.
+    pub item: InstanceItem,
+    /// What scripts see as `item_key`: the map key, the array index, or the member's path under `content/`.
+    pub key: rhai::Dynamic,
+    /// What scripts see as `page.collection`: the public name of the source's top-level folder's collection when
+    /// that collection exists, else `""`. Shared by the pages of one source.
+    pub collection: Arc<str>,
+}
+
+/// The value a generated page's `item` comes from.
+#[derive(Debug)]
+pub enum InstanceItem {
+    /// An item of a data value, as it is.
+    Data(rhai::Dynamic),
+    /// A collection's member, by source: its item is built with the collections at render, and taken from there.
+    Member(PathBuf),
 }
 
 /// Which built page something belongs to: its source file and, for one of several pages built from that file, the
@@ -1243,7 +1259,7 @@ impl Site {
         errors.append(&mut collision_errors);
         let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
-        let collections = if self.collections_named {
+        let (collections, items) = if self.collections_named {
             let prev = session
                 .and_then(|s| {
                     s.collections
@@ -1255,16 +1271,10 @@ impl Site {
             let (collections, mut collection_errors, built) =
                 collections::build_reusing(&pages, &self.collections, &self.config, true, prev);
             errors.append(&mut collection_errors);
-            if let Some(session) = session {
-                *session
-                    .collections
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(built);
-            }
-            collections
+            (collections, built)
         } else {
             errors.extend(collections::check(&pages, &self.collections));
-            rhai::Map::new()
+            (rhai::Map::new(), collections::Built::default())
         };
 
         let index = session
@@ -1280,6 +1290,7 @@ impl Site {
             data: &self.data.value,
             collections: &collections,
             pages: &index,
+            items: &items,
         };
         let stager = stage.map(|dir| Stage::new(dir.to_path_buf()));
         let layouts = Layouts::new(
@@ -2008,6 +2019,15 @@ impl Site {
                 #[cfg(test)]
                 written,
             });
+        }
+        // Kept only once every page has rendered, since a page generated from a member takes its item from these.
+        if let Some(session) = session
+            && self.collections_named
+        {
+            *session
+                .collections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(items);
         }
         teardown.finish((entries, page_ids, unscanned, index, collections));
 
@@ -2775,14 +2795,20 @@ impl Site {
             .iter()
             .filter(|p| !p.draft_excluded && p.generator.is_none())
             .collect();
-        let (collections, _) =
-            collections::build_with(&pages, &self.collections, &self.config, true);
+        let (collections, _, items) = collections::build_reusing(
+            &pages,
+            &self.collections,
+            &self.config,
+            true,
+            collections::Built::default(),
+        );
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
             site: &self.site_map,
             data: &self.data.value,
             collections: &collections,
             pages: &index,
+            items: &items,
         };
         let assets = self.asset_map(false);
         let layouts = Layouts::new(
@@ -4535,7 +4561,12 @@ mod tests {
     fn pages_of_one_source_have_distinct_keys_that_sort_by_source_first() {
         let item = |slug: &str| {
             let mut page = static_template(None);
-            page.instance = Some(Arc::new(Instance { slug: slug.into() }));
+            page.instance = Some(Arc::new(Instance {
+                slug: slug.into(),
+                item: InstanceItem::Data(slug.into()),
+                key: slug.into(),
+                collection: "".into(),
+            }));
             page
         };
         let (own, bob, alice) = (static_template(None), item("bob"), item("alice"));

@@ -591,6 +591,31 @@ pub fn public_name(rel: &Path, config: &Config) -> String {
     })
 }
 
+/// [`public_name`] for a page that is in no collection itself, such as one a `generate` file makes: `""` unless the
+/// collection of its top-level folder exists, because the config sets it up or a page that isn't a draft is in it.
+pub(crate) fn public_name_if_built(
+    rel: &Path,
+    pages: &[Page],
+    defs: &Defs,
+    config: &Config,
+) -> String {
+    let Some(folder) = collection_of(rel) else {
+        return String::new();
+    };
+    let built = defs.iter().any(|def| {
+        def.key == folder
+            && (def.configured
+                || pages
+                    .iter()
+                    .any(|p| !p.draft_excluded && p.memberships.keys.contains(&def.key)))
+    });
+    if built {
+        public_name(rel, config)
+    } else {
+        String::new()
+    }
+}
+
 /// The default layout configured for the page's collection.
 pub fn layout_of<'a>(rel: &Path, config: &'a Config) -> Option<&'a str> {
     config
@@ -645,11 +670,18 @@ pub(crate) fn build_with(
 /// inputs are unchanged instead of building it again: on a large site that reads `collections`, building them all
 /// is most of what a one-page rebuild allocates.
 #[derive(Default)]
-pub(crate) struct Built {
+pub struct Built {
     /// Each page's item, by source, with the print of what it was built from.
     items: HashMap<PathBuf, (u128, Map)>,
     /// Each collection, by key, with the print of its definition and its items.
     collections: HashMap<String, (u128, Dynamic)>,
+}
+
+impl Built {
+    /// The item built for the page at `source`, as its collections list it.
+    pub fn item(&self, source: &Path) -> Option<&Map> {
+        self.items.get(source).map(|(_, map)| map)
+    }
 }
 
 impl std::fmt::Debug for Built {

@@ -100,11 +100,12 @@ impl Site {
         self.data_entries(&mut entries);
 
         let visible: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
-        let (collections, _) = collections::build_with(
+        let (collections, _, items) = collections::build_reusing(
             &visible,
             &self.collections,
             &self.config,
             self.collections_named,
+            collections::Built::default(),
         );
         for (name, value) in &collections {
             let count = value
@@ -131,6 +132,7 @@ impl Site {
                 data: &self.data.value,
                 collections: &collections,
                 pages: &index,
+                items: &items,
             };
             let assets = self.asset_map(true);
             let (built, reached_failed) = watch_failed_modules(|| {
@@ -431,10 +433,11 @@ impl Site {
                 line,
             },
         };
-        // The scope starts with `page`, `site`, `data`, `collections` and maybe the module set. A name declared twice
-        // keeps its last value.
+        // The scope starts with `page`, `site`, `data`, `collections`, a generated page's `item` and `item_key`, and
+        // maybe the module set. A name declared twice keeps its last value.
+        let constants = if page.instance.is_some() { 6 } else { 4 };
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
-        let set = scope.iter().skip(4).filter(|(name, ..)| {
+        let set = scope.iter().skip(constants).filter(|(name, ..)| {
             *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR
         });
         for (name, _, value) in set {

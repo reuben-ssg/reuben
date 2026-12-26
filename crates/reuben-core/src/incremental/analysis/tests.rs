@@ -801,3 +801,26 @@ fn contains_on_a_value_inside_a_data_file_guards_nothing() {
     let r = reads(&["if \"beta\" in data.release.version { data.release.beta }"]);
     assert_eq!(receivers_of(&r, "beta"), [Receiver::Data]);
 }
+
+#[test]
+fn item_is_a_root_that_records_no_reads() {
+    let r = reads(&["`${item.role} ${item[\"name\"]} ${item} ${item.len()}`"]);
+    assert!(!r.collections);
+    assert_eq!(r.fields, names(&[]));
+    assert!(!r.presence);
+    assert_eq!(r.data, keys(&[]));
+    assert!(!r.item_key);
+    // The fields of a generated page's item come from its source, not from any page, so no read of one is checked.
+    assert_eq!(read_at(&r, 1, 9).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn naming_item_key_makes_a_reader_of_it() {
+    assert!(reads(&["item_key"]).item_key);
+    assert!(reads(&["fn f(k) { k } `${f(item_key)}`"]).item_key);
+    assert!(reads(&["item_key.to_upper()"]).item_key);
+    assert!(reads(&["fn f() { global::item_key } f()"]).item_key);
+    assert!(!reads(&["item.role + page.title"]).item_key);
+    assert!(Reads::everything().item_key);
+    assert!(!Reads::nothing().item_key);
+}

@@ -19,7 +19,7 @@ use crate::links::{self, AnchorRequest, PageIndex};
 use crate::markdown;
 use crate::math;
 use crate::script::ScriptEngine;
-use crate::site::{Page, PageKind};
+use crate::site::{InstanceItem, Page, PageKind};
 use crate::splice::{self, Output};
 use crate::template::Escape;
 
@@ -86,10 +86,11 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
         .join("/");
     map.insert("path".into(), path.into());
     map.insert("slug".into(), page.slug.clone().into());
-    map.insert(
-        "collection".into(),
-        collections::public_name(&page.rel, config).into(),
-    );
+    let collection = match &page.instance {
+        Some(instance) => (*instance.collection).into(),
+        None => collections::public_name(&page.rel, config),
+    };
+    map.insert("collection".into(), collection.into());
     let names: rhai::Array = page
         .memberships
         .names
@@ -207,6 +208,9 @@ pub struct SiteScopes<'a> {
     pub data: &'a Map,
     pub collections: &'a Map,
     pub pages: &'a Arc<PageIndex>,
+    /// The collection items built for the render, which a page generated from a collection's member takes its
+    /// `item` from.
+    pub items: &'a collections::Built,
 }
 
 /// The scope for a page or template: its constants, then the sidecar script's variables.
@@ -233,6 +237,18 @@ fn scope_with_toc(
     scope.push_constant("site", scopes.site.clone());
     scope.push_constant("data", scopes.data.clone());
     scope.push_constant("collections", scopes.collections.clone());
+    if let Some(instance) = &page.instance {
+        let item = match &instance.item {
+            InstanceItem::Data(value) => value.clone(),
+            // A member whose item can't be built is reported on its own account.
+            InstanceItem::Member(source) => scopes
+                .items
+                .item(source)
+                .map_or(Dynamic::UNIT, |map| map.clone().into()),
+        };
+        scope.push_constant("item", item);
+        scope.push_constant("item_key", instance.key.clone());
+    }
     crate::script::push_modules(&mut scope, &page.modules);
 
     // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.

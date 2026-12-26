@@ -255,6 +255,7 @@ impl<'a> Analyzer<'a> {
         a.any_data = true;
         a.collections = true;
         a.presence = true;
+        a.item_key = true;
         a
     }
 }
@@ -279,6 +280,7 @@ struct Analyzer<'a> {
     all_escaped: bool,
     changed: bool,
     collections: bool,
+    item_key: bool,
     fields: BTreeSet<String>,
     any_field: bool,
     presence: bool,
@@ -347,6 +349,8 @@ impl<'a> Analyzer<'a> {
             }
             unit_fns.push(own);
         }
+        // `item` and `item_key`, a generated page's item and its key, are roots too, but a page depends on its item
+        // as a whole, never field by field, so they start clean and record no reads; only naming `item_key` is noted.
         let vars = HashMap::from([
             ("collections".to_string(), ROOT),
             ("data".to_string(), DATA),
@@ -364,6 +368,7 @@ impl<'a> Analyzer<'a> {
             all_escaped: false,
             changed: false,
             collections: false,
+            item_key: false,
             fields: BTreeSet::new(),
             any_field: false,
             presence: false,
@@ -409,6 +414,7 @@ impl<'a> Analyzer<'a> {
                 Fields::Names(self.fields)
             },
             presence: self.presence,
+            item_key: self.item_key,
             data: if self.any_data {
                 DataReads::Any
             } else {
@@ -911,6 +917,10 @@ impl<'a> Analyzer<'a> {
                 out
             }
             Expr::Variable(var, ..) => {
+                // Counted under `global::` too, to be safe: missing a read would skip a needed render.
+                if var.1 == "item_key" {
+                    self.item_key = true;
+                }
                 if !var.2.is_empty() {
                     // A module's constant, set without access to any page, or `global::NAME`, a top-level constant.
                     return self.vars.get(var.1.as_str()).copied().unwrap_or(0);
