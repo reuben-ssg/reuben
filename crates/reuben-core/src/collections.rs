@@ -1038,6 +1038,7 @@ mod tests {
             rules: reuben_a11y::RuleSet::all(),
             instance: None,
             generator: None,
+            paginate: None,
             pager: None,
         }
     }

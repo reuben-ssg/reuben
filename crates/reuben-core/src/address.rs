@@ -1,5 +1,6 @@
 //! Page address patterns: slugs, date prefixes and `:token` expansion.
 
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use jiff::civil;
@@ -156,6 +157,8 @@ enum Token {
     Section,
     Path,
     Categories,
+    /// A page's number among the pages a file is split into, which only `paginate.address` can hold.
+    Number,
 }
 
 impl Token {
@@ -170,6 +173,7 @@ impl Token {
             "section" => Token::Section,
             "path" => Token::Path,
             "categories" => Token::Categories,
+            "number" => Token::Number,
             _ => return None,
         })
     }
@@ -195,10 +199,24 @@ pub(crate) struct Facts<'a> {
     /// The page's folder relative to `content/`.
     pub rel_dir: &'a Path,
     pub categories: Option<&'a serde_json::Value>,
+    /// The page's number, for a page of a file split into numbered pages.
+    pub number: Option<NonZeroU32>,
 }
 
 impl Pattern {
+    /// Parses a pattern, which can't hold `:number`: only the pattern for numbered pages has a number to give it.
     pub(crate) fn parse(s: &str) -> Result<Pattern, String> {
+        let pattern = Pattern::parse_paged(s)?;
+        if pattern.uses_number() {
+            return Err(format!(
+                "address `{s}` uses `:number`, which only `paginate.address` can hold"
+            ));
+        }
+        Ok(pattern)
+    }
+
+    /// Parses the pattern for a file's numbered pages, which may hold `:number`.
+    pub(crate) fn parse_paged(s: &str) -> Result<Pattern, String> {
         if !s.starts_with('/') {
             return Err(format!("address `{s}` must start with `/`"));
         }
@@ -255,6 +273,12 @@ impl Pattern {
         self.parts
             .iter()
             .any(|p| matches!(p, Part::Token(Token::Categories)))
+    }
+
+    pub(crate) fn uses_number(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Token(Token::Number)))
     }
 
     /// Whether the pattern is one exact address, with no `:token`.
@@ -332,6 +356,10 @@ fn expand_token(token: Token, facts: &Facts) -> Result<String, String> {
                 .join("/"),
             _ => String::new(),
         },
+        Token::Number => facts
+            .number
+            .ok_or("the address uses `:number` but the page has no number")?
+            .to_string(),
     })
 }
 
@@ -424,6 +452,7 @@ mod tests {
             date: Some("2024-05-01"),
             rel_dir,
             categories,
+            number: None,
         }
     }
 
@@ -466,6 +495,21 @@ mod tests {
         assert!(Pattern::parse("/a:1/").is_ok());
         assert!(Pattern::parse("/:year/").unwrap().needs_date());
         assert!(!Pattern::parse("/:slug/").unwrap().needs_date());
+    }
+
+    #[test]
+    fn only_the_paged_pattern_holds_number() {
+        let e = Pattern::parse("/blog/:number/").unwrap_err();
+        assert!(e.contains("only `paginate.address`"), "{e}");
+        let paged = Pattern::parse_paged("/blog/page/:number/").unwrap();
+        assert!(paged.uses_number());
+        assert!(!Pattern::parse_paged("/blog/").unwrap().uses_number());
+        let dir = Path::new("");
+        let mut f = facts(dir, None);
+        let e = paged.expand(&f).unwrap_err();
+        assert!(e.contains("`:number`"), "{e}");
+        f.number = NonZeroU32::new(3);
+        assert_eq!(paged.expand(&f).unwrap(), "/blog/page/3/");
     }
 
     #[test]

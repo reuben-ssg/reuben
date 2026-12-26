@@ -26,10 +26,16 @@ Accessibility and link checks run on each generated page, and each finding names
 `sitemap.xml` lists every generated page, with its file's date.
 `serve` renders a generated page again only when its item, its folder's collection, its file and that file's sidecar, folder scripts and `_dir.toml` files, or what its code reads changed, so an edit to one item of a data list or to one collection member's page renders that item's page alone.
 A page that reads `item_key` also renders again when its key changes, as an array item's index does when an item is added or removed before it; an item that can't be compared, such as one holding a function pointer, renders its page on every rebuild.
+A `paginate` table in a Markdown page's front matter is read and checked: `from` names the list as `generate.from` does, `size` is how many items each page shows, a whole number of at least 1, and `address`, optional, is the pattern for pages 2 onwards and must hold the new `:number` token.
+The page still builds as page 1, at its usual address and in its collection; it builds no numbered pages yet.
+A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
+Every such error in a site is reported in one run, beside any error in the file's other front matter.
+`:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address` or `generate.address`, is an error saying so.
 
 ### Changed scripting
 
 `generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
+`paginate` is no longer a free-form extra front matter field either (breaking): scripts can't read it as `page.paginate`, and a site that kept something else under that name, such as `paginate: true`, now gets an error naming the field; rename it.
 
 ### Library API
 
@@ -57,6 +63,7 @@ A page that reads `item_key` also renders again when its key changes, as an arra
 `PageKey::instance`, `check::Finding::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`, instead of a slug (breaking).
 `error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form (breaking), and shows a numbered page as ` (page 2)`.
 `site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.
+`frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).
 
 ## 0.7.1 (2026-12-25)
 

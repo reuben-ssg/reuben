@@ -326,6 +326,7 @@ impl Expansion<'_> {
             date: date.as_deref(),
             rel_dir: generator.rel.parent().unwrap_or(std::path::Path::new("")),
             categories: None,
+            number: None,
         };
         let route = self.pattern.expand(&facts).and_then(|address| {
             let route = route_for_address(&address);
@@ -390,6 +391,7 @@ impl Expansion<'_> {
             // Only a file's own page is reused by a later load, and the generator stands for its pages there.
             own_modules: None,
             generator: None,
+            paginate: None,
             pager: None,
         });
     }

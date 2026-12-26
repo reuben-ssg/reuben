@@ -25,7 +25,7 @@ use crate::css::{self, CssInput, CssJob, CssTemplates, is_css, is_partial_css};
 use crate::data::{self, SiteData};
 use crate::dirs::{self, DirDefaults};
 use crate::error::{Error, ErrorKind, Item};
-use crate::frontmatter::{self, FrontMatter, GenerateSpec};
+use crate::frontmatter::{self, FrontMatter, GenerateSpec, PaginateSpec};
 use crate::ignore::Ignore;
 use crate::lastmod;
 use crate::layout::Layouts;
@@ -105,6 +105,10 @@ pub struct Page {
     /// The file's `generate` table, when it is a pattern for pages rather than a page: it has an empty route and is
     /// never rendered, listed, linked to or counted itself.
     pub generator: Option<Arc<GenerateSpec>>,
+    /// The file's `paginate` table, on its own page (page 1), which the numbered pages are made from.
+    // Read and checked at load; nothing makes the numbered pages from it yet.
+    #[allow(dead_code)]
+    pub(crate) paginate: Option<Arc<PaginateSpec>>,
     /// Where the page falls among the numbered pages of its file, when the file is split into several; `None` for a
     /// file that is one page.
     pub(crate) pager: Option<PagerRef>,
@@ -3879,6 +3883,7 @@ fn load_page_from(
         front_matter,
         sources,
         generator,
+        paginate,
         placed:
             Placed {
                 route,
@@ -3912,6 +3917,7 @@ fn load_page_from(
         rules,
         instance: None,
         generator,
+        paginate,
         pager: None,
     })
 }
@@ -3923,10 +3929,12 @@ pub(crate) struct Routed {
     pub placed: Placed,
     /// The page's `generate` table, when it has one.
     pub generator: Option<Arc<GenerateSpec>>,
+    /// The page's `paginate` table, when it has one.
+    pub paginate: Option<Arc<PaginateSpec>>,
 }
 
 /// Why a page couldn't be routed: its merged front matter doesn't type, with any problems with the file's own
-/// `generate` table, or placing it failed.
+/// `generate` and `paginate` tables, or placing it failed.
 pub(crate) enum RouteFailure {
     FrontMatter(Box<Error>, Vec<Error>),
     Place(Vec<Error>),
@@ -3966,16 +3974,22 @@ pub(crate) fn route_page(
     let generate = own
         .get("generate")
         .map(|table| check_generator(kind, path, rel, own, frontmatter::read_generate(table)));
+    let paginate = own.get("paginate").map(|table| {
+        let generate = own.contains_key("generate");
+        check_paginate(kind, path, rel, generate, frontmatter::read_paginate(table))
+    });
+    // The tables' problems, which are reported whatever else fails.
+    let mut table_errors = Vec::new();
+    let generate =
+        generate.map(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
+    let paginate =
+        paginate.and_then(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
     let mut front_matter = match frontmatter::from_value(merged.value) {
         Ok(front_matter) => front_matter,
         Err(e) => {
-            let generate = match generate {
-                Some(Err(errors)) => errors,
-                _ => Vec::new(),
-            };
             return Err(RouteFailure::FrontMatter(
                 Box::new(Error::new(path, e)),
-                generate,
+                table_errors,
             ));
         }
     };
@@ -3994,20 +4008,30 @@ pub(crate) fn route_page(
                 },
                 trailing_slash,
             )
-            .map_err(RouteFailure::Place)?;
+            .map_err(|mut errors| {
+                errors.append(&mut table_errors);
+                RouteFailure::Place(errors)
+            })?;
+            if let Some(spec) = &paginate {
+                check_paged_url(path, spec, &placed.route, &mut table_errors);
+            }
             (placed, None)
         }
-        Some(spec) => {
-            let spec = spec.map_err(RouteFailure::Place)?;
+        Some(Some(spec)) if table_errors.is_empty() => {
             let placed = place_generator(path, rel, &mut front_matter, &mut sources);
             (placed, Some(Arc::new(spec)))
         }
+        Some(_) => return Err(RouteFailure::Place(table_errors)),
     };
+    if !table_errors.is_empty() {
+        return Err(RouteFailure::Place(table_errors));
+    }
     Ok(Routed {
         front_matter,
         sources,
         placed,
         generator,
+        paginate: paginate.map(Arc::new),
     })
 }
 
@@ -4176,6 +4200,7 @@ fn place(
         date: fm.date.as_deref(),
         rel_dir: rel.parent().unwrap_or(Path::new("")),
         categories: fm.extra.get("categories"),
+        number: None,
     };
     let address = address_from
         .as_deref()
@@ -4326,6 +4351,70 @@ fn check_generator(
         }
     }
     spec.filter(|_| errors.is_empty()).ok_or(errors)
+}
+
+/// Checks a file whose own front matter has a `paginate` table, `spec` as it was read: the file's own page is page 1,
+/// so it must be a Markdown page that can be numbered, and `generate`, set too, is an error. Every problem with the file
+/// and the table is returned, from the file's own front matter alone, as for [`check_generator`]. Whether pages 2
+/// onwards have an address needs page 1's, which [`check_paged_url`] checks once the page is placed.
+fn check_paginate(
+    kind: PageKind,
+    path: &Path,
+    rel: &Path,
+    generate: bool,
+    spec: Result<PaginateSpec, String>,
+) -> Result<PaginateSpec, Vec<Error>> {
+    let fail = |message: String| Error::new(path, ErrorKind::Paginate(message));
+    let mut errors = Vec::new();
+    if matches!(kind, PageKind::Template { .. }) {
+        errors.push(fail(
+            "`paginate` applies to Markdown pages only; a template keeps its path".to_string(),
+        ));
+    } else if rel == Path::new("404.md") {
+        errors.push(fail(
+            "`404.md` is the one not-found page, so it can't set `paginate`".to_string(),
+        ));
+    }
+    if generate {
+        errors.push(fail(
+            "`paginate` and `generate` can't both be set: a `generate` file has no page of its own to split"
+                .to_string(),
+        ));
+    }
+    let spec = match spec {
+        Ok(spec) => Some(spec),
+        Err(e) => {
+            errors.push(fail(e));
+            None
+        }
+    };
+    if let Some(written) = spec.as_ref().and_then(|s| s.address.as_deref()) {
+        match Pattern::parse_paged(written) {
+            Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
+                "`paginate.address` `{written}` can't use `:categories`"
+            ))),
+            Ok(pattern) if !pattern.uses_number() => errors.push(fail(format!(
+                "`paginate.address` `{written}` has no `:number`, so every numbered page would share it"
+            ))),
+            Ok(_) => {}
+            Err(e) => errors.push(fail(format!("`paginate.address`: {e}"))),
+        }
+    }
+    spec.filter(|_| errors.is_empty()).ok_or(errors)
+}
+
+/// Pages 2 onwards follow page 1's URL unless `paginate.address` places them, which a URL ending in `.html` can't
+/// be followed by.
+fn check_paged_url(path: &Path, spec: &PaginateSpec, page_one: &Route, errors: &mut Vec<Error>) {
+    if spec.address.is_none() && page_one.url.ends_with(".html") {
+        errors.push(Error::new(
+            path,
+            ErrorKind::Paginate(format!(
+                "page 1 is at `{}`, which pages 2 onwards can't follow, so set `paginate.address` for them",
+                page_one.url
+            )),
+        ));
+    }
 }
 
 /// Places a file checked by [`check_generator`]. It gets an empty route, as an inherited `address` or `prev_address`
@@ -4714,6 +4803,7 @@ mod tests {
             rules: RuleSet::all(),
             instance: None,
             generator: None,
+            paginate: None,
             pager: None,
         }
     }
