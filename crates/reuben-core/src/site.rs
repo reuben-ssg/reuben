@@ -3795,7 +3795,11 @@ fn load_page_from(
             let mut errors = rules.err().unwrap_or_default();
             errors.extend(modules.err().unwrap_or_default());
             let from_defaults = match routed {
-                Err(RouteFailure::FrontMatter(e)) => vec![e],
+                Err(RouteFailure::FrontMatter(e, generate)) => {
+                    // The `generate` table is the file's own, so its problems don't depend on folder defaults.
+                    errors.extend(generate);
+                    vec![*e]
+                }
                 _ => Vec::new(),
             };
             return Err(LoadFailure {
@@ -3854,9 +3858,10 @@ pub(crate) struct Routed {
     pub generator: Option<Arc<GenerateSpec>>,
 }
 
-/// Why a page couldn't be routed: its merged front matter doesn't type, or placing it failed.
+/// Why a page couldn't be routed: its merged front matter doesn't type, with any problems with the file's own
+/// `generate` table, or placing it failed.
 pub(crate) enum RouteFailure {
-    FrontMatter(Error),
+    FrontMatter(Box<Error>, Vec<Error>),
     Place(Vec<Error>),
 }
 
@@ -3891,9 +3896,22 @@ pub(crate) fn route_page(
     // Cloned rather than removed, which would reorder the page's other fields.
     let prev_address = merged.value.get("prev_address").cloned();
     // Only the page's own, as a `_dir.toml` can't set it.
-    let generate = own.get("generate").map(frontmatter::read_generate);
-    let mut front_matter = frontmatter::from_value(merged.value)
-        .map_err(|e| RouteFailure::FrontMatter(Error::new(path, e)))?;
+    let generate = own
+        .get("generate")
+        .map(|table| check_generator(kind, path, rel, own, frontmatter::read_generate(table)));
+    let mut front_matter = match frontmatter::from_value(merged.value) {
+        Ok(front_matter) => front_matter,
+        Err(e) => {
+            let generate = match generate {
+                Some(Err(errors)) => errors,
+                _ => Vec::new(),
+            };
+            return Err(RouteFailure::FrontMatter(
+                Box::new(Error::new(path, e)),
+                generate,
+            ));
+        }
+    };
     let mut sources = merged.sources;
     let (placed, generator) = match generate {
         None => {
@@ -3913,9 +3931,8 @@ pub(crate) fn route_page(
             (placed, None)
         }
         Some(spec) => {
-            let (placed, spec) =
-                place_generator(kind, path, rel, own, &mut front_matter, &mut sources, spec)
-                    .map_err(RouteFailure::Place)?;
+            let spec = spec.map_err(RouteFailure::Place)?;
+            let placed = place_generator(path, rel, &mut front_matter, &mut sources);
             (placed, Some(Arc::new(spec)))
         }
     };
@@ -4162,19 +4179,17 @@ fn place(
     })
 }
 
-/// Places a file whose own front matter has a `generate` table, `spec` as it was read. The file is a pattern for
-/// pages, not a page, so it gets an empty route: an inherited `address` or `prev_address` doesn't apply to it, and its
-/// own `address`, `slug`, `aliases` and `prev_address` are errors. A date prefix still fills a missing `date`, which
-/// its pages fall back on. Every problem with the file and the table is returned.
-fn place_generator(
+/// Checks a file whose own front matter has a `generate` table, `spec` as it was read: the file is a pattern for pages,
+/// not a page, so its own `address`, `slug`, `aliases` and `prev_address` are errors. Every problem with the file and
+/// the table is returned. Only the file's own front matter is read, so its problems are found even when the merged
+/// front matter doesn't type.
+fn check_generator(
     kind: PageKind,
     path: &Path,
     rel: &Path,
     own: &serde_json::Map<String, serde_json::Value>,
-    fm: &mut FrontMatter,
-    sources: &mut BTreeMap<String, PathBuf>,
     spec: Result<GenerateSpec, String>,
-) -> Result<(Placed, GenerateSpec), Vec<Error>> {
+) -> Result<GenerateSpec, Vec<Error>> {
     let fail = |message: String| Error::new(path, ErrorKind::Generate(message));
     let mut errors = Vec::new();
     let stem = rel
@@ -4243,9 +4258,20 @@ fn place_generator(
             }
         }
     }
-    let Some(spec) = spec.filter(|_| errors.is_empty()) else {
-        return Err(errors);
-    };
+    spec.filter(|_| errors.is_empty()).ok_or(errors)
+}
+
+/// Places a file checked by [`check_generator`]. It gets an empty route, as an inherited `address` or `prev_address`
+/// doesn't apply to it. A date prefix still fills a missing `date`, which its pages fall back on.
+fn place_generator(
+    path: &Path,
+    rel: &Path,
+    fm: &mut FrontMatter,
+    sources: &mut BTreeMap<String, PathBuf>,
+) -> Placed {
+    let stem = rel
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     // Only an inherited one is left, which doesn't apply, and the pages made from the file are copied from it.
     fm.address = None;
     sources.remove("address");
@@ -4258,7 +4284,7 @@ fn place_generator(
         sources.insert("date".into(), path.to_path_buf());
     }
     let slug = prefix.map_or(stem.as_str(), |(_, rest)| rest).to_string();
-    let placed = Placed {
+    Placed {
         route: Route {
             url: String::new(),
             file: PathBuf::new(),
@@ -4266,8 +4292,7 @@ fn place_generator(
         slug,
         dated: false,
         redirects: None,
-    };
-    Ok((placed, spec))
+    }
 }
 
 /// A page's own `aliases`, each checked; every problem is returned.

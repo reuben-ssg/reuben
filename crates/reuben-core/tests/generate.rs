@@ -279,6 +279,26 @@ fn a_0_7_generate_field_is_now_an_error_naming_it() {
 }
 
 #[test]
+fn a_generate_error_is_reported_beside_a_front_matter_error() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            "---\ngenerate:\n  from: data.team\n  address: /team/\n---\nmember\n",
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors: Vec<String> = failure.errors.iter().map(|e| shown(&tmp, e)).collect();
+    assert_has(&errors, "content/team/member.md", "front matter: ");
+    assert_has(
+        &errors,
+        "content/team/member.md",
+        "`generate.address` `/team/`",
+    );
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+}
+
+#[test]
 fn every_generate_error_in_a_site_is_reported_in_one_run() {
     let tmp = site_of(&[
         TEAM,
