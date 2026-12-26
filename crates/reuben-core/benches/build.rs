@@ -1,5 +1,5 @@
 //! Build benchmarks: load and render a generated site in memory at three sizes, plus a site that uses no modules or
-//! includes and a large site where some pages share one include.
+//! includes, a large site where some pages share one include, and one whose pages all come from one data file.
 
 use assert_fs::TempDir;
 use criterion::{BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main};
@@ -12,6 +12,7 @@ fn case(
     pages: usize,
     features: Features,
 ) {
+    let total = pages + features.generated;
     let tmp = TempDir::new().unwrap();
     testsite::generate_with(tmp.path(), pages, features).unwrap();
     let render = || {
@@ -22,11 +23,11 @@ fn case(
                 jobs: None,
             })
             .unwrap();
-        assert_eq!(report.pages_written, pages);
+        assert_eq!(report.pages_written, total);
         report
     };
     eprintln!("{name}: {} accessibility findings", render().findings.len());
-    group.throughput(Throughput::Elements(pages as u64));
+    group.throughput(Throughput::Elements(total as u64));
     group.bench_function(name, |b| b.iter(render));
 }
 
@@ -44,13 +45,20 @@ fn build(c: &mut Criterion) {
     let plain = Features {
         modules: false,
         include_pages: 0,
+        generated: 0,
     };
     case(&mut group, "5000_pages_plain", 5_000, plain);
     let include = Features {
         modules: true,
         include_pages: 500,
+        generated: 0,
     };
     case(&mut group, "10000_pages_500_include", 10_000, include);
+    let generated = Features {
+        generated: 10_000,
+        ..Features::default()
+    };
+    case(&mut group, "10000_pages_generated", 0, generated);
     group.finish();
 }
 
