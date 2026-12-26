@@ -89,7 +89,8 @@ pub struct Reads {
     /// Some code of one of a paginated file's pages may read `pager.total`: it names `total` on `pager`, or uses
     /// `pager` in a way that can show every field, such as printing it whole or passing it on. The total changes on
     /// every page of a list when an item comes or goes, so only a page that may show it renders again for that alone.
-    /// Always false for any other page, whose code is never looked at for it.
+    /// The analysis looks for it only in a paginated file's code; a page whose code couldn't be analysed has it set,
+    /// paginated or not.
     pub pager_total: bool,
     /// The property read at each site whose position is known. A read the analysis saw with two different
     /// receivers or data files is `Unknown`, and so is one the code expects may be missing: on the left of a `??`,

@@ -435,7 +435,7 @@ impl Site {
             },
         };
         // The scope starts with `page`, `site`, `data`, `collections`, a generated page's `item` and `item_key`, a
-        // numbered page's `pager`, and maybe the module set. A name declared twice keeps its last value.
+        // paginated file's page's `pager`, and maybe the module set. A name declared twice keeps its last value.
         let constants =
             4 + 2 * usize::from(page.instance.is_some()) + usize::from(page.pager.is_some());
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
