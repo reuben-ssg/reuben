@@ -218,17 +218,6 @@ impl Expansion<'_> {
             },
         };
         let slug = slug.and_then(|s| check_slug(&s).map(|()| s));
-        if let Ok(slug) = &slug {
-            if let Some(prev) = self.slugs.get(slug) {
-                let message = unnamed(format!(
-                    "it has the same slug as item {prev}; each item needs a slug of its own"
-                ));
-                let e = self.fail(Some(slug), message);
-                self.errors.push(e);
-                return;
-            }
-            self.slugs.insert(slug.clone(), item.label());
-        }
 
         let mut problems = Vec::new();
         let title = match &spec.title {
@@ -310,6 +299,17 @@ impl Expansion<'_> {
                 return;
             }
         };
+        // An item whose slug another item has is dropped, with its other problems reported as it is named.
+        if let Some(prev) = self.slugs.get(&slug) {
+            let message =
+                format!("it has the same slug as item {prev}; each item needs a slug of its own");
+            for message in std::iter::once(message).chain(problems) {
+                let e = self.fail(Some(&slug), unnamed(message));
+                self.errors.push(e);
+            }
+            return;
+        }
+        self.slugs.insert(slug.clone(), item.label());
         let (Some(title), Some(date)) = (title, date) else {
             for message in problems {
                 let e = self.fail(Some(&slug), message);

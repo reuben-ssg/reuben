@@ -1295,6 +1295,35 @@ fn a_dropped_duplicate_slug_is_named_by_its_item() {
 }
 
 #[test]
+fn a_dropped_duplicate_slug_still_has_its_title_and_date_checked() {
+    let tmp = site_of(&[
+        (
+            "data/people.json",
+            r#"[{"id": "x", "name": "A", "when": "2026-01-01"}, {"id": "x", "name": true, "when": 5}]"#,
+        ),
+        (
+            "content/p/person.md",
+            &generator_over(
+                "data.people",
+                "/p/:slug/",
+                "  slug: id\n  title: name\n  date: when\n",
+            ),
+        ),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let errors = generate_errors(&tmp, &failure.errors);
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    for words in ["same slug", "`name`", "`when`"] {
+        assert!(
+            errors.iter().any(|e| e
+                .starts_with("content/p/person.md (item \"x\"): item [1] of `data.people`: ")
+                && e.contains(words)),
+            "{words} in {errors:#?}"
+        );
+    }
+}
+
+#[test]
 fn an_empty_title_from_data_is_an_error_for_its_item() {
     let tmp = site_of(&[
         (
