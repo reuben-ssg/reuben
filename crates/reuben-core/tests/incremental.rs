@@ -2289,3 +2289,75 @@ fn a_member_title_edit_shows_on_the_paginated_page_that_lists_it() {
     let page1 = h.built("blog/index.html").unwrap();
     assert!(page1.contains("[1/2: Ay,B,]"), "{page1}");
 }
+
+/// A blog whose list shows its pager and its items' titles, two a page, over posts `a` to `e`.
+fn paged_blog() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("reuben.toml", "title = \"Blog\"\n"),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\n\
+             [{{ pager.number }}/{{ pager.count }}/{{ pager.total }}/{{ pager.last }}: \
+             {{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}]\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\n---\nA.\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
+        ("content/blog/c.md", "---\ntitle: C\n---\nC.\n"),
+        ("content/blog/d.md", "---\ntitle: D\n---\nD.\n"),
+        ("content/blog/e.md", "---\ntitle: E\n---\nE.\n"),
+    ]
+}
+
+#[test]
+fn toggling_a_members_draft_moves_the_paginated_pages_items() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&paged_blog(), drafts);
+        let page2 = h.built("blog/page/2/index.html").unwrap();
+        assert!(page2.contains("[2/3/5//blog/page/3/: C,D,]"), "{page2}");
+        h.edit("content/blog/b.md", "title: B", "title: B\ndraft: true");
+        h.rebuild();
+        let page2 = h.built("blog/page/2/index.html").unwrap();
+        let page3 = h.built("blog/page/3/index.html");
+        if drafts {
+            assert!(page2.contains("[2/3/5//blog/page/3/: C,D,]"), "{page2}");
+            assert!(page3.is_some());
+        } else {
+            assert!(page2.contains("[2/2/4//blog/page/2/: D,E,]"), "{page2}");
+            assert!(page3.is_none());
+        }
+        h.edit("content/blog/b.md", "\ndraft: true", "");
+        h.rebuild();
+        let page2 = h.built("blog/page/2/index.html").unwrap();
+        assert!(page2.contains("[2/3/5//blog/page/3/: C,D,]"), "{page2}");
+        assert!(h.built("blog/page/3/index.html").is_some());
+    }
+}
+
+#[test]
+fn a_data_item_edit_shows_on_the_paginated_page_that_lists_it() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"Team\"\n"),
+        (
+            "data/team.toml",
+            "[[people]]\nname = \"Alice\"\n\n[[people]]\nname = \"Bob\"\n\n[[people]]\nname = \"Carol\"\n",
+        ),
+        (
+            "content/team.md",
+            "---\ntitle: Team\npaginate:\n  from: data.team.people\n  size: 2\n---\n\
+             [{{ pager.number }}: {{ pager.items.reduce(|s, p| s + p.name + \",\", \"\") }}]\n",
+        ),
+    ]);
+    let page2 = h.built("team/page/2/index.html").unwrap();
+    assert!(page2.contains("[2: Carol,]"), "{page2}");
+    h.edit("data/team.toml", "Carol", "Caroline");
+    h.rebuild();
+    let page2 = h.built("team/page/2/index.html").unwrap();
+    assert!(page2.contains("[2: Caroline,]"), "{page2}");
+    h.edit("data/team.toml", "Alice", "Alicia");
+    h.rebuild();
+    assert!(
+        h.built("team/index.html")
+            .unwrap()
+            .contains("[1: Alicia,Bob,]")
+    );
+}

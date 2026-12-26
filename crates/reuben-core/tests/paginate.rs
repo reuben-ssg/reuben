@@ -1017,23 +1017,26 @@ fn only_page_url_and_pager_differ_between_pages() {
         "content/blog/post-05.md".to_string(),
         "---\ntitle: Post 05\ndraft: true\n---\npost 5\n".to_string(),
     ));
-    let body = "[{{ page.title }}|{{ page.draft }}|{{ page.collection }}|{{ page.collections.reduce(|s, n| s + n + \";\", \"\") }}|{{ page.url }}|{{ page.slug }}|{{ page.path }}]";
+    let body = "[{{ page.title }}|{{ page.draft }}|{{ page.collection }}|{{ page.collections.reduce(|s, n| s + n + \";\", \"\") }}|{{ page.url }}|{{ page.slug }}|{{ page.path }}|{{ page.toc.reduce(|s, e| s + e.text + \";\", \"\") }}]";
     let tmp = site_with(
         &[(
             "content/blog/index.md",
-            &fm("paginate:\n  from: collections.blog\n  size: 2", body),
+            &fm(
+                "paginate:\n  from: collections.blog\n  size: 2",
+                &format!("## Intro\n\n{body}"),
+            ),
         )],
         &files,
     );
     built(&tmp);
     let one = read(&tmp, "blog/index.html");
     assert!(
-        one.contains("[T|false|blog|blog;|/blog/|blog|blog/index.md]"),
+        one.contains("[T|false|blog|blog;|/blog/|blog|blog/index.md|Intro;]"),
         "{one}"
     );
     let two = read(&tmp, "blog/page/2/index.html");
     assert!(
-        two.contains("[T|false|blog|blog;|/blog/page/2/|blog|blog/index.md]"),
+        two.contains("[T|false|blog|blog;|/blog/page/2/|blog|blog/index.md|Intro;]"),
         "{two}"
     );
 
@@ -1042,7 +1045,7 @@ fn only_page_url_and_pager_differ_between_pages() {
     built_with(&tmp, true);
     let three = read(&tmp, "blog/page/3/index.html");
     assert!(
-        three.contains("[T|false|blog|blog;|/blog/page/3/|blog|blog/index.md]"),
+        three.contains("[T|false|blog|blog;|/blog/page/3/|blog|blog/index.md|Intro;]"),
         "{three}"
     );
 }
@@ -1124,7 +1127,10 @@ fn a_block_or_sidecar_error_every_page_hits_is_one_error_listing_each_page() {
     let tmp = site_with(
         &[(
             "content/blog/index.md",
-            &list("collections.blog", 1, "").replace("list", "{{ pager.nope.to_upper() }}"),
+            &fm(
+                "paginate:\n  from: collections.blog\n  size: 1",
+                "{{ pager.nope.to_upper() }}",
+            ),
         )],
         &posts(3),
     );

@@ -911,8 +911,10 @@ impl Incremental {
             }
         };
         // Which items a paginated page holds, and how many pages its file makes, aren't tracked, so its pages render
-        // whenever a page's own files or the data changed, either of which can move its list.
-        let lists_may_differ = !candidates.is_empty() || !data.is_empty();
+        // whenever any collection item or the data changed, either of which can move its list. A draft left out of
+        // the build has no node and is a candidate on every rebuild, so candidates alone would render them each time.
+        let lists_may_differ =
+            !data.is_empty() || items.membership || items.presence || !items.fields.is_empty();
         // A page with no node is a candidate, so every page left has one.
         let renders: Vec<bool> = pool.install(|| {
             site.pages

@@ -2,8 +2,9 @@
 //! address, sharing the file's parts.
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rhai::{Array, Dynamic, Map};
 
@@ -35,6 +36,9 @@ pub(crate) struct PagerSet {
     /// Whether the file itself is hidden from builds without drafts, which its numbered pages may be as well only
     /// because a draft member gives them items.
     pub draft_excluded: bool,
+    /// Where a collection source's built list holds the file's own item, in a build without drafts and one with
+    /// them, found by the first page that renders so the others needn't search the list.
+    own_item: [OnceLock<Option<usize>>; 2],
 }
 
 #[cfg(test)]
@@ -54,6 +58,7 @@ impl PagerSet {
             published: split,
             drafts: split,
             draft_excluded: false,
+            own_item: Default::default(),
         })
     }
 }
@@ -104,12 +109,12 @@ impl PagerRef {
                 .get(name.as_ref())
                 .and_then(|c| c.read_lock::<Collection>())
                 .map(|c| {
-                    c.pages()
-                        .iter()
-                        .filter(|item| !is_at(item, path))
-                        .skip(start)
-                        .take(size)
-                        .cloned()
+                    let list = c.pages();
+                    let own = set.own_item(list, path, drafts);
+                    let (range, skip) = window(list.len(), own, start, size);
+                    range
+                        .filter(|&i| Some(i) != skip)
+                        .map(|i| list[i].clone())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -129,6 +134,41 @@ impl PagerRef {
         map.insert("urls".into(), urls.into());
         map
     }
+}
+
+impl PagerSet {
+    /// Where `list`, a collection source's built items, holds the file's own item, whose `path` is `path`. The place
+    /// found first is checked before it is used again, and the list searched afresh if it no longer holds the item.
+    fn own_item(&self, list: &Array, path: &str, drafts: bool) -> Option<usize> {
+        let search = || list.iter().position(|item| is_at(item, path));
+        let cell = &self.own_item[usize::from(drafts)];
+        match cell.get() {
+            Some(Some(i)) if list.get(*i).is_some_and(|item| is_at(item, path)) => Some(*i),
+            Some(Some(_)) => search(),
+            Some(None) => None,
+            None => *cell.get_or_init(search),
+        }
+    }
+}
+
+/// The positions in a list of `len` items that hold the items from `start`, `size` of them, of the same list without
+/// the item at `own`: a range, and the position in it to skip. The range steps one past `own` when `own` is before
+/// it, and holds one more to make up for skipping `own` when `own` is inside it. It is clamped to the list.
+fn window(
+    len: usize,
+    own: Option<usize>,
+    start: usize,
+    size: usize,
+) -> (Range<usize>, Option<usize>) {
+    let (from, skip) = match own {
+        Some(own) if own < start => (start.saturating_add(1), None),
+        Some(own) if own < start.saturating_add(size) => (start, Some(own)),
+        _ => (start, None),
+    };
+    let to = from
+        .saturating_add(size)
+        .saturating_add(usize::from(skip.is_some()));
+    (from.min(len)..to.min(len), skip)
 }
 
 /// Whether the collection item `item` is the page whose `path` is `path`.
@@ -268,6 +308,7 @@ pub(crate) fn expand(
         published,
         drafts,
         draft_excluded: page.draft_excluded,
+        own_item: Default::default(),
     });
     let made = routes
         .into_iter()
@@ -351,6 +392,40 @@ mod tests {
         assert_eq!(default_url("/blog/", n(3), false).unwrap(), "/blog/page/3/");
         assert_eq!(default_url("/blog", n(3), true).unwrap(), "/blog/page/3");
         assert_eq!(default_url("/list.html", n(2), true), None);
+    }
+
+    /// The list positions `window` gives, in order.
+    fn positions(len: usize, own: Option<usize>, start: usize, size: usize) -> Vec<usize> {
+        let (range, skip) = window(len, own, start, size);
+        range.filter(|i| Some(*i) != skip).collect()
+    }
+
+    #[test]
+    fn a_window_steps_around_the_files_own_item() {
+        // Seven items, the file's own at 0, 1 or 3, or none: the others in pages of 2 from the second page's start.
+        assert_eq!(positions(7, None, 2, 2), [2, 3]);
+        assert_eq!(positions(7, Some(0), 2, 2), [3, 4]);
+        assert_eq!(positions(7, Some(1), 2, 2), [3, 4]);
+        assert_eq!(positions(7, Some(2), 2, 2), [3, 4]);
+        assert_eq!(positions(7, Some(3), 2, 2), [2, 4]);
+        assert_eq!(positions(7, Some(4), 2, 2), [2, 3]);
+        assert_eq!(positions(7, Some(6), 2, 2), [2, 3]);
+        // The window is clamped to the list, which can be shorter than the count at load.
+        assert_eq!(positions(7, Some(0), 4, 2), [5, 6]);
+        assert_eq!(positions(7, Some(0), 6, 2), Vec::<usize>::new());
+        assert_eq!(positions(7, Some(6), 6, 2), Vec::<usize>::new());
+        assert_eq!(positions(7, None, 6, 2), [6]);
+        assert_eq!(positions(0, None, 0, 2), Vec::<usize>::new());
+        // Matches filtering the file's item out and slicing, for every place of it and every page.
+        for len in 0..6 {
+            for own in std::iter::once(None).chain((0..len).map(Some)) {
+                let rest: Vec<usize> = (0..len).filter(|i| Some(*i) != own).collect();
+                for start in (0..len + 2).step_by(2) {
+                    let want: Vec<usize> = rest.iter().copied().skip(start).take(2).collect();
+                    assert_eq!(positions(len, own, start, 2), want, "{len} {own:?} {start}");
+                }
+            }
+        }
     }
 
     #[test]
