@@ -232,7 +232,9 @@ pub enum MoveProblem {
     /// can't add: `prev` and `url` are one of them, before and after.
     #[error(
         "`{}` makes pages whose addresses the move changes, such as `{prev}` to `{url}`, with no redirect from them; \
-         set an address pattern that doesn't depend on the file's place, or move it by hand",
+         give it an address pattern that doesn't depend on its place (for a `paginate` file, drop `paginate.address` \
+         so the default addresses, which get redirects, apply), or move it by hand and accept that the previous \
+         addresses break",
         slashed(file)
     )]
     Unredirected {

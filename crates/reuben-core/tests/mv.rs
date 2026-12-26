@@ -3129,8 +3129,9 @@ fn a_generate_file_whose_pages_would_lose_their_addresses_stays() {
                 .collect::<Vec<_>>(),
             [
                 "`content/team/member.md` makes pages whose addresses the move changes, such as `/team/alice/` to \
-                 `/people/alice/`, with no redirect from them; set an address pattern that doesn't depend on the \
-                 file's place, or move it by hand"
+                 `/people/alice/`, with no redirect from them; give it an address pattern that doesn't depend on its \
+                 place (for a `paginate` file, drop `paginate.address` so the default addresses, which get \
+                 redirects, apply), or move it by hand and accept that the previous addresses break"
             ],
             "{from}"
         );
