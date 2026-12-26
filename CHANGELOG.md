@@ -26,7 +26,7 @@ Accessibility and link checks run on each generated page, and each finding names
 `sitemap.xml` lists every generated page, with its file's date.
 `serve` renders a generated page again only when its item, its folder's collection, its file and that file's sidecar, folder scripts and `_dir.toml` files, or what its code reads changed, so an edit to one item of a data list or to one collection member's page renders that item's page alone.
 A page that reads `item_key` also renders again when its key changes, as an array item's index does when an item is added or removed before it; an item that can't be compared, such as one holding a function pointer, renders its page on every rebuild.
-A `paginate` table in a Markdown page's front matter is read and checked: `from` names the list as `generate.from` does, `size` is how many items each page shows, a whole number of at least 1, and `address`, optional, is the pattern for pages 2 onwards and must hold the new `:number` token.
+A `paginate` table in a Markdown page's front matter splits a list across numbered pages: `from` names the list as `generate.from` does, `size` is how many items each page shows, a whole number of at least 1, and `address`, optional, is the pattern for pages 2 onwards and must hold the new `:number` token.
 The page still builds as page 1, at its usual address and in its collection, and its list is split into pages of `size` items, with one page for an empty list.
 Pages 2 onwards follow page 1's address, so `/blog/` gives `/blog/page/2/`, `/blog` (with `trailing_slash = false`) gives `/blog/page/2`, written as `blog/page/2.html`, and the home page gives `/page/2/` or `/page/2`; `paginate.address`, if set, places them instead, and no page is built at `page/1/`.
 A file is never one of its own items, so `content/blog/index.md` over `collections.blog` leaves itself out of its list, and stays in the collection everywhere else.
@@ -63,7 +63,7 @@ Every such error in a site is reported in one run, beside any error in the file'
 
 `site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
 `Page::body` is an `Arc<str>` and `Page::front_matter_sources` an `Arc<BTreeMap<String, PathBuf>>` (breaking).
-`Error` and `check::Finding` gain `instance`, the item of the page they are on, shown after the path as ` (item "alice")` through `error::Item`, so struct literals no longer compile.
+`Error` and `check::Finding` gain `instance`, which tells their page apart from others built from the same source and is shown after the path, as ` (item "alice")` or ` (page 2)`, through `error::Item`, so struct literals no longer compile.
 `ErrorKind::Script` holds a `Box<ScriptError>`, and `ScriptError::pages` lists `PageKey`s (breaking).
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey` (breaking).
 `site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
@@ -78,12 +78,13 @@ Every such error in a site is reported in one run, beside any error in the file'
 `frontmatter::Source` implements `Display` as written.
 `check::Finding::page` gives the key of the page a finding is on.
 `testsite::Features` gains `generated`, how many pages the test site makes from one data file, so struct literals no longer compile.
+`testsite::Features` gains `paginate`, how many guides each page of the test site's paginated guides index lists, so struct literals no longer compile.
 `check::tree_pass`, `check::html_pass` and `check::unbuilt_links` take the page as a `PageKeyRef` instead of its source path (breaking), and so does `layout::render_layout`.
-`links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, the target page's item (breaking for exhaustive matches and patterns).
+`links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, which tells which of its source's pages the target is (breaking for exhaustive matches and patterns).
 `links::Generator` is such a file as a link sees it.
 `site::InstanceId` tells apart the pages built from one source: `Item`, by the slug of the page's item, or `Page`, by its number from 2 for a file split into numbered pages, where page 1 is the file's own page and numbered pages sort by number.
-`PageKey::instance`, `check::Finding::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`, instead of a slug (breaking).
-`error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form (breaking), and shows a numbered page as ` (page 2)`.
+`PageKey::instance`, `check::Finding::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`.
+`error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form.
 `site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.
 `frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).
 `site::Site::pages` holds each paginated file's pages 2 onwards right after its own page, in number order.
