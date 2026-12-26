@@ -40,12 +40,12 @@ impl ScriptEngine {
         self.engine.compile(&src).map(|_| ()).map_err(|e| {
             Error::new(
                 path,
-                ErrorKind::Script(ScriptError {
+                ErrorKind::Script(Box::new(ScriptError {
                     message: parse_message(&e),
                     location: in_file(Span { line: 1, column: 1 }, 0, e.position()),
                     stack: Vec::new(),
                     pages: Vec::new(),
-                }),
+                })),
             )
         })
     }

@@ -30,8 +30,8 @@ use crate::output::{OutputIndex, check_out_dir, finish_atomic_linking, index_of,
 use crate::scan::ScanCache;
 use crate::script::bindings::ModuleSet;
 use crate::site::{
-    BuildReport, Done, Failure, Kept, LoadOptions, LoadReuse, Page, PageKind, Pool, RenderOptions,
-    RenderResult, Rendered, Reuse, Reusing, Site, Teardown,
+    BuildReport, Done, Failure, Kept, LoadOptions, LoadReuse, Page, PageKey, PageKeyRef, PageKind,
+    Pool, RenderOptions, RenderResult, Rendered, Reuse, Reusing, Site, Teardown,
 };
 use analysis::Unit;
 use changes::{ItemChanges, Look, Prints};
@@ -83,14 +83,14 @@ struct State {
     /// What the last load held. A change to its config, to whether scripts can read collections, or to the code
     /// files renders everything.
     snapshot: Snapshot,
-    nodes: HashMap<PathBuf, PageNode>,
-    results: HashMap<PathBuf, Rendered>,
+    nodes: HashMap<PageKey, PageNode>,
+    results: HashMap<PageKey, Rendered>,
     /// The output folder as the last cached build wrote it. It describes the folder, not the site, so it outlives a
     /// change that renders everything.
     outputs: Option<OutputIndex>,
-    /// Pages a cold build streamed into the output folder, so their results keep no text: by source, the file their
+    /// Pages a cold build streamed into the output folder, so their results keep no text: by page, the file their
     /// HTML went to and its hash. They are never reused; `save` reads their HTML back from those files.
-    staged: HashMap<PathBuf, (PathBuf, u64)>,
+    staged: HashMap<PageKey, (PathBuf, u64)>,
     /// What the last render kept for the next: its findings, when it ran the `link-target` check, and its output.
     /// Not cached on disk.
     kept: Kept,
@@ -100,6 +100,8 @@ struct State {
 
 /// What a load leaves for the next one.
 struct LastLoad {
+    /// The pages that are their file's only one. A page built from one item of a file is built again from the file
+    /// by every load, so only the file's own page is offered.
     pages: Vec<Page>,
     /// [`crate::site::LoadOutcome::walk`].
     walk: u64,
@@ -114,10 +116,10 @@ struct LastLoad {
 }
 
 /// The pages a rebuild left out of the build (drafts, unless the session builds them), which keep no node: each
-/// one's own files, by source, and those files' prints, so the next load can take the pages whose files are unchanged.
+/// one's own files, by page, and those files' prints, so the next load can take the pages whose files are unchanged.
 #[derive(Default)]
 struct Unbuilt {
-    own: HashMap<PathBuf, Vec<PathBuf>>,
+    own: HashMap<PageKey, Vec<PathBuf>>,
     prints: Prints,
 }
 
@@ -316,7 +318,7 @@ impl Incremental {
                     state.staged.extend(
                         staged
                             .into_iter()
-                            .map(|(source, rel, hash)| (source, (out.join(rel), hash))),
+                            .map(|(key, rel, hash)| (key, (out.join(rel), hash))),
                     );
                     report.warnings.extend(left.iter().map(ToString::to_string));
                     report
@@ -415,7 +417,7 @@ impl Incremental {
         reported: &BTreeSet<PathBuf>,
         stage: Option<&Path>,
         pool: &Pool,
-    ) -> (Rebuilt, Vec<(PathBuf, PathBuf, u64)>) {
+    ) -> (Rebuilt, Vec<(PageKey, PathBuf, u64)>) {
         // The watcher reports canonical paths; pages name their files under the root as given.
         let reported = self.as_given(reported);
         let reported = &reported;
@@ -500,10 +502,10 @@ impl Incremental {
                     let mut again: Vec<&Path> = site
                         .pages
                         .iter()
-                        .filter_map(|p| Some((p, state.nodes.get(&p.source)?)))
+                        .filter_map(|p| Some((p, state.nodes.get(p.key().view())?)))
                         .filter(|(p, node)| {
                             outcome.reused == 0
-                                || outcome.refused.contains(&p.source)
+                                || outcome.refused.contains(p.key().view())
                                 || !offerable(&node.own, &looked.changed)
                         })
                         .flat_map(|(_, node)| node.own.iter().map(PathBuf::as_path))
@@ -572,31 +574,32 @@ impl Incremental {
         }
         // Only a render with no errors leaves a link cache, so a failure's findings are never taken.
         self.recyclable = kept.links.is_some().then_some(generation);
-        let built: HashSet<&Path> = site
+        let built: HashSet<PageKeyRef<'_>> = site
             .pages
             .iter()
             .filter(|p| self.render.drafts || !p.draft_excluded)
-            .map(|p| p.source.as_path())
+            .map(Page::key)
             .collect();
         // Counted as `build` counts pages written: a CSS partial renders, but only into the stylesheets that import it.
-        let partials: HashSet<&Path> = site
+        let partials: HashSet<PageKeyRef<'_>> = site
             .pages
             .iter()
             .filter(|p| crate::css::is_partial_css(&p.route.file))
-            .map(|p| p.source.as_path())
+            .map(Page::key)
             .collect();
-        let pages = built.iter().filter(|s| !partials.contains(*s)).count();
+        let pages = built.iter().filter(|k| !partials.contains(*k)).count();
         let rendered = done
             .iter()
             .filter(|d| {
-                built.contains(d.source.as_path()) && !partials.contains(d.source.as_path())
+                let key = d.key.borrowed();
+                built.contains(&key) && !partials.contains(&key)
             })
             .count();
         let stats = RebuildStats {
             rendered,
             reused: pages.saturating_sub(rendered),
         };
-        let (old_snapshot, mut nodes, mut results, mut old_staged) = match previous {
+        let (prev_snapshot, mut nodes, mut results, mut prev_staged) = match previous {
             Some(state) => (
                 Some(state.snapshot),
                 state.nodes,
@@ -608,30 +611,30 @@ impl Incremental {
         let mut staged = Vec::new();
         // Whether every file a node names is one a node named before, so no print or parse can have lost its last
         // user: no page joined or left the build, and every page that rendered names the files it named last time.
-        let mut same_files = old_snapshot.is_some();
-        for (source, node, rendered, written) in self.record(&site, done, started, pool) {
+        let mut same_files = prev_snapshot.is_some();
+        for (key, node, rendered, written) in self.record(&site, done, started, pool) {
             match rendered {
-                Some(r) => results.insert(source.clone(), r),
-                None => results.remove(&source),
+                Some(r) => results.insert(key.clone(), r),
+                None => results.remove(&key),
             };
             // Rendered again, so its result now holds its text, or it failed.
-            old_staged.remove(&source);
+            prev_staged.remove(&key);
             if let Some((rel, hash)) = written {
-                staged.push((source.clone(), rel, hash));
+                staged.push((key.clone(), rel, hash));
             }
             same_files &= nodes
-                .get(&source)
-                .is_some_and(|old| old.own == node.own && old.deps.files == node.deps.files);
-            nodes.insert(source, node);
+                .get(&key)
+                .is_some_and(|prev| prev.own == node.own && prev.deps.files == node.deps.files);
+            nodes.insert(key, node);
         }
         // Only pages in this build keep their nodes; a page that left it renders afresh when it comes back. Results
         // and staged pages are only ever kept for pages with nodes, so they lose something only when nodes do.
         let before = nodes.len();
-        nodes.retain(|s, _| built.contains(s.as_path()));
+        nodes.retain(|k, _| built.contains(&k.borrowed()));
         if nodes.len() != before {
             same_files = false;
-            results.retain(|s, _| built.contains(s.as_path()));
-            old_staged.retain(|s, _| built.contains(s.as_path()));
+            results.retain(|k, _| built.contains(&k.borrowed()));
+            prev_staged.retain(|k, _| built.contains(&k.borrowed()));
         }
         if !same_files {
             #[cfg(test)]
@@ -651,14 +654,16 @@ impl Incremental {
             &site,
             code_files,
             self.render.drafts,
-            old_snapshot,
+            prev_snapshot,
             recompute,
             &index,
         );
         let unbuilt = unbuilt_after(&site, &built, last_unbuilt, started);
         let config = site.config.clone();
+        let mut pages = std::mem::take(&mut site.pages);
+        pages.retain(|p| p.instance.is_none());
         let load = LastLoad {
-            pages: std::mem::take(&mut site.pages),
+            pages,
             walk: outcome.walk,
             static_walk: outcome.static_walk,
             dir_sets: outcome.dir_sets,
@@ -671,7 +676,7 @@ impl Incremental {
             nodes,
             results,
             outputs,
-            staged: old_staged,
+            staged: prev_staged,
             kept,
             load: Some(load),
         });
@@ -728,11 +733,11 @@ impl Incremental {
         let pages = last
             .pages
             .into_iter()
-            .filter(|p| match state.nodes.get(&p.source) {
+            .filter(|p| match state.nodes.get(p.key().view()) {
                 Some(node) => offerable(&node.own, &looked.changed),
                 None => unbuilt
                     .own
-                    .get(&p.source)
+                    .get(p.key().view())
                     .is_some_and(|own| offerable(own, &unbuilt_changed)),
             })
             .map(|p| (p.source.clone(), p))
@@ -781,7 +786,7 @@ impl Incremental {
             site.pages
                 .par_iter()
                 .map(|page| {
-                    let node = state.nodes.get(&page.source);
+                    let node = state.nodes.get(page.key().view());
                     let own_changed = match node {
                         Some(node) => {
                             !own_files_are(site, page, &node.own)
@@ -790,10 +795,10 @@ impl Incremental {
                         }
                         None => true,
                     };
-                    let old = state.snapshot.pages.get(&page.source);
-                    let old_differs =
-                        old.is_none_or(|old| old.draft_excluded != page.draft_excluded);
-                    (node, own_changed || old_differs, old.is_some())
+                    let prev = state.snapshot.pages.get(page.key().view());
+                    let prev_differs =
+                        prev.is_none_or(|prev| prev.draft_excluded != page.draft_excluded);
+                    (node, own_changed || prev_differs, prev.is_some())
                 })
                 .collect()
         });
@@ -801,18 +806,17 @@ impl Incremental {
         let mut candidates = BTreeSet::new();
         for (page, (_, candidate, _)) in site.pages.iter().zip(&firsts) {
             if *candidate {
-                candidates.insert(page.source.clone());
-                dirty.insert(page.source.clone());
+                candidates.insert(page.key().owned());
+                dirty.insert(page.key().owned());
             }
         }
         // Pages are distinct, so when as many have a snapshot entry as there are entries, none is gone.
         let known = firsts.iter().filter(|(_, _, known)| *known).count();
         if known != state.snapshot.pages.len() {
-            let new_sources: HashSet<&Path> =
-                site.pages.iter().map(|p| p.source.as_path()).collect();
-            for source in state.snapshot.pages.keys() {
-                if !new_sources.contains(source.as_path()) {
-                    candidates.insert(source.clone());
+            let new_keys: HashSet<PageKeyRef<'_>> = site.pages.iter().map(Page::key).collect();
+            for key in state.snapshot.pages.keys() {
+                if !new_keys.contains(&key.borrowed()) {
+                    candidates.insert(key.clone());
                 }
             }
         }
@@ -822,12 +826,7 @@ impl Incremental {
             ItemChanges::default()
         };
         let data = changes::changed_data_keys(&state.snapshot.data, &site.data.value);
-        let urls_changed = !state
-            .snapshot
-            .index
-            .iter()
-            .map(|(rel, target)| (rel, target))
-            .eq(index.entries());
+        let urls_changed = !index.has_entries(&state.snapshot.index);
         // A page with no node is a candidate, so every page left has one.
         let renders: Vec<bool> = pool.install(|| {
             firsts
@@ -850,7 +849,7 @@ impl Incremental {
         });
         for (page, render) in site.pages.iter().zip(renders) {
             if render {
-                dirty.insert(page.source.clone());
+                dirty.insert(page.key().owned());
             }
         }
         Plan {
@@ -869,14 +868,14 @@ impl Incremental {
         done: Vec<Done>,
         started: std::time::SystemTime,
         pool: &Pool,
-    ) -> Vec<(PathBuf, PageNode, Option<Rendered>, Option<(PathBuf, u64)>)> {
-        let pages: HashMap<&Path, &Page> =
-            site.pages.iter().map(|p| (p.source.as_path(), p)).collect();
+    ) -> Vec<(PageKey, PageNode, Option<Rendered>, Option<(PathBuf, u64)>)> {
+        let pages: HashMap<PageKeyRef<'_>, &Page> =
+            site.pages.iter().map(|p| (p.key(), p)).collect();
         let registry = site.engine.module_registry();
         let mut done: Vec<(Done, &Page)> = done
             .into_iter()
             .filter_map(|d| {
-                let page = *pages.get(d.source.as_path())?;
+                let page = *pages.get(&d.key.borrowed())?;
                 Some((d, page))
             })
             .collect();
@@ -931,24 +930,24 @@ impl Incremental {
                         failed,
                         ids_now: d.ids_now,
                     };
-                    (d.source, node, result, written)
+                    (d.key, node, result, written)
                 })
                 .collect()
         })
     }
 }
 
-/// Each staged page's HTML, read back from the file it was written to, by source. `None` when the file can't be read
+/// Each staged page's HTML, read back from the file it was written to, by page. `None` when the file can't be read
 /// or no longer holds what was written.
-fn staged_html(staged: &HashMap<PathBuf, (PathBuf, u64)>) -> HashMap<&Path, Option<String>> {
+fn staged_html(staged: &HashMap<PageKey, (PathBuf, u64)>) -> HashMap<&PageKey, Option<String>> {
     staged
         .par_iter()
-        .map(|(source, (file, hash))| {
+        .map(|(key, (file, hash))| {
             let html = std::fs::read(file)
                 .ok()
                 .filter(|bytes| xxhash_rust::xxh3::xxh3_64(bytes) == *hash)
                 .and_then(|bytes| String::from_utf8(bytes).ok());
-            (source.as_path(), html)
+            (key, html)
         })
         .collect()
 }
@@ -1034,25 +1033,21 @@ impl Unbuilt {
 /// changed after `started`.
 fn unbuilt_after(
     site: &Site,
-    built: &HashSet<&Path>,
+    built: &HashSet<PageKeyRef<'_>>,
     last: Option<Unbuilt>,
     started: std::time::SystemTime,
 ) -> Unbuilt {
     let last = last.unwrap_or_default();
     let mut next = Unbuilt::default();
-    for page in site
-        .pages
-        .iter()
-        .filter(|p| !built.contains(p.source.as_path()))
-    {
+    for page in site.pages.iter().filter(|p| !built.contains(&p.key())) {
         let own = own_files(site, page);
-        let looked = last.own.get(&page.source) == Some(&own);
+        let looked = last.own.get(page.key().view()) == Some(&own);
         for file in &own {
             if !(looked && next.prints.carry(&last.prints, file)) {
                 next.prints.take(file, started);
             }
         }
-        next.own.insert(page.source.clone(), own);
+        next.own.insert(page.key().owned(), own);
     }
     next
 }
@@ -1078,7 +1073,7 @@ impl Looked {
     /// Looks at the files of `nodes` on `pool`, all at once, changing nothing.
     fn new(
         prints: &Prints,
-        nodes: &HashMap<PathBuf, PageNode>,
+        nodes: &HashMap<PageKey, PageNode>,
         reported: &BTreeSet<PathBuf>,
         pool: &Pool,
     ) -> Self {
@@ -1211,10 +1206,10 @@ fn code_files(site: &Site) -> BTreeSet<PathBuf> {
 /// Which pages must render this time.
 struct Plan {
     all: bool,
-    dirty: HashSet<PathBuf>,
+    dirty: HashSet<PageKey>,
     /// Pages whose own files changed, that are new or gone, or whose draft state changed: the only pages whose
     /// snapshot entry can differ.
-    candidates: BTreeSet<PathBuf>,
+    candidates: BTreeSet<PageKey>,
 }
 
 impl Plan {
@@ -1230,22 +1225,23 @@ impl Plan {
 /// Answers the render's question for each page: render it, or reuse its last result.
 struct Reuser<'a> {
     plan: &'a Plan,
-    nodes: &'a HashMap<PathBuf, PageNode>,
-    results: Option<&'a HashMap<PathBuf, Rendered>>,
+    nodes: &'a HashMap<PageKey, PageNode>,
+    results: Option<&'a HashMap<PageKey, Rendered>>,
     /// Pages whose results keep no text: it is in the output folder.
-    staged: &'a HashMap<PathBuf, (PathBuf, u64)>,
+    staged: &'a HashMap<PageKey, (PathBuf, u64)>,
     index: &'a PageIndex,
 }
 
 impl Reuse for Reuser<'_> {
     fn reuse(&self, page: &Page, assets: &AssetMap, ids_now: bool) -> Option<Rendered> {
+        let key = page.key();
         if self.plan.all
-            || self.plan.dirty.contains(&page.source)
-            || self.staged.contains_key(&page.source)
+            || self.plan.dirty.contains(key.view())
+            || self.staged.contains_key(key.view())
         {
             return None;
         }
-        let node = self.nodes.get(&page.source)?;
+        let node = self.nodes.get(key.view())?;
         if node.ids_now != ids_now {
             return None;
         }
@@ -1263,7 +1259,7 @@ impl Reuse for Reuser<'_> {
         if !(assets_same && links_same) {
             return None;
         }
-        self.results?.get(&page.source).cloned()
+        self.results?.get(key.view()).cloned()
     }
 }
 

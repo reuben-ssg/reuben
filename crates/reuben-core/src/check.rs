@@ -12,12 +12,16 @@ use reuben_a11y::{
 
 use crate::doc::{Document, Fill, Node, NodeKind, Origin, Span};
 use crate::html;
+use crate::site::PageKeyRef;
 use crate::splice::{Markup, Output};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Finding {
     /// The page's source file.
     pub path: PathBuf,
+    /// The page's item, when it is one of several pages built from `path`; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Box<str>>,
     /// The line in `path` the problem is traced to. `None` for HTML-pass findings, which have `built` instead; a
     /// missing anchor on a plain link has a location and no `built`.
     pub location: Option<Span>,
@@ -30,9 +34,19 @@ pub struct Finding {
     pub built: Option<(PathBuf, usize)>,
 }
 
-/// The order of [`sort`]: by path, then line and column (a finding with no location counts as line 0 and is ordered
-/// by its built line, which stands in for a location), then rule, message and include. Findings that differ only in
-/// whether a location of line 0, column 0 is there compare equal.
+impl Finding {
+    /// The page the finding is on.
+    pub fn page(&self) -> PageKeyRef<'_> {
+        PageKeyRef {
+            source: &self.path,
+            instance: self.instance.as_deref(),
+        }
+    }
+}
+
+/// The order of [`sort`]: by path and item, then line and column (a finding with no location counts as line 0 and is
+/// ordered by its built line, which stands in for a location), then rule, message and include. Findings that differ
+/// only in whether a location of line 0, column 0 is there compare equal.
 pub fn compare(a: &Finding, b: &Finding) -> std::cmp::Ordering {
     let place = |f: &Finding| f.location.map_or((0, 0), |s| (s.line, s.column));
     fn include(f: &Finding) -> Option<(&Path, usize)> {
@@ -40,6 +54,7 @@ pub fn compare(a: &Finding, b: &Finding) -> std::cmp::Ordering {
     }
     a.path
         .cmp(&b.path)
+        .then_with(|| a.instance.cmp(&b.instance))
         .then_with(|| place(a).cmp(&place(b)))
         .then_with(|| a.built.cmp(&b.built))
         .then_with(|| a.rule.cmp(&b.rule))
@@ -159,6 +174,7 @@ pub fn tree_pass(source: &Path, rules: &RuleSet, doc: &Document, outputs: &[Outp
         .into_iter()
         .map(|f| Finding {
             path: source.to_path_buf(),
+            instance: None,
             location: Some(f.at.span),
             rule: f.rule,
             message: f.message,
@@ -197,6 +213,7 @@ pub fn html_pass(
         .into_iter()
         .map(|f| Finding {
             path: source.to_path_buf(),
+            instance: None,
             location: None,
             rule: f.rule,
             message: f.message,
@@ -290,6 +307,7 @@ pub fn unbuilt_links<'r>(
             };
             Some(Finding {
                 path: source.to_path_buf(),
+                instance: None,
                 location: None,
                 rule: Rule::LinkTarget,
                 message,
@@ -836,6 +854,7 @@ mod tests {
             let findings: Vec<Finding> = (0..len)
                 .map(|_| Finding {
                     path: ["a.md", "b.md", "a/b.md"][next(3)].into(),
+                    instance: None,
                     location: match next(4) {
                         0 => None,
                         1 => Some(Span { line: 0, column: 0 }),
@@ -872,6 +891,7 @@ mod tests {
     fn sort_orders_and_drops_repeats() {
         let finding = |path: &str, line: usize, message: &str| Finding {
             path: path.into(),
+            instance: None,
             location: Some(Span { line, column: 1 }),
             rule: Rule::LinkText,
             message: message.into(),
@@ -902,6 +922,41 @@ mod tests {
                 ("a.md", Some(1)),
                 ("a.md", Some(2)),
                 ("b.md", Some(1))
+            ]
+        );
+    }
+
+    /// One problem on every page built from a source is a finding on each page, kept next to the others of its page.
+    #[test]
+    fn sort_keeps_findings_that_differ_only_by_instance() {
+        let finding = |instance: Option<&str>, line: usize| Finding {
+            path: "m.md".into(),
+            instance: instance.map(Into::into),
+            location: Some(Span { line, column: 1 }),
+            rule: Rule::LinkText,
+            message: "x".into(),
+            include: None,
+            built: None,
+        };
+        let mut all = vec![
+            finding(Some("b"), 1),
+            finding(Some("a"), 2),
+            finding(None, 3),
+            finding(Some("a"), 1),
+            finding(Some("b"), 1),
+        ];
+        sort(&mut all);
+        let order: Vec<_> = all
+            .iter()
+            .map(|f| (f.instance.as_deref(), f.location.map(|s| s.line)))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (None, Some(3)),
+                (Some("a"), Some(1)),
+                (Some("a"), Some(2)),
+                (Some("b"), Some(1))
             ]
         );
     }

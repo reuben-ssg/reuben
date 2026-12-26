@@ -325,7 +325,7 @@ impl Defs {
                         message: format!("`where` of collection `{}`: {message}", def.key),
                         location: filter.location,
                         stack: Vec::new(),
-                        pages: vec![page.source.clone()],
+                        pages: vec![page.key().owned()],
                     },
                 )),
             }
@@ -816,7 +816,7 @@ pub(crate) fn where_failures<'p>(pages: &'p [&Page]) -> impl Iterator<Item = Err
         page.memberships
             .failed
             .iter()
-            .map(|(file, e)| Error::new(file.clone(), ErrorKind::Script(e.clone())))
+            .map(|(file, e)| Error::new(file.clone(), ErrorKind::Script(Box::new(e.clone()))))
     })
 }
 
@@ -1000,6 +1000,7 @@ mod tests {
             modules: Default::default(),
             own_modules: None,
             rules: reuben_a11y::RuleSet::all(),
+            instance: None,
         }
     }
 

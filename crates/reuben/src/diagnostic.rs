@@ -1,11 +1,13 @@
 //! Rust-style rendering of build errors with source snippets.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use reuben_core::check::Finding;
 use reuben_core::doc::Span;
+use reuben_core::error::Item;
 use reuben_core::explain::{Entry, Explanation, Source};
 use reuben_core::script::Frame;
+use reuben_core::site::PageKey;
 use reuben_core::{Error, ErrorKind};
 
 /// `path` as it is printed in a diagnostic: relative to the site `root`, or in full when it is outside it. The root
@@ -21,7 +23,7 @@ fn shown(path: &Path, root: &Path) -> String {
 /// Formats `error`; `source` is the text of `error.path`, when it could be read. Files are named relative to the
 /// site `root`.
 pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
-    let (message, span, stack, pages): (&str, Span, &[Frame], &[PathBuf]) = match &error.kind {
+    let (message, span, stack, pages): (&str, Span, &[Frame], &[PageKey]) = match &error.kind {
         ErrorKind::Script(e) => match e.location {
             Some(span) => (&e.message, span, &e.stack, &e.pages),
             None => {
@@ -36,7 +38,16 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
         ErrorKind::Math { message, location } => (message, *location, &[], &[]),
         ErrorKind::Link { problem, location } => {
             let message = problem.to_string();
-            return located("error", &message, &error.path, *location, source, root).0;
+            return located(
+                "error",
+                &message,
+                &error.path,
+                error.instance.as_deref(),
+                *location,
+                source,
+                root,
+            )
+            .0;
         }
         ErrorKind::Css {
             message,
@@ -47,11 +58,28 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
             ..
         } => {
             let message = error.kind.to_string();
-            return located("error", &message, &error.path, *location, source, root).0;
+            return located(
+                "error",
+                &message,
+                &error.path,
+                error.instance.as_deref(),
+                *location,
+                source,
+                root,
+            )
+            .0;
         }
         _ => return plain(error, root),
     };
-    let (mut out, pad) = located("error", message, &error.path, span, source, root);
+    let (mut out, pad) = located(
+        "error",
+        message,
+        &error.path,
+        error.instance.as_deref(),
+        span,
+        source,
+        root,
+    );
     for f in stack {
         out += &format!(
             "{pad}= in function `{}` ({}:{}:{})\n",
@@ -68,8 +96,8 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
 }
 
 /// `a`, `a and b`, `a, b and c`, or the first three and a count of the rest.
-fn page_list(pages: &[PathBuf], root: &Path) -> String {
-    let name = |p: &PathBuf| shown(p, root);
+fn page_list(pages: &[PageKey], root: &Path) -> String {
+    let name = |p: &PageKey| format!("{}{}", shown(&p.source, root), Item(p.instance.as_deref()));
     match pages {
         [] => String::new(),
         [a] => name(a),
@@ -87,11 +115,13 @@ fn page_list(pages: &[PathBuf], root: &Path) -> String {
 }
 
 /// The heading, `-->` line and source snippet shared by errors and findings, plus the gutter padding for lines
-/// that follow.
+/// that follow. `instance` is the item of the page the problem is on, named after the position.
+#[allow(clippy::too_many_arguments)]
 fn located(
     kind: &str,
     message: &str,
     path: &Path,
+    instance: Option<&str>,
     span: Span,
     source: Option<&str>,
     root: &Path,
@@ -99,10 +129,11 @@ fn located(
     let width = span.line.to_string().len();
     let pad = " ".repeat(width + 1);
     let mut out = format!(
-        "{kind}: {message}\n{pad}--> {}:{}:{}\n",
+        "{kind}: {message}\n{pad}--> {}:{}:{}{}\n",
         shown(path, root),
         span.line,
-        span.column
+        span.column,
+        Item(instance)
     );
     let text = source.and_then(|s| s.lines().nth(span.line.saturating_sub(1)));
     if let Some(text) = text {
@@ -117,12 +148,21 @@ fn located(
 pub fn render_finding(finding: &Finding, source: Option<&str>, root: &Path) -> String {
     let kind = format!("warning[{}]", finding.rule.id());
     let (mut out, pad) = match finding.location {
-        Some(span) => located(&kind, &finding.message, &finding.path, span, source, root),
+        Some(span) => located(
+            &kind,
+            &finding.message,
+            &finding.path,
+            finding.instance.as_deref(),
+            span,
+            source,
+            root,
+        ),
         None => {
             let mut out = format!(
-                "{kind}: {}\n  --> {}",
+                "{kind}: {}\n  --> {}{}",
                 finding.message,
-                shown(&finding.path, root)
+                shown(&finding.path, root),
+                Item(finding.instance.as_deref())
             );
             if let Some((built, line)) = &finding.built {
                 out += &format!(" (built as {}, line {line})", shown(built, root));
@@ -192,7 +232,12 @@ pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
 }
 
 fn plain(error: &Error, root: &Path) -> String {
-    format!("error: {}: {}\n", shown(&error.path, root), error.kind)
+    format!(
+        "error: {}{}: {}\n",
+        shown(&error.path, root),
+        Item(error.instance.as_deref()),
+        error.kind
+    )
 }
 
 #[cfg(test)]
@@ -205,12 +250,12 @@ mod tests {
     fn renders_snippet_with_caret() {
         let err = Error::new(
             "site/content/broken.md",
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: "unexpected end of input".into(),
                 location: Some(Span { line: 3, column: 4 }),
                 stack: vec![],
                 pages: vec![],
-            }),
+            })),
         );
         assert_eq!(
             render(&err, Some("a\nb\n{{ nope( }}\n"), Path::new("site")),
@@ -263,7 +308,7 @@ mod tests {
     fn renders_module_frames() {
         let err = Error::new(
             "content/p.md",
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: "boom".into(),
                 location: Some(Span { line: 1, column: 1 }),
                 stack: vec![Frame {
@@ -273,7 +318,7 @@ mod tests {
                     column: 5,
                 }],
                 pages: vec![],
-            }),
+            })),
         );
         assert!(
             render(&err, Some("x\n"), Path::new("/site"))
@@ -288,6 +333,7 @@ mod tests {
 
         let tree = Finding {
             path: "content/p.md".into(),
+            instance: None,
             location: Some(Span { line: 2, column: 1 }),
             rule: Rule::LinkText,
             message: "bad link".into(),
@@ -380,12 +426,12 @@ mod tests {
     fn caret_counts_characters_not_bytes() {
         let err = Error::new(
             "p.md",
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: "m".into(),
                 location: Some(Span { line: 1, column: 3 }),
                 stack: vec![],
                 pages: vec![],
-            }),
+            })),
         );
         assert!(render(&err, Some("éé{{\n"), Path::new("")).contains("1 | éé{{\n  |   ^\n"));
     }
@@ -393,15 +439,15 @@ mod tests {
     fn rendered_pages(pages: &[String]) -> String {
         let err = Error::new(
             "/site/layouts/default.html",
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: "boom".into(),
                 location: Some(Span { line: 1, column: 1 }),
                 stack: vec![],
                 pages: pages
                     .iter()
-                    .map(|p| PathBuf::from("/site").join(p))
+                    .map(|p| PageKey::new(Path::new("/site").join(p)))
                     .collect(),
-            }),
+            })),
         );
         let out = render(&err, Some("x\n"), Path::new("/site"));
         out.lines().last().unwrap().to_string()
@@ -449,20 +495,55 @@ mod tests {
     fn pages_are_kept_when_the_error_has_no_location() {
         let err = Error::new(
             "/site/layouts/default.html",
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: "boom".into(),
                 location: None,
                 stack: vec![],
                 pages: vec![
-                    PathBuf::from("/site/content/a.md"),
-                    PathBuf::from("/site/content/b.md"),
+                    PageKey::new("/site/content/a.md"),
+                    PageKey::new("/site/content/b.md"),
                 ],
-            }),
+            })),
         );
         let out = render(&err, None, Path::new("/site"));
         assert_eq!(
             out.lines().last().unwrap(),
             "  = while rendering content/a.md and content/b.md"
+        );
+    }
+
+    #[test]
+    fn a_page_built_from_an_item_is_named_with_it() {
+        let item = |slug: &str| PageKey {
+            source: "/site/content/team/member.md".into(),
+            instance: Some(slug.into()),
+        };
+        let err = Error::new(
+            "/site/layouts/default.html",
+            ErrorKind::Script(Box::new(ScriptError {
+                message: "boom".into(),
+                location: None,
+                stack: vec![],
+                pages: vec![item("alice"), item("bob")],
+            })),
+        );
+        assert_eq!(
+            render(&err, None, Path::new("/site"))
+                .lines()
+                .last()
+                .unwrap(),
+            "  = while rendering content/team/member.md (item \"alice\") and content/team/member.md (item \"bob\")"
+        );
+        let own = Error {
+            instance: Some("alice".into()),
+            ..Error::new(
+                "/site/content/team/member.md",
+                ErrorKind::Config("x".into()),
+            )
+        };
+        assert_eq!(
+            render(&own, None, Path::new("/site")),
+            "error: content/team/member.md (item \"alice\"): config: x\n"
         );
     }
 
@@ -478,12 +559,12 @@ mod tests {
     fn no_pages_adds_no_line() {
         let err = Error::new(
             "p.md",
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: "m".into(),
                 location: Some(Span { line: 1, column: 1 }),
                 stack: vec![],
                 pages: vec![],
-            }),
+            })),
         );
         assert!(!render(&err, Some("x\n"), Path::new("")).contains("while rendering"));
     }

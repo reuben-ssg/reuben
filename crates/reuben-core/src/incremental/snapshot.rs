@@ -10,7 +10,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use super::changes::{item_hashes, value_hash};
 use crate::config::Config;
 use crate::links::{PageIndex, Target};
-use crate::site::{Page, Site};
+use crate::site::{Page, PageKey, PageKeyRef, Site};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
@@ -21,12 +21,13 @@ pub(crate) struct Snapshot {
     pub collections: u64,
     /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
     pub code_files: BTreeSet<PathBuf>,
-    /// Keyed by the page's source.
-    pub pages: BTreeMap<PathBuf, SnapPage>,
+    /// Keyed by page. A list of pairs in the cache, as its JSON has no keys but strings.
+    #[serde(with = "super::cache::pairs")]
+    pub pages: BTreeMap<PageKey, SnapPage>,
     /// Each top-level `data` key with the hash of its value.
     pub data: BTreeMap<String, Option<u64>>,
     /// The entries of the site's page index.
-    pub index: Vec<(PathBuf, Target)>,
+    pub index: Vec<(PageKey, Target)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +58,7 @@ impl Snapshot {
         code_files: BTreeSet<PathBuf>,
         drafts: bool,
         old: Option<&Snapshot>,
-        recompute: Option<&BTreeSet<PathBuf>>,
+        recompute: Option<&BTreeSet<PageKey>>,
     ) -> Snapshot {
         let index = site.page_index(drafts);
         Self::next(site, code_files, drafts, old.cloned(), recompute, &index)
@@ -71,7 +72,7 @@ impl Snapshot {
         code_files: BTreeSet<PathBuf>,
         drafts: bool,
         old: Option<Snapshot>,
-        recompute: Option<&BTreeSet<PathBuf>>,
+        recompute: Option<&BTreeSet<PageKey>>,
         index: &PageIndex,
     ) -> Snapshot {
         let entry = |page: &Page| SnapPage {
@@ -85,22 +86,24 @@ impl Snapshot {
         let pages = match old.zip(recompute) {
             Some((old, recompute)) => {
                 let mut pages = old.pages;
-                let mut gone: BTreeSet<&PathBuf> = recompute.iter().collect();
+                let mut gone: BTreeSet<PageKeyRef<'_>> =
+                    recompute.iter().map(PageKey::borrowed).collect();
                 for page in &site.pages {
-                    if recompute.contains(&page.source) {
-                        gone.remove(&page.source);
-                        pages.insert(page.source.clone(), entry(page));
+                    let key = page.key();
+                    if recompute.contains(key.view()) {
+                        gone.remove(&key);
+                        pages.insert(key.owned(), entry(page));
                     }
                 }
-                for source in gone {
-                    pages.remove(source);
+                for key in gone {
+                    pages.remove(key.view());
                 }
                 pages
             }
             None => site
                 .pages
                 .iter()
-                .map(|page| (page.source.clone(), entry(page)))
+                .map(|page| (page.key().owned(), entry(page)))
                 .collect(),
         };
         Snapshot {
@@ -117,8 +120,7 @@ impl Snapshot {
                 .collect(),
             index: index
                 .entries()
-                .iter()
-                .map(|(rel, target)| (rel.clone(), target.clone()))
+                .map(|(key, target)| (key, target.clone()))
                 .collect(),
         }
     }
@@ -188,7 +190,10 @@ mod tests {
         for page in old.pages.values_mut() {
             page.draft_excluded = true;
         }
-        let (a, b) = (root.join("content/a.md"), root.join("content/b.md"));
+        let (a, b) = (
+            PageKey::new(root.join("content/a.md")),
+            PageKey::new(root.join("content/b.md")),
+        );
         let recompute = BTreeSet::from([b.clone()]);
         let next = Snapshot::of(
             &site,
@@ -221,9 +226,9 @@ mod tests {
         std::fs::remove_file(root.join("content/c.md")).unwrap();
         write(root, "content/d.md", "---\ntitle: D\ndraft: true\n---\nD\n");
         let site = Site::load(root).unwrap();
-        let recompute: BTreeSet<PathBuf> = ["b", "c", "d"]
+        let recompute: BTreeSet<PageKey> = ["b", "c", "d"]
             .iter()
-            .map(|n| root.join(format!("content/{n}.md")))
+            .map(|n| PageKey::new(root.join(format!("content/{n}.md"))))
             .collect();
         let next = Snapshot::of(
             &site,

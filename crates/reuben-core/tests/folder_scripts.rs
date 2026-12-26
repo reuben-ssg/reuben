@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
-use reuben_core::site::{BuildOptions, Site};
+use reuben_core::site::{BuildOptions, PageKey, Site};
 
 fn site(files: &[(&str, &str)]) -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -702,8 +702,8 @@ fn a_runtime_error_names_each_page() {
     assert_eq!(
         script.pages,
         [
-            tmp.path().join("content/blog/a.md"),
-            tmp.path().join("content/blog/b.md")
+            PageKey::new(tmp.path().join("content/blog/a.md")),
+            PageKey::new(tmp.path().join("content/blog/b.md"))
         ]
     );
 }

@@ -379,6 +379,7 @@ fn three_pages_on_one_address_are_one_error_naming_all() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::OutputCollision { others, file },
         },
     ] = errors.as_slice()
@@ -406,6 +407,7 @@ fn a_file_colliding_with_a_folder_is_an_error() {
         let [
             Error {
                 path,
+                instance: None,
                 kind: ErrorKind::OutputFolderCollision { file, inside },
             },
         ] = errors.as_slice()
@@ -503,6 +505,7 @@ fn a_file_colliding_with_a_folder_names_the_page_inside() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::OutputFolderCollision { file, inside },
         },
     ] = errors.as_slice()

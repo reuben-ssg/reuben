@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use crate::doc::{Document, Fill, Node, NodeKind, Span};
 use crate::incremental::record::{self, LinkSeen};
+use crate::site::{PageKey, PageKeyRef};
 
 /// A link destination that names a Markdown source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,22 +158,32 @@ pub fn parse_source_link(dest: &str) -> Option<Result<SourceLink, LinkProblem>> 
 /// Every page under `content/`, by path relative to it.
 #[derive(Debug, Default)]
 pub struct PageIndex {
+    /// The `content/` folder, which a page's source is in at its path relative to it.
+    content: PathBuf,
     pages: BTreeMap<PathBuf, Target>,
     /// Built by the first plain link that carries a `#fragment`, so a site without one never pays for it.
-    by_url: OnceLock<HashMap<String, PathBuf>>,
+    by_url: OnceLock<HashMap<String, PageKey>>,
 }
 
 impl PageIndex {
-    pub fn new(entries: impl IntoIterator<Item = (PathBuf, Target)>) -> Self {
+    /// The index of the pages `entries` names, each by its path under `content`.
+    pub fn new(content: &Path, entries: impl IntoIterator<Item = (PathBuf, Target)>) -> Self {
         PageIndex {
+            content: content.to_path_buf(),
             pages: entries.into_iter().collect(),
             by_url: OnceLock::new(),
         }
     }
 
+    /// The key of the page at `rel` under `content/`. A source link names a file, so the page it names is that
+    /// file's own.
+    fn key(&self, rel: &Path) -> PageKey {
+        PageKey::new(self.content.join(rel))
+    }
+
     /// The page a plain root-relative `dest` with a `#fragment` points at, and that fragment. `base` is the path of
     /// `base_url` without its trailing slash. Links to anything else, such as static files or other sites, are `None`.
-    fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PathBuf, String)> {
+    fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PageKey, String)> {
         let (before, fragment) = dest.split_once('#')?;
         let fragment = percent_decode(fragment);
         if fragment.is_empty() || !before.starts_with('/') || before.starts_with("//") {
@@ -192,7 +203,7 @@ impl PageIndex {
                 .iter()
                 .filter(|(_, t)| !t.excluded_draft)
                 .rev()
-                .map(|(rel, t)| (t.url.clone(), rel.clone()))
+                .map(|(rel, t)| (t.url.clone(), self.key(rel)))
                 .collect()
         });
         let target = by_url
@@ -255,9 +266,27 @@ impl PageIndex {
         }
     }
 
-    /// Every page a link can name, by its path under `content/`.
-    pub(crate) fn entries(&self) -> &BTreeMap<PathBuf, Target> {
-        &self.pages
+    /// Every page a link can name, with its URL, in key order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (PageKey, &Target)> {
+        self.pages.iter().map(|(rel, t)| (self.key(rel), t))
+    }
+
+    /// Whether `entries` is what [`PageIndex::entries`] gives, worked out without building a key for each page.
+    pub(crate) fn has_entries(&self, entries: &[(PageKey, Target)]) -> bool {
+        entries.len() == self.pages.len()
+            && entries.iter().zip(&self.pages).all(|((key, a), (rel, b))| {
+                a == b
+                    && key.instance.is_none()
+                    && key
+                        .source
+                        .strip_prefix(&self.content)
+                        .is_ok_and(|r| r == rel)
+            })
+    }
+
+    /// The path under `content/` of the page `key` names, for a message about a link to it.
+    pub(crate) fn rel_of<'k>(&self, key: PageKeyRef<'k>) -> &'k Path {
+        key.source.strip_prefix(&self.content).unwrap_or(key.source)
     }
 
     /// What a link to `rel` sees now, to compare with what an earlier render's link saw.
@@ -295,7 +324,7 @@ impl PageIndex {
 /// A link's `#fragment`, to be checked against the target page's heading ids once every page has rendered.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnchorRequest {
-    pub target: PathBuf,
+    pub target: PageKey,
     pub fragment: String,
     pub location: Span,
     /// Written as a plain root-relative link, not `@/page.md`. A missing anchor is then a `link-target` finding,
@@ -439,7 +468,7 @@ impl Resolver<'_> {
             Ok((link, resolved)) => {
                 if let Some(fragment) = link.fragment {
                     self.anchors.push(AnchorRequest {
-                        target: resolved.target,
+                        target: self.index.key(&resolved.target),
                         fragment,
                         location,
                         plain: false,
@@ -619,11 +648,34 @@ mod tests {
     }
 
     fn index() -> PageIndex {
-        PageIndex::new([
-            (PathBuf::from("a/b.md"), target("/a/b/")),
-            (PathBuf::from("a/index.md"), target("/a/")),
-            (PathBuf::from("c.md"), target("/c/")),
-        ])
+        PageIndex::new(
+            Path::new(""),
+            [
+                (PathBuf::from("a/b.md"), target("/a/b/")),
+                (PathBuf::from("a/index.md"), target("/a/")),
+                (PathBuf::from("c.md"), target("/c/")),
+            ],
+        )
+    }
+
+    /// The entries a snapshot keeps match the index they came from, and stop matching when a URL changes or a page
+    /// comes or goes.
+    #[test]
+    fn entries_name_each_page_by_its_key() {
+        let content = Path::new("/s/content");
+        let index = PageIndex::new(content, index().pages);
+        let entries: Vec<(PageKey, Target)> =
+            index.entries().map(|(k, t)| (k, t.clone())).collect();
+        assert_eq!(entries[0].0, PageKey::new("/s/content/a/b.md"));
+        assert!(index.has_entries(&entries));
+        let mut moved = entries.clone();
+        moved[1].1.url = "/elsewhere/".into();
+        assert!(!index.has_entries(&moved));
+        assert!(!index.has_entries(&entries[1..]));
+        let mut item = entries.clone();
+        item[2].0.instance = Some("x".into());
+        assert!(!index.has_entries(&item));
+        assert_eq!(index.rel_of(entries[2].0.borrowed()), Path::new("c.md"));
     }
 
     fn tree(markdown: &str) -> crate::doc::Document {
@@ -764,13 +816,16 @@ mod tests {
                 link: "@/a/b".to_string()
             }
         );
-        let drafts = PageIndex::new([(
-            PathBuf::from("d.md"),
-            Target {
-                url: "/d/".to_string(),
-                excluded_draft: true,
-            },
-        )]);
+        let drafts = PageIndex::new(
+            Path::new(""),
+            [(
+                PathBuf::from("d.md"),
+                Target {
+                    url: "/d/".to_string(),
+                    excluded_draft: true,
+                },
+            )],
+        );
         let link = parse_source_link("@/d.md").unwrap().unwrap();
         assert_eq!(
             drafts.resolve(Path::new("x.md"), &link).unwrap_err(),

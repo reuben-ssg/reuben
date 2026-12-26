@@ -282,7 +282,7 @@ impl Site {
     /// The front matter names, then the computed ones, as the page's own scope has them. Collections give each page
     /// a `summary` too, but the page's scope only has one its front matter sets.
     fn page_entries(&self, page: &Page, map: &Map, texts: &mut Texts, out: &mut Vec<Entry>) {
-        for (key, file) in &page.front_matter_sources {
+        for (key, file) in page.front_matter_sources.iter() {
             let path: Vec<&str> = key.split('.').collect();
             if COMPUTED.contains(&key.as_str()) {
                 continue;

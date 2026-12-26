@@ -11,6 +11,7 @@ use crate::error::{Error, ErrorKind};
 use crate::headings::{self, TocEntry};
 use crate::incremental::record;
 use crate::script::{Html, ScriptEngine};
+use crate::site::PageKeyRef;
 use crate::splice::Output;
 use crate::template::{Escape, substitute};
 
@@ -136,7 +137,7 @@ pub enum Taken<'a> {
 /// get ids unique against the ids `taken` names, but don't join the page's table of contents.
 pub fn render_layout(
     path: &Path,
-    page: &Path,
+    page: PageKeyRef<'_>,
     layouts: &Layouts,
     engine: &ScriptEngine,
     scope: &mut rhai::Scope<'static>,
@@ -153,13 +154,13 @@ pub fn render_layout(
     // A block that failed only because an include did adds no error: the include is reported once for the build.
     let mut failed = false;
     for block in &extracted.blocks {
-        match engine.eval_block(scope, block, path, page, Escape::Html) {
+        match engine.eval_block(scope, block, path, page.source, Escape::Html) {
             Ok(out) => outputs.push(out),
             Err(mut e) => {
                 failed = true;
                 if !crate::script::failed_on_include() {
-                    e.pages = vec![page.to_path_buf()];
-                    errors.push(Error::new(path, ErrorKind::Script(e)));
+                    e.pages = vec![page.owned()];
+                    errors.push(Error::new(path, ErrorKind::Script(Box::new(e))));
                 }
                 outputs.push(Output::Nothing);
             }
@@ -177,13 +178,13 @@ pub fn render_layout(
         // with the content among it, and other ids in their own blocks.
         match taken {
             Taken::Toc(toc) => crate::template::unique_heading_ids(
-                page,
+                page.source,
                 &extracted.text,
                 &mut outputs,
                 toc.iter().map(|e| e.id.as_str()),
             ),
             Taken::ContentIds => {
-                crate::template::unique_heading_ids(page, &extracted.text, &mut outputs, [])
+                crate::template::unique_heading_ids(page.source, &extracted.text, &mut outputs, [])
             }
             Taken::Nothing => headings::rename_include_headings([], &mut outputs),
         }

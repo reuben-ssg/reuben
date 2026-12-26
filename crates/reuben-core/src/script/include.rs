@@ -436,12 +436,12 @@ impl IncludeRegistry {
         let located = failure.parts.iter().find(|p| p.span.is_some());
         Some(Error::new(
             &entry.file,
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message,
                 location: located.and_then(|p| p.span),
                 stack: located.map(|p| p.stack.clone()).unwrap_or_default(),
                 pages: Vec::new(),
-            }),
+            })),
         ))
     }
 

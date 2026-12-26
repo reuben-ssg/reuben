@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Library API
+
+`site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
+`Page::body` is an `Arc<str>` and `Page::front_matter_sources` an `Arc<BTreeMap<String, PathBuf>>`.
+`Error` and `check::Finding` gain `instance`, the item of the page they are on, shown after the path as ` (item "alice")` through `error::Item`.
+`ErrorKind::Script` holds a `Box<ScriptError>`, and `ScriptError::pages` lists `PageKey`s.
+`links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey`.
+
 ## 0.7.1 (2026-12-25)
 
 ### Performance

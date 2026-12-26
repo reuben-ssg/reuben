@@ -105,7 +105,7 @@ pub fn load(
                 if reached_failed {
                     insert_nested(&mut value, &keys, Dynamic::from(FailedData));
                 }
-                errors.push(Error::new(&path, ErrorKind::Script(e)));
+                errors.push(Error::new(&path, ErrorKind::Script(Box::new(e))));
             }
         }
     }

@@ -68,6 +68,7 @@ fn collision(errors: &[Error]) -> Vec<String> {
         [
             Error {
                 path,
+                instance: None,
                 kind: ErrorKind::OutputCollision { others, .. },
             },
         ] => names(

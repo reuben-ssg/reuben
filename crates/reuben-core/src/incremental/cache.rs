@@ -20,10 +20,10 @@ use super::changes::Prints;
 use super::snapshot::Snapshot;
 use super::{PageNode, State};
 use crate::output::OutputIndex;
-use crate::site::{Kept, Rendered};
+use crate::site::{Kept, PageKey, Rendered};
 
 const MAGIC: &[u8; 8] = b"REUBENC1";
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 const STATE: &str = "state";
 /// The header's length and the checksum.
 const TRAILER: usize = 16;
@@ -67,7 +67,7 @@ struct ContentsRef<'a> {
 
 #[derive(Serialize)]
 struct PageRef<'a> {
-    source: &'a Path,
+    key: &'a PageKey,
     node: Cow<'a, PageNode>,
     /// Where the page's HTML is in the HTML section: its offset and length.
     html: Option<(u64, u64)>,
@@ -86,7 +86,7 @@ struct Contents {
 
 #[derive(Deserialize)]
 struct CachedPage {
-    source: PathBuf,
+    key: PageKey,
     node: PageNode,
     html: Option<(u64, u64)>,
     rendered: Option<Rendered>,
@@ -100,12 +100,12 @@ pub(super) struct Loaded {
 }
 
 /// Writes `state` and `prints` to `cache`, replacing what was there. `staged` has the HTML of the pages whose results
-/// keep none, by source; one whose HTML is `None` is saved with no result, to render again.
+/// keep none, by page; one whose HTML is `None` is saved with no result, to render again.
 pub(super) fn write(
     cache: &Path,
     header: &Header,
     state: &State,
-    staged: &HashMap<&Path, Option<String>>,
+    staged: &HashMap<&PageKey, Option<String>>,
     prints: &Prints,
 ) -> io::Result<()> {
     fs::create_dir_all(cache)?;
@@ -175,7 +175,7 @@ fn write_to(
     file: File,
     header: &Header,
     state: &State,
-    staged: &HashMap<&Path, Option<String>>,
+    staged: &HashMap<&PageKey, Option<String>>,
     prints: &Prints,
 ) -> io::Result<()> {
     let mut out = Hashing {
@@ -184,14 +184,14 @@ fn write_to(
         written: 0,
     };
     out.write_all(MAGIC)?;
-    let mut sources: Vec<&PathBuf> = state.nodes.keys().collect();
-    sources.sort();
-    let mut pages = Vec::with_capacity(sources.len());
+    let mut keys: Vec<&PageKey> = state.nodes.keys().collect();
+    keys.sort();
+    let mut pages = Vec::with_capacity(keys.len());
     let mut offset = 0;
-    for source in sources {
-        let mut node = Cow::Borrowed(&state.nodes[source]);
-        let mut rendered = state.results.get(source);
-        let text = match staged.get(source.as_path()) {
+    for key in keys {
+        let mut node = Cow::Borrowed(&state.nodes[key]);
+        let mut rendered = state.results.get(key);
+        let text = match staged.get(key) {
             Some(Some(html)) => rendered.map(|_| html.as_str()),
             Some(None) => {
                 node.to_mut().failed = true;
@@ -210,7 +210,7 @@ fn write_to(
             None => None,
         };
         pages.push(PageRef {
-            source,
+            key,
             node,
             html,
             rendered,
@@ -283,12 +283,12 @@ fn parse(bytes: &[u8]) -> Option<Loaded> {
                 let start = usize::try_from(offset).ok()?;
                 let end = start.checked_add(usize::try_from(len).ok()?)?;
                 rendered.html = std::str::from_utf8(html.get(start..end)?).ok()?.into();
-                results.insert(page.source.clone(), rendered);
+                results.insert(page.key.clone(), rendered);
             }
             (None, None) => {}
             _ => return None,
         }
-        nodes.insert(page.source, page.node);
+        nodes.insert(page.key, page.node);
     }
     Some(Loaded {
         header: contents.header,
@@ -303,6 +303,31 @@ fn parse(bytes: &[u8]) -> Option<Loaded> {
         },
         prints: contents.prints,
     })
+}
+
+/// A map as a list of its pairs, for one whose keys aren't strings, which JSON objects need.
+pub(crate) mod pairs {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, K: Serialize, V: Serialize>(
+        map: &BTreeMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map)
+    }
+
+    pub fn deserialize<
+        'de,
+        D: Deserializer<'de>,
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    >(
+        d: D,
+    ) -> Result<BTreeMap<K, V>, D::Error> {
+        Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+    }
 }
 
 /// A rule by the name `a11y.disable` takes, so the cache doesn't depend on the order of the rule enum.

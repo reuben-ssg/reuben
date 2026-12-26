@@ -411,6 +411,7 @@ pub(crate) fn shadowed_functions(
         };
         findings.push(Finding {
             path: f.file.clone(),
+            instance: None,
             location: Some(f.location),
             rule: Rule::ShadowedFunction,
             message,
@@ -495,6 +496,7 @@ pub(crate) fn overridden_functions(
                 }
                 findings.push(Finding {
                         path: file.to_path_buf(),
+                        instance: None,
                         location: Some(f.location),
                         rule: Rule::ShadowedFunction,
                         message: format!(
@@ -700,6 +702,7 @@ pub(crate) fn missing_fields(
         };
         findings.push(Finding {
             path: at.file.clone(),
+            instance: None,
             location: Some(Span {
                 line: at.line,
                 column: at.column,

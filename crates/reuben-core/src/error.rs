@@ -9,10 +9,27 @@ use crate::links::LinkProblem;
 use crate::script::ScriptError;
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("{}: {kind}", path.display())]
+#[error("{}{}: {kind}", path.display(), Item(instance.as_deref()))]
 pub struct Error {
     pub path: PathBuf,
+    /// The item of the page the error is on, when `path` is a source several pages are built from and the error is
+    /// one page's own; `None` otherwise.
+    pub instance: Option<Box<str>>,
     pub kind: ErrorKind,
+}
+
+/// The item of a page built from one item of data, as it follows the source's path in a message: ` (item "alice")`,
+/// or nothing for a page that is its file's only one.
+#[derive(Debug, Clone, Copy)]
+pub struct Item<'a>(pub Option<&'a str>);
+
+impl std::fmt::Display for Item<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(slug) => write!(f, " (item {slug:?})"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -21,8 +38,9 @@ pub enum ErrorKind {
     FrontMatter(#[from] FrontMatterError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// Boxed, as it is the largest kind and an error is returned by value everywhere.
     #[error("{0}")]
-    Script(ScriptError),
+    Script(Box<ScriptError>),
     #[error("{0}")]
     Block(BlockError),
     #[error("math: {message}")]
@@ -210,19 +228,22 @@ impl Error {
         }
     }
 
-    /// Orders errors by path, then line and column, with position-less errors first within a path, and drops repeats.
-    /// A problem in a file that several others import is found once per importer but is one problem.
+    /// Orders errors by path and item, then line and column, with position-less errors first within a page, and
+    /// drops repeats. A problem in a file that several others import is found once per importer but is one problem;
+    /// one in a page's own text that every page built from its source hits is one problem on each page.
     /// The message is the last key so repeats at one position end up adjacent however the errors arrived.
     pub fn sort(errors: &mut Vec<Error>) {
         errors.sort_by_cached_key(|e| {
             (
                 e.path.clone(),
+                e.instance.clone(),
                 e.location().map(|s| (s.line, s.column)),
                 e.kind.to_string(),
             )
         });
         errors.dedup_by(|a, b| {
             let same = a.path == b.path
+                && a.instance == b.instance
                 && a.location() == b.location()
                 && a.kind.to_string() == b.kind.to_string();
             if same
@@ -240,6 +261,7 @@ impl Error {
     pub fn new(path: impl Into<PathBuf>, kind: impl Into<ErrorKind>) -> Self {
         Self {
             path: path.into(),
+            instance: None,
             kind: kind.into(),
         }
     }
@@ -248,6 +270,7 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::site::PageKey;
 
     #[test]
     fn sort_drops_repeats_that_arrived_interleaved() {
@@ -258,17 +281,66 @@ mod tests {
         assert_eq!(messages, ["a.md: config: A", "a.md: config: B"]);
     }
 
+    fn on(instance: Option<&str>, kind: ErrorKind) -> Error {
+        Error {
+            instance: instance.map(Into::into),
+            ..Error::new("m.md", kind)
+        }
+    }
+
+    #[test]
+    fn sort_keeps_errors_that_differ_only_by_instance() {
+        let e = |instance| on(instance, ErrorKind::Config("A".into()));
+        let mut errors = vec![e(Some("b")), e(None), e(Some("a")), e(Some("b"))];
+        Error::sort(&mut errors);
+        let messages: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "m.md: config: A",
+                "m.md (item \"a\"): config: A",
+                "m.md (item \"b\"): config: A"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_merges_script_errors_across_the_instances_that_hit_them() {
+        let e = |slug: &str| {
+            Error::new(
+                "member.rhai",
+                ErrorKind::Script(Box::new(crate::script::ScriptError {
+                    message: "boom".into(),
+                    location: Some(crate::doc::Span { line: 1, column: 1 }),
+                    stack: vec![],
+                    pages: vec![PageKey {
+                        source: "m.md".into(),
+                        instance: Some(slug.into()),
+                    }],
+                })),
+            )
+        };
+        let mut errors = vec![e("bob"), e("alice"), e("bob")];
+        Error::sort(&mut errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let ErrorKind::Script(script) = &errors[0].kind else {
+            panic!("expected a script error");
+        };
+        let slugs: Vec<_> = script.pages.iter().map(|p| p.instance.as_deref()).collect();
+        assert_eq!(slugs, [Some("alice"), Some("bob")]);
+    }
+
     #[test]
     fn sort_merges_the_pages_of_collapsed_script_errors() {
         let e = |pages: &[&str]| {
             Error::new(
                 "layout.html",
-                ErrorKind::Script(crate::script::ScriptError {
+                ErrorKind::Script(Box::new(crate::script::ScriptError {
                     message: "boom".into(),
                     location: Some(crate::doc::Span { line: 1, column: 1 }),
                     stack: vec![],
-                    pages: pages.iter().map(std::path::PathBuf::from).collect(),
-                }),
+                    pages: pages.iter().map(|p| PageKey::new(*p)).collect(),
+                })),
             )
         };
         let mut errors = vec![e(&["c"]), e(&["a"]), e(&["c", "b"])];
@@ -277,7 +349,7 @@ mod tests {
         let ErrorKind::Script(script) = &errors[0].kind else {
             panic!("expected a script error");
         };
-        let expected: Vec<std::path::PathBuf> = ["a", "b", "c"].iter().map(Into::into).collect();
+        let expected: Vec<PageKey> = ["a", "b", "c"].iter().map(|p| PageKey::new(*p)).collect();
         assert_eq!(script.pages, expected);
     }
 }

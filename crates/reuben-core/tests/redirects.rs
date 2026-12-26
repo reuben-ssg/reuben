@@ -309,6 +309,7 @@ fn two_pages_redirecting_one_address_is_one_error_naming_both() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectConflict { from, others },
         },
     ] = errors.as_slice()
@@ -385,6 +386,7 @@ fn prev_address_onto_another_page_is_one_error_naming_both() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverPage { from, page },
         },
     ] = errors.as_slice()
@@ -454,6 +456,7 @@ fn a_redirect_file_that_is_another_redirects_folder_is_one_error_naming_both() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectFolderConflict { from, inside },
         },
     ] = errors.as_slice()
@@ -831,6 +834,7 @@ fn an_alias_of_its_own_other_form_still_clashes() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverPage { from, page },
         },
     ] = errors.as_slice()
@@ -850,6 +854,7 @@ fn an_alias_of_its_own_other_form_still_clashes() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectConflict { from, others },
         },
     ] = errors.as_slice()
@@ -872,6 +877,7 @@ fn spellings_of_one_file_from_two_pages_conflict() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectConflict { others, .. },
         },
     ] = errors.as_slice()
@@ -895,6 +901,7 @@ fn spellings_of_one_file_over_a_page_are_one_error() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverPage { from, page },
         },
     ] = errors.as_slice()
@@ -920,6 +927,7 @@ fn a_redirect_folder_clash_names_every_page_inside_once() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectFolderConflict { inside, .. },
         },
     ] = errors.as_slice()
@@ -1041,6 +1049,7 @@ fn a_folder_clash_names_the_page_that_writes_the_file() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectFolderConflict { from, .. },
         },
     ] = folder[..]
@@ -1164,6 +1173,7 @@ fn an_alias_of_another_pages_other_form_is_an_error() {
         let [
             Error {
                 path,
+                instance: None,
                 kind: ErrorKind::RedirectOverOtherForm { from: f, page },
             },
         ] = errors.as_slice()
@@ -1204,6 +1214,7 @@ fn an_alias_of_a_static_index_files_other_form_is_an_error() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverOtherForm { from, page },
         },
     ] = errors.as_slice()

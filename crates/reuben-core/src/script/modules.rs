@@ -220,12 +220,12 @@ impl Drop for Cleanup<'_> {
         if self.owner && self.cell.get().is_none() {
             let _ = self.cell.set(Err(Error::new(
                 self.registry.shown(self.key),
-                ErrorKind::Script(ScriptError {
+                ErrorKind::Script(Box::new(ScriptError {
                     message: "compiling this module stopped unexpectedly".to_string(),
                     location: None,
                     stack: Vec::new(),
                     pages: Vec::new(),
-                }),
+                })),
             )));
         }
         let mut state = self.registry.lock();
@@ -575,12 +575,12 @@ impl ModuleRegistry {
         let fail = |message: String, pos: Position| {
             Error::new(
                 &shown,
-                ErrorKind::Script(ScriptError {
+                ErrorKind::Script(Box::new(ScriptError {
                     message,
                     location: file_span(pos),
                     stack: Vec::new(),
                     pages: Vec::new(),
-                }),
+                })),
             )
         };
         let src = std::fs::read_to_string(key).map_err(|e| Error::new(&shown, e))?;
@@ -613,12 +613,12 @@ impl ModuleRegistry {
             .join(" → ");
         Error::new(
             self.shown(key),
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: format!("modules import each other in a loop: {chain}"),
                 location: None,
                 stack: Vec::new(),
                 pages: Vec::new(),
-            }),
+            })),
         )
     }
 

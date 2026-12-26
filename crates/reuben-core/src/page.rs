@@ -241,14 +241,14 @@ fn scope_with_toc(
             .run_folder_script(&mut scope, script, &page.source)
             .map_err(|mut e| {
                 // Every page under the folder runs the script, so its errors merge into one listing them.
-                e.pages = vec![page.source.clone()];
-                vec![Error::new(script, ErrorKind::Script(e))]
+                e.pages = vec![page.key().owned()];
+                vec![Error::new(script, ErrorKind::Script(Box::new(e)))]
             })?;
     }
     if let Some(sidecar) = &page.sidecar {
         engine
             .run_file(&mut scope, sidecar, &page.source)
-            .map_err(|e| vec![Error::new(sidecar, ErrorKind::Script(e))])?;
+            .map_err(|e| vec![Error::new(sidecar, ErrorKind::Script(Box::new(e)))])?;
     }
     Ok(scope)
 }
@@ -325,7 +325,7 @@ pub fn render_body(
             Err(e) => {
                 failed = true;
                 if !crate::script::failed_on_include() {
-                    errors.push(Error::new(&page.source, ErrorKind::Script(e)));
+                    errors.push(Error::new(&page.source, ErrorKind::Script(Box::new(e))));
                 }
                 outputs.push(Output::Nothing);
             }

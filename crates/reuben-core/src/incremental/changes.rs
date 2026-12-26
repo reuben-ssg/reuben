@@ -12,7 +12,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::collections;
 use crate::page;
-use crate::site::{Page, Site};
+use crate::site::{Page, PageKey, PageKeyRef, Site};
 
 use super::snapshot::Snapshot;
 
@@ -367,27 +367,27 @@ pub(crate) fn item_hashes(
     )
 }
 
-/// Compares the items of the pages in `candidates` (sources that changed, appeared or disappeared) between the `old`
-/// snapshot and the `new` load. Every other page's item is the same in both, since an item comes only from the
-/// page's own files, the config and the collection definitions, and a change to either of those re-renders
-/// everything anyway.
+/// Compares the items of the pages in `candidates` (pages whose own files changed, that appeared or that disappeared)
+/// between the `old` snapshot and the `new` load. Every other page's item is the same in both, since an item comes
+/// only from the page's own files, the config and the collection definitions, and a change to either of those
+/// re-renders everything anyway.
 pub fn item_changes(
     old: &Snapshot,
     new: &Site,
-    candidates: &BTreeSet<PathBuf>,
+    candidates: &BTreeSet<PageKey>,
     drafts: bool,
 ) -> ItemChanges {
-    let new_at: BTreeMap<&Path, &Page> = new
+    let new_at: BTreeMap<PageKeyRef<'_>, &Page> = new
         .pages
         .iter()
-        .filter(|p| candidates.contains(&p.source))
-        .map(|p| (p.source.as_path(), p))
+        .filter(|p| candidates.contains(p.key().view()))
+        .map(|p| (p.key(), p))
         .collect();
     let mut out = ItemChanges::default();
-    for source in candidates {
-        let before = old.pages.get(source).and_then(|p| p.item.as_ref());
+    for key in candidates {
+        let before = old.pages.get(key).and_then(|p| p.item.as_ref());
         let after = new_at
-            .get(source.as_path())
+            .get(&key.borrowed())
             .and_then(|page| item_hashes(new, page, drafts));
         match (before, after) {
             (None, None) => {}
@@ -408,7 +408,7 @@ pub fn item_changes(
                     }
                 }
                 // The value each of its collections sorts by, or the page's path, decides where the item sits.
-                let page = new_at[source.as_path()];
+                let page = new_at[&key.borrowed()];
                 let sorted_by = |key: &String| {
                     new.collections.get(key).is_some_and(|def| {
                         let sort = def.sort.strip_prefix('-').unwrap_or(&def.sort);

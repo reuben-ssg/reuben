@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::doc::Span;
 use crate::error::ErrorKind;
+use crate::site::PageKey;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
@@ -18,7 +19,8 @@ pub struct ScriptError {
     pub message: String,
     pub location: Option<Span>,
     pub stack: Vec<Frame>,
-    pub pages: Vec<PathBuf>,
+    /// The pages that ran into the error, for one in a file that several pages run.
+    pub pages: Vec<PageKey>,
 }
 
 impl std::fmt::Display for ScriptError {
@@ -43,12 +45,12 @@ pub(super) fn in_file(start: Span, prefix: usize, pos: rhai::Position) -> Option
 }
 
 pub(super) fn script_message(message: String) -> ErrorKind {
-    ErrorKind::Script(ScriptError {
+    ErrorKind::Script(Box::new(ScriptError {
         message,
         location: None,
         stack: Vec::new(),
         pages: Vec::new(),
-    })
+    }))
 }
 
 /// The message for a Rhai parse error; Rhai's wording for the disabled `eval` doesn't say why it's disabled.

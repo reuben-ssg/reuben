@@ -23,7 +23,7 @@ use crate::config::{self, Config};
 use crate::css::{self, CssInput, CssJob, CssTemplates, is_css, is_partial_css};
 use crate::data::{self, SiteData};
 use crate::dirs::{self, DirDefaults};
-use crate::error::{Error, ErrorKind};
+use crate::error::{Error, ErrorKind, Item};
 use crate::frontmatter::{self, FrontMatter};
 use crate::ignore::Ignore;
 use crate::lastmod;
@@ -61,8 +61,8 @@ pub struct Page {
     pub from_static: bool,
     pub source: PathBuf,
     pub front_matter: FrontMatter,
-    /// Raw Markdown after the front matter, with blocks unevaluated.
-    pub body: String,
+    /// Raw Markdown after the front matter, with blocks unevaluated. Shared, so pages built from one file hold one copy.
+    pub body: Arc<str>,
     /// 1-based line in `source` where `body` starts.
     pub body_line: usize,
     /// Path relative to `content/`.
@@ -81,8 +81,8 @@ pub struct Page {
     /// The addresses that redirect to the page, `None` when it has none and nothing to warn about. Boxed, as nearly
     /// every page has none.
     pub redirects: Option<Box<PageRedirects>>,
-    /// The file that set each front matter value, keyed by dotted path.
-    pub front_matter_sources: BTreeMap<String, PathBuf>,
+    /// The file that set each front matter value, keyed by dotted path. Shared, as `body` is.
+    pub front_matter_sources: Arc<BTreeMap<String, PathBuf>>,
     /// Hidden from normal builds: the page or a folder above it is a draft.
     pub draft_excluded: bool,
     /// The collections the page is in.
@@ -90,13 +90,156 @@ pub struct Page {
     /// The rules checked on this page: the config's, minus the page's own `a11y.disable`.
     pub rules: RuleSet,
     /// Parsed at load for a collection member when some script may read `collections`, so other pages can read its
-    /// summary and toc before it renders; `None` otherwise. Boxed, so a page that never needs it costs one pointer.
-    pub(crate) pre_block: Option<Box<PreBlock>>,
+    /// summary and toc before it renders; `None` otherwise. Behind a pointer, so a page that never needs it costs
+    /// one, and pages built from one file can share it.
+    pub(crate) pre_block: Option<Arc<PreBlock>>,
     /// The shared modules the page's blocks and layout call by namespace.
     pub(crate) modules: ModuleSet,
     /// The `modules` value of the page's own front matter, if it has one, whose names were resolved against the
     /// site's modules. Kept so a later load can resolve them again before it takes the page.
     pub(crate) own_modules: Option<Box<serde_json::Value>>,
+    /// The item the page was built from, when it is one of several pages built from its source; `None` for a page
+    /// that is its file's only one.
+    pub instance: Option<Arc<Instance>>,
+}
+
+/// The item of data a page was built from, which tells it apart from the other pages built from its source.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Instance {
+    /// The item's slug, unique among the pages of one source.
+    pub slug: Box<str>,
+}
+
+/// Which built page something belongs to: its source file and, for one of several pages built from that file, the
+/// slug of its item. A file's own page has no instance. Ordered by source first, so the pages of one file sort
+/// together, after the file's own page, and a site whose pages all have none keeps the order of their sources.
+///
+/// Maps keyed by it are looked up with a [`PageKeyRef`] through [`KeyView`], without building a key.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PageKey {
+    pub source: PathBuf,
+    pub instance: Option<Box<str>>,
+}
+
+/// A [`PageKey`] borrowed from a page or another key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageKeyRef<'a> {
+    pub source: &'a Path,
+    pub instance: Option<&'a str>,
+}
+
+impl PageKey {
+    /// The key of `source`'s own page.
+    pub fn new(source: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            instance: None,
+        }
+    }
+
+    pub fn borrowed(&self) -> PageKeyRef<'_> {
+        PageKeyRef {
+            source: &self.source,
+            instance: self.instance.as_deref(),
+        }
+    }
+}
+
+impl<'a> PageKeyRef<'a> {
+    pub fn owned(self) -> PageKey {
+        PageKey {
+            source: self.source.to_path_buf(),
+            instance: self.instance.map(Box::from),
+        }
+    }
+
+    /// The key as maps keyed by [`PageKey`] are looked up with.
+    pub fn view(&self) -> &(dyn KeyView + 'a) {
+        self
+    }
+}
+
+/// What a [`PageKey`] and a [`PageKeyRef`] have in common, so that a map keyed by owned keys can be looked up with a
+/// borrowed one: both hash and compare as the borrowed form.
+pub trait KeyView {
+    fn key(&self) -> PageKeyRef<'_>;
+}
+
+impl KeyView for PageKey {
+    fn key(&self) -> PageKeyRef<'_> {
+        self.borrowed()
+    }
+}
+
+impl KeyView for PageKeyRef<'_> {
+    fn key(&self) -> PageKeyRef<'_> {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn KeyView + 'a> for PageKey {
+    fn borrow(&self) -> &(dyn KeyView + 'a) {
+        self
+    }
+}
+
+impl std::hash::Hash for dyn KeyView + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl PartialEq for dyn KeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn KeyView + '_ {}
+
+impl PartialOrd for dyn KeyView + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn KeyView + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl std::hash::Hash for PageKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.borrowed().hash(state);
+    }
+}
+
+impl PartialEq for PageKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.borrowed() == other.borrowed()
+    }
+}
+
+impl Eq for PageKey {}
+
+impl PartialOrd for PageKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PageKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.borrowed().cmp(&other.borrowed())
+    }
+}
+
+impl std::fmt::Display for PageKeyRef<'_> {
+    /// The source, then the item: `content/team/member.md (item "alice")`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.source.display(), Item(self.instance))
+    }
 }
 
 /// A page's previous addresses, from its `aliases` and the `prev_address` in effect for it.
@@ -148,13 +291,21 @@ pub(crate) struct LoadOutcome {
     pub reused: usize,
     /// Pages of the [`LoadReuse`] read again all the same, when it was taken from: each one's names now resolve to
     /// other modules, or it is under `static/` and that folder's files changed.
-    pub refused: HashSet<PathBuf>,
+    pub refused: HashSet<PageKey>,
     /// Files read under `content/` and `static/`.
     #[cfg(test)]
     pub read: usize,
 }
 
 impl Page {
+    /// The page's identity among the built pages.
+    pub fn key(&self) -> PageKeyRef<'_> {
+        PageKeyRef {
+            source: &self.source,
+            instance: self.instance.as_deref().map(|i| &*i.slug),
+        }
+    }
+
     /// The table of contents before blocks run and the summary: the ones parsed at load, or else parsed now.
     pub(crate) fn pre_block(&self, math: bool) -> Cow<'_, PreBlock> {
         match &self.pre_block {
@@ -305,7 +456,7 @@ pub(crate) trait Reuse: Sync {
 /// One page a render rendered rather than reused.
 #[derive(Debug)]
 pub(crate) struct Done {
-    pub source: PathBuf,
+    pub key: PageKey,
     /// The result when the page rendered, `None` when it failed.
     pub result: Option<Rendered>,
     pub deps: crate::incremental::record::Deps,
@@ -343,12 +494,12 @@ struct Session<'r> {
 pub(crate) struct LinkCache {
     keys: Vec<PathBuf>,
     base: String,
-    /// The source of every page the render merged, in path order.
-    sources: Vec<PathBuf>,
+    /// The key of every page the render merged, in key order.
+    pages: Vec<PageKey>,
     /// Each redirect's file and the URL of the page it redirects to, sorted by file, which a link to the file names.
     redirects: Vec<(PathBuf, Box<str>)>,
     /// How many findings those pages had, `link-target` and anchor ones included, without the script findings. They
-    /// are sorted and without repeats, so one run per page, in `sources` order, since findings sort by path first;
+    /// are sorted and without repeats, so one run per page, in `pages` order, since findings sort by page first;
     /// a list handed back to splice into must be that list, so it must have this many.
     pub(crate) len: usize,
     /// How many pages the render that left this cache checked, for tests.
@@ -389,10 +540,10 @@ pub(crate) struct Kept {
 #[derive(Debug)]
 pub(crate) struct KeptOutput {
     output: Output,
-    /// The source and output path of every page whose entry is keyed by its output path (every page in the build
-    /// but stylesheets), in the site's order. A page whose address changed has a new output path, and the entry at
-    /// its previous one must not stay.
-    pages: Vec<(PathBuf, PathBuf)>,
+    /// The key and output path of every page whose entry is keyed by its output path (every page in the build but
+    /// stylesheets), in the site's order. A page whose address changed has a new output path, and the entry at its
+    /// previous one must not stay.
+    pages: Vec<(PageKey, PathBuf)>,
     /// Every other key: copied files, stylesheets, the sitemap, `_headers`, `_redirects` and redirect pages, which a
     /// render works out afresh.
     extras: Vec<PathBuf>,
@@ -440,10 +591,10 @@ struct Merged<'a> {
     partial_pages: usize,
     /// Every page but the stylesheets that rendered, in merge order.
     entries: Vec<Entry<'a>>,
-    /// Only Markdown pages are anchor targets, keyed by their path under `content/`.
-    page_ids: HashMap<&'a Path, Arc<HashSet<String>>>,
-    /// Markdown pages whose ids weren't collected as they rendered, keyed like `page_ids`.
-    unscanned: HashMap<&'a Path, &'a Page>,
+    /// Only Markdown pages are anchor targets.
+    page_ids: HashMap<PageKeyRef<'a>, Arc<HashSet<String>>>,
+    /// Markdown pages whose ids weren't collected as they rendered.
+    unscanned: HashMap<PageKeyRef<'a>, &'a Page>,
     /// HTML pages were written to staging as they rendered.
     staged: bool,
     /// `output` started as the last render's, where every reused page's entry already is.
@@ -627,7 +778,7 @@ impl Site {
                     if page.rel == *rel && folders.binds_as_before(&page) {
                         Some(page)
                     } else {
-                        outcome.refused.insert(page.source);
+                        outcome.refused.insert(page.key().owned());
                         None
                     }
                 })
@@ -748,7 +899,7 @@ impl Site {
                     {
                         Some(page)
                     } else {
-                        outcome.refused.insert(page.source);
+                        outcome.refused.insert(page.key().owned());
                         None
                     }
                 })
@@ -818,7 +969,7 @@ impl Site {
             let math = config.markdown.math;
             pages.par_iter_mut().for_each(|p| {
                 if collections::is_member(p) && p.pre_block.is_none() {
-                    p.pre_block = Some(Box::new(page::pre_block(p, math)));
+                    p.pre_block = Some(Arc::new(page::pre_block(p, math)));
                 }
             });
         } else if outcome.reused > 0 {
@@ -873,7 +1024,7 @@ impl Site {
                 },
             )
         });
-        PageIndex::new(loaded.chain(failed))
+        PageIndex::new(&self.root.join("content"), loaded.chain(failed))
     }
 
     /// A page's table of contents before blocks run and its summary, as other pages read them from its collection
@@ -1080,9 +1231,8 @@ impl Site {
             .and_then(|s| s.index.clone())
             .unwrap_or_else(|| Arc::new(self.page_index(opts.drafts)));
         #[cfg(test)]
-        assert_eq!(
-            index.entries(),
-            self.page_index(opts.drafts).entries(),
+        assert!(
+            index.entries().eq(self.page_index(opts.drafts).entries()),
             "the caller's page index is the site's"
         );
         let scopes = page::SiteScopes {
@@ -1180,7 +1330,7 @@ impl Site {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (i, page, result, deps) in fresh {
                     done.push(Done {
-                        source: page.source.clone(),
+                        key: page.key().owned(),
                         result: result.as_ref().ok().map(|(r, _)| r.clone()),
                         deps,
                         ids_now: ids_now(page),
@@ -1214,8 +1364,9 @@ impl Site {
             .filter(|k| {
                 stage.is_none()
                     && k.pages.len() == non_css().count()
-                    && k.pages.iter().zip(non_css()).all(|((s, f), p)| {
-                        s.as_os_str() == p.source.as_os_str()
+                    && k.pages.iter().zip(non_css()).all(|((key, f), p)| {
+                        key.source.as_os_str() == p.source.as_os_str()
+                            && key.instance.as_deref() == p.key().instance
                             && f.as_os_str() == p.route.file.as_os_str()
                     })
             });
@@ -1540,12 +1691,12 @@ impl Site {
             }
         }
         // The ids of a page whose HTML pass was skipped are collected now, and only if a link asks for one.
-        // Scanned in parallel, then added in path order, so the errors don't depend on which thread finished first.
+        // Scanned in parallel, then added in page order, so the errors don't depend on which thread finished first.
         let wanted: Vec<&Page> = entries
             .iter()
-            .flat_map(|e| e.anchors.iter().map(|a| a.target.as_path()))
-            .filter_map(|target| unscanned.get(target).copied())
-            .map(|page| (page.rel.as_path(), page))
+            .flat_map(|e| e.anchors.iter().map(|a| a.target.borrowed()))
+            .filter_map(|target| unscanned.get(&target).copied())
+            .map(|page| (page.key(), page))
             .collect::<BTreeMap<_, _>>()
             .into_values()
             .collect();
@@ -1561,7 +1712,7 @@ impl Site {
         for (page, result) in wanted.into_iter().zip(scanned) {
             match result {
                 Some(Ok(ids)) => {
-                    page_ids.insert(page.rel.as_path(), Arc::new(ids));
+                    page_ids.insert(page.key(), Arc::new(ids));
                 }
                 Some(Err(e)) => errors.push(e),
                 None => debug_assert!(
@@ -1578,15 +1729,16 @@ impl Site {
                 let mut found = Vec::new();
                 for anchor in e.anchors.iter() {
                     let missing = page_ids
-                        .get(anchor.target.as_path())
+                        .get(&anchor.target.borrowed())
                         .is_some_and(|ids| !ids.contains(&anchor.fragment));
                     let problem = || LinkProblem::NoAnchor {
-                        target: anchor.target.clone(),
+                        target: index.rel_of(anchor.target.borrowed()).to_path_buf(),
                         fragment: anchor.fragment.clone(),
                     };
                     if missing && anchor.plain {
                         found.push(Finding {
                             path: e.page.source.clone(),
+                            instance: e.page.key().instance.map(Box::from),
                             location: Some(anchor.location),
                             rule: Rule::LinkTarget,
                             message: problem().to_string(),
@@ -1594,27 +1746,31 @@ impl Site {
                             built: None,
                         });
                     } else if missing {
-                        errors.push(Error::new(
-                            &e.page.source,
-                            ErrorKind::Link {
-                                problem: problem(),
-                                location: anchor.location,
-                            },
-                        ));
+                        errors.push(Error {
+                            instance: e.page.key().instance.map(Box::from),
+                            ..Error::new(
+                                &e.page.source,
+                                ErrorKind::Link {
+                                    problem: problem(),
+                                    location: anchor.location,
+                                },
+                            )
+                        });
                     }
                 }
                 found
             })
             .collect();
 
-        // Each page's findings form one run of the sorted list, since findings sort by path first, so the list is
-        // every page's own findings, anchor findings and `link-target` findings, each page sorted on its own, in
-        // path order. Pages merge in render order, stylesheets first when hashing; the site's own order, which
-        // `entries` point into, is the path order already unless a page under `static/` sorts before `content/`.
+        // Each page's findings form one run of the sorted list, since findings sort by page (path, then item) first,
+        // so the list is every page's own findings, anchor findings and `link-target` findings, each page sorted on
+        // its own, in page order. Pages merge in render order, stylesheets first when hashing; the site's own order,
+        // which `entries` point into, is the page order already unless a page under `static/` sorts before
+        // `content/`.
         let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_unstable_by_key(|&i| entries[i].index);
-        if !order.is_sorted_by(|&a, &b| entries[a].page.source <= entries[b].page.source) {
-            order.sort_by(|&a, &b| entries[a].page.source.cmp(&entries[b].page.source));
+        if !order.is_sorted_by(|&a, &b| entries[a].page.key() <= entries[b].page.key()) {
+            order.sort_by(|&a, &b| entries[a].page.key().cmp(&entries[b].page.key()));
         }
         // A failed build is missing pages, so a link to one would be reported as broken for no fault of the page.
         let check_links = errors.is_empty();
@@ -1686,12 +1842,12 @@ impl Site {
                 check_links
                     && last.len == list.len()
                     && last.base == base
-                    && last.sources.len() == order.len()
-                    && last
-                        .sources
-                        .iter()
-                        .zip(&order)
-                        .all(|(s, &i)| s.as_os_str() == entries[i].page.source.as_os_str())
+                    && last.pages.len() == order.len()
+                    && last.pages.iter().zip(&order).all(|(key, &i)| {
+                        let page = entries[i].page.key();
+                        key.source.as_os_str() == page.source.as_os_str()
+                            && key.instance.as_deref() == page.instance
+                    })
                     && last.keys.iter().eq(output.files.keys())
                     && last.redirects == redirect_targets
             });
@@ -1700,24 +1856,23 @@ impl Site {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        let rendered: HashSet<&Path> = done
+        let rendered: HashSet<PageKeyRef<'_>> = done
             .iter()
-            .flat_map(|d| d.iter().map(|d| d.source.as_path()))
+            .flat_map(|d| d.iter().map(|d| d.key.borrowed()))
             .collect();
         let respliced: Vec<usize> = match &last {
             Some(_) => order
                 .iter()
                 .copied()
                 .filter(|&i| {
-                    rendered.contains(entries[i].page.source.as_path())
-                        || !entries[i].anchors.is_empty()
+                    rendered.contains(&entries[i].page.key()) || !entries[i].anchors.is_empty()
                 })
                 .collect(),
             None => Vec::new(),
         };
         #[cfg(test)]
         let worked;
-        let (page_findings, sources, keys) = match last {
+        let (page_findings, merged, keys) = match last {
             Some((last, mut list)) if respliced.len() <= SPLICE_LIMIT => {
                 #[cfg(test)]
                 {
@@ -1727,12 +1882,12 @@ impl Site {
                     let e = &entries[i];
                     let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
                     let fresh = run(own, &anchor_findings[i], unbuilt(e));
-                    let source = &e.page.source;
-                    let start = list.partition_point(|f| f.path < *source);
-                    let len = list[start..].partition_point(|f| f.path == *source);
+                    let key = e.page.key();
+                    let start = list.partition_point(|f| f.page() < key);
+                    let len = list[start..].partition_point(|f| f.page() == key);
                     list.splice(start..start + len, fresh);
                 }
-                (list, last.sources, last.keys)
+                (list, last.pages, last.keys)
             }
             _ => {
                 let mut list = Vec::new();
@@ -1741,11 +1896,11 @@ impl Site {
                     let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
                     list.extend(run(own, &anchor_findings[i], unbuilt(e)));
                 }
-                let (sources, keys) = match session {
+                let (merged, keys) = match session {
                     Some(_) if check_links => (
                         order
                             .iter()
-                            .map(|&i| entries[i].page.source.clone())
+                            .map(|&i| entries[i].page.key().owned())
                             .collect(),
                         output.files.keys().cloned().collect(),
                     ),
@@ -1755,7 +1910,7 @@ impl Site {
                 {
                     worked = order.len();
                 }
-                (list, sources, keys)
+                (list, merged, keys)
             }
         };
         drop(rendered);
@@ -1767,7 +1922,7 @@ impl Site {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LinkCache {
                 keys,
                 base,
-                sources,
+                pages: merged,
                 redirects: redirect_targets,
                 len: page_findings.len(),
                 #[cfg(test)]
@@ -1798,7 +1953,7 @@ impl Site {
                 _ => entries
                     .iter()
                     .filter(|e| e.findings.is_some())
-                    .map(|e| (e.page.source.clone(), e.page.route.file.clone()))
+                    .map(|e| (e.page.key().owned(), e.page.route.file.clone()))
                     .collect(),
             };
             *session
@@ -1880,10 +2035,10 @@ impl Site {
                     if page.kind == PageKind::Markdown {
                         match done.ids {
                             Some(ids) => {
-                                m.page_ids.insert(page.rel.as_path(), ids);
+                                m.page_ids.insert(page.key(), ids);
                             }
                             None => {
-                                m.unscanned.insert(page.rel.as_path(), page);
+                                m.unscanned.insert(page.key(), page);
                             }
                         }
                     }
@@ -2286,7 +2441,7 @@ impl Site {
                 };
                 layout::render_layout(
                     &path,
-                    &page.source,
+                    page.key(),
                     layouts,
                     &self.engine,
                     &mut scope,
@@ -3508,7 +3663,7 @@ fn load_page_from(
         kind,
         from_static: dirs.is_none(),
         source: path.to_path_buf(),
-        body: raw.body.to_string(),
+        body: raw.body.into(),
         body_line: raw.body_line,
         rel: rel.to_path_buf(),
         sidecar,
@@ -3518,13 +3673,14 @@ fn load_page_from(
         slug,
         dated,
         redirects,
-        front_matter_sources: sources,
+        front_matter_sources: Arc::new(sources),
         draft_excluded: false,
         memberships: Default::default(),
         pre_block: None,
         modules,
         own_modules: own_modules.map(Box::new),
         rules,
+        instance: None,
     })
 }
 
@@ -4163,7 +4319,7 @@ mod tests {
                     .clone(),
             )
             .unwrap(),
-            body: String::new(),
+            body: "".into(),
             body_line: 1,
             rel: PathBuf::from("side.css"),
             sidecar: sidecar.map(PathBuf::from),
@@ -4171,7 +4327,7 @@ mod tests {
             slug: "side.css".into(),
             dated: false,
             redirects: None,
-            front_matter_sources: BTreeMap::new(),
+            front_matter_sources: Default::default(),
             draft_excluded: false,
             memberships: Default::default(),
             scripts: Default::default(),
@@ -4179,7 +4335,38 @@ mod tests {
             modules: ModuleSet::default(),
             own_modules: None,
             rules: RuleSet::all(),
+            instance: None,
         }
+    }
+
+    #[test]
+    fn pages_of_one_source_have_distinct_keys_that_sort_by_source_first() {
+        let item = |slug: &str| {
+            let mut page = static_template(None);
+            page.instance = Some(Arc::new(Instance { slug: slug.into() }));
+            page
+        };
+        let (own, bob, alice) = (static_template(None), item("bob"), item("alice"));
+        let mut other = static_template(None);
+        other.source = PathBuf::from("/s/static/a.css");
+        assert_ne!(alice.key(), bob.key());
+        assert_ne!(alice.key(), own.key());
+        let mut keys = vec![bob.key(), own.key(), alice.key(), other.key()];
+        keys.sort();
+        assert_eq!(keys, [other.key(), own.key(), alice.key(), bob.key()]);
+        // An owned key hashes and compares as the borrowed one it was made from.
+        let mut owned: Vec<PageKey> = keys.iter().map(|k| k.owned()).collect();
+        owned.reverse();
+        owned.sort();
+        assert!(owned.iter().map(PageKey::borrowed).eq(keys.iter().copied()));
+        let set: HashSet<PageKey> = owned.into_iter().collect();
+        assert!(keys.iter().all(|k| set.contains(k.view())));
+        assert!(!set.contains(item("carol").key().view()));
+        assert_eq!(
+            alice.key().to_string(),
+            "/s/static/side.css (item \"alice\")"
+        );
+        assert_eq!(own.key().to_string(), "/s/static/side.css");
     }
 
     #[test]
@@ -4242,11 +4429,11 @@ mod tests {
     }
 
     /// Reuses whatever an earlier render rendered.
-    struct Stored(HashMap<PathBuf, Rendered>);
+    struct Stored(HashMap<PageKey, Rendered>);
 
     impl Reuse for Stored {
         fn reuse(&self, page: &Page, _: &AssetMap, _: bool) -> Option<Rendered> {
-            self.0.get(&page.source).cloned()
+            self.0.get(page.key().view()).cloned()
         }
     }
 
@@ -4304,7 +4491,7 @@ mod tests {
             assert_eq!(done.len(), 4, "every page renders the first time");
             let stored = Stored(
                 done.into_iter()
-                    .map(|d| (d.source, d.result.expect("every page renders")))
+                    .map(|d| (d.key, d.result.expect("every page renders")))
                     .collect(),
             );
             let site = Site::load(tmp.path()).unwrap();
@@ -4331,8 +4518,8 @@ mod tests {
         );
         let stored = Stored(
             done.into_iter()
-                .filter(|d| !d.source.ends_with("b.md"))
-                .map(|d| (d.source, d.result.unwrap()))
+                .filter(|d| !d.key.source.ends_with("b.md"))
+                .map(|d| (d.key, d.result.unwrap()))
                 .collect(),
         );
         let (Ok((_, again)), done) = site.render_reusing(&opts, &stored) else {
@@ -4354,7 +4541,7 @@ mod tests {
         let (_, done) = site.render_reusing(&opts, &Stored(HashMap::new()));
         let stored = Stored(
             done.into_iter()
-                .map(|d| (d.source, d.result.unwrap()))
+                .map(|d| (d.key, d.result.unwrap()))
                 .collect(),
         );
         let index = site.pages.iter().find(|p| p.rel == Path::new("index.md"));
@@ -4362,7 +4549,7 @@ mod tests {
         let reused = stored
             .reuse(index, &AssetMap::new(false, "/"), false)
             .unwrap();
-        let kept = &stored.0[&index.source];
+        let kept = &stored.0[index.key().view()];
         assert!(Arc::ptr_eq(&reused.html, &kept.html));
         assert!(Arc::ptr_eq(&reused.findings, &kept.findings));
         assert!(Arc::ptr_eq(&reused.links, &kept.links));
