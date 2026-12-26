@@ -17,6 +17,7 @@ Two items that build to one file, or an item and another page, are the usual col
 A `generate` table is an error in a `_dir.toml`, on a template, on any `index.md` and on `404.md`, and so are the file's own `address`, `slug`, `aliases` and `prev_address`; an `address` or `prev_address` from a `_dir.toml` doesn't apply to it.
 A `generate.address` that doesn't parse, that has none of `:slug`, `:title`, `:year`, `:month` and `:day`, or that uses `:categories` is an error, and so is a `generate.prev_address` pattern that doesn't parse, an unknown key in the table, and a `from` of any other form.
 Every such error in a site is reported in one run.
+A `generate.prev_address` pattern is checked, but it writes no redirects yet.
 A plain link to a generated page's address, and to an `#anchor` on it, resolves and is checked like a link to any page, against that page's own ids.
 A source link to a `generate` file, such as `@/team/member.md`, is an error saying the file has no page of its own, with one of its pages' addresses as an example when it makes any.
 Accessibility and link checks run on each generated page, and each finding names its file and item, so a problem every generated page has is reported once for each.
@@ -44,6 +45,8 @@ A page that reads `item_key` also renders again when its key changes, as an arra
 `ErrorKind::OutputCollision`, `OutputFolderCollision`, `RedirectConflict`, `RedirectFolderConflict`, `RedirectOverPage` and `RedirectOverOtherForm` name the other pages as `PageKey`s, not paths, `Error::on_page` makes an error on a page by its key, and `PageKeyRef::of_file` is the key of a file's own page.
 `data::SiteData` gains `failed`, the keys of each data file that failed to load.
 `frontmatter::Source` implements `Display` as written.
+`check::Finding::page` gives the key of the page a finding is on.
+`testsite::Features` gains `generated`, how many pages the test site makes from one data file.
 `check::tree_pass`, `check::html_pass` and `check::unbuilt_links` take the page as a `PageKeyRef` instead of its source path.
 `links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, the target page's item.
 `links::Generator` is such a file as a link sees it.
