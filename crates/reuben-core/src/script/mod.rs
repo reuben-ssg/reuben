@@ -11,7 +11,6 @@ mod include_args;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
-mod own_lookups;
 pub(crate) mod shared_data;
 mod sidecar;
 
@@ -119,10 +118,8 @@ pub struct IncludedHeading {
     pub scope: std::ops::Range<usize>,
 }
 
-/// The paths of the module files compiled so far, as the strings Rhai holds as their sources, with where each one's
-/// functions, as compiled, have text its file doesn't.
-pub(crate) type IncludeFiles =
-    std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, own_lookups::Inserts>>>;
+/// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
+pub(crate) type IncludeFiles = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>;
 
 /// Where a native function a script function can replace comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,18 +275,11 @@ pub struct LinkContext {
 /// being evaluated, with the call's position mapped into it.
 fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, miss: AssetMiss) {
     let pos = ctx.call_position();
-    let in_include = ctx.call_source().and_then(|source| {
-        let files = includes.read().ok()?;
-        Some((source, files.get(source)?.clone()))
-    });
+    let in_include = ctx
+        .call_source()
+        .filter(|source| includes.read().is_ok_and(|f| f.contains(*source)));
     let (file, location) = match in_include {
-        Some((source, inserts)) => (
-            PathBuf::from(source),
-            file_span(pos).map(|span| Span {
-                column: own_lookups::place(&inserts, span.line, span.column),
-                ..span
-            }),
-        ),
+        Some(source) => (PathBuf::from(source), file_span(pos)),
         None => {
             let start = CURRENT_START.with(std::cell::Cell::get);
             let prefix = CURRENT_PREFIX.with(std::cell::Cell::get);
@@ -625,9 +615,8 @@ impl ScriptEngine {
                         err.message = hint;
                     }
                     if let Some(fns) = &sidecar_fns {
-                        sidecar::place_frames(&mut err, &fns.placements);
+                        sidecar::place_frames(&mut err, &fns.prefixes);
                     }
-                    self.modules.place_frames(&mut err.stack);
                     self.add_global_hint(&mut err);
                     Err(err)
                 }
@@ -656,11 +645,7 @@ impl ScriptEngine {
         modules::failing_on_failed_modules(|| {
             self.engine
                 .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                .map_err(|e| {
-                    let mut err = runtime_error(*e, file_span);
-                    self.modules.place_frames(&mut err.stack);
-                    err
-                })
+                .map_err(|e| runtime_error(*e, file_span))
         })
     }
 

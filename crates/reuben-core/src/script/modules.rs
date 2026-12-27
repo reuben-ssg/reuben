@@ -9,7 +9,6 @@ use std::thread::ThreadId;
 use rhai::{Engine, EvalAltResult, Module, Position, Shared};
 
 use super::lookup::{self, Kind, LookupError, Roots};
-use super::own_lookups::{self, Inserts};
 use super::{IncludeFiles, ScriptError, file_span, parse_message};
 use crate::error::{Error, ErrorKind};
 use crate::incremental::record;
@@ -696,9 +695,9 @@ impl ModuleRegistry {
         // module resolve against it.
         let source = shown.display().to_string();
         if let Ok(mut files) = self.0.files.write() {
-            files.insert(source.clone(), Inserts::default());
+            files.insert(source.clone());
         }
-        let ast = engine
+        let mut ast = engine
             .compile(&src)
             .map_err(|e| fail(parse_message(&e), e.position()))?;
         let unscanned = self.unscanned_methods(engine, key, &src);
@@ -721,26 +720,11 @@ impl ModuleRegistry {
                 Position::NONE,
             ));
         }
-        // The module runs with its public functions starting by the import that gives each call its own lookups.
-        let (own, inserts) = own_lookups::with_own_lookups(&src, &ast);
-        let mut ast = engine
-            .compile(&own)
-            .map_err(|e| fail(parse_message(&e), e.position()))?;
-        if let Ok(mut files) = self.0.files.write() {
-            files.insert(source.clone(), inserts.clone());
-        }
         ast.set_source(source);
         let _loading = Loading::enter(&shown);
         let module =
             Module::eval_ast_as_new(rhai::Scope::new(), &ast, engine).map_err(|mut e| {
                 let pos = e.take_position();
-                let pos = match (pos.line(), pos.position()) {
-                    (Some(line), Some(column)) => Position::new(
-                        line as u16,
-                        own_lookups::place(&inserts, line, column) as u16,
-                    ),
-                    _ => pos,
-                };
                 fail(e.to_string(), pos)
             })?;
         self.lock().sources.insert(key.to_path_buf(), src);
@@ -790,18 +774,6 @@ impl ModuleRegistry {
             None => self.site_relative(&self.shown(path)),
         }
     }
-
-    /// Moves each frame in a module back to where the module's file has it.
-    pub(crate) fn place_frames(&self, stack: &mut [super::Frame]) {
-        let Ok(files) = self.0.files.read() else {
-            return;
-        };
-        for frame in stack {
-            if let Some(inserts) = files.get(&*frame.file.to_string_lossy()) {
-                frame.column = own_lookups::place(inserts, frame.line, frame.column);
-            }
-        }
-    }
 }
 
 impl rhai::ModuleResolver for ModuleRegistry {
@@ -819,9 +791,6 @@ impl rhai::ModuleResolver for ModuleRegistry {
                 pos,
             ))
         };
-        if path == own_lookups::PATH {
-            return Ok(own_lookups::module());
-        }
         let from = source.filter(|s| !s.is_empty()).map(Path::new);
         let key = match self.known_key(path) {
             Some(key) => key,

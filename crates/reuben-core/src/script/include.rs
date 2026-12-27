@@ -941,9 +941,6 @@ impl Include<'_> {
     ) -> Failure {
         let hint = self.import_hint(&err, code);
         let mut failure = failure_of(err, at);
-        for part in &mut failure.parts {
-            self.modules.place_frames(&mut part.stack);
-        }
         if let (Some(hint), [part]) = (hint, failure.parts.as_mut_slice()) {
             part.message = hint;
         }

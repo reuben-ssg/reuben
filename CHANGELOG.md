@@ -44,8 +44,6 @@ A module whose file changed during a `serve` build to define a typed method the 
 
 Includes no longer share one `site` and `data` across the whole build: what one adds to them, which Rhai allows on a constant, stays in that include instead of reaching includes rendered after it.
 An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
-A `private` function of a folder script, sidecar or module no longer becomes callable, or visible to `is_def_fn`, from a later script or a block that called the public function using it, and a function of one script no longer runs a later script's function of the same name instead of its own.
-This happened every time the public function ran twice in one script or block, and in an occasional build when it ran once, so the same site could build differently.
 
 ### Library API
 
