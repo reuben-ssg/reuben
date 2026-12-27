@@ -244,18 +244,19 @@ pub enum MoveProblem {
         url: String,
         reason: String,
     },
-    /// A moved `generate` file whose `generate.prev_address` `mv` can't write `patterns` into.
+    /// A moved `generate` file whose `generate.prev_address` `mv` can't write into: `patterns` to add to it, and
+    /// `replaced`, each pattern it has that must become another, as (as it is, as it becomes).
     #[error(
-        "`{}` can't take the previous address {} {}: {reason}; add {} to `generate.prev_address` by hand and run \
-         `mv` again",
+        "`{}` can't take the previous address {} {}: {reason}; {} by hand and run `mv` again",
         slashed(file),
-        if patterns.len() == 1 { "pattern" } else { "patterns" },
-        patterns.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", "),
-        if patterns.len() == 1 { "it" } else { "them" }
+        if patterns.len() + replaced.len() == 1 { "pattern" } else { "patterns" },
+        patterns.iter().chain(replaced.iter().map(|(_, new)| new)).map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", "),
+        prev_patterns_fix(patterns, replaced)
     )]
     PrevPatterns {
         file: PathBuf,
         patterns: Vec<String>,
+        replaced: Vec<(String, String)>,
         reason: String,
     },
     /// A `generate` file would no longer make the page it makes at `prev`.
@@ -270,6 +271,32 @@ pub enum MoveProblem {
 /// Why `mv` can't keep a page's address when it moves a file that makes pages, or a file another file's pages
 /// depend on.
 const MOVE_BY_HAND: &str = "move it by hand and accept that the previous addresses break";
+
+/// What the author writes into `generate.prev_address` by hand when `mv` can't: `added` appended, and each of
+/// `replaced` (as it is, as it becomes) written in place of the pattern it is now.
+fn prev_patterns_fix(added: &[String], replaced: &[(String, String)]) -> String {
+    let them = if added.len() == 1 { "it" } else { "them" };
+    if replaced.is_empty() {
+        return format!("add {them} to `generate.prev_address`");
+    }
+    let replace = replaced
+        .iter()
+        .map(|(prev, new)| format!("`{prev}` with `{new}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let add = match added.is_empty() {
+        true => String::new(),
+        false => format!(
+            " and add {}",
+            added
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    format!("in `generate.prev_address`, replace {replace}{add}")
+}
 
 fn exists_message(from: &Path, path: &Path, existing: &Path) -> String {
     let there = match existing == path {
@@ -2125,11 +2152,8 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                         }
                         Err(reason) => problems.push(MoveProblem::PrevPatterns {
                             file: m.source.clone(),
-                            patterns: frozen
-                                .added
-                                .into_iter()
-                                .chain(frozen.replaced.into_iter().map(|(_, new)| new))
-                                .collect(),
+                            patterns: frozen.added,
+                            replaced: frozen.replaced,
                             reason,
                         }),
                     }

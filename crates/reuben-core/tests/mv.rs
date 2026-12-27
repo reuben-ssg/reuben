@@ -3651,3 +3651,24 @@ fn an_item_slug_error_excuses_only_its_own_page() {
         "{shown:?}"
     );
 }
+
+#[test]
+fn a_pattern_mv_cant_replace_is_named_with_the_one_it_replaces() {
+    // A pattern written over several lines can't be rewritten in place.
+    let (_outer, root) = generator_site(
+        "content/team/member.md",
+        "  address: /:section/:slug/\n  prev_address:\n    - >-\n      /:section/x/:slug/\n",
+    );
+    let site = Site::load(&root).unwrap();
+    let plan = plan(&site, &request("content/team", "content/people"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["PrevPatterns"], "{shown:?}");
+    assert!(
+        shown[0].contains(
+            "can't take the previous address patterns `/team/:slug/`, `/team/x/:slug/`: `generate.prev_address` \
+             has items written over several lines; in `generate.prev_address`, replace `/:section/x/:slug/` with \
+             `/team/x/:slug/` and add `/team/:slug/` by hand and run `mv` again"
+        ),
+        "{shown:?}"
+    );
+}

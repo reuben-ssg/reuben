@@ -324,6 +324,33 @@ fn a_dry_run_lists_each_replaced_address_pattern() {
 }
 
 #[test]
+fn a_pattern_it_cant_replace_says_which_to_replace() {
+    let tmp = site(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  prev_address:\n    - >-\n      /:section/x/:slug/\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args(["mv", "content/team", "content/people", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .failure()
+        .code(1);
+    let (_, stderr) = output(&assert);
+    assert!(
+        stderr.contains(
+            "error: `content/team/member.md` can't take the previous address pattern `/team/x/:slug/`: \
+             `generate.prev_address` has items written over several lines; in `generate.prev_address`, replace \
+             `/:section/x/:slug/` with `/team/x/:slug/` by hand and run `mv` again\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_dry_run_notes_text_naming_a_generated_page_that_moves() {
     let tmp = site(&[
         ("content/index.md", &fm("See /team/alice/ now\n")),
