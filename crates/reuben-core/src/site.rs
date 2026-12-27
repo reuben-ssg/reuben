@@ -1858,7 +1858,7 @@ impl Site {
                     if missing && anchor.plain {
                         found.push(Finding {
                             path: e.page.source.clone(),
-                            instance: e.page.key().instance.map(Box::from),
+                            instance: check::boxed_instance(e.page.key().instance),
                             location: Some(anchor.location),
                             rule: Rule::LinkTarget,
                             message: problem().to_string(),

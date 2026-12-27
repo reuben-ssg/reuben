@@ -41,6 +41,7 @@ A script that adds a key to `data`, which Rhai allows on a constant, gets its ow
 `site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
 `Page::body` is an `Arc<str>` and `Page::front_matter_sources` an `Arc<BTreeMap<String, PathBuf>>` (breaking).
 `Error` and `check::Finding` gain `instance`, the item of the page they are on, shown after the path as ` (item "alice")` through `error::Item`, so struct literals no longer compile.
+`check::Finding::instance` holds the item behind one pointer, which `Finding::item` reads as a `&str` and `check::boxed_instance` makes from one.
 `ErrorKind::Script` holds a `Box<ScriptError>`, and `ScriptError::pages` lists `PageKey`s (breaking).
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey` (breaking).
 `site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.

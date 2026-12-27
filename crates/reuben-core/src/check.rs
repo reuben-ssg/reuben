@@ -21,7 +21,7 @@ pub struct Finding {
     pub path: PathBuf,
     /// The page's item, when it is one of several pages built from `path`; `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<Box<str>>,
+    pub instance: Option<Box<Box<str>>>,
     /// The line in `path` the problem is traced to. `None` for HTML-pass findings, which have `built` instead; a
     /// missing anchor on a plain link has a location and no `built`.
     pub location: Option<Span>,
@@ -39,9 +39,19 @@ impl Finding {
     pub fn page(&self) -> PageKeyRef<'_> {
         PageKeyRef {
             source: &self.path,
-            instance: self.instance.as_deref(),
+            instance: self.item(),
         }
     }
+
+    /// [`Finding::instance`] as a string.
+    pub fn item(&self) -> Option<&str> {
+        self.instance.as_deref().map(|item| &**item)
+    }
+}
+
+/// `instance` as [`Finding::instance`] holds it.
+pub fn boxed_instance(instance: Option<&str>) -> Option<Box<Box<str>>> {
+    instance.map(|item| Box::new(item.into()))
 }
 
 /// The order of [`sort`]: by path and item, then line and column (a finding with no location counts as line 0 and is
@@ -179,7 +189,7 @@ pub fn tree_pass(
         .into_iter()
         .map(|f| Finding {
             path: page.source.to_path_buf(),
-            instance: page.instance.map(Box::from),
+            instance: boxed_instance(page.instance),
             location: Some(f.at.span),
             rule: f.rule,
             message: f.message,
@@ -218,7 +228,7 @@ pub fn html_pass(
         .into_iter()
         .map(|f| Finding {
             path: page.source.to_path_buf(),
-            instance: page.instance.map(Box::from),
+            instance: boxed_instance(page.instance),
             location: None,
             rule: f.rule,
             message: f.message,
@@ -312,7 +322,7 @@ pub fn unbuilt_links<'r>(
             };
             Some(Finding {
                 path: page.source.to_path_buf(),
-                instance: page.instance.map(Box::from),
+                instance: boxed_instance(page.instance),
                 location: None,
                 rule: Rule::LinkTarget,
                 message,
@@ -939,7 +949,7 @@ mod tests {
     fn sort_keeps_findings_that_differ_only_by_instance() {
         let finding = |instance: Option<&str>, line: usize| Finding {
             path: "m.md".into(),
-            instance: instance.map(Into::into),
+            instance: boxed_instance(instance),
             location: Some(Span { line, column: 1 }),
             rule: Rule::LinkText,
             message: "x".into(),
@@ -956,7 +966,7 @@ mod tests {
         sort(&mut all);
         let order: Vec<_> = all
             .iter()
-            .map(|f| (f.instance.as_deref(), f.location.map(|s| s.line)))
+            .map(|f| (f.item(), f.location.map(|s| s.line)))
             .collect();
         assert_eq!(
             order,
@@ -967,5 +977,13 @@ mod tests {
                 (Some("b"), Some(1))
             ]
         );
+    }
+
+    /// A build keeps a finding for every problem on every page, and `serve` keeps them between rebuilds, so a page
+    /// that isn't one of several pages built from its source pays a pointer for the item, not the item. The other
+    /// fields take 137 bytes, which round up to 144; the pointer makes 145, which round up to 152.
+    #[test]
+    fn a_finding_holds_its_item_behind_one_pointer() {
+        assert_eq!(std::mem::size_of::<Finding>(), 152);
     }
 }
