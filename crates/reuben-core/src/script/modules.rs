@@ -30,6 +30,8 @@ struct Inner {
     /// The site's and the theme's `modules/` files that compiled, by the path `providers` shows, made on the first
     /// call to `providers` so a build without a missing function never makes it.
     shared: OnceLock<Vec<(Provider, Shared<Module>)>>,
+    /// What `methods` gives, made on its first call.
+    methods: OnceLock<HashSet<String>>,
     /// The modules that failed while the site loaded, whose errors the load reported.
     failed_at_load: RwLock<HashSet<PathBuf>>,
     compiles: AtomicUsize,
@@ -251,6 +253,7 @@ impl ModuleRegistry {
             files,
             state: Mutex::default(),
             shared: OnceLock::new(),
+            methods: OnceLock::new(),
             failed_at_load: RwLock::default(),
             compiles: AtomicUsize::new(0),
             #[cfg(test)]
@@ -534,6 +537,31 @@ impl ModuleRegistry {
         found
     }
 
+    /// The name of every typed method, such as `fn map.name()`, in a `.rhai` file a module can be loaded from: the
+    /// site's folder, the folder `content/` links to, and the site's and the theme's `modules/`.
+    /// Rhai puts a module's typed methods, unlike its other functions, where code importing the module calls them on
+    /// a value without the module's name, with `this` bound to the value.
+    pub(crate) fn methods(&self, engine: &Engine) -> &HashSet<String> {
+        self.0.methods.get_or_init(|| {
+            let roots = &self.0.roots;
+            [
+                Some(roots.site.clone()),
+                Some(roots.site.join("content")),
+                Some(roots.site.join("modules")),
+                roots.theme.as_ref().map(|t| t.join("modules")),
+            ]
+            .into_iter()
+            .flatten()
+            .flat_map(|dir| {
+                let files = lookup::list_rhai_tree(&dir).0;
+                files.into_iter().map(move |rel| dir.join(rel))
+            })
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .flat_map(|source| typed_methods(engine, &source))
+            .collect()
+        })
+    }
+
     /// Whether the source of any module compiled so far contains `word`.
     pub(crate) fn mention(&self, word: &str) -> bool {
         self.lock().sources.values().any(|s| s.contains(word))
@@ -686,6 +714,24 @@ impl rhai::ModuleResolver for ModuleRegistry {
     }
 }
 
+/// The names of the typed methods `source` defines, from Rhai's lexer, so comments and strings don't count.
+fn typed_methods(engine: &Engine, source: &str) -> Vec<String> {
+    use rhai::Token;
+    let tokens = super::lexed(engine, source);
+    tokens
+        .windows(4)
+        .filter_map(|w| match w {
+            [
+                (Token::Fn, _),
+                _,
+                (Token::Period, _),
+                (Token::Identifier(name), _),
+            ] => Some(name.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `text` as a Rhai string literal.
 pub(crate) fn string_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -727,6 +773,36 @@ mod tests {
         let mut engine = rhai::Engine::new();
         engine.set_module_resolver(registry.clone());
         (dir, registry, engine)
+    }
+
+    #[test]
+    fn methods_are_the_typed_ones_any_module_file_defines() {
+        let (dir, _, engine) = site(&[
+            (
+                "modules/m.rhai",
+                "fn map.poke() { this.seen = 1 }\nfn plain() {}\n// fn map.said() {}\n",
+            ),
+            (
+                "modules/deep/n.rhai",
+                "private fn \"Html\".mark(x) { x }\nlet s = \"fn map.quoted()\";\n",
+            ),
+            (
+                "content/blog/near.rhai",
+                "fn array.tally() { this.len() }\n",
+            ),
+            ("theme/modules/t.rhai", "fn string.shout() { this }\n"),
+        ]);
+        let registry = ModuleRegistry::new(
+            Roots {
+                site: dir.path().to_path_buf(),
+                theme: Some(dir.path().join("theme")),
+                ignore: Default::default(),
+            },
+            IncludeFiles::default(),
+        );
+        let mut found: Vec<_> = registry.methods(&engine).iter().cloned().collect();
+        found.sort();
+        assert_eq!(found, ["mark", "poke", "shout", "tally"]);
     }
 
     #[test]

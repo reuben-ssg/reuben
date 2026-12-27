@@ -588,7 +588,7 @@ impl ScriptEngine {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
-        shared_data::own_data_before(scope, &ast);
+        shared_data::own_data_before(scope, &ast, self.modules.methods(&self.engine));
         let result = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),

@@ -5,7 +5,8 @@
 //! Rhai still lets code add a key to a constant map, and through `this` assign into an element of one, so a script
 //! that can do either first gives its scope its own copy, and what it adds stays on its page, as it did with a copy.
 //! A function value can run code the script doesn't hold with `this` bound into `data`, so a `data` holding one is
-//! copied for every page, and a script passing a function it doesn't define to a method of `data` gets its own copy.
+//! copied for every page. So can a module's typed method, such as `fn map.poke()`, which code calls on a value without
+//! the module's name, so a script that could call one on `data` gets its own copy.
 
 use std::borrow::Borrow;
 use std::collections::HashSet;
@@ -127,27 +128,29 @@ fn map_address(value: &Dynamic) -> Option<usize> {
 
 /// Gives `scope` its own copy of `data` before `ast` runs in it, when `ast` can write into `data` and the scope still
 /// holds the shared one, so nothing it writes reaches another page.
-pub(crate) fn own_data_before(scope: &mut Scope<'static>, ast: &AST) {
+pub(crate) fn own_data_before(scope: &mut Scope<'static>, ast: &AST, methods: &HashSet<String>) {
     let Some(shared) = scope.get_value::<usize>(SHARED_DATA_VAR) else {
         return;
     };
     let Some(data) = scope.get_mut("data") else {
         return;
     };
-    if map_address(data) == Some(shared) && writes_through(ast, &["data"]) {
+    if map_address(data) == Some(shared) && writes_through(ast, &["data"], methods) {
         *data = data.flatten_clone().into_read_only();
     }
 }
 
 /// Whether `ast`, functions and closures included, can write into anything reached from one of the variables `roots`
-/// or from `this`, the ways code can write into a value it didn't copy. Anything else it writes into is a variable or
-/// a copy of its own.
+/// or from `this`, the ways code can write into a value it didn't copy, in a site whose modules define the typed
+/// `methods`. Anything else it writes into is a variable or a copy of its own.
 ///
-/// It can when it assigns into one, or calls a method on one passing a value that could be a function `ast` doesn't
-/// define: a method such as `map` calls the function with `this` bound to what it's called on, and what that function
-/// writes isn't in `ast`. Rhai checks native methods that change a value against its being read-only itself.
-pub(crate) fn writes_through(ast: &AST, roots: &[&str]) -> bool {
-    let defined: HashSet<&str> = ast.iter_functions().map(|f| f.name).collect();
+/// It can when it assigns into one, or calls a method on one that could run one of `methods`, which `ast` doesn't
+/// hold: by its name, or by passing a function value that could name one to a method such as `map`, which calls it
+/// with `this` bound to what it's called on. Rhai finds the function a value names in the code that made it or among
+/// the typed methods of the modules imported, so a closure or another function from elsewhere fails with "Function
+/// not found", and without typed methods an argument can't write. Rhai checks native methods that change a value
+/// against its being read-only itself.
+pub(crate) fn writes_through(ast: &AST, roots: &[&str], methods: &HashSet<String>) -> bool {
     !ast.walk(&mut |path: &[ASTNode]| match path.last() {
         Some(ASTNode::Stmt(Stmt::Assignment(assignment))) => {
             !starts_at_root(&assignment.1.lhs, roots)
@@ -155,7 +158,7 @@ pub(crate) fn writes_through(ast: &AST, roots: &[&str]) -> bool {
         Some(ASTNode::Expr(Expr::Dot(chain, ..) | Expr::Index(chain, ..)))
             if starts_at_root(&chain.lhs, roots) =>
         {
-            !passes_foreign_fn(&chain.rhs, &defined)
+            !reaches_method(&chain.rhs, methods)
         }
         _ => true,
     })
@@ -171,20 +174,28 @@ fn starts_at_root(expr: &Expr, roots: &[&str]) -> bool {
     }
 }
 
-/// Whether a method call in the rest of a chain, `expr`, passes an argument that could be a function not in `defined`.
-fn passes_foreign_fn(expr: &Expr, defined: &HashSet<&str>) -> bool {
+/// Whether a method call in the rest of a chain, `expr`, could run one of `methods`.
+fn reaches_method(expr: &Expr, methods: &HashSet<String>) -> bool {
     match expr {
         Expr::Dot(chain, ..) | Expr::Index(chain, ..) => {
-            passes_foreign_fn(&chain.lhs, defined) || passes_foreign_fn(&chain.rhs, defined)
+            reaches_method(&chain.lhs, methods) || reaches_method(&chain.rhs, methods)
         }
-        Expr::MethodCall(call, _) => !call.args.iter().all(|arg| no_foreign_fn(arg, defined)),
+        Expr::MethodCall(call, _) => {
+            methods.contains(call.name.as_str())
+                || !methods.is_empty() && call.args.iter().any(|arg| may_name(arg, methods))
+        }
         _ => false,
     }
 }
 
-/// Whether `arg` is sure not to be a function value other than one of `defined`: a literal, or a closure or `Fn`
-/// naming a function of `ast`, with what it captures.
-fn no_foreign_fn(arg: &Expr, defined: &HashSet<&str>) -> bool {
+/// Whether `arg` could be a function value naming one of `methods`: it can unless it's a literal, or a closure or `Fn`
+/// naming another function, with what it captures.
+fn may_name(arg: &Expr, methods: &HashSet<String>) -> bool {
+    let names = |value: &Dynamic| {
+        value
+            .read_lock::<FnPtr>()
+            .is_some_and(|f| methods.contains(f.fn_name()))
+    };
     match arg {
         Expr::BoolConstant(..)
         | Expr::IntegerConstant(..)
@@ -192,27 +203,20 @@ fn no_foreign_fn(arg: &Expr, defined: &HashSet<&str>) -> bool {
         | Expr::CharConstant(..)
         | Expr::StringConstant(..)
         | Expr::InterpolatedString(..)
-        | Expr::Unit(_) => true,
-        Expr::DynamicConstant(value, _) => value
-            .read_lock::<FnPtr>()
-            .is_none_or(|f| defined.contains(f.fn_name())),
-        Expr::Array(items, _) => items.iter().all(|item| no_foreign_fn(item, defined)),
+        | Expr::Unit(_) => false,
+        Expr::DynamicConstant(value, _) => names(value),
+        Expr::Array(items, _) => items.iter().any(|item| may_name(item, methods)),
         Expr::Map(map, _) => {
-            map.0.iter().all(|(_, value)| no_foreign_fn(value, defined))
-                && map.1.values().all(|value| {
-                    value
-                        .read_lock::<FnPtr>()
-                        .is_none_or(|f| defined.contains(f.fn_name()))
-                })
+            map.0.iter().any(|(_, value)| may_name(value, methods)) || map.1.values().any(names)
         }
         // A closure that captures variables is the closure curried with them, after a statement sharing them.
-        Expr::FnCall(call, _) => is_curry(call) && no_foreign_fn(&call.args[0], defined),
+        Expr::FnCall(call, _) if is_curry(call) => may_name(&call.args[0], methods),
         Expr::Stmt(block) => match block.statements().last() {
-            Some(Stmt::FnCall(call, _)) => is_curry(call) && no_foreign_fn(&call.args[0], defined),
-            Some(Stmt::Expr(expr)) => no_foreign_fn(expr, defined),
-            _ => false,
+            Some(Stmt::FnCall(call, _)) if is_curry(call) => may_name(&call.args[0], methods),
+            Some(Stmt::Expr(expr)) => may_name(expr, methods),
+            _ => true,
         },
-        _ => false,
+        _ => true,
     }
 }
 
@@ -224,8 +228,18 @@ fn is_curry(call: &rhai::FnCallExpr) -> bool {
 mod tests {
     use super::*;
 
+    /// Whether `code` can write through `data` or `this` in a site whose modules define the typed `methods`.
+    fn writes_with(code: &str, methods: &[&str]) -> bool {
+        let methods = methods.iter().map(|m| m.to_string()).collect();
+        writes_through(
+            &rhai::Engine::new().compile(code).unwrap(),
+            &["data"],
+            &methods,
+        )
+    }
+
     fn writes(code: &str) -> bool {
-        writes_through(&rhai::Engine::new().compile(code).unwrap(), &["data"])
+        writes_with(code, &[])
     }
 
     #[test]
@@ -248,35 +262,68 @@ mod tests {
     }
 
     #[test]
-    fn passing_a_function_from_elsewhere_to_a_method_writes() {
+    fn calling_a_module_method_on_data_or_this_writes() {
         for code in [
-            "data.crew.people.map(m::marker())",
-            "let f = m::marker(); data.crew.people.map(f)",
-            "data.crew.people.map(Fn(name))",
-            "data.crew.people.map(Fn(\"push\"))",
-            "data.crew.people.map([m::marker()])",
-            "data[\"crew\"].people[0].call(f)",
-            "data.crew.people.filter(|p| true).map(f)",
-            "fn each(f) { this.map(f) }",
-            "fn each() { this.people.map(m::marker()) }",
+            "data.team.poke()",
+            "data.poke()",
+            "data.items[0].poke()",
+            "data[\"team\"]?.poke()",
+            "(data.team).poke().x",
+            "data.team.tags.len() + data.team.poke()",
+            "fn f() { this.poke() }",
+            "data.items.map(|| this.poke())",
         ] {
-            assert!(writes(code), "{code}");
+            assert!(writes_with(code, &["poke"]), "{code}");
+            assert!(!writes_with(code, &["prod"]), "{code}");
+            assert!(!writes(code), "{code}");
         }
     }
 
     #[test]
-    fn passing_literals_or_its_own_functions_does_not() {
+    fn passing_what_could_name_a_module_method_writes() {
+        for code in [
+            "data.team.call(Fn(\"poke\"))",
+            "data.crew.people.map(Fn(name))",
+            "data.crew.people.map(m::marker())",
+            "let f = Fn(\"poke\"); data.crew.people.map(f)",
+            "data.crew.people.map([m::marker()])",
+            "data[\"crew\"].people[0].call(f)",
+            "data.crew.people.filter(|p| true).map(f)",
+            "fn each(f) { this.map(f) }",
+            "data.tags.contains(item.tag)",
+        ] {
+            assert!(writes_with(code, &["poke"]), "{code}");
+            assert!(!writes(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn method_calls_that_cannot_reach_a_module_method_do_not() {
+        for code in [
+            "data.tags.contains(item.tag)",
+            "data.list.index_of(page.slug)",
+            "data.crew.people.map(f)",
+            "data.crew.people.map(m::marker())",
+            "fn each(f) { this.map(f) }",
+            "data.team.poke()",
+        ] {
+            assert!(!writes(code), "{code}");
+        }
         for code in [
             "data.crew.people.map(|p| p.name)",
             "let t = 1; data.crew.people.filter(|p| p.n == t)",
             "fn named(p) { p.name } data.crew.people.map(Fn(\"named\"))",
+            "data.crew.people.map(Fn(\"push\"))",
             "data.crew.contains(\"people\")",
             "data.crew.people.len()",
-            "data.crew.people.map(|p| p.tags.map(f))",
             "m::f(data.crew.people)",
             "fn each(f) { f.map(g) }",
+            "let t = data.team; t.poke()",
+            "for t in data.items { t.poke() }",
+            "fn f(t) { t.poke() } f(data.team)",
+            "poke(data.team)",
         ] {
-            assert!(!writes(code), "{code}");
+            assert!(!writes_with(code, &["poke"]), "{code}");
         }
     }
 
@@ -321,10 +368,10 @@ mod tests {
         PageData::mark(&mut scope);
         let engine = rhai::Engine::new();
         let reads = engine.compile("data.x").unwrap();
-        own_data_before(&mut scope, &reads);
+        own_data_before(&mut scope, &reads, &HashSet::new());
         assert!(scope.get("data").unwrap().is_shared());
         let adds = engine.compile("data.y = 2").unwrap();
-        own_data_before(&mut scope, &adds);
+        own_data_before(&mut scope, &adds, &HashSet::new());
         assert!(!scope.get("data").unwrap().is_shared());
         assert!(scope.get("data").unwrap().is_read_only());
         engine.run_ast_with_scope(&mut scope, &adds).unwrap();

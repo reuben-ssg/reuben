@@ -4,7 +4,7 @@
 //! The first thread to need a file or a render does the work; others wait for its result.
 //! A render that fails is one error for the build, however many pages called it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -95,9 +95,10 @@ impl Parsed {
     }
 }
 
-/// Whether `ast` can write into the `site` or `data` a render's scope holds.
-fn writes_into_scope(ast: &AST) -> bool {
-    writes_through(ast, &["site", "data"])
+/// Whether `ast` can write into the `site` or `data` a render's scope holds, when the site's modules define the
+/// typed `methods`.
+fn writes_into_scope(ast: &AST, methods: &HashSet<String>) -> bool {
+    writes_through(ast, &["site", "data"], methods)
 }
 
 /// A block of a Markdown include, compiled after the imports the blocks before it made.
@@ -736,7 +737,7 @@ impl IncludeRegistry {
             .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
         {
             let ast = compile(&source, &file_span)?;
-            let writes = writes_into_scope(&ast);
+            let writes = writes_into_scope(&ast, self.modules.methods(engine));
             return Ok(Parsed::Script {
                 ast,
                 code: source,
@@ -772,7 +773,7 @@ impl IncludeRegistry {
         let writes = asts
             .iter()
             .flatten()
-            .any(|block| writes_into_scope(&block.ast));
+            .any(|block| writes_into_scope(&block.ast, self.modules.methods(engine)));
         Ok(Parsed::Markdown {
             extracted,
             doc,
