@@ -85,8 +85,9 @@ A site whose only load errors are a `generate` or `paginate` file's item errors,
 ### Performance
 
 Each page's scope shares the site's `data` instead of copying it, unless `data` holds a function value, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
-A script gets its own copy first when it adds a key to `data`, which Rhai allows on a constant, or when it calls a method on `data` that could be a typed method a module defines, such as `fn map.poke()`, so what it writes stays on its page as before.
-When the site's modules define a typed method, a method on `data` given anything but a literal or the script's own closure counts too, since a function value can name one.
+A script gets its own copy first when it adds a key to `data`, which Rhai allows on a constant, or when it calls a method on `data` that could be a typed method, such as `fn map.poke()`, in any `.rhai` file the site's modules can load, sidecars and data scripts included, so what it writes stays on its page as before.
+When such a file defines a typed method, a method on `data` given anything but a literal or the script's own closure counts too, since a function value can name one.
+Files that `ignore` matches, the build's output and its cache don't count.
 
 ### Fixed
 

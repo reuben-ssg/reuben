@@ -301,6 +301,20 @@ fn siblings(out: &Path) -> Result<(PathBuf, PathBuf, PathBuf), Error> {
     ))
 }
 
+/// Whether `dir` is a build's output folder, by either marker, or the staging or previous copy of one.
+pub(crate) fn is_build_output(dir: &Path) -> bool {
+    if dir.join(OUTPUT_MARKER).is_file() {
+        return true;
+    }
+    let name = dir.file_name().map(|n| n.to_string_lossy());
+    if name.is_some_and(|n| {
+        n.starts_with('.') && (n.ends_with(".reuben-staging") || n.ends_with(".reuben-old"))
+    }) {
+        return true;
+    }
+    siblings(dir).is_ok_and(|(_, _, marker)| marker.is_file())
+}
+
 /// The output folder's files as the last cached build left them, and the folder's real path.
 struct Linker<'a> {
     index: &'a OutputIndex,

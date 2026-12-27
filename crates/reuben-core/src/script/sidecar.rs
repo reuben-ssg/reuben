@@ -117,7 +117,7 @@ impl ScriptEngine {
             Some(prev) => std::borrow::Cow::Owned(prev.merge(&ast)),
             None => std::borrow::Cow::Borrowed(&ast),
         };
-        shared_data::own_data_before(scope, &run, self.modules.methods(&self.engine));
+        shared_data::own_data_before(scope, &run, &self.modules.methods());
         let before = scope.len();
         modules::failing_on_failed_modules(|| {
             self.engine.run_ast_with_scope(scope, &run).map_err(|e| {

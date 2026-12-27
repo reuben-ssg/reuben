@@ -396,6 +396,8 @@ impl ScriptEngine {
         self.includes = Arc::new(includes);
         include::register(&mut self.engine, self.includes.clone());
         helpers::register_load_data(&mut self.engine, &roots.site, roots.ignore.clone());
+        // Before any module compiles, so what a block reads covers each module as compiled, whenever it compiles.
+        self.modules.scan_methods(&self.engine);
         let mut errors = Vec::new();
         let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())
@@ -588,7 +590,7 @@ impl ScriptEngine {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
-        shared_data::own_data_before(scope, &ast, self.modules.methods(&self.engine));
+        shared_data::own_data_before(scope, &ast, &self.modules.methods());
         let result = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
@@ -859,6 +861,21 @@ mod tests {
         engine.load_modules(&roots(dir.path())).unwrap();
         let card = dir.path().join("modules/card.rhai");
         (dir, engine, card)
+    }
+
+    #[test]
+    fn loading_modules_reads_their_typed_methods_before_any_file_changes() {
+        use assert_fs::prelude::*;
+        let dir = assert_fs::TempDir::new().unwrap();
+        dir.child("modules/m.rhai")
+            .write_str("fn map.poke() {}")
+            .unwrap();
+        let mut engine = ScriptEngine::new(dir.path());
+        engine.load_modules(&roots(dir.path())).unwrap();
+        dir.child("modules/m.rhai")
+            .write_str("fn map.prod() {}")
+            .unwrap();
+        assert!(engine.module_registry().methods().contains("poke"));
     }
 
     /// A block that imports the module `name` and runs `call` on it as `m`.

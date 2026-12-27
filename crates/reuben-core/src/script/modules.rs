@@ -30,8 +30,8 @@ struct Inner {
     /// The site's and the theme's `modules/` files that compiled, by the path `providers` shows, made on the first
     /// call to `providers` so a build without a missing function never makes it.
     shared: OnceLock<Vec<(Provider, Shared<Module>)>>,
-    /// What `methods` gives, made on its first call.
-    methods: OnceLock<HashSet<String>>,
+    /// What `methods` gives.
+    methods: RwLock<Arc<HashSet<String>>>,
     /// The modules that failed while the site loaded, whose errors the load reported.
     failed_at_load: RwLock<HashSet<PathBuf>>,
     compiles: AtomicUsize,
@@ -253,7 +253,7 @@ impl ModuleRegistry {
             files,
             state: Mutex::default(),
             shared: OnceLock::new(),
-            methods: OnceLock::new(),
+            methods: RwLock::default(),
             failed_at_load: RwLock::default(),
             compiles: AtomicUsize::new(0),
             #[cfg(test)]
@@ -537,29 +537,70 @@ impl ModuleRegistry {
         found
     }
 
-    /// The name of every typed method, such as `fn map.name()`, in a `.rhai` file a module can be loaded from: the
-    /// site's folder, the folder `content/` links to, and the site's and the theme's `modules/`.
+    /// The name of every typed method, such as `fn map.name()`, in a `.rhai` file a module can be loaded from, as of
+    /// the last `scan_methods`.
     /// Rhai puts a module's typed methods, unlike its other functions, where code importing the module calls them on
     /// a value without the module's name, with `this` bound to the value.
-    pub(crate) fn methods(&self, engine: &Engine) -> &HashSet<String> {
-        self.0.methods.get_or_init(|| {
-            let roots = &self.0.roots;
-            [
-                Some(roots.site.clone()),
-                Some(roots.site.join("content")),
-                Some(roots.site.join("modules")),
-                roots.theme.as_ref().map(|t| t.join("modules")),
-            ]
-            .into_iter()
-            .flatten()
-            .flat_map(|dir| {
-                let files = lookup::list_rhai_tree(&dir).0;
-                files.into_iter().map(move |rel| dir.join(rel))
-            })
-            .filter_map(|file| std::fs::read_to_string(file).ok())
-            .flat_map(|source| typed_methods(engine, &source))
-            .collect()
+    pub(crate) fn methods(&self) -> Arc<HashSet<String>> {
+        self.0
+            .methods
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reads what `methods` gives from the site's folder, the folder `content/` links to, and the site's and the
+    /// theme's `modules/`, passing over what `ignore` matches, which no module can be loaded from, and a build's
+    /// output and cache.
+    pub(crate) fn scan_methods(&self, engine: &Engine) {
+        let roots = &self.0.roots;
+        let cache = crate::incremental::cache_dir(&roots.site);
+        let keeps = |e: &walkdir::DirEntry| {
+            roots.ignore.ignores_at(&roots.site, e.path()).is_none()
+                && !(e.file_type().is_dir()
+                    && (e.path() == cache || crate::output::is_build_output(e.path())))
+        };
+        let found = [
+            Some(roots.site.clone()),
+            Some(roots.site.join("content")),
+            Some(roots.site.join("modules")),
+            roots.theme.as_ref().map(|t| t.join("modules")),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|dir| walkdir::WalkDir::new(dir).into_iter().filter_entry(keeps))
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_file()
+                && e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("rhai"))
         })
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .flat_map(|source| typed_methods(engine, &source))
+        .collect();
+        *self
+            .0
+            .methods
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(found);
+    }
+
+    /// Adds the typed methods of `source`, a module being compiled, that `methods` doesn't give yet, so it covers
+    /// every module compiled even when its file changed after `scan_methods` read it.
+    fn note_methods(&self, engine: &Engine, source: &str) {
+        let found = typed_methods(engine, source);
+        if found.iter().all(|m| self.methods().contains(m)) {
+            return;
+        }
+        let mut methods = self
+            .0
+            .methods
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut grown = HashSet::clone(&methods);
+        grown.extend(found);
+        *methods = Arc::new(grown);
     }
 
     /// Whether the source of any module compiled so far contains `word`.
@@ -621,6 +662,7 @@ impl ModuleRegistry {
         let mut ast = engine
             .compile(&src)
             .map_err(|e| fail(parse_message(&e), e.position()))?;
+        self.note_methods(engine, &src);
         ast.set_source(source);
         let _loading = Loading::enter(&shown);
         let module =
@@ -756,6 +798,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorKind;
+    use crate::ignore::Ignore;
 
     fn site(files: &[(&str, &str)]) -> (TempDir, ModuleRegistry, rhai::Engine) {
         let dir = TempDir::new().unwrap();
@@ -800,9 +843,58 @@ mod tests {
             },
             IncludeFiles::default(),
         );
-        let mut found: Vec<_> = registry.methods(&engine).iter().cloned().collect();
+        registry.scan_methods(&engine);
+        let mut found: Vec<_> = registry.methods().iter().cloned().collect();
         found.sort();
         assert_eq!(found, ["mark", "poke", "shout", "tally"]);
+    }
+
+    #[test]
+    fn methods_skip_ignored_paths_and_build_output() {
+        let (dir, _, engine) = site(&[
+            ("modules/m.rhai", "fn map.poke() {}"),
+            ("lib/keep.rhai", "fn map.kept() {}"),
+            ("content/blog/near.rhai", "fn array.tally() {}"),
+            ("content/wip/w.rhai", "fn map.drafted() {}"),
+            ("vendor/v.rhai", "fn map.vended() {}"),
+            ("node_modules/x/n.rhai", "fn map.packaged() {}"),
+            ("dist/d.rhai", "fn map.built() {}"),
+            (".dist.reuben-output", "1"),
+            ("public/p.rhai", "fn map.published() {}"),
+            ("public/.reuben-output", ""),
+            (".dist.reuben-old/o.rhai", "fn map.replaced() {}"),
+            (".dist.reuben-staging/s.rhai", "fn map.staged() {}"),
+            (".reuben-cache/c.rhai", "fn map.cached() {}"),
+        ]);
+        let ignore = ["vendor", "node_modules", "content/wip"].map(String::from);
+        let registry = ModuleRegistry::new(
+            Roots {
+                site: dir.path().to_path_buf(),
+                theme: None,
+                ignore: Ignore::new(&ignore).unwrap(),
+            },
+            IncludeFiles::default(),
+        );
+        registry.scan_methods(&engine);
+        let mut found: Vec<_> = registry.methods().iter().cloned().collect();
+        found.sort();
+        assert_eq!(found, ["kept", "poke", "tally"]);
+    }
+
+    #[test]
+    fn compiling_a_module_adds_the_typed_methods_it_defines() {
+        let (dir, registry, engine) = site(&[("content/lib.rhai", "fn map.poke() {}")]);
+        registry.scan_methods(&engine);
+        dir.child("content/lib.rhai")
+            .write_str("fn map.prod() {}")
+            .unwrap();
+        let key = registry
+            .key_for("./lib", Some(&dir.path().join("content/page.md")))
+            .unwrap();
+        registry.get(&engine, &key).unwrap();
+        let mut found: Vec<_> = registry.methods().iter().cloned().collect();
+        found.sort();
+        assert_eq!(found, ["poke", "prod"]);
     }
 
     #[test]
