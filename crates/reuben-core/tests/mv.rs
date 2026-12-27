@@ -3567,3 +3567,50 @@ fn an_item_error_excuses_only_the_page_it_names() {
         "{shown:?}"
     );
 }
+
+/// The notes of `plan` that say a file mentions an address.
+fn mention_notes(plan: &MovePlan) -> Vec<String> {
+    plan.notes
+        .iter()
+        .filter(|n| n.text.starts_with("mentions"))
+        .map(|n| format!("{}:{}: {}", n.file.display(), n.line, n.text))
+        .collect()
+}
+
+#[test]
+fn text_naming_a_generated_or_numbered_page_a_move_changes_gets_a_note() {
+    let member =
+        "---\ntitle: T\ngenerate:\n  from: data.team\n  address: \"/:path/:slug/\"\n---\nmember\n";
+    let (_outer, root) = site_in(&[
+        (
+            "content/index.md",
+            &fm("See /team/alice/ and\n/blog/page/2/ or /team/bob/x.\n"),
+        ),
+        ("content/team/member.md", member),
+        (
+            "data/team.toml",
+            "[alice]\nname = \"A\"\n\n[bob]\nname = \"B\"\n",
+        ),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: data.nums.list\n  size: 1\n---\nlist\n",
+        ),
+        ("data/nums.toml", "list = [1, 2, 3]\n"),
+    ]);
+    // The numbered pages stay where they are, so only the generated page gets a note.
+    let plan = clean_plan(&root, "content/team", "content/people");
+    assert_eq!(
+        mention_notes(&plan),
+        ["content/index.md:4: mentions `/team/alice/`, which moves to `/people/alice/`"]
+    );
+    move_and_build(&root, "content/team", "content/people");
+    // The generated pages stay where they are now, so only the numbered page gets a note.
+    let plan = clean_plan(&root, "content/blog", "content/news");
+    assert_eq!(
+        mention_notes(&plan),
+        ["content/index.md:5: mentions `/blog/page/2/`, which moves to `/news/page/2/`"]
+    );
+    let (_, after) = move_and_build(&root, "content/blog", "content/news");
+    redirects_to(&after, &["/team/alice/"], "/people/alice/");
+    redirects_to(&after, &["/blog/page/2/"], "/news/page/2/");
+}

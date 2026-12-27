@@ -2296,13 +2296,15 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                 | MoveProblem::SidecarOntoScript { .. }
         )
     });
+    let mut derived_urls = Vec::new();
     if !refused {
         let after = (side == Top::Content).then_some(CollectionsAfter {
             defs: &defs_after,
             config: &collections.config,
         });
-        let (errors, derived, notes) =
+        let (errors, derived) =
             moved_site_errors(site, &moved, &routed, &drafted, &out.renames, after);
+        derived_urls = derived.urls;
         problems.extend(
             errors
                 .into_iter()
@@ -2319,17 +2321,24 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                 _ => None,
             })
             .collect();
-        problems.extend(derived.into_iter().filter(|p| match p {
+        problems.extend(derived.problems.into_iter().filter(|p| match p {
             MoveProblem::Unredirected { file, .. } | MoveProblem::LostPage { file, .. } => {
                 !named.contains(file)
             }
             _ => true,
         }));
-        out.notes.extend(notes);
+        out.notes.extend(derived.notes);
     }
     problems.extend(script_references(site, &moved, &out.renames));
     problems.extend(css_references(site, &out.renames));
-    let (notes, found) = mentions(site, &moved, &newly_drafted, &out.edits, &problems);
+    let (notes, found) = mentions(
+        site,
+        &moved,
+        &derived_urls,
+        &newly_drafted,
+        &out.edits,
+        &problems,
+    );
     out.notes.extend(notes);
     problems.extend(found);
     // Each edited file as planned; one reached through a symbolic link would be replaced by a plain file.
@@ -2632,11 +2641,13 @@ fn source_path_at(text: &str) -> &str {
 }
 
 /// Mentions of what moves where `mv` doesn't rewrite them, found by a plain search of the site's text files: a
-/// note for a page that keeps its previous address as an alias, a problem for anything else. What `edits` rewrite and
+/// note for a page that keeps its previous address as an alias, or a generated or numbered page whose address moves
+/// from the first of a pair of `derived` to the second, and a problem for anything else. What `edits` rewrite and
 /// places already reported in `problems` are left out.
 fn mentions(
     site: &Site,
     moved: &[Moved],
+    derived: &[(String, String)],
     newly_drafted: &HashSet<PathBuf>,
     edits: &[Edit],
     problems: &[MoveProblem],
@@ -2663,6 +2674,17 @@ fn mentions(
         }
         if aliased {
             needles.push((slashed(&m.source), slashed(&m.dest), true));
+        }
+    }
+    // A generated or numbered page has no source of its own to name, and any redirect from its previous address
+    // comes from the file that makes it.
+    for (prev, url) in derived {
+        for base in &bases {
+            needles.push((
+                format!("{base}{}", prev.trim_start_matches('/')),
+                format!("{base}{}", url.trim_start_matches('/')),
+                true,
+            ));
         }
     }
     needles.sort();
@@ -3147,7 +3169,7 @@ struct CollectionsAfter<'a> {
 /// What checking the site as it would be after the move finds that the site doesn't have now: the errors of the
 /// build's collision and redirect checks and of making the pages of `generate` and `paginate` files, a problem for
 /// each file whose pages would lose an address, and a note for each paginated file whose numbered pages move with no
-/// redirect.
+/// redirect, and the previous and new address of each generated or numbered page whose address the move changes.
 fn moved_site_errors(
     site: &Site,
     moved: &[Moved],
@@ -3155,10 +3177,10 @@ fn moved_site_errors(
     drafted: &HashMap<PathBuf, bool>,
     renames: &[(PathBuf, PathBuf)],
     collections: Option<CollectionsAfter>,
-) -> (Vec<Error>, Vec<MoveProblem>, Vec<Note>) {
+) -> (Vec<Error>, Derived) {
     let root = site.root.as_path();
     let Ok(mut after) = Site::load(root) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Derived::default());
     };
     // The pages made from a file are made again from its own page once that is placed, as the next load makes them,
     // whenever the site has a file that makes pages before or after the move, even one that makes none now, such as a
@@ -3289,8 +3311,17 @@ fn moved_site_errors(
             new_errors.push(e);
         }
     }
-    let (problems, notes) = derived_after(site, &after, renames, &new_errors);
-    (new_errors, problems, notes)
+    let derived = derived_after(site, &after, renames, &new_errors);
+    (new_errors, derived)
+}
+
+/// What `derived_after` finds.
+#[derive(Default)]
+struct Derived {
+    problems: Vec<MoveProblem>,
+    notes: Vec<Note>,
+    /// The previous and new address of each generated or numbered page whose address changes.
+    urls: Vec<(String, String)>,
 }
 
 /// A problem for each file of `site` whose pages, in `after`, the site after `renames`, lose an address they have
@@ -3300,13 +3331,13 @@ fn moved_site_errors(
 /// errors, say why. A numbered page under a file's own `paginate.address` takes no redirects, as the build gives it
 /// none, so its file gets a note listing each such page's previous and new address instead; one that `after` doesn't
 /// have is one the list no longer fills, as removing an item would leave it, and gets a note only when it has
-/// redirects, which go with it.
+/// redirects, which go with it. It also gives the previous and new address of each page whose address changes.
 fn derived_after(
     site: &Site,
     after: &Site,
     renames: &[(PathBuf, PathBuf)],
     errors: &[Error],
-) -> (Vec<MoveProblem>, Vec<Note>) {
+) -> Derived {
     let root = site.root.as_path();
     let made_after: HashMap<PageKeyRef<'_>, &Page> = after
         .pages
@@ -3330,6 +3361,7 @@ fn derived_after(
     let mut unnumbered: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
     // A note for each numbered page that is no longer made whose redirects go with it.
     let mut gone: Vec<Note> = Vec::new();
+    let mut urls: Vec<(String, String)> = Vec::new();
     let mut out: Vec<MoveProblem> = Vec::new();
     for page in site.pages.iter().filter(|p| p.is_derived()) {
         if reported.contains(page.source.as_path()) {
@@ -3392,6 +3424,9 @@ fn derived_after(
             }
             continue;
         };
+        if page.route.url != now.route.url {
+            urls.push((page.route.url.clone(), now.route.url.clone()));
+        }
         let reaches = |address: &str| {
             let file = route_for_address(address).file;
             same_file(&file, &now.route.file)
@@ -3462,7 +3497,11 @@ fn derived_after(
         })
         .chain(gone)
         .collect();
-    (out, notes)
+    Derived {
+        problems: out,
+        notes,
+        urls,
+    }
 }
 
 /// Where `path` (relative to the root) is after `renames`, each of which carries what's under it.

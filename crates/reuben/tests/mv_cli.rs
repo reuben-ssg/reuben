@@ -322,3 +322,33 @@ fn a_dry_run_lists_each_replaced_address_pattern() {
          dry run: nothing was changed\n"
     );
 }
+
+#[test]
+fn a_dry_run_notes_text_naming_a_generated_page_that_moves() {
+    let tmp = site(&[
+        ("content/index.md", &fm("See /team/alice/ now\n")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: \"/:path/:slug/\"\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/team",
+            "content/people",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert!(
+        stdout.contains(
+            "note: content/index.md:4: mentions `/team/alice/`, which moves to `/people/alice/`\n"
+        ),
+        "{stdout}"
+    );
+}
