@@ -882,6 +882,50 @@ fn a_page_changing_its_urls_changes_only_its_own() {
     );
 }
 
+/// `pager` is a constant, so adding a key to it, or to an item in it, is an error; a copy takes one.
+#[test]
+fn adding_a_key_to_the_pager_is_an_error() {
+    for adds in ["pager.extra = 1", "pager.items[0].extra = 1"] {
+        let layout = format!("{{{{ {adds}; \"\" }}}}\n{{{{ content }}}}");
+        let tmp = site_with(
+            &[
+                ("layouts/list.html", &layout),
+                (
+                    "content/blog/index.md",
+                    &list("collections.blog", 10, "layout: list"),
+                ),
+            ],
+            &posts(15),
+        );
+        let errors = build(&tmp).unwrap_err().errors;
+        assert_eq!(errors.len(), 1, "{adds}: {errors:#?}");
+        let ErrorKind::Script(e) = &errors[0].kind else {
+            panic!("{adds}: {errors:?}")
+        };
+        assert!(
+            e.message.starts_with("Cannot modify constant pager;")
+                && e.message.contains("`let copy = pager; copy.key = 1;`"),
+            "{adds}: {}",
+            e.message
+        );
+    }
+    let layout =
+        "{{ let p = pager; p.extra = p.number; p.extra }}|{{ `${pager.extra}` }}\n{{ content }}";
+    let tmp = site_with(
+        &[
+            ("layouts/list.html", layout),
+            (
+                "content/blog/index.md",
+                &list("collections.blog", 10, "layout: list"),
+            ),
+        ],
+        &posts(15),
+    );
+    built(&tmp);
+    assert!(read(&tmp, "blog/index.html").starts_with("1|\n"));
+    assert!(read(&tmp, "blog/page/2/index.html").starts_with("2|\n"));
+}
+
 #[test]
 fn a_layout_numbers_every_page_and_links_its_neighbours() {
     let tmp = site_with(
