@@ -1038,6 +1038,14 @@ fn made(label: &str, url: &str) -> MadePage {
     MadePage {
         label: label.into(),
         url: url.into(),
+        draft: false,
+    }
+}
+
+fn draft(label: &str, url: &str) -> MadePage {
+    MadePage {
+        draft: true,
+        ..made(label, url)
     }
 }
 
@@ -1075,6 +1083,7 @@ fn a_generate_file_lists_its_pages_and_explains_the_first() {
         Some(Made {
             kind: MadeKind::Generate,
             from: "data.team".into(),
+            items: Some(2),
             pages: vec![made("alice", "/team/alice/"), made("bob", "/team/bob/")],
         })
     );
@@ -1099,6 +1108,7 @@ fn a_generate_file_with_no_items_is_explained_itself() {
         Some(Made {
             kind: MadeKind::Generate,
             from: "data.team".into(),
+            items: Some(0),
             pages: Vec::new(),
         })
     );
@@ -1144,6 +1154,7 @@ fn a_paginated_file_lists_its_pages_and_explains_page_1() {
         Some(Made {
             kind: MadeKind::Paginate,
             from: "collections.blog".into(),
+            items: None,
             pages: vec![
                 made("1", "/blog/"),
                 made("2", "/blog/page/2/"),
@@ -1228,4 +1239,91 @@ fn a_draft_generated_page_is_explained_as_a_build_with_drafts_writes_it() {
     let ex = explain(&tmp, "/team/b/");
     assert_eq!(entry(&ex, "page.collection").value, "\"\"");
     assert!(ex.entries.iter().all(|e| e.name != "collections.team"));
+}
+
+#[test]
+fn the_home_page_url_never_finds_a_generator_without_trailing_slashes() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"S\"\ntrailing_slash = false\n"),
+        TEAM_DATA,
+        ("content/a/member.md", MEMBER),
+        ("content/index.md", POST),
+    ]);
+    let ex = explain(&tmp, "/");
+    assert_eq!(ex.page, tmp.path().join("content/index.md"));
+    assert_eq!(ex.made, None);
+}
+
+#[test]
+fn a_generate_file_lists_its_pages_in_slug_order_and_counts_its_items() {
+    let tmp = site(&[
+        (
+            "data/team.json",
+            r#"[{"name": "Zed"}, {"name": "Amy"}, {"nick": "no name"}]"#,
+        ),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  slug: name\n  title: name\n---\nm\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "team/member.md");
+    let made_by = ex.made.unwrap();
+    assert_eq!(made_by.items, Some(3));
+    assert_eq!(
+        made_by.pages,
+        vec![made("Amy", "/team/Amy/"), made("Zed", "/team/Zed/")]
+    );
+    assert_eq!(ex.url, "/team/Amy/");
+}
+
+#[test]
+fn a_generate_file_marks_draft_pages_and_explains_the_first_a_build_writes() {
+    let tmp = site(&[
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /team/:slug/\n---\n{{ item.title }}\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ndraft: true\n---\nA\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB\n"),
+    ]);
+    let ex = explain(&tmp, "content/team/member.md");
+    let made_by = ex.made.as_ref().unwrap();
+    assert_eq!(made_by.items, Some(2));
+    assert_eq!(
+        made_by.pages,
+        vec![draft("a", "/team/a/"), made("b", "/team/b/")]
+    );
+    assert_eq!(ex.url, "/team/b/");
+    assert_eq!(entry(&ex, "page.slug").value, "\"b\"");
+}
+
+#[test]
+fn a_generate_file_whose_pages_are_all_drafts_explains_the_first() {
+    let tmp = site(&[
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /team/:slug/\n---\n{{ item.title }}\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ndraft: true\n---\nA\n"),
+    ]);
+    let ex = explain(&tmp, "content/team/member.md");
+    assert_eq!(ex.made.unwrap().pages, vec![draft("a", "/team/a/")]);
+    assert_eq!(ex.url, "/team/a/");
+}
+
+#[test]
+fn a_paginated_file_marks_the_pages_only_drafts_fill() {
+    let mut files = blog(1);
+    files[3].1 = "---\ntitle: P2\ndate: 2026-01-03\ndraft: true\n---\nBody.\n".into();
+    let tmp = site_owned(&files);
+    let ex = explain(&tmp, "content/blog/index.md");
+    assert_eq!(
+        ex.made.unwrap().pages,
+        vec![
+            made("1", "/blog/"),
+            made("2", "/blog/page/2/"),
+            draft("3", "/blog/page/3/"),
+        ]
+    );
+    assert_eq!(ex.url, "/blog/");
 }

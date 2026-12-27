@@ -58,7 +58,8 @@ Every such error in a site is reported in one run, beside any error in the file'
 `:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address`, `generate.address` or `generate.prev_address`, is an error saying so.
 `reuben mv` moves a paginated file, or a folder holding one, with its numbered pages, which follow page 1 to its new address and keep their previous ones as redirects under the default pagination address.
 It moves a `generate` file, or a folder holding one, when its pages keep their addresses, and refuses a move that would give a `generate` file's pages, or the numbered pages of a file with its own `paginate.address`, new addresses with no redirect from their previous ones.
-`reuben explain` of a `generate` file's path lists each page it makes with its address, under a line naming its list, such as `content/team/member.md makes 2 pages from data.team:`, then explains its first page; a file with no items says it makes no pages and is explained itself, with no address after its name.
+`reuben explain` of a `generate` file's path lists each page it makes with its address, under a line naming its list, such as `content/team/member.md makes 2 pages from data.team:`, then explains the first of them a build without drafts writes; a file with no items says it makes no pages and is explained itself, with no address after its name.
+`reuben explain` of a `generate` or paginated file's path marks each page only `reuben build --drafts` writes with `(draft)` and counts those apart, as in `makes 2 pages (1 more with --drafts)`, and a `generate` file whose items don't all make a page says how many items its list has, as in `from 3 items in data.team`.
 `reuben explain` of a paginated file's path lists each numbered page with its address, such as `page 2  /blog/page/2/`, then explains page 1.
 `reuben explain` of a generated or numbered page's address explains that page, and `reuben explain /` is the home page even beside a `generate` file whose folder sorts before it.
 `reuben explain` shows an error on one item or numbered page only for that page, and an error on an item that makes no page, such as one with no title, when the file is explained by its path.
@@ -108,7 +109,7 @@ A script that adds a key to `data`, which Rhai allows on a constant, gets its ow
 `site::Page::redirects` on a numbered page holds the redirects to that page alone, from its file's aliases and previous address.
 `site::PageRedirects::prev` and `prev_unknown` are lists, `Box<[Box<str>]>`, empty for none, so a generated page holds one previous address, or one reason it has none, per `generate.prev_address` pattern; a page's own `prev_address` gives at most one (breaking).
 `mv::MoveProblem` gains `Unredirected`, a file whose pages a move would give new addresses with no redirect from their previous ones (breaking for exhaustive matches).
-`explain::Explanation` gains `made`, the pages a `generate` or `paginate` file makes as an `explain::Made` of `explain::MadePage`s, with an `explain::MadeKind`, so struct literals no longer compile; `Site::explain` of a `generate` file's path explains its first page.
+`explain::Explanation` gains `made`, the pages a `generate` or `paginate` file makes as an `explain::Made` of `explain::MadePage`s, with an `explain::MadeKind`, a `generate` file's item count and whether each page is a draft, so struct literals no longer compile; `Site::explain` of a `generate` file's path explains the first of its pages a build without drafts writes.
 `Site::find_page` by URL no longer finds a `generate` file, whose route is empty, so `/` is the home page (breaking).
 
 ## 0.7.1 (2026-12-25)

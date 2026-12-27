@@ -241,11 +241,22 @@ pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
     out
 }
 
-/// The pages a `generate` or `paginate` file makes, one per line with its address, then a blank line.
+/// The pages a `generate` or `paginate` file makes, one per line with its address, then a blank line. A page only
+/// `--drafts` builds is marked, and counted apart.
 fn render_made(made: &Made, file: &str) -> String {
     let count = made.pages.len();
+    let of = match made.items {
+        Some(items) if items != count => {
+            format!(
+                "{items} {} in {}",
+                if items == 1 { "item" } else { "items" },
+                made.from
+            )
+        }
+        _ => made.from.clone(),
+    };
     if count == 0 {
-        return format!("{file} makes no pages from {}\n\n", made.from);
+        return format!("{file} makes no pages from {of}\n\n");
     }
     let labels: Vec<String> = made
         .pages
@@ -256,10 +267,17 @@ fn render_made(made: &Made, file: &str) -> String {
         })
         .collect();
     let width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-    let noun = if count == 1 { "page" } else { "pages" };
-    let mut out = format!("{file} makes {count} {noun} from {}:\n", made.from);
+    let drafts = made.pages.iter().filter(|p| p.draft).count();
+    let built = count - drafts;
+    let noun = |n: usize| if n == 1 { "page" } else { "pages" };
+    let pages = match drafts {
+        0 => format!("{count} {}", noun(count)),
+        _ => format!("{built} {} ({drafts} more with --drafts)", noun(built)),
+    };
+    let mut out = format!("{file} makes {pages} from {of}:\n");
     for (label, page) in labels.iter().zip(&made.pages) {
-        out += &format!("  {label:<width$}  {}\n", page.url);
+        let mark = if page.draft { "  (draft)" } else { "" };
+        out += &format!("  {label:<width$}  {}{mark}\n", page.url);
     }
     out + "\n"
 }
@@ -462,10 +480,12 @@ mod tests {
         let page = |label: &str, url: &str| MadePage {
             label: label.into(),
             url: url.into(),
+            draft: false,
         };
         let generate = Made {
             kind: MadeKind::Generate,
             from: "data.team".into(),
+            items: None,
             pages: vec![page("al", "/team/al/"), page("bobby", "/team/bobby/")],
         };
         assert_eq!(
@@ -481,6 +501,7 @@ mod tests {
         let one = Made {
             kind: MadeKind::Generate,
             from: "data.team".into(),
+            items: None,
             pages: vec![page("al", "/team/al/")],
         };
         assert!(
@@ -490,6 +511,7 @@ mod tests {
         let none = Made {
             kind: MadeKind::Generate,
             from: "data.team".into(),
+            items: None,
             pages: Vec::new(),
         };
         assert_eq!(
@@ -503,6 +525,7 @@ mod tests {
         let paginate = Made {
             kind: MadeKind::Paginate,
             from: "collections.blog".into(),
+            items: None,
             pages: (1..=10)
                 .map(|n| page(&n.to_string(), &format!("/blog/{n}/")))
                 .collect(),
@@ -518,6 +541,40 @@ mod tests {
         assert!(
             rendered.contains("\n  page 10  /blog/10/\n\n"),
             "{rendered}"
+        );
+
+        // Items that make no page, and pages only `--drafts` builds, are counted apart.
+        let drafts = Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            items: Some(4),
+            pages: vec![
+                MadePage {
+                    draft: true,
+                    ..page("al", "/team/al/")
+                },
+                page("bobby", "/team/bobby/"),
+                page("cy", "/team/cy/"),
+            ],
+        };
+        assert!(
+            render_explanation(&explained(drafts, "/team/bobby/"), Path::new("/site")).starts_with(
+                "content/team/member.md makes 2 pages (1 more with --drafts) from 4 items in data.team:\n\
+                 \x20 al     /team/al/  (draft)\n\
+                 \x20 bobby  /team/bobby/\n\
+                 \x20 cy     /team/cy/\n\
+                 \n"
+            )
+        );
+        let none = Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            items: Some(1),
+            pages: Vec::new(),
+        };
+        assert!(
+            render_explanation(&explained(none, ""), Path::new("/site"))
+                .starts_with("content/team/member.md makes no pages from 1 item in data.team\n")
         );
     }
 

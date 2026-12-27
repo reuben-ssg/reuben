@@ -89,7 +89,11 @@ pub struct Made {
     pub kind: MadeKind,
     /// The list the pages come from, as written: `data.team` or `collections.blog`.
     pub from: String,
-    /// In the order the build lists them: a `generate` file's in slug order, a paginated file's by number.
+    /// How many items a `generate` file's list has, drafts included, which is more than its pages when an item
+    /// makes none; `None` for a paginated file.
+    pub items: Option<usize>,
+    /// In the order the build lists them, drafts included: a `generate` file's in slug order, a paginated file's by
+    /// number.
     pub pages: Vec<MadePage>,
 }
 
@@ -106,6 +110,8 @@ pub struct MadePage {
     /// The item's slug for a `generate` file, the page's number for a paginated one.
     pub label: String,
     pub url: String,
+    /// Written only by `reuben build --drafts`.
+    pub draft: bool,
 }
 
 const VALUE_WIDTH: usize = 60;
@@ -116,8 +122,8 @@ const COMPUTED: [&str; 6] = ["url", "path", "slug", "collection", "collections",
 impl Site {
     /// `page` is a source path (`content/blog/x.md`), a path under `content/` (`blog/x.md`) or a URL (`/blog/x/`).
     ///
-    /// A `generate` file named by its path is explained as its first page, and as itself when it makes none; a
-    /// paginated file as its page 1. Either way [`Explanation::made`] lists the file's pages. A page is explained in
+    /// A `generate` file named by its path is explained as the first of its pages a build without drafts writes, or
+    /// as its first page when only drafts make them, and as itself when it makes none; a paginated file as its page 1. Either way [`Explanation::made`] lists the file's pages. A page is explained in
     /// the build that writes it: a draft as `reuben build --drafts` would, any other page as a build without drafts.
     pub fn explain(&self, page: &str) -> Result<Explanation, Vec<Error>> {
         let Some(file) = self.find_page(page) else {
@@ -127,11 +133,14 @@ impl Site {
         let by_path = !query.strip_prefix("./").unwrap_or(query).starts_with('/');
         let made = by_path.then(|| self.made_by(file)).flatten();
         let found = match &file.generator {
-            Some(_) => self
-                .pages
-                .iter()
-                .find(|p| p.source == file.source && p.instance.is_some())
-                .unwrap_or(file),
+            Some(_) => {
+                let mut made = self
+                    .pages
+                    .iter()
+                    .filter(|p| p.source == file.source && p.instance.is_some());
+                let first = made.clone().next();
+                made.find(|p| !p.draft_excluded).or(first).unwrap_or(file)
+            }
             None => file,
         };
         let mut texts = Texts::default();
@@ -304,9 +313,13 @@ impl Site {
 
     /// What a `generate` or `paginate` file makes; `None` for any other page.
     fn made_by(&self, file: &Page) -> Option<Made> {
-        let (kind, from) = match (&file.generator, &file.paginate) {
-            (Some(spec), _) => (MadeKind::Generate, spec.from.to_string()),
-            (None, Some(spec)) => (MadeKind::Paginate, spec.from.to_string()),
+        let (kind, from, items) = match (&file.generator, &file.paginate) {
+            (Some(spec), _) => (
+                MadeKind::Generate,
+                spec.from.to_string(),
+                Some(self.item_count(&spec.from)),
+            ),
+            (None, Some(spec)) => (MadeKind::Paginate, spec.from.to_string(), None),
             (None, None) => return None,
         };
         let pages = self
@@ -321,16 +334,51 @@ impl Site {
                 Some(MadePage {
                     label,
                     url: p.route.url.clone(),
+                    draft: p.draft_excluded,
                 })
             })
             .collect();
-        Some(Made { kind, from, pages })
+        Some(Made {
+            kind,
+            from,
+            items,
+            pages,
+        })
+    }
+
+    /// How many items a `generate` file's list has, drafts included, as the load expanded it: a list that can't be
+    /// read has none.
+    fn item_count(&self, from: &crate::frontmatter::Source) -> usize {
+        use crate::frontmatter::Source;
+        match from {
+            Source::Data(keys) => {
+                let mut count = 0;
+                let _ = crate::generate::with_list(keys, &self.data, |items| count = items.len());
+                count
+            }
+            // The load expands each file from the pages as loaded, so the pages other files make are no members.
+            Source::Collection(name) => {
+                crate::generate::collection(name, &self.pages, &self.collections).map_or(
+                    0,
+                    |members| {
+                        members
+                            .iter()
+                            .filter(|p| {
+                                p.instance.is_none()
+                                    && p.pager.as_ref().is_none_or(|pager| pager.number.get() == 1)
+                            })
+                            .count()
+                    },
+                )
+            }
+        }
     }
 
     /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the modules it binds,
     /// the shared modules and includes, and the data. Errors in other pages and static files don't, nor do those on
     /// another page built from the same file. An error on an item or number that names no built page, such as an item
-    /// left out for a missing field, belongs to the file, so it is shown when the file is explained by its path.
+    /// left out for a missing field, belongs to the file, so it is shown when the file is explained by its path. An
+    /// error with no item or number is the file's own, as page 1's are, so it is shown on every page of the file.
     fn errors_for(&self, page: &Page, file_explained: bool) -> Vec<Error> {
         let content = self.root.join("content");
         let rel_dir = page.rel.parent().unwrap_or(Path::new(""));
