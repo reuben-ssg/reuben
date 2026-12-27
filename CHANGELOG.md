@@ -75,8 +75,13 @@ It moves a `generate` file, or a folder holding one, when its pages keep their a
 
 ### Performance
 
-Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
-A script that adds a key to `data`, which Rhai allows on a constant, gets its own copy first, so what it adds stays on its page as before.
+Each page's scope shares the site's `data` instead of copying it, unless `data` holds a function value, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+A script that adds a key to `data`, which Rhai allows on a constant, or that passes a method of `data` a function value it doesn't define itself, gets its own copy first, so what it writes stays on its page as before.
+
+### Fixed
+
+Includes no longer share one `site` and `data` across the whole build: what one adds to them, which Rhai allows on a constant, stays in that include instead of reaching includes rendered after it.
+An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
 
 ### Library API
 
