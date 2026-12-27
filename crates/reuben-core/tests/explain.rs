@@ -1,7 +1,7 @@
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_core::ErrorKind;
-use reuben_core::explain::{Entry, Explanation, Source};
+use reuben_core::explain::{Entry, Explanation, Made, MadeKind, MadePage, Source};
 use reuben_core::site::{LoadOptions, Site};
 
 fn site(files: &[(&str, &str)]) -> TempDir {
@@ -1023,4 +1023,209 @@ fn script_names_follow_what_blocks_get() {
             ex.entries
         );
     }
+}
+
+// ----- `generate` and `paginate` files and their pages -----
+
+const TEAM_DATA: (&str, &str) = (
+    "data/team.toml",
+    "[alice]\nname = \"Alice\"\n\n[bob]\nname = \"Bob\"\n",
+);
+
+const MEMBER: &str = "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n---\nmember\n";
+
+fn made(label: &str, url: &str) -> MadePage {
+    MadePage {
+        label: label.into(),
+        url: url.into(),
+    }
+}
+
+#[test]
+fn the_home_page_url_never_finds_a_generator() {
+    // `a/` sorts before `index.md`, and a generator's own route is empty.
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/a/member.md", MEMBER),
+        ("content/index.md", POST),
+    ]);
+    let ex = explain(&tmp, "/");
+    assert_eq!(ex.page, tmp.path().join("content/index.md"));
+    assert_eq!(ex.url, "/");
+    assert_eq!(ex.made, None);
+}
+
+#[test]
+fn a_generated_page_is_explained_by_its_url() {
+    let tmp = site(&[TEAM_DATA, ("content/team/member.md", MEMBER)]);
+    let ex = explain(&tmp, "/team/bob/");
+    assert_eq!(ex.page, tmp.path().join("content/team/member.md"));
+    assert_eq!(ex.url, "/team/bob/");
+    assert_eq!(ex.made, None);
+    assert_eq!(entry(&ex, "page.title").value, "\"Bob\"");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_generate_file_lists_its_pages_and_explains_the_first() {
+    let tmp = site(&[TEAM_DATA, ("content/team/member.md", MEMBER)]);
+    let ex = explain(&tmp, "content/team/member.md");
+    assert_eq!(
+        ex.made,
+        Some(Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            pages: vec![made("alice", "/team/alice/"), made("bob", "/team/bob/")],
+        })
+    );
+    assert_eq!(ex.page, tmp.path().join("content/team/member.md"));
+    assert_eq!(ex.url, "/team/alice/");
+    assert_eq!(entry(&ex, "page.title").value, "\"Alice\"");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_generate_file_with_no_items_is_explained_itself() {
+    let tmp = site(&[
+        ("data/team.toml", "# nobody yet\n"),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n---\n{{ item.name }}\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "team/member.md");
+    assert_eq!(
+        ex.made,
+        Some(Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            pages: Vec::new(),
+        })
+    );
+    assert_eq!(ex.url, "");
+    assert_eq!(entry(&ex, "page.title").value, "\"T\"");
+    // A generator is a pattern for pages, so it isn't rendered, and its body can't fail on the `item` it lacks.
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+fn blog(size: u32) -> Vec<(String, String)> {
+    let mut files = vec![(
+        "content/blog/index.md".to_string(),
+        format!(
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: {size}\n---\nlist\n"
+        ),
+    )];
+    for (n, date) in ["2026-01-01", "2026-01-02", "2026-01-03"]
+        .iter()
+        .enumerate()
+    {
+        files.push((
+            format!("content/blog/p{n}.md"),
+            format!("---\ntitle: P{n}\ndate: {date}\n---\nBody.\n"),
+        ));
+    }
+    files
+}
+
+fn site_owned(files: &[(String, String)]) -> TempDir {
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    site(&borrowed)
+}
+
+#[test]
+fn a_paginated_file_lists_its_pages_and_explains_page_1() {
+    let tmp = site_owned(&blog(1));
+    let ex = explain(&tmp, "content/blog/index.md");
+    assert_eq!(
+        ex.made,
+        Some(Made {
+            kind: MadeKind::Paginate,
+            from: "collections.blog".into(),
+            pages: vec![
+                made("1", "/blog/"),
+                made("2", "/blog/page/2/"),
+                made("3", "/blog/page/3/"),
+            ],
+        })
+    );
+    assert_eq!(ex.url, "/blog/");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+
+    // By its URL, page 1 is just a page.
+    assert_eq!(explain(&tmp, "/blog/").made, None);
+}
+
+#[test]
+fn a_numbered_page_is_explained_by_its_url() {
+    let tmp = site_owned(&blog(1));
+    let ex = explain(&tmp, "/blog/page/2/");
+    assert_eq!(ex.page, tmp.path().join("content/blog/index.md"));
+    assert_eq!(ex.url, "/blog/page/2/");
+    assert_eq!(ex.made, None);
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn an_item_error_is_shown_only_for_its_own_page_or_its_file() {
+    let tmp = site(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\nn = 1\n\n[bob]\nname = \"Bob\"\nn = \"x\"\n\n[carol]\nn = 3\n",
+        ),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n---\n{{ item.n * 2 }}\n",
+        ),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let shown = |ex: &Explanation| -> Vec<String> {
+        ex.errors
+            .iter()
+            .map(|e| format!("{}{}", reuben_core::error::Item::from(&e.instance), e.kind))
+            .collect()
+    };
+    let carol = |errors: &[String]| errors.iter().any(|e| e.contains("carol"));
+    let bob = |errors: &[String]| errors.iter().any(|e| e.contains("Function not found: *"));
+
+    // Carol has no `name`, so she has no page: her error is the file's, shown when the file is explained.
+    let file = shown(&site.explain("content/team/member.md").unwrap());
+    assert!(carol(&file), "{file:?}");
+    assert!(!bob(&file), "{file:?}");
+
+    let alice = shown(&site.explain("/team/alice/").unwrap());
+    assert!(alice.is_empty(), "{alice:?}");
+
+    // Bob's own page fails to render on his `n`.
+    let bobs = shown(&site.explain("/team/bob/").unwrap());
+    assert!(bob(&bobs), "{bobs:?}");
+    assert!(!carol(&bobs), "{bobs:?}");
+}
+
+#[test]
+fn a_draft_generated_page_is_explained_as_a_build_with_drafts_writes_it() {
+    let tmp = site(&[
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /team/:slug/\n---\n[{{ page.collection }}] {{ item.title }}\n",
+        ),
+        (
+            "content/team/lead.md",
+            "---\ntitle: Lead\ndraft: true\n---\nlead\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ndraft: true\n---\nA\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB\n"),
+    ]);
+    let ex = explain(&tmp, "/team/a/");
+    assert_eq!(entry(&ex, "page.collection").value, "\"team\"");
+    // The `team` collection exists only through the draft `lead.md`, as in `reuben build --drafts`.
+    assert_eq!(entry(&ex, "collections.team").value, "1 page");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+
+    // A page in a build without drafts sees that build's collections.
+    let ex = explain(&tmp, "/team/b/");
+    assert_eq!(entry(&ex, "page.collection").value, "\"\"");
+    assert!(ex.entries.iter().all(|e| e.name != "collections.team"));
 }

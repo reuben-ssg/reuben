@@ -2376,16 +2376,18 @@ impl Site {
     }
 
     /// The page a user means by a source path relative to the site root (`content/blog/x.md`), a path relative to
-    /// `content/` (`blog/x.md`) or a URL (`/blog/x/`). Drafts are found too.
+    /// `content/` (`blog/x.md`) or a URL (`/blog/x/`). Drafts are found too, and a URL finds the pages a `generate`
+    /// or `paginate` file makes; a path finds the file itself: a `generate` file, or a paginated file's page 1.
     pub fn find_page(&self, query: &str) -> Option<&Page> {
         let query = query.trim();
         let query = query.strip_prefix("./").unwrap_or(query);
         if query.starts_with('/') {
             let url = query.trim_end_matches('/');
-            return self
-                .pages
-                .iter()
-                .find(|p| p.route.url == query || p.route.url.trim_end_matches('/') == url);
+            // A generator has no address of its own: its empty route would otherwise match `/`.
+            return self.pages.iter().find(|p| {
+                p.generator.is_none()
+                    && (p.route.url == query || p.route.url.trim_end_matches('/') == url)
+            });
         }
         let joined = |p: &Path| {
             p.components()

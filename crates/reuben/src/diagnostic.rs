@@ -5,7 +5,7 @@ use std::path::Path;
 use reuben_core::check::Finding;
 use reuben_core::doc::Span;
 use reuben_core::error::Item;
-use reuben_core::explain::{Entry, Explanation, Source};
+use reuben_core::explain::{Entry, Explanation, Made, MadeKind, Source};
 use reuben_core::script::Frame;
 use reuben_core::site::PageKey;
 use reuben_core::{Error, ErrorKind};
@@ -180,8 +180,8 @@ pub fn render_finding(finding: &Finding, source: Option<&str>, root: &Path) -> S
     out
 }
 
-/// The page, a blank line, then one row per name: name, value and where it was set, in aligned columns.
-/// Files are named relative to the site `root`.
+/// For a `generate` or `paginate` file, the pages it makes; then the page, a blank line, and one row per name: name,
+/// value and where it was set, in aligned columns. Files are named relative to the site `root`.
 pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
     let relative = |file: &Path| shown(file, root);
     let origin = |source: &Source| match source {
@@ -219,7 +219,17 @@ pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
             .unwrap_or(0)
     };
     let (names, values) = (width(|e| &e.name), width(|e| &e.value));
-    let mut out = format!("{} ({})\n\n", relative(&explanation.page), explanation.url);
+    let file = relative(&explanation.page);
+    let mut out = explanation
+        .made
+        .as_ref()
+        .map_or_else(String::new, |made| render_made(made, &file));
+    // A `generate` file that makes no pages is explained itself, and has no address.
+    if explanation.url.is_empty() {
+        out += &format!("{file}\n\n");
+    } else {
+        out += &format!("{file} ({})\n\n", explanation.url);
+    }
     for e in &explanation.entries {
         out += &format!(
             "{:<names$}  {:<values$}  {}\n",
@@ -229,6 +239,29 @@ pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
         );
     }
     out
+}
+
+/// The pages a `generate` or `paginate` file makes, one per line with its address, then a blank line.
+fn render_made(made: &Made, file: &str) -> String {
+    let count = made.pages.len();
+    if count == 0 {
+        return format!("{file} makes no pages from {}\n\n", made.from);
+    }
+    let labels: Vec<String> = made
+        .pages
+        .iter()
+        .map(|p| match made.kind {
+            MadeKind::Generate => p.label.clone(),
+            MadeKind::Paginate => format!("page {}", p.label),
+        })
+        .collect();
+    let width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+    let noun = if count == 1 { "page" } else { "pages" };
+    let mut out = format!("{file} makes {count} {noun} from {}:\n", made.from);
+    for (label, page) in labels.iter().zip(&made.pages) {
+        out += &format!("  {label:<width$}  {}\n", page.url);
+    }
+    out + "\n"
 }
 
 fn plain(error: &Error, root: &Path) -> String {
@@ -244,6 +277,7 @@ fn plain(error: &Error, root: &Path) -> String {
 mod tests {
     use super::*;
     use reuben_core::doc::Span;
+    use reuben_core::explain::MadePage;
     use reuben_core::script::{Frame, ScriptError};
     use reuben_core::site::InstanceId;
 
@@ -370,6 +404,7 @@ mod tests {
         let explanation = Explanation {
             page: "/site/content/a.md".into(),
             url: "/a/".into(),
+            made: None,
             entries: vec![
                 entry(
                     "page.x",
@@ -408,6 +443,81 @@ mod tests {
              collections.blog  2 pages  collection blog\n\
              helpers           raw      built-in\n\
              data.d            #{}      /elsewhere/d.json\n"
+        );
+    }
+
+    #[test]
+    fn renders_the_pages_a_file_makes_before_its_header() {
+        let explained = |made: Made, url: &str| Explanation {
+            page: "/site/content/team/member.md".into(),
+            url: url.into(),
+            made: Some(made),
+            entries: vec![Entry {
+                name: "page.title".into(),
+                value: "\"T\"".into(),
+                source: Source::Computed,
+            }],
+            errors: Vec::new(),
+        };
+        let page = |label: &str, url: &str| MadePage {
+            label: label.into(),
+            url: url.into(),
+        };
+        let generate = Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            pages: vec![page("al", "/team/al/"), page("bobby", "/team/bobby/")],
+        };
+        assert_eq!(
+            render_explanation(&explained(generate, "/team/al/"), Path::new("/site")),
+            "content/team/member.md makes 2 pages from data.team:\n\
+             \x20 al     /team/al/\n\
+             \x20 bobby  /team/bobby/\n\
+             \n\
+             content/team/member.md (/team/al/)\n\
+             \n\
+             page.title  \"T\"  computed\n"
+        );
+        let one = Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            pages: vec![page("al", "/team/al/")],
+        };
+        assert!(
+            render_explanation(&explained(one, "/team/al/"), Path::new("/site"))
+                .starts_with("content/team/member.md makes 1 page from data.team:\n")
+        );
+        let none = Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            pages: Vec::new(),
+        };
+        assert_eq!(
+            render_explanation(&explained(none, ""), Path::new("/site")),
+            "content/team/member.md makes no pages from data.team\n\
+             \n\
+             content/team/member.md\n\
+             \n\
+             page.title  \"T\"  computed\n"
+        );
+        let paginate = Made {
+            kind: MadeKind::Paginate,
+            from: "collections.blog".into(),
+            pages: (1..=10)
+                .map(|n| page(&n.to_string(), &format!("/blog/{n}/")))
+                .collect(),
+        };
+        let rendered = render_explanation(&explained(paginate, "/blog/1/"), Path::new("/site"));
+        assert!(
+            rendered.starts_with(
+                "content/team/member.md makes 10 pages from collections.blog:\n\
+                 \x20 page 1   /blog/1/\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("\n  page 10  /blog/10/\n\n"),
+            "{rendered}"
         );
     }
 

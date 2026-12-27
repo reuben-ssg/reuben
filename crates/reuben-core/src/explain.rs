@@ -18,7 +18,7 @@ use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
 use crate::script::modules::watch_failed_modules;
 use crate::script::{IMPORTS_VAR, MODULES_VAR, SIDECAR_FNS_VAR, helpers, with_link_context};
-use crate::site::{Page, Site, shared_dirs};
+use crate::site::{InstanceId, Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,10 +71,39 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct Explanation {
     pub page: PathBuf,
+    /// The explained page's address; empty for a `generate` file that makes no pages, which is explained itself.
     pub url: String,
+    /// What a `generate` or `paginate` file makes, when it was named by its path; `None` for a page named by its URL
+    /// and for any other file.
+    pub made: Option<Made>,
     pub entries: Vec<Entry>,
     /// Errors in the page, its sidecar and folder scripts, its `_dir.toml` files, the includes and the data.
     pub errors: Vec<Error>,
+}
+
+/// The pages a `generate` or `paginate` file makes. The first is the one explained, when there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub kind: MadeKind,
+    /// The list the pages come from, as written: `data.team` or `collections.blog`.
+    pub from: String,
+    /// In the order the build lists them: a `generate` file's in slug order, a paginated file's by number.
+    pub pages: Vec<MadePage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MadeKind {
+    /// One page per item.
+    Generate,
+    /// The file's list split over numbered pages.
+    Paginate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MadePage {
+    /// The item's slug for a `generate` file, the page's number for a paginated one.
+    pub label: String,
+    pub url: String,
 }
 
 const VALUE_WIDTH: usize = 60;
@@ -84,12 +113,27 @@ const COMPUTED: [&str; 6] = ["url", "path", "slug", "collection", "collections",
 
 impl Site {
     /// `page` is a source path (`content/blog/x.md`), a path under `content/` (`blog/x.md`) or a URL (`/blog/x/`).
+    ///
+    /// A `generate` file named by its path is explained as its first page, and as itself when it makes none; a
+    /// paginated file as its page 1. Either way [`Explanation::made`] lists the file's pages. A page is explained in
+    /// the build that writes it: a draft as `reuben build --drafts` would, any other page as a build without drafts.
     pub fn explain(&self, page: &str) -> Result<Explanation, Vec<Error>> {
-        let Some(found) = self.find_page(page) else {
+        let Some(file) = self.find_page(page) else {
             return Err(self.not_found(page));
         };
+        let query = page.trim();
+        let by_path = !query.strip_prefix("./").unwrap_or(query).starts_with('/');
+        let made = by_path.then(|| self.made_by(file)).flatten();
+        let found = match &file.generator {
+            Some(_) => self
+                .pages
+                .iter()
+                .find(|p| p.source == file.source && p.instance.is_some())
+                .unwrap_or(file),
+            None => file,
+        };
         let mut texts = Texts::default();
-        let mut errors = self.errors_for(found);
+        let mut errors = self.errors_for(found, by_path);
         let mut entries = Vec::new();
 
         match page::page_map(found, &self.config, &self.pre_block(found).toc) {
@@ -99,9 +143,15 @@ impl Site {
         self.site_entries(&mut texts, &mut entries);
         self.data_entries(&mut entries);
 
-        let visible: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
+        // The pages of the build that writes this one, as `render_into` takes them.
+        let drafts = found.draft_excluded;
+        let built: Vec<&Page> = self
+            .pages
+            .iter()
+            .filter(|p| p.generator.is_none() && (drafts || !p.draft_excluded))
+            .collect();
         let (collections, _, items) = collections::build_reusing(
-            &visible,
+            &built,
             &self.collections,
             &self.config,
             self.collections_named,
@@ -124,16 +174,19 @@ impl Site {
         self.script_rows(found, &mut entries);
 
         // A page that binds a broken module or runs a broken folder script would only fail on its account, as
-        // `render_page` skips it.
-        if !self.binds_failed_module(found) && !self.runs_failed_script(found) {
-            let index = Arc::new(self.page_index(found.draft_excluded));
+        // `render_page` skips it. A generator is a pattern for pages, which the build never renders.
+        if found.generator.is_none()
+            && !self.binds_failed_module(found)
+            && !self.runs_failed_script(found)
+        {
+            let index = Arc::new(self.page_index(drafts));
             let scopes = SiteScopes {
                 site: &self.site_map,
                 data: &self.data.value,
                 collections: &collections,
                 pages: &index,
                 items: &items,
-                drafts: found.draft_excluded,
+                drafts,
             };
             let assets = self.asset_map(true);
             let (built, reached_failed) = watch_failed_modules(|| {
@@ -175,6 +228,7 @@ impl Site {
         Ok(Explanation {
             page: found.source.clone(),
             url: found.route.url.clone(),
+            made,
             entries,
             errors,
         })
@@ -241,9 +295,36 @@ impl Site {
         errors
     }
 
+    /// What a `generate` or `paginate` file makes; `None` for any other page.
+    fn made_by(&self, file: &Page) -> Option<Made> {
+        let (kind, from) = match (&file.generator, &file.paginate) {
+            (Some(spec), _) => (MadeKind::Generate, spec.from.to_string()),
+            (None, Some(spec)) => (MadeKind::Paginate, spec.from.to_string()),
+            (None, None) => return None,
+        };
+        let pages = self
+            .pages
+            .iter()
+            .filter(|p| p.source == file.source)
+            .filter_map(|p| {
+                let label = match kind {
+                    MadeKind::Generate => p.instance.as_ref()?.slug.to_string(),
+                    MadeKind::Paginate => p.pager.as_ref()?.number.to_string(),
+                };
+                Some(MadePage {
+                    label,
+                    url: p.route.url.clone(),
+                })
+            })
+            .collect();
+        Some(Made { kind, from, pages })
+    }
+
     /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the modules it binds,
-    /// the shared modules and includes, and the data. Errors in other pages and static files don't.
-    fn errors_for(&self, page: &Page) -> Vec<Error> {
+    /// the shared modules and includes, and the data. Errors in other pages and static files don't, nor do those on
+    /// another page built from the same file. An error on an item or number that names no built page, such as an item
+    /// left out for a missing field, belongs to the file, so it is shown when the file is explained by its path.
+    fn errors_for(&self, page: &Page, file_explained: bool) -> Vec<Error> {
         let content = self.root.join("content");
         let rel_dir = page.rel.parent().unwrap_or(Path::new(""));
         let dir_files: Vec<PathBuf> = if page.from_static {
@@ -266,8 +347,21 @@ impl Site {
             .map(|b| registry.shown(&b.key))
             .collect();
         let data = self.root.join("data");
+        let own = page.key().instance;
+        let for_this_page = |e: &Error| {
+            let Some(instance) = e.instance.as_deref().map(InstanceId::borrowed) else {
+                return true;
+            };
+            Some(instance) == own
+                || (file_explained
+                    && !self
+                        .pages
+                        .iter()
+                        .any(|p| p.source == e.path && p.key().instance == Some(instance)))
+        };
         self.load_errors
             .iter()
+            .filter(|e| for_this_page(e))
             .filter(|e| {
                 e.path == page.source
                     || page.sidecar.as_ref() == Some(&e.path)
