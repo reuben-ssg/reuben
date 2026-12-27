@@ -474,7 +474,7 @@ impl Incremental {
         let previous = previous.and_then(|mut p| {
             outputs = p.outputs.take();
             let same = p.snapshot.config == config_hash
-                && p.snapshot.collections_named == site.collections_named
+                && p.snapshot.items_read == site.items_read
                 && p.snapshot.collections == defs_print(&site.collections)
                 && p.snapshot.code_files == code_files;
             same.then_some(p)
@@ -881,7 +881,7 @@ impl Incremental {
                 }
             }
         }
-        let items = if site.collections_named {
+        let items = if site.items_read.any() {
             changes::item_changes(&state.snapshot, site, &candidates, drafts)
         } else {
             ItemChanges::default()

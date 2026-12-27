@@ -152,7 +152,7 @@ pub fn render_finding(finding: &Finding, source: Option<&str>, root: &Path) -> S
             &kind,
             &finding.message,
             &finding.path,
-            Item::from(&finding.instance),
+            Item(finding.item()),
             span,
             source,
             root,
@@ -162,7 +162,7 @@ pub fn render_finding(finding: &Finding, source: Option<&str>, root: &Path) -> S
                 "{kind}: {}\n  --> {}{}",
                 finding.message,
                 shown(&finding.path, root),
-                Item::from(&finding.instance)
+                Item(finding.item())
             );
             if let Some((built, line)) = &finding.built {
                 out += &format!(" (built as {}, line {line})", shown(built, root));

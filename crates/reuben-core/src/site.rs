@@ -211,10 +211,21 @@ impl InstanceRef<'_> {
 }
 
 /// A [`PageKey`] borrowed from a page or another key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PageKeyRef<'a> {
     pub source: &'a Path,
     pub instance: Option<InstanceRef<'a>>,
+}
+
+/// Most pages are their file's only one, so a key without an instance hashes as its source alone, as a map keyed by
+/// source did.
+impl std::hash::Hash for PageKeyRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        if let Some(instance) = self.instance {
+            instance.hash(state);
+        }
+    }
 }
 
 impl PageKey {
@@ -465,9 +476,9 @@ pub struct Site {
     /// `generate` table. Links to the others resolve, so the file's own error isn't repeated on every page that links
     /// to it; a generator has no address of its own to resolve to.
     failed_markdown: Vec<(PathBuf, bool)>,
-    /// Some script may read `collections`, so members' summaries and tocs were parsed at load. See
+    /// Which collections' items a render can read, whose members' summaries and tocs were parsed at load. See
     /// [`collections_named`].
-    pub(crate) collections_named: bool,
+    pub(crate) items_read: collections::ItemsRead,
     /// The `site` scope variable, built once from the config.
     pub(crate) site_map: rhai::Map,
     /// Every collection, resolved from `[collections]` and the top-level folders of `content/`.
@@ -710,10 +721,11 @@ struct Merged<'a> {
     partial_pages: usize,
     /// Every page but the stylesheets that rendered, in merge order.
     entries: Vec<Entry<'a>>,
-    /// Only Markdown pages are anchor targets.
-    page_ids: HashMap<PageKeyRef<'a>, Arc<HashSet<String>>>,
+    /// Only Markdown pages are anchor targets. A list, made a map only if some link has a fragment, as most renders
+    /// look nothing up in it.
+    page_ids: Vec<(PageKeyRef<'a>, Arc<HashSet<String>>)>,
     /// Markdown pages whose ids weren't collected as they rendered.
-    unscanned: HashMap<PageKeyRef<'a>, &'a Page>,
+    unscanned: Vec<(PageKeyRef<'a>, &'a Page)>,
     /// HTML pages were written to staging as they rendered.
     staged: bool,
     /// `output` started as the last render's, where every reused page's entry already is.
@@ -761,8 +773,8 @@ impl<'a> Merged<'a> {
             },
             partial_pages: 0,
             entries: Vec::new(),
-            page_ids: HashMap::new(),
-            unscanned: HashMap::new(),
+            page_ids: Vec::new(),
+            unscanned: Vec::new(),
             staged,
             keep: site
                 .config
@@ -1082,29 +1094,24 @@ impl Site {
         // Only a script that names `collections` can read them, so without one the items go without and each page
         // is parsed only when it renders.
         // A generator over a collection gives each page its member's item, and a paginated file over one gives each
-        // page its members' items, which are built at render.
-        let collections_named = collections_named(root, &config, &pages, &engine)
-            || pages.iter().any(|p| {
-                let generated = p.generator.as_deref().map(|g| &g.from);
-                let paginated = p.paginate.as_deref().map(|s| &s.from);
-                generated
-                    .into_iter()
-                    .chain(paginated)
-                    .any(|from| matches!(from, frontmatter::Source::Collection(_)))
-            });
+        // page its members' items, which are built at render, so their members are parsed too, and only they when no
+        // script names `collections`.
+        let items_read = collections::ItemsRead::of_sources(
+            collections_named(root, &config, &pages, &engine),
+            &pages,
+            &collection_defs,
+        );
         // A reused page keeps the summary it was given, worked out from the same body under the same config, and
         // loses one that this load wouldn't give it.
-        if collections_named {
+        if items_read.any() || outcome.reused > 0 {
             let math = config.markdown.math;
             pages.par_iter_mut().for_each(|p| {
-                if collections::is_member(p) && p.pre_block.is_none() {
+                if !items_read.reads(p) {
+                    p.pre_block = None;
+                } else if p.pre_block.is_none() {
                     p.pre_block = Some(Arc::new(page::pre_block(p, math)));
                 }
             });
-        } else if outcome.reused > 0 {
-            for page in &mut pages {
-                page.pre_block = None;
-            }
         }
         // After the scans above, which the pages made here would only repeat, as they share their file's text.
         if pages
@@ -1136,7 +1143,7 @@ impl Site {
             script_names,
             failed_markdown,
             site_map: site_scope,
-            collections_named,
+            items_read,
             collections: Arc::new(collection_defs),
         };
         Ok((site, outcome))
@@ -1409,7 +1416,7 @@ impl Site {
         errors.append(&mut collision_errors);
         let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
-        let (collections, items) = if self.collections_named {
+        let (collections, items) = if self.items_read.any() {
             let prev = session
                 .and_then(|s| {
                     s.collections
@@ -1418,8 +1425,13 @@ impl Site {
                         .take()
                 })
                 .unwrap_or_default();
-            let (collections, mut collection_errors, built) =
-                collections::build_reusing(&pages, &self.collections, &self.config, true, prev);
+            let (collections, mut collection_errors, built) = collections::build_reusing(
+                &pages,
+                &self.collections,
+                &self.config,
+                &self.items_read,
+                prev,
+            );
             errors.append(&mut collection_errors);
             (collections, built)
         } else {
@@ -1437,7 +1449,7 @@ impl Site {
         );
         let scopes = page::SiteScopes {
             site: &self.site_map,
-            data: &self.data.value,
+            data: crate::script::PageData::new(&self.data.value),
             collections: &collections,
             pages: &index,
             items: &items,
@@ -1744,7 +1756,7 @@ impl Site {
             mut errors,
             partial_pages,
             entries,
-            mut page_ids,
+            page_ids,
             unscanned,
             mut extras,
             #[cfg(test)]
@@ -1920,6 +1932,15 @@ impl Site {
                 Err(msg) => errors.push(Error::new("reuben.toml", ErrorKind::Config(msg))),
             }
         }
+        let (mut page_ids, unscanned): (HashMap<_, _>, HashMap<_, _>) =
+            if entries.iter().any(|e| !e.anchors.is_empty()) {
+                (
+                    page_ids.into_iter().collect(),
+                    unscanned.into_iter().collect(),
+                )
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
         // The ids of a page whose HTML pass was skipped are collected now, and only if a link asks for one.
         // Scanned in parallel, then added in page order, so the errors don't depend on which thread finished first.
         let wanted: Vec<&Page> = entries
@@ -1969,7 +1990,7 @@ impl Site {
                     if missing && anchor.plain {
                         found.push(Finding {
                             path: e.page.source.clone(),
-                            instance: e.page.key().instance.map(InstanceRef::owned),
+                            instance: check::boxed_instance(e.page.key().instance),
                             location: Some(anchor.location),
                             rule: Rule::LinkTarget,
                             message: problem().to_string(),
@@ -2202,7 +2223,7 @@ impl Site {
         }
         // Kept only once every page has rendered, since a page generated from a member takes its item from these.
         if let Some(session) = session
-            && self.collections_named
+            && self.items_read.any()
         {
             *session
                 .collections
@@ -2275,10 +2296,10 @@ impl Site {
                     if page.kind == PageKind::Markdown {
                         match done.ids {
                             Some(ids) => {
-                                m.page_ids.insert(page.key(), ids);
+                                m.page_ids.push((page.key(), ids));
                             }
                             None => {
-                                m.unscanned.insert(page.key(), page);
+                                m.unscanned.push((page.key(), page));
                             }
                         }
                     }
@@ -2979,13 +3000,13 @@ impl Site {
             &pages,
             &self.collections,
             &self.config,
-            true,
+            &collections::ItemsRead::All,
             collections::Built::default(),
         );
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
             site: &self.site_map,
-            data: &self.data.value,
+            data: crate::script::PageData::new(&self.data.value),
             collections: &collections,
             pages: &index,
             items: &items,
@@ -5382,11 +5403,14 @@ mod tests {
                 format!("{} (item \"bob\") /team/bob/", member.display()),
             ]
         );
-        assert!(index.has_entries(&entries));
+        let kept = index.kept_entries();
+        assert!(index.has_entries(&kept));
         // A generated page that comes or goes is a change of the index.
-        assert!(!index.has_entries(&entries[..2]));
-        let mut moved = entries.clone();
-        moved[2].1.url = "/crew/bob/".into();
+        let mut gone = kept.clone();
+        gone.generated.pop();
+        assert!(!index.has_entries(&gone));
+        let mut moved = kept.clone();
+        moved.generated[1].1.url = "/crew/bob/".into();
         assert!(!index.has_entries(&moved));
         assert_eq!(
             index.plain_anchor("/team/bob/#top", "").map(|(key, _)| key),
@@ -5990,6 +6014,45 @@ mod tests {
         ]);
         render_site(reads.path()).unwrap();
         assert_eq!(items_built(reads.path()), 2);
+    }
+
+    /// A page made from a member reads only its own collection's items, so with no script naming `collections`, the
+    /// other collections' members are neither parsed early nor made into items.
+    #[test]
+    fn a_generator_over_a_collection_builds_only_that_collections_items() {
+        let page = |title: &str| {
+            format!("---\ntitle: {title}\n---\n# {title}\n\nonly-{title}-body text\n")
+        };
+        let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n---\n{{ item.summary }} {{ item.toc.len() }}\n";
+        let files = [
+            ("content/blog/a.md", page("A")),
+            ("content/blog/b.md", page("B")),
+            ("content/docs/c.md", page("C")),
+            ("content/cards.md", card.to_string()),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let tmp = site_dir(&files);
+        let site = Site::load(tmp.path()).unwrap();
+        let early: Vec<&Path> = site
+            .pages
+            .iter()
+            .filter(|p| p.pre_block.is_some())
+            .map(|p| p.rel.as_path())
+            .collect();
+        assert_eq!(early, [Path::new("blog/a.md"), Path::new("blog/b.md")]);
+        let (output, _) = render_site(tmp.path()).unwrap();
+        let mut built: Vec<PathBuf> = collections::ITEMS_BUILT
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.strip_prefix(tmp.path()).ok().map(Path::to_path_buf))
+            .collect();
+        built.sort();
+        built.dedup();
+        let blog = Path::new("content").join("blog");
+        assert_eq!(built, [blog.join("a.md"), blog.join("b.md")]);
+        let card = html_of(&output, "cards/a/index.html");
+        assert!(card.contains("only-A-body text 1"), "{card}");
     }
 
     #[test]

@@ -216,7 +216,6 @@ fn a_cache_from_before_pages_had_keys_starts_cold() {
     let cache = cache_dir(&root);
     let state = cache.join("state");
     let good = fs::read(&state).unwrap();
-    let content = root.join("content");
     let source = |key: &serde_json::Value| {
         assert_eq!(key["instance"], serde_json::Value::Null, "{key}");
         key["source"].clone()
@@ -241,10 +240,9 @@ fn a_cache_from_before_pages_had_keys_starts_cold() {
             })
             .collect();
         snapshot["pages"] = pages.into();
-        for entry in snapshot["index"].as_array_mut().unwrap() {
-            let at = PathBuf::from(source(&entry[0]).as_str().unwrap());
-            entry[0] = at.strip_prefix(&content).unwrap().to_str().unwrap().into();
-        }
+        assert_eq!(snapshot["index"]["generated"], serde_json::json!([]));
+        let index = snapshot["index"]["pages"].take();
+        snapshot["index"] = index;
     });
     fs::write(&state, shaped).unwrap();
     assert_cold(

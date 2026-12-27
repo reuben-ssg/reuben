@@ -17,7 +17,9 @@ use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
 use crate::script::modules::watch_failed_modules;
-use crate::script::{IMPORTS_VAR, MODULES_VAR, SIDECAR_FNS_VAR, helpers, with_link_context};
+use crate::script::{
+    IMPORTS_VAR, MODULES_VAR, SHARED_DATA_VAR, SIDECAR_FNS_VAR, helpers, with_link_context,
+};
 use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
@@ -104,7 +106,12 @@ impl Site {
             &visible,
             &self.collections,
             &self.config,
-            self.collections_named,
+            // Every collection is listed, so each is built in full, with the summaries and tocs a render can read.
+            &if self.items_read.any() {
+                collections::ItemsRead::All
+            } else {
+                collections::ItemsRead::None
+            },
             collections::Built::default(),
         );
         for (name, value) in &collections {
@@ -129,7 +136,7 @@ impl Site {
             let index = Arc::new(self.page_index(found.draft_excluded));
             let scopes = SiteScopes {
                 site: &self.site_map,
-                data: &self.data.value,
+                data: crate::script::PageData::new(&self.data.value),
                 collections: &collections,
                 pages: &index,
                 items: &items,
@@ -440,7 +447,10 @@ impl Site {
             4 + 2 * usize::from(page.instance.is_some()) + usize::from(page.pager.is_some());
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
         let set = scope.iter().skip(constants).filter(|(name, ..)| {
-            *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR
+            *name != MODULES_VAR
+                && *name != IMPORTS_VAR
+                && *name != SIDECAR_FNS_VAR
+                && *name != SHARED_DATA_VAR
         });
         for (name, _, value) in set {
             variables.retain(|(earlier, _)| *earlier != name);
