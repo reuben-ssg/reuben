@@ -33,8 +33,8 @@ A page that reads `item_key` also renders again when its key changes, as an arra
 
 ### Performance
 
-Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
-A script that adds a key to `data`, which Rhai allows on a constant, gets its own copy first, so what it adds stays on its page as before.
+Each page's scope shares the site's `data` instead of copying it, unless `data` holds a function value, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+A script that adds a key to `data`, which Rhai allows on a constant, or that passes a method of `data` a function value it doesn't define itself, gets its own copy first, so what it writes stays on its page as before.
 
 ### Library API
 

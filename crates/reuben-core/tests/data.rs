@@ -367,3 +367,140 @@ fn keys_a_layout_adds_to_data_stay_on_its_page() {
         }
     }
 }
+
+/// Each page's output, by path, rendered on one thread and on several, which must be the same.
+fn same_on_any_threads(tmp: &TempDir) -> Vec<(String, String)> {
+    let mut one = render_all(tmp, Some(1)).unwrap();
+    one.sort();
+    for jobs in [Some(3), None] {
+        let mut many = render_all(tmp, jobs).unwrap();
+        many.sort();
+        assert_eq!(one, many, "{jobs:?}");
+    }
+    one
+}
+
+/// `count` pages, each running `body`.
+fn pages_running(count: usize, body: &str) -> Vec<(String, String)> {
+    (0..count)
+        .map(|i| (format!("content/p{i:02}.md"), page(body)))
+        .collect()
+}
+
+fn with_files<'a>(
+    pages: &'a [(String, String)],
+    files: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    let mut all: Vec<_> = pages
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    all.extend_from_slice(files);
+    all
+}
+
+/// A page's output by path, or its errors as `path: message`, sorted.
+fn outcome(tmp: &TempDir, jobs: Option<usize>) -> Result<Vec<(String, String)>, Vec<String>> {
+    match render_all(tmp, jobs) {
+        Ok(mut pages) => {
+            pages.sort();
+            Ok(pages)
+        }
+        Err(errors) => {
+            let mut errors: Vec<_> = errors
+                .iter()
+                .map(|e| match &e.kind {
+                    ErrorKind::Script(s) => format!("{}: {}", e.path.display(), s.message),
+                    kind => format!("{}: {kind:?}", e.path.display()),
+                })
+                .collect();
+            errors.sort();
+            Err(errors)
+        }
+    }
+}
+
+/// A function value that isn't in a page's code, from a data script or a module, called with `this` bound into
+/// `data`: each page sees `data` as it was, whatever the threads, or every page fails the same way.
+#[test]
+fn functions_from_outside_a_page_reach_no_other_page_through_data() {
+    let crew = "[[people]]\nname = \"Ada\"\n\n[[people]]\nname = \"Lin\"\n";
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "{{ data.counter.bump() }}",
+            "data/counter.rhai",
+            "#{ n: 0, bump: || { this.n += 1; this.n } }",
+        ),
+        (
+            "{{ data.crew.people.map(m::marker()); \"\" }}",
+            "modules/m.rhai",
+            "fn marker() { || { this.seen = 1; this } }",
+        ),
+        (
+            "{{ let f = m::marker(); data.crew.people.map(f); \"\" }}",
+            "modules/m.rhai",
+            "fn marker() { || { this.seen = 1; this } }",
+        ),
+        (
+            "{{ fn each(f) { this.map(f) } data.crew.people.each(m::marker()); \"\" }}",
+            "modules/m.rhai",
+            "fn marker() { || { this.seen = 1; this } }",
+        ),
+    ];
+    let reads = "{{ `${data.counter.n}-${data.crew.people[0].seen}` }}\n";
+    for (call, file, text) in cases {
+        let mut pages = pages_running(8, reads);
+        pages[3].1 = page(&format!("{call}\n\n{reads}"));
+        let tmp = team_site(&with_files(
+            &pages,
+            &[
+                (file, text),
+                ("data/crew.toml", crew),
+                ("content/_dir.toml", "modules = [\"m\"]\n"),
+            ],
+        ));
+        let (other, text) = if file == "modules/m.rhai" {
+            ("data/counter.rhai", "#{ n: 0 }")
+        } else {
+            ("modules/m.rhai", "")
+        };
+        tmp.child(other).write_str(text).unwrap();
+        let one = outcome(&tmp, Some(1));
+        for jobs in [Some(3), None] {
+            assert_eq!(one, outcome(&tmp, jobs), "{call} {jobs:?}");
+        }
+        if let Ok(pages) = one {
+            for (path, html) in pages.iter().filter(|(path, _)| path != "p03/index.html") {
+                assert!(html.contains("<p>0-</p>"), "{call} {path}: {html}");
+            }
+        }
+    }
+}
+
+/// A `data` holding a function value is copied for every page, which still can't assign into it, and keeps what it
+/// adds to itself.
+#[test]
+fn data_holding_a_function_stays_constant_and_on_each_page() {
+    let reads = "{{ `${data.extra}${data.team.extra}` }}\n";
+    let mut pages = pages_running(6, reads);
+    pages[2].1 = page(&format!(
+        "{{{{ data.extra = 1; data.team.extra = 2; \"\" }}}}\n\n{reads}"
+    ));
+    let tmp = team_site(&with_files(&pages, &[("data/f.rhai", "#{ f: || 1 }")]));
+    for (path, html) in same_on_any_threads(&tmp) {
+        let want = if path == "p02/index.html" {
+            "<p>12</p>"
+        } else {
+            "<p></p>"
+        };
+        assert!(html.contains(want), "{path}: {html}");
+    }
+    tmp.child("content/p00.md")
+        .write_str(&page("{{ data.team.lead = \"X\"; \"\" }}\n"))
+        .unwrap();
+    let errors = render_all(&tmp, None).unwrap_err();
+    let ErrorKind::Script(e) = &errors[0].kind else {
+        panic!("{errors:?}")
+    };
+    assert!(e.message.contains("constant"), "{}", e.message);
+}
