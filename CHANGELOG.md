@@ -22,6 +22,7 @@ Every such error in a site is reported in one run, beside any error in the file'
 Each `generate.prev_address` pattern gives every generated page a redirect from the address the pattern gives it, read from its item as `generate.address` is, so `prev_address: /crew/:slug/` redirects `/crew/alice/` to `/team/alice/`.
 A pattern that gives a page its own address gives it no redirect, and one that can't be read for an item, such as `:year` on a page with no `date`, gives that page no redirect and a warning in every build naming the file, the item, the pattern and why, while the other items still redirect.
 Two items whose previous addresses meet, or an item's previous address that is another page's, is the usual redirect error, naming each by its file and item.
+A generated page's previous address that is its own file only in another case, such as `/Team/:slug/` beside `/team/:slug/`, gets the usual warning, which names the page's item.
 A plain link to a generated page's address, and to an `#anchor` on it, resolves and is checked like a link to any page, against that page's own ids.
 A source link to a `generate` file, such as `@/team/member.md`, is an error saying the file has no page of its own, with one of its pages' addresses as an example when it makes any.
 Accessibility and link checks run on each generated page, and each finding names its file and item, so a problem every generated page has is reported once for each.

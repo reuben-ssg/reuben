@@ -1476,6 +1476,22 @@ fn a_paginate_address_of_its_own_redirects_page_1_only_and_warns() {
 }
 
 #[test]
+fn a_paginated_files_alias_in_another_case_warns_for_page_1_alone() {
+    // The alias is page 1's own file only in case, so it numbers for no page and is named once.
+    let tmp = site_with(&numbered(3, "aliases: [\"/BLOG/\"]"), &[]);
+    let report = build_report(&tmp);
+    assert_eq!(
+        report.warnings,
+        [
+            "content/blog/index.md gets no redirect from `/BLOG/`, which differs from its address `/blog/` only by \
+             case, so on macOS and Windows it is the page's own file: a host that tells the two apart serves nothing \
+             there; remove it, or give the page an address of its own"
+        ]
+    );
+    assert!(!tmp.path().join("dist/_redirects").exists());
+}
+
+#[test]
 fn a_numbered_pages_alias_onto_a_page_is_an_error_naming_the_page_by_number() {
     let tmp = site_with(
         &numbered(3, "aliases: [\"/posts/\"]"),

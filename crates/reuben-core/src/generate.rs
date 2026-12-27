@@ -109,7 +109,14 @@ pub(crate) fn expand(
         .prev_address
         .iter()
         .flatten()
-        .filter_map(|written| Some((Pattern::parse(written).ok()?, &**written)))
+        .filter_map(|written| {
+            let parsed = Pattern::parse(written);
+            debug_assert!(
+                parsed.is_ok(),
+                "`generate.prev_address` `{written}` passed the load check but doesn't parse"
+            );
+            Some((parsed.ok()?, &**written))
+        })
         .collect();
     let (folder_collection, collection_drafts_only) =
         crate::collections::public_name_if_built(&generator.rel, pages, defs, config);

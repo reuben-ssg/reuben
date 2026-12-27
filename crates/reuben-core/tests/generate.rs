@@ -1495,6 +1495,13 @@ fn a_generate_prev_address_equal_to_the_address_gives_no_redirect() {
     let report = built(&tmp);
     assert!(!dist(&tmp).join("_redirects").exists());
     assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    let site = Site::load(tmp.path()).unwrap();
+    let generated: Vec<_> = site.pages.iter().filter(|p| p.instance.is_some()).collect();
+    assert_eq!(generated.len(), 2);
+    for page in generated {
+        let prev = page.redirects.as_deref().map(|r| &*r.prev);
+        assert!(prev.is_none_or(<[_]>::is_empty), "{prev:?}");
+    }
 
     let tmp = site_of(&[
         TEAM,
@@ -1602,7 +1609,13 @@ fn a_generate_prev_address_must_read_the_item_and_not_categories_or_number() {
         file,
         "`generate.prev_address` `/c/:categories/:slug/` uses `:categories`",
     );
-    assert_has(&errors, file, "`:number`");
+    assert!(
+        errors.contains(&format!(
+            "{file}: `generate.prev_address`: address `/n/:number/:slug/` uses `:number`, which only \
+             `paginate.address` can hold"
+        )),
+        "{errors:#?}"
+    );
     assert_has(&errors, "content/team/untyped.md", "`paginate`");
     assert_has(
         &errors,
@@ -1650,4 +1663,51 @@ fn two_items_whose_previous_addresses_meet_are_the_redirect_clash() {
         others[0].instance.as_ref().map(|i| i.borrowed()),
         Some(InstanceRef::Item("bob"))
     );
+}
+
+#[test]
+fn an_items_previous_address_that_is_another_pages_is_the_redirect_error() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/:slug/", "  prev_address: /crew/:slug/\n"),
+        ),
+        ("content/crew/alice.md", &fm("", "alice")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let root = tmp.path().to_string_lossy();
+    let errors: Vec<String> = failure
+        .errors
+        .iter()
+        .map(|e| shown(&tmp, e).replace(&*root, ""))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "content/team/member.md (item \"alice\"): redirects from `/crew/alice/`, but /content/crew/alice.md \
+             builds to that file or to a folder clashing with it"
+        ]
+    );
+}
+
+#[test]
+fn a_generated_pages_previous_address_in_another_case_warns_naming_its_item() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/:slug/", "  prev_address: /Team/:slug/\n"),
+        ),
+    ]);
+    let report = built(&tmp);
+    let warning = |slug: &str| {
+        format!(
+            "content/team/member.md (item \"{slug}\") gets no redirect from `/Team/{slug}/`, which differs from its \
+             address `/team/{slug}/` only by case, so on macOS and Windows it is the page's own file: a host that \
+             tells the two apart serves nothing there; remove it, or give the page an address of its own"
+        )
+    };
+    assert_eq!(report.warnings, [warning("alice"), warning("bob")]);
+    assert!(!dist(&tmp).join("_redirects").exists());
 }
