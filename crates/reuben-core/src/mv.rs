@@ -2672,15 +2672,15 @@ fn source_path_at(text: &str) -> &str {
 fn mentions(
     site: &Site,
     moved: &[Moved],
-    derived: &[(String, String)],
+    derived: &[(String, String, bool)],
     newly_drafted: &HashSet<PathBuf>,
     edits: &[Edit],
     problems: &[MoveProblem],
 ) -> (Vec<Note>, Vec<MoveProblem>) {
     let root = site.root.as_path();
     let bases = base_paths(site);
-    // (needle, its new form, whether it's a note).
-    let mut needles: Vec<(String, String, bool)> = Vec::new();
+    // (needle, its new form, whether it's a note, whether a redirect keeps it working).
+    let mut needles: Vec<(String, String, bool, bool)> = Vec::new();
     for m in moved.iter().filter(|m| m.prev_url != m.url) {
         // A page that becomes a draft has no redirect written, so a mention of it breaks.
         let aliased = !newly_drafted.contains(&m.source)
@@ -2695,20 +2695,22 @@ fn mentions(
                 format!("{base}{}", &m.prev_url[1..]),
                 format!("{base}{}", &m.url[1..]),
                 aliased,
+                true,
             ));
         }
         if aliased {
-            needles.push((slashed(&m.source), slashed(&m.dest), true));
+            needles.push((slashed(&m.source), slashed(&m.dest), true, true));
         }
     }
     // A generated or numbered page has no source of its own to name, and any redirect from its previous address
-    // comes from the file that makes it.
-    for (prev, url) in derived {
+    // comes from the file that makes it; one with none is still only a note, as the move is allowed.
+    for (prev, url, redirected) in derived {
         for base in &bases {
             needles.push((
                 format!("{base}{}", prev.trim_start_matches('/')),
                 format!("{base}{}", url.trim_start_matches('/')),
                 true,
+                *redirected,
             ));
         }
     }
@@ -2785,7 +2787,7 @@ fn mentions(
         };
         let spans = spans_of.get(file.as_path()).map_or(&[][..], Vec::as_slice);
         let mut seen: HashSet<(usize, &str)> = HashSet::new();
-        for (needle, new, note) in &needles {
+        for (needle, new, note, redirected) in &needles {
             for (at, _) in text.match_indices(needle.as_str()) {
                 let end = at + needle.len();
                 let before_ok = !text[..at].chars().next_back().is_some_and(path_char);
@@ -2809,7 +2811,12 @@ fn mentions(
                     true => notes.push(Note {
                         file: file.clone(),
                         line,
-                        text: format!("mentions `{needle}`, which moves to `{new}`"),
+                        text: match redirected {
+                            true => format!("mentions `{needle}`, which moves to `{new}`"),
+                            false => format!(
+                                "mentions `{needle}`, which moves to `{new}` with no redirect, so the link breaks"
+                            ),
+                        },
                     }),
                     false => found.push(MoveProblem::StaticReference {
                         file: file.clone(),
@@ -3373,8 +3380,9 @@ fn is_item(page: &Page, item: &UnmadeItem, root: &Path, renames: &[(PathBuf, Pat
 struct Derived {
     problems: Vec<MoveProblem>,
     notes: Vec<Note>,
-    /// The previous and new address of each generated or numbered page whose address changes.
-    urls: Vec<(String, String)>,
+    /// The previous and new address of each generated or numbered page whose address changes, and whether a
+    /// redirect goes from the previous one to the new.
+    urls: Vec<(String, String, bool)>,
 }
 
 /// A problem for each file of `site` whose pages, in `after`, the site after `renames`, lose an address they have
@@ -3414,7 +3422,7 @@ fn derived_after(
     let mut unnumbered: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
     // A note for each numbered page that is no longer made whose redirects go with it.
     let mut gone: Vec<Note> = Vec::new();
-    let mut urls: Vec<(String, String)> = Vec::new();
+    let mut urls: Vec<(String, String, bool)> = Vec::new();
     let mut out: Vec<MoveProblem> = Vec::new();
     for page in site.pages.iter().filter(|p| p.is_derived()) {
         if reported.contains(page.source.as_path()) {
@@ -3480,9 +3488,6 @@ fn derived_after(
             }
             continue;
         };
-        if page.route.url != now.route.url {
-            urls.push((page.route.url.clone(), now.route.url.clone()));
-        }
         let reaches = |address: &str| {
             let file = route_for_address(address).file;
             same_file(&file, &now.route.file)
@@ -3494,6 +3499,15 @@ fn derived_after(
                 })
         };
         let kept_own = same_file(&page.route.file, &now.route.file) || reaches(&page.route.url);
+        let own_numbering = page
+            .pager
+            .as_ref()
+            .is_some_and(|p| p.set.spec.address.is_some());
+        if page.route.url != now.route.url {
+            // A numbered page under its file's own `paginate.address` gets no redirect from the build.
+            let redirected = kept_own || !own_numbering;
+            urls.push((page.route.url.clone(), now.route.url.clone(), redirected));
+        }
         let lost = std::iter::once(&page.route.url)
             .filter(|_| !kept_own)
             .cloned()
@@ -3509,10 +3523,6 @@ fn derived_after(
         let Some(prev) = lost else {
             continue;
         };
-        let own_numbering = page
-            .pager
-            .as_ref()
-            .is_some_and(|p| p.set.spec.address.is_some());
         if own_numbering && prev == page.route.url {
             match unnumbered.iter_mut().find(|(f, _)| *f == file_after) {
                 Some((_, pages)) => pages.push((prev, now.route.url.clone())),

@@ -3672,3 +3672,35 @@ fn a_pattern_mv_cant_replace_is_named_with_the_one_it_replaces() {
         "{shown:?}"
     );
 }
+
+#[test]
+fn text_naming_a_numbered_page_with_no_redirect_says_the_link_breaks() {
+    // With `trailing_slash = false`, an address written without one names its page the same way.
+    for (config, address, prev, new) in [
+        ("", "/:path/p:number/", "/blog/p2/", "/news/p2/"),
+        (
+            "trailing_slash = false\n",
+            "/:path/p:number",
+            "/blog/p2",
+            "/news/p2",
+        ),
+    ] {
+        let list = format!(
+            "---\ntitle: Blog\npaginate:\n  from: data.nums.list\n  size: 1\n  address: \"{address}\"\n---\nlist\n"
+        );
+        let (_outer, root) = site_in(&[
+            ("reuben.toml", config),
+            ("content/index.md", &fm(&format!("See {prev} here.\n"))),
+            ("content/blog/list.md", &list),
+            ("data/nums.toml", "list = [1, 2]\n"),
+        ]);
+        let plan = clean_plan(&root, "content/blog/list.md", "content/news/list.md");
+        assert_eq!(
+            mention_notes(&plan),
+            [format!(
+                "content/index.md:4: mentions `{prev}`, which moves to `{new}` with no redirect, so the link breaks"
+            )],
+            "{config:?}"
+        );
+    }
+}
