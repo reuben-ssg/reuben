@@ -408,12 +408,12 @@ fn numbered_redirects(
         .iter()
         .filter_map(|alias| numbered(alias))
         .collect();
-    let prev = redirects.prev.as_deref().and_then(numbered);
-    (!aliases.is_empty() || prev.is_some()).then(|| {
+    let prev: Box<[Box<str>]> = redirects.prev.iter().filter_map(|p| numbered(p)).collect();
+    (!aliases.is_empty() || !prev.is_empty()).then(|| {
         Box::new(PageRedirects {
             aliases,
             prev,
-            prev_unknown: None,
+            prev_unknown: Box::default(),
         })
     })
 }

@@ -14,7 +14,10 @@ use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{GenerateSpec, Source};
 use crate::route::route_for_address;
 use crate::script::FailedData;
-use crate::site::{Instance, InstanceId, InstanceItem, Page, PagerRef, check_file_names};
+use crate::site::{
+    Instance, InstanceId, InstanceItem, Page, PageRedirects, PagerRef, check_file_names,
+    page_redirects,
+};
 
 /// `pages` with the pages each `generate` file among them makes right after it, in slug order, and the numbered
 /// pages of each `paginate` file right after its own page, in number order, which gets its pager; every problem with
@@ -101,12 +104,20 @@ pub(crate) fn expand(
     let Ok(pattern) = Pattern::parse(&spec.address) else {
         return (Vec::new(), Vec::new());
     };
+    // Checked at load as the address is, so none fails here.
+    let prev_patterns = spec
+        .prev_address
+        .iter()
+        .flatten()
+        .filter_map(|written| Some((Pattern::parse(written).ok()?, &**written)))
+        .collect();
     let (folder_collection, collection_drafts_only) =
         crate::collections::public_name_if_built(&generator.rel, pages, defs, config);
     let mut expansion = Expansion {
         generator,
         spec,
         pattern,
+        prev_patterns,
         config,
         collection: folder_collection.into(),
         collection_drafts_only,
@@ -164,6 +175,8 @@ struct Expansion<'g> {
     generator: &'g Page,
     spec: &'g GenerateSpec,
     pattern: Pattern,
+    /// Each `generate.prev_address` pattern, with the pattern as written.
+    prev_patterns: Vec<(Pattern, &'g str)>,
     config: &'g Config,
     /// The generated pages' `page.collection`, and whether its collection exists only through drafts.
     collection: Arc<str>,
@@ -373,6 +386,7 @@ impl Expansion<'_> {
                 return;
             }
         };
+        let redirects = self.redirects(&facts, &route.file);
         let (value, key, draft) = match item {
             Item::Entry(key, value) => (
                 InstanceItem::Data((*value).clone()),
@@ -413,7 +427,7 @@ impl Expansion<'_> {
             })),
             slug,
             dated: false,
-            redirects: None,
+            redirects,
             front_matter_sources: Arc::clone(&generator.front_matter_sources),
             draft_excluded: generator.draft_excluded || draft,
             memberships: Default::default(),
@@ -426,6 +440,35 @@ impl Expansion<'_> {
             paginate: None,
             pager: None,
         });
+    }
+}
+
+impl Expansion<'_> {
+    /// The redirects to a page at `file` from each previous address pattern, read with the page's `facts`. A pattern
+    /// that gives the page's own file is left out, and one that can't be read for this item, such as a date token on
+    /// an item without a date, is noted, so the build can warn and the other items still redirect.
+    fn redirects(&self, facts: &Facts, file: &std::path::Path) -> Option<Box<PageRedirects>> {
+        let mut prev = Vec::new();
+        let mut unknown = Vec::new();
+        for (pattern, written) in &self.prev_patterns {
+            let expanded = pattern.expand(facts).and_then(|address| {
+                let from = route_for_address(&address).file;
+                check_file_names(&from).map(|()| (address, from))
+            });
+            match expanded {
+                // Only the exact file is dropped quietly; a variant of it in case or trailing dots is kept, gets no
+                // redirect from `redirects::collect`, and is named by a warning.
+                Ok((_, from)) if from == file => {}
+                Ok((address, _)) => prev.push(address.into_boxed_str()),
+                Err(e) => {
+                    // The expansion's reason names "the address", which here is the previous address pattern.
+                    let e = e.replacen("the address ", "the pattern ", 1);
+                    unknown
+                        .push(format!("`generate.prev_address` `{written}`: {e}").into_boxed_str());
+                }
+            }
+        }
+        page_redirects(Box::default(), prev.into(), unknown.into())
     }
 }
 

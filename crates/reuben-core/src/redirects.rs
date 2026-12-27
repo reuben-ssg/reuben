@@ -49,7 +49,7 @@ pub(crate) fn written(mut redirects: Vec<Redirect<'_>>) -> Vec<Redirect<'_>> {
     redirects
 }
 
-/// Every page's aliases then its `prev`, except those whose file is the page's own, merged per page and address as
+/// Every page's aliases then its `prev` addresses, except those whose file is the page's own, merged per page and address as
 /// written and sorted by `from`; and an error for each file that two pages redirect from. Two spellings of one file,
 /// such as `/x` and `/x.html`, are a redirect each, so each gets its rule. The other form of the page's own address
 /// is kept as `implicit`, so a clash over it is still an error.
@@ -61,7 +61,7 @@ pub(crate) fn collect<'a>(pages: &[&'a Page]) -> (Vec<Redirect<'a>>, Vec<Error>)
         };
         let first = redirects.len();
         let other_form = other_form(&page.route.url);
-        let froms = r.aliases.iter().chain(r.prev.as_ref()).map(|a| &**a);
+        let froms = r.aliases.iter().chain(&r.prev).map(|a| &**a);
         for from in froms {
             let file = route_for_address(from).file;
             if same_file(&file, &page.route.file)

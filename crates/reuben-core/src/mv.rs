@@ -1988,20 +1988,20 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
             if !same_file(&page.route.file, new_file) && !listed(&m.prev_url) {
                 added.push(m.prev_url.clone());
             }
-            // A `prev_address` redirect the new place would lose.
-            let prev = page.redirects.as_ref().and_then(|r| r.prev.as_deref());
+            // Each `prev_address` redirect the new place would lose.
             let prev_after = placed
                 .placed
                 .redirects
-                .as_ref()
-                .and_then(|r| r.prev.as_deref());
-            if let Some(prev) = prev
-                && prev_after != Some(prev)
-                && !same_file(&route_for_address(prev).file, new_file)
-                && !listed(prev)
-                && !added.iter().any(|a| a == prev)
-            {
-                added.push(prev.to_string());
+                .as_deref()
+                .map_or(&[][..], |r| &r.prev);
+            for prev in page.redirects.as_deref().map_or(&[][..], |r| &r.prev) {
+                if !prev_after.contains(prev)
+                    && !same_file(&route_for_address(prev).file, new_file)
+                    && !listed(prev)
+                    && !added.iter().any(|a| **a == **prev)
+                {
+                    added.push(prev.to_string());
+                }
             }
         }
         let mut good = Vec::new();
@@ -2963,9 +2963,10 @@ fn unredirected(site: &Site, after: &Site, renames: &[(PathBuf, PathBuf)]) -> Ve
         };
         let prev = page.route.url.as_str();
         let kept = moved.route.url == prev
-            || moved.redirects.as_deref().is_some_and(|r| {
-                r.aliases.iter().any(|a| &**a == prev) || r.prev.as_deref() == Some(prev)
-            });
+            || moved
+                .redirects
+                .as_deref()
+                .is_some_and(|r| r.aliases.iter().chain(&r.prev).any(|a| &**a == prev));
         if !kept {
             reported = Some(&page.source);
             out.push(MoveProblem::Unredirected {

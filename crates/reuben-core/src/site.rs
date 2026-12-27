@@ -339,16 +339,18 @@ impl std::fmt::Display for PageKeyRef<'_> {
     }
 }
 
-/// A page's previous addresses, from its `aliases` and the `prev_address` in effect for it.
+/// A page's previous addresses, from its `aliases` and the `prev_address` in effect for it, or for a generated page
+/// from each pattern of its file's `generate.prev_address`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageRedirects {
     /// The page's own `aliases`, as written, each checked.
     pub aliases: Box<[Box<str>]>,
-    /// The address `prev_address` gives the page, `None` when its file is the page's own.
-    pub prev: Option<Box<str>>,
-    /// Why `prev_address` gave the page no address, such as a missing `date`; `None` when the page has `aliases`,
-    /// which stand in for it.
-    pub prev_unknown: Option<Box<str>>,
+    /// The addresses the previous address patterns give the page, in pattern order, leaving out any whose file is
+    /// the page's own. A page's own `prev_address` gives at most one.
+    pub prev: Box<[Box<str>]>,
+    /// Why a pattern gave the page no address, such as a missing `date`, one per such pattern; empty when the page
+    /// has `aliases`, which stand in for it.
+    pub prev_unknown: Box<[Box<str>]>,
 }
 
 /// Pages of an earlier load that a new load may take in place of reading them again: each one's own files (its
@@ -1807,23 +1809,27 @@ impl Site {
         }
 
         // From page data and the redirect set alone, so an incremental rebuild gives the same warnings as a clean one.
+        // A page built from an item is named by its item too, as the file alone doesn't say which page it is.
         let name = |p: &Page| {
             let source = p.source.strip_prefix(&self.root).unwrap_or(&p.source);
-            source.to_string_lossy().replace('\\', "/")
+            let source = source.to_string_lossy().replace('\\', "/");
+            format!("{source}{}", Item(p.key().instance))
         };
         for p in &pages {
             let Some(r) = p.redirects.as_deref() else {
                 continue;
             };
-            if let Some(why) = r.prev_unknown.as_deref() {
-                warnings.push(format!(
-                    "{} gets no redirect from {why}; give it an `aliases` entry if it had a previous address",
-                    name(p),
-                ));
+            for why in &r.prev_unknown {
+                // A generated page can't take `aliases` of its own: its pattern or its item is what can change.
+                let fix = match p.instance {
+                    Some(_) => "fix the pattern or the item if the page had that address",
+                    None => "give it an `aliases` entry if it had a previous address",
+                };
+                warnings.push(format!("{} gets no redirect from {why}; {fix}", name(p)));
             }
             // Only the default address says where a paginated file's pages 2 onwards were under an alias or a
             // previous address.
-            let redirected = match (r.aliases.is_empty(), r.prev.is_some()) {
+            let redirected = match (r.aliases.is_empty(), !r.prev.is_empty()) {
                 (false, false) => Some("`aliases`"),
                 (true, true) => Some("`prev_address`"),
                 (false, true) => Some("`aliases` and `prev_address`"),
@@ -1845,7 +1851,7 @@ impl Site {
             // redirect: its page would replace the page there, and a rule could send the page to itself on a host
             // that ignores case.
             let mut named: Vec<&str> = Vec::new();
-            for from in r.aliases.iter().chain(r.prev.as_ref()) {
+            for from in r.aliases.iter().chain(&r.prev) {
                 let file = route_for_address(from).file;
                 if file == p.route.file
                     || !same_file(&file, &p.route.file)
@@ -4203,7 +4209,7 @@ fn place(
             route,
             slug,
             dated: false,
-            redirects: page_redirects(aliases, None, None),
+            redirects: page_redirects(aliases, Box::default(), Box::default()),
         });
     }
 
@@ -4311,7 +4317,11 @@ fn place(
         route,
         slug,
         dated,
-        redirects: page_redirects(aliases, prev, prev_unknown),
+        redirects: page_redirects(
+            aliases,
+            prev.into_iter().collect(),
+            prev_unknown.into_iter().collect(),
+        ),
     })
 }
 
@@ -4403,9 +4413,17 @@ fn check_generator(
             Err(e) => errors.push(fail(format!("`generate.address`: {e}"))),
         }
     }
+    // Each previous address is one page's, like the address itself, so it follows the same rules.
     for written in prev_address {
-        if let Err(e) = Pattern::parse(written) {
-            errors.push(fail(format!("`generate.prev_address`: {e}")));
+        match Pattern::parse(written) {
+            Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
+                "`generate.prev_address` `{written}` uses `:categories`, which reads front matter an item doesn't have"
+            ))),
+            Ok(pattern) if !pattern.reads_item() => errors.push(fail(format!(
+                "`generate.prev_address` `{written}` has none of `:slug`, `:title`, `:year`, `:month` or `:day`, so every page would redirect from it"
+            ))),
+            Ok(_) => {}
+            Err(e) => errors.push(fail(format!("`generate.prev_address`: {e}"))),
         }
     }
     spec.filter(|_| errors.is_empty()).ok_or(errors)
@@ -4541,14 +4559,18 @@ fn read_aliases(value: Option<&serde_json::Value>) -> Result<Box<[Box<str>]>, Ve
 }
 
 /// The page's redirects, or `None` when there are none and nothing to note.
-fn page_redirects(
+pub(crate) fn page_redirects(
     aliases: Box<[Box<str>]>,
-    prev: Option<Box<str>>,
-    prev_unknown: Option<Box<str>>,
+    prev: Box<[Box<str>]>,
+    prev_unknown: Box<[Box<str>]>,
 ) -> Option<Box<PageRedirects>> {
     // Its own aliases stand in for a previous address `prev_address` couldn't give.
-    let prev_unknown = prev_unknown.filter(|_| aliases.is_empty());
-    (!aliases.is_empty() || prev.is_some() || prev_unknown.is_some()).then(|| {
+    let prev_unknown = if aliases.is_empty() {
+        prev_unknown
+    } else {
+        Box::default()
+    };
+    (!aliases.is_empty() || !prev.is_empty() || !prev_unknown.is_empty()).then(|| {
         Box::new(PageRedirects {
             aliases,
             prev,

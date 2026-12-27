@@ -17,9 +17,11 @@ An item whose slug another item already has is an error naming that slug, and bu
 An item with no usable slug, or with another item's slug, has its title and date checked too.
 Two items that build to one file, or an item and another page, are the usual collision error, naming each by its file and item, and so is a redirect over a generated page.
 A `generate` table is an error in a `_dir.toml`, on a template, on any `index.md` and on `404.md`, and so are the file's own `address`, `slug`, `aliases` and `prev_address`; an `address` or `prev_address` from a `_dir.toml` doesn't apply to it.
-A `generate.address` that doesn't parse, that has none of `:slug`, `:title`, `:year`, `:month` and `:day`, or that uses `:categories` is an error, and so is a `generate.prev_address` pattern that doesn't parse, an unknown key in the table, and a `from` of any other form.
+A `generate.address` that doesn't parse, that has none of `:slug`, `:title`, `:year`, `:month` and `:day`, or that uses `:categories` is an error, and so is a `generate.prev_address` pattern that does any of these, an unknown key in the table, and a `from` of any other form.
 Every such error in a site is reported in one run, beside any error in the file's other front matter, such as a missing `title`.
-A `generate.prev_address` pattern is checked, but it writes no redirects yet.
+Each `generate.prev_address` pattern gives every generated page a redirect from the address the pattern gives it, read from its item as `generate.address` is, so `prev_address: /crew/:slug/` redirects `/crew/alice/` to `/team/alice/`.
+A pattern that gives a page its own address gives it no redirect, and one that can't be read for an item, such as `:year` on a page with no `date`, gives that page no redirect and a warning in every build naming the file, the item, the pattern and why, while the other items still redirect.
+Two items whose previous addresses meet, or an item's previous address that is another page's, is the usual redirect error, naming each by its file and item.
 A plain link to a generated page's address, and to an `#anchor` on it, resolves and is checked like a link to any page, against that page's own ids.
 A source link to a `generate` file, such as `@/team/member.md`, is an error saying the file has no page of its own, with one of its pages' addresses as an example when it makes any.
 Accessibility and link checks run on each generated page, and each finding names its file and item, so a problem every generated page has is reported once for each.
@@ -52,7 +54,7 @@ The `missing-field` check never warns about a field read through `pager`, as it 
 A change to `pager.total` alone renders only the pages whose code may read it, and an item that can't be compared renders its page on every rebuild.
 A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `size` that isn't a whole number of at least 1, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
 Every such error in a site is reported in one run, beside any error in the file's other front matter.
-`:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address` or `generate.address`, is an error saying so.
+`:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address`, `generate.address` or `generate.prev_address`, is an error saying so.
 `reuben mv` moves a paginated file, or a folder holding one, with its numbered pages, which follow page 1 to its new address and keep their previous ones as redirects under the default pagination address.
 It moves a `generate` file, or a folder holding one, when its pages keep their addresses, and refuses a move that would give a `generate` file's pages, or the numbered pages of a file with its own `paginate.address`, new addresses with no redirect from their previous ones.
 
@@ -91,6 +93,7 @@ It moves a `generate` file, or a folder holding one, when its pages keep their a
 `frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).
 `site::Site::pages` holds each paginated file's pages 2 onwards right after its own page, in number order.
 `site::Page::redirects` on a numbered page holds the redirects to that page alone, from its file's aliases and previous address.
+`site::PageRedirects::prev` and `prev_unknown` are lists, `Box<[Box<str>]>`, empty for none, so a generated page holds one previous address, or one reason it has none, per `generate.prev_address` pattern; a page's own `prev_address` gives at most one (breaking).
 `mv::MoveProblem` gains `Unredirected`, a file whose pages a move would give new addresses with no redirect from their previous ones (breaking for exhaustive matches).
 
 ## 0.7.1 (2026-12-25)

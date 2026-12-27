@@ -1460,6 +1460,57 @@ fn editing_prev_address_redirects_every_page_beneath() {
 }
 
 #[test]
+fn a_generated_pages_redirects_follow_its_items_and_prev_address() {
+    let generator = "---\ntitle: Member\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  \
+                     prev_address: /crew/:slug/\n---\nMember.\n";
+    let mut h = Harness::new(&[
+        ("data/team.toml", "[alice]\n"),
+        ("content/index.md", &page("Home", "Home.")),
+        ("content/team/member.md", generator),
+    ]);
+    assert_eq!(
+        h.built("_redirects").as_deref(),
+        Some("/crew/alice/ /team/alice/ 301\n")
+    );
+    h.write("data/team.toml", "[alice]\n\n[bob]\n");
+    h.rebuild();
+    assert_eq!(
+        h.built("_redirects").as_deref(),
+        Some("/crew/alice/ /team/alice/ 301\n/crew/bob/ /team/bob/ 301\n")
+    );
+    assert!(h.built("crew/bob/index.html").is_some());
+    h.write("data/team.toml", "[bob]\n");
+    h.rebuild();
+    assert_eq!(
+        h.built("_redirects").as_deref(),
+        Some("/crew/bob/ /team/bob/ 301\n")
+    );
+    assert!(h.built("crew/alice/index.html").is_none());
+    h.edit(
+        "content/team/member.md",
+        "prev_address: /crew/:slug/",
+        "prev_address: [/crew/:slug/, /staff/:slug.html]",
+    );
+    h.rebuild();
+    assert_eq!(
+        h.built("_redirects").as_deref(),
+        Some("/crew/bob/ /team/bob/ 301\n/staff/bob.html /team/bob/ 301\n")
+    );
+    h.edit(
+        "content/team/member.md",
+        "prev_address: [/crew/:slug/, /staff/:slug.html]",
+        "prev_address: /people/:slug/",
+    );
+    h.rebuild();
+    assert_eq!(
+        h.built("_redirects").as_deref(),
+        Some("/people/bob/ /team/bob/ 301\n")
+    );
+    assert!(h.built("crew/bob/index.html").is_none());
+    assert!(h.built("staff/bob.html").is_none());
+}
+
+#[test]
 fn moving_a_redirect_target_updates_its_page() {
     let mut h = Harness::new(&[
         ("content/index.md", &page("Home", "Home.\n")),
