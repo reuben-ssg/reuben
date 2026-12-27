@@ -40,6 +40,9 @@ pub(crate) struct PagerSet {
     /// them, found by the first page that renders so the others needn't search the list. A set lives for one load,
     /// whose memberships are fixed, so a file whose item isn't in the list stays out of it for the set's life.
     own_item: [OnceLock<Option<usize>>; 2],
+    /// `pager.urls` in a build without drafts and one with them, made by the first page that renders. Every page
+    /// lists every URL, so each page's copy shares these strings instead of making its own.
+    urls_value: [OnceLock<Array>; 2],
 }
 
 #[cfg(test)]
@@ -60,6 +63,7 @@ impl PagerSet {
             drafts: split,
             draft_excluded: false,
             own_item: Default::default(),
+            urls_value: Default::default(),
         })
     }
 }
@@ -123,8 +127,9 @@ impl PagerRef {
         map.insert("next".into(), url(fields.number + 1));
         map.insert("first".into(), url(1));
         map.insert("last".into(), url(fields.count));
-        let urls: Array = fields.urls.iter().map(|u| u.clone().into()).collect();
-        map.insert("urls".into(), urls.into());
+        let urls = self.set.urls_value[usize::from(drafts)]
+            .get_or_init(|| fields.urls.iter().map(|u| u.clone().into()).collect());
+        map.insert("urls".into(), urls.clone().into());
         map
     }
 
@@ -367,6 +372,7 @@ pub(crate) fn expand(
         drafts,
         draft_excluded: page.draft_excluded,
         own_item: Default::default(),
+        urls_value: Default::default(),
     });
     let made = routes
         .into_iter()
@@ -530,6 +536,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every page of a file lists every page's URL, so the list is made once for the file and each page's `pager`
+    /// holds the same strings.
+    #[test]
+    fn each_page_shares_one_list_of_urls() {
+        use assert_fs::prelude::*;
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let list = "---\ntitle: L\npaginate:\n  from: data.nums.list\n  size: 1\n---\nlist\n";
+        tmp.child("content/index.md").write_str(list).unwrap();
+        tmp.child("data/nums.toml")
+            .write_str("list = [1, 2, 3]\n")
+            .unwrap();
+        let site = crate::site::Site::load(tmp.path()).unwrap();
+        let urls: Vec<Array> = site
+            .pages
+            .iter()
+            .filter_map(|p| p.pager.as_ref())
+            .map(|pager| {
+                let value = pager.value("index.md", &Map::new(), false);
+                value["urls"].clone().into_array().unwrap()
+            })
+            .collect();
+        assert_eq!(urls.len(), 3);
+        let first = |urls: &Array| urls[2].clone().into_immutable_string().unwrap();
+        assert_eq!(first(&urls[0]), "/page/3/");
+        assert!(first(&urls[0]).ptr_eq(&first(&urls[2])));
     }
 
     #[test]

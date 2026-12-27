@@ -6055,6 +6055,45 @@ mod tests {
         assert!(card.contains("only-A-body text 1"), "{card}");
     }
 
+    /// A paginated file over a collection reads only that collection's items, as a generator does.
+    #[test]
+    fn a_paginated_file_over_a_collection_builds_only_that_collections_items() {
+        let page = |title: &str| {
+            format!("---\ntitle: {title}\n---\n# {title}\n\nonly-{title}-body text\n")
+        };
+        let list = "---\ntitle: List\npaginate:\n  from: collections.blog\n  size: 1\n---\n\
+            {{ pager.items.map(|p| p.summary + p.toc.len()) }}\n";
+        let files = [
+            ("content/blog/a.md", page("A")),
+            ("content/blog/b.md", page("B")),
+            ("content/docs/c.md", page("C")),
+            ("content/list.md", list.to_string()),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let tmp = site_dir(&files);
+        let site = Site::load(tmp.path()).unwrap();
+        let early: Vec<&Path> = site
+            .pages
+            .iter()
+            .filter(|p| p.pre_block.is_some())
+            .map(|p| p.rel.as_path())
+            .collect();
+        assert_eq!(early, [Path::new("blog/a.md"), Path::new("blog/b.md")]);
+        let (output, _) = render_site(tmp.path()).unwrap();
+        let mut built: Vec<PathBuf> = collections::ITEMS_BUILT
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.strip_prefix(tmp.path()).ok().map(Path::to_path_buf))
+            .collect();
+        built.sort();
+        built.dedup();
+        let blog = Path::new("content").join("blog");
+        assert_eq!(built, [blog.join("a.md"), blog.join("b.md")]);
+        let second = html_of(&output, "list/page/2/index.html");
+        assert!(second.contains("only-B-body text1"), "{second}");
+    }
+
     #[test]
     fn nothing_is_built_without_a_script_naming_collections() {
         let page = "---\ntitle: T\nweight: 2\n---\n# T\n\nx\n";

@@ -854,6 +854,34 @@ const PAGER_LAYOUT: &str = "Page {{ pager.number }} of {{ pager.count }} \
     | urls={{ pager.urls.reduce(|s, u| s + u + \" \", \"\") }}\
     | items={{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}\n{{ content }}";
 
+/// A page that changes its copy of `pager.urls` changes no other page's.
+#[test]
+fn a_page_changing_its_urls_changes_only_its_own() {
+    let layout = "{{ let u = pager.urls; u.push(`x${pager.number}`); u[0] += \"!\"; u.reduce(|s, v| s + v + \" \", \"\") }}\
+        |{{ pager.urls.reduce(|s, v| s + v + \" \", \"\") }}\n{{ content }}";
+    let tmp = site_with(
+        &[
+            ("layouts/list.html", layout),
+            (
+                "content/blog/index.md",
+                &list("collections.blog", 10, "layout: list"),
+            ),
+        ],
+        &posts(15),
+    );
+    built(&tmp);
+    let first = read(&tmp, "blog/index.html");
+    assert!(
+        first.starts_with("/blog/! /blog/page/2/ x1 |/blog/ /blog/page/2/ \n"),
+        "{first}"
+    );
+    let second = read(&tmp, "blog/page/2/index.html");
+    assert!(
+        second.starts_with("/blog/! /blog/page/2/ x2 |/blog/ /blog/page/2/ \n"),
+        "{second}"
+    );
+}
+
 #[test]
 fn a_layout_numbers_every_page_and_links_its_neighbours() {
     let tmp = site_with(
