@@ -827,6 +827,73 @@ fn a_private_function_stays_in_its_script() {
     assert!(html.contains("2 hidden hidden"), "{html}");
 }
 
+/// Rhai remembers a function it looked up twice in one run, so a second call of `open` once left `secret` in reach of
+/// `blog.rhai`, and a single call left it there whenever two lookups shared a slot of that memory.
+#[test]
+fn a_private_function_stays_in_its_script_however_often_it_runs() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "private fn secret() { 1 }\nfn open() { secret() + 1 }\n",
+        ),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "let via = open() + open();\nlet direct = if is_def_fn(\"secret\", 0) { \"seen\" } else { \"hidden\" };\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ via }} {{ direct }} {{ let x = open() + open(); if is_def_fn(\"secret\", 0) { \"seen\" } else { \"hidden\" } }}\n",
+        ),
+    ]);
+    let html = built(&tmp, "blog/a");
+    assert!(html.contains("4 hidden hidden"), "{html}");
+}
+
+#[test]
+fn a_private_function_stays_uncallable_however_often_its_caller_runs() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "private fn secret() { 1 }\nfn open() { secret() + 1 }\n",
+        ),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "let via = open() + open();\nlet direct = secret();\n",
+        ),
+        ("content/blog/a.md", &md("A")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
+    let text = failure.errors[0].kind.to_string();
+    assert!(text.contains("secret"), "{text}");
+}
+
+#[test]
+fn a_folder_function_calls_its_own_script_after_a_later_one_shadows_a_name() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "fn name() { \"site\" }\nfn open() { name() }\n",
+        ),
+        ("content/blog/_dir.toml", "scripts = [\"blog.rhai\"]\n"),
+        (
+            "content/blog/blog.rhai",
+            "fn name() { \"blog\" }\nlet own = name() + name();\nlet via = open();\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\n---\n{{ own }} {{ via }}\n",
+        ),
+    ]);
+    let html = built(&tmp, "blog/a");
+    assert!(html.contains("blogblog site"), "{html}");
+}
+
 #[test]
 fn explain_reports_a_folder_script_that_does_not_parse() {
     let tmp = site(&[

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::own_lookups;
 use super::*;
 
 /// The name the [`SidecarFns`] of the page being evaluated have in its scope. Like [`MODULES_VAR`], no script can read
@@ -17,16 +18,28 @@ pub(crate) struct SidecarFns {
     /// `None` when the sidecar defines no function a block can call.
     pub(super) ast: Option<std::sync::Arc<rhai::AST>>,
     pub(super) imports: std::sync::Arc<str>,
-    /// How many characters of imports went before each script's first line, by the file's name as Rhai reports it,
-    /// so a frame in one of its functions is placed where the file has it.
-    pub(super) prefixes: std::sync::Arc<[(PathBuf, usize)]>,
+    /// Where each script's code, as its functions were compiled, differs from its file, so a frame in one of its
+    /// functions is placed where the file has it.
+    pub(super) placements: std::sync::Arc<[Placement]>,
 }
 
-/// Moves each frame on the first line of a script in `prefixes` back by that script's imports.
-pub(super) fn place_frames(err: &mut ScriptError, prefixes: &[(PathBuf, usize)]) {
-    for frame in err.stack.iter_mut().filter(|f| f.line == 1) {
-        if let Some((_, prefix)) = prefixes.iter().find(|(file, _)| *file == frame.file) {
-            frame.column = frame.column.saturating_sub(*prefix).max(1);
+/// Where a script's code, as compiled, differs from its file, by the file's name as Rhai reports it: how many
+/// characters of imports went before its first line, and what [`own_lookups`] put into its functions.
+#[derive(Clone)]
+pub(super) struct Placement {
+    file: PathBuf,
+    prefix: usize,
+    inserts: own_lookups::Inserts,
+}
+
+/// Moves each frame in a script of `placements` back to where the file has it.
+pub(super) fn place_frames(err: &mut ScriptError, placements: &[Placement]) {
+    for frame in &mut err.stack {
+        if let Some(placed) = placements.iter().find(|p| p.file == frame.file) {
+            frame.column = own_lookups::place(&placed.inserts, frame.line, frame.column);
+            if frame.line == 1 {
+                frame.column = frame.column.saturating_sub(placed.prefix).max(1);
+            }
         }
     }
 }
@@ -88,20 +101,28 @@ impl ScriptEngine {
             stack: Vec::new(),
             pages: Vec::new(),
         })?;
-        let (prev, prev_prefixes) = scope
+        let (prev, prev_placements) = scope
             .get(SIDECAR_FNS_VAR)
             .and_then(rhai::Dynamic::read_lock::<SidecarFns>)
             .map_or((None, None), |fns| {
-                (fns.ast.clone(), Some(fns.prefixes.clone()))
+                (fns.ast.clone(), Some(fns.placements.clone()))
             });
         // What the scripts before it imported come after the bound modules it names, as in a block.
         let imports = imports_for(scope, &src) + carried_imports(scope, page).as_str();
         let prefix = imports.chars().count();
-        let prefixes: std::sync::Arc<[(PathBuf, usize)]> = prev_prefixes
-            .iter()
-            .flat_map(|p| p.iter().cloned())
-            .chain((prefix > 0).then(|| (path.to_path_buf(), prefix)))
-            .collect();
+        let placed = |inserts: own_lookups::Inserts| -> std::sync::Arc<[Placement]> {
+            prev_placements
+                .iter()
+                .flat_map(|p| p.iter().cloned())
+                .chain((prefix > 0 || !inserts.is_empty()).then(|| Placement {
+                    file: path.to_path_buf(),
+                    prefix,
+                    inserts,
+                }))
+                .collect()
+        };
+        // The script runs as written; only the copies of its functions that later code calls have the inserts.
+        let placements = placed(own_lookups::Inserts::default());
         let source = imports.clone() + src.as_str();
         set_position(&path_str, start, prefix);
         let map_pos = |pos: rhai::Position| in_file(start, prefix, pos);
@@ -126,7 +147,8 @@ impl ScriptEngine {
                 if let Some(hint) = hint {
                     err.message = hint;
                 }
-                place_frames(&mut err, &prefixes);
+                place_frames(&mut err, &placements);
+                self.modules.place_frames(&mut err.stack);
                 self.add_global_hint(&mut err);
                 err
             })
@@ -140,7 +162,14 @@ impl ScriptEngine {
         } else {
             0
         };
-        let own = self.encapsulate(&ast, prev.as_deref(), scope, added, &carried, path)?;
+        let (own, inserts) = self.encapsulate(
+            (&ast, &source),
+            prev.as_deref(),
+            scope,
+            added,
+            &carried,
+            path,
+        )?;
         let fns = match (prev, own) {
             (Some(prev), Some(own)) => Some(std::sync::Arc::new(prev.merge(&own))),
             (prev, own) => prev.or(own.map(std::sync::Arc::new)),
@@ -152,7 +181,7 @@ impl ScriptEngine {
                 SidecarFns {
                     ast: fns,
                     imports: carried.as_str().into(),
-                    prefixes,
+                    placements: placed(inserts),
                 },
             );
         }
@@ -165,22 +194,24 @@ impl ScriptEngine {
     /// Builds the script's public functions into a module, so each keeps the script's imports, the constants it
     /// declared and its own calls when a block or layout calls it. `added` is how many scope entries the run added.
     /// `prev`, the functions of the scripts run before it, are in reach of its own but keep their own constants and
-    /// imports, so only its own are returned.
+    /// imports, so only its own are returned, with where [`own_lookups`] put its imports into them. `script` is the
+    /// script's syntax tree and the code it was compiled from.
     fn encapsulate(
         &self,
-        ast: &rhai::AST,
+        script: (&rhai::AST, &str),
         prev: Option<&rhai::AST>,
         scope: &rhai::Scope<'static>,
         added: usize,
         carried: &str,
         path: &Path,
-    ) -> Result<Option<rhai::AST>, ScriptError> {
+    ) -> Result<(Option<rhai::AST>, own_lookups::Inserts), ScriptError> {
+        let (ast, source) = script;
         let natives = self.natives();
         if !ast.iter_functions().any(|f| {
             f.access != rhai::FnAccess::Private
                 && !helpers::clashes_with_helper(natives, f.name, f.params.len())
         }) {
-            return Ok(None);
+            return Ok((None, own_lookups::Inserts::default()));
         }
         let mut consts = rhai::Scope::new();
         let mut text = carried.to_string();
@@ -199,7 +230,17 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         stub.set_source(path.display().to_string());
-        let own_fns = ast.clone_functions_only();
+        let (own, inserts) = own_lookups::with_own_lookups(source, ast);
+        let own_fns = self
+            .engine
+            .compile(&own)
+            .map_err(|e| ScriptError {
+                message: parse_message(&e),
+                location: None,
+                stack: Vec::new(),
+                pages: Vec::new(),
+            })?
+            .clone_functions_only();
         let stub = match prev {
             // Rhai gives every function it builds into the module the new environment, so the earlier ones are
             // dropped from the module below; the copies in the environment's own library keep theirs.
@@ -220,6 +261,6 @@ impl ScriptEngine {
         fns.retain_functions(|_, _, name, arity| {
             own.contains(&(name, arity)) && !helpers::clashes_with_helper(natives, name, arity)
         });
-        Ok(fns.has_functions().then_some(fns))
+        Ok((fns.has_functions().then_some(fns), inserts))
     }
 }
