@@ -38,7 +38,6 @@ The error, such as "Cannot modify constant data", now says to copy the value fir
 ### Performance
 
 Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
-A module whose file changed during a `serve` build to define a typed method the build didn't read when it started fails to load with an error saying it changed during the build, and the next rebuild loads it fresh.
 
 ### Fixed
 
