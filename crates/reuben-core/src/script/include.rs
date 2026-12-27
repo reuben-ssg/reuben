@@ -18,6 +18,7 @@ use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
+use super::shared_data::shared;
 use super::{
     Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, own_imports,
     parse_message, runtime_error, set_position, to_output,
@@ -745,11 +746,6 @@ impl IncludeRegistry {
         scope.push_constant("data", data);
         scope
     }
-}
-
-/// `map` as a shared, read-only value: cloning it copies a reference, not the map, and code can't assign into it.
-fn shared(map: Map) -> Dynamic {
-    Dynamic::from_map(map).into_read_only().into_shared()
 }
 
 /// `path`'s components joined with `/`.

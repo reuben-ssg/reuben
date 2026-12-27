@@ -529,7 +529,7 @@ fn each_generated_page_is_checked_and_named_by_its_item() {
     let all = findings(&tmp);
     let shown: Vec<(String, Option<InstanceRef>, Rule)> = all
         .iter()
-        .map(|f| (names(&f.path), f.page().instance, f.rule))
+        .map(|f| (names(&f.path), f.item(), f.rule))
         .collect();
     let mut expected = Vec::new();
     for item in ["alice", "bob"] {

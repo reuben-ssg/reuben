@@ -69,6 +69,11 @@ It moves a `generate` file, or a folder holding one, when its pages keep their a
 `generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
 `paginate` is no longer a free-form extra front matter field either (breaking): scripts can't read it as `page.paginate`, and a site that kept something else under that name, such as `paginate: true`, now gets an error naming the field; rename it.
 
+### Performance
+
+Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+A script that adds a key to `data`, which Rhai allows on a constant, gets its own copy first, so what it adds stays on its page as before.
+
 ### Library API
 
 `site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
@@ -78,6 +83,7 @@ It moves a `generate` file, or a folder holding one, when its pages keep their a
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey` (breaking).
 `site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
 `site::Instance` holds the item as a `site::InstanceItem`, its `key` and the page's `collection`, which `Instance::collection` gives for a build with or without drafts.
+`page::SiteScopes::data` is a `script::PageData`, made with `PageData::new` from the site's `data` map (breaking).
 `page::SiteScopes` gains `items`, the render's `collections::Built`, which a page generated from a collection's member takes its item from (`collections::Built::default()` is empty), and `drafts`, whether the render includes drafts, so struct literals no longer compile.
 `site::Page` gains `generator`, the file's `generate` table as a `frontmatter::GenerateSpec`, whose `from` is a `frontmatter::Source`; `frontmatter::read_generate` types the table, and `error::ErrorKind` gains a `Generate` variant (breaking for exhaustive matches).
 `site::Page`'s new `instance` and `generator` fields mean its struct literals no longer compile.
@@ -93,7 +99,8 @@ It moves a `generate` file, or a folder holding one, when its pages keep their a
 `links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, which tells which of its source's pages the target is (breaking for exhaustive matches and patterns).
 `links::Generator` is such a file as a link sees it.
 `site::InstanceId` tells apart the pages built from one source: `Item`, by the slug of the page's item, or `Page`, by its number from 2 for a file split into numbered pages, where page 1 is the file's own page and numbered pages sort by number.
-`PageKey::instance`, `check::Finding::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`.
+`PageKey::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` and `check::Finding::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`.
+`check::Finding::item` reads a finding's `instance` as an `InstanceRef`, and `check::boxed_instance` makes one from an `InstanceRef`.
 `error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form.
 `site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.
 `frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).

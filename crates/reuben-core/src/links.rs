@@ -82,6 +82,14 @@ fn did_you_mean(suggestion: &Option<PathBuf>) -> String {
         .unwrap_or_default()
 }
 
+/// The entries of a [`PageIndex`] as a snapshot keeps them: each file's own page by its path under `content/`, in
+/// path order, and the pages built from one item of their source by key, in key order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeptEntries {
+    pub pages: Vec<(PathBuf, Target)>,
+    pub generated: Vec<(PageKey, Target)>,
+}
+
 /// A page a source link can point at, keyed elsewhere by its path under `content/`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
@@ -344,24 +352,28 @@ impl PageIndex {
         })
     }
 
-    /// Whether `entries` is what [`PageIndex::entries`] gives, worked out without building a key for each file's
-    /// own page. Those and the generated pages are each in key order in both, so each is compared on its own.
-    pub(crate) fn has_entries(&self, entries: &[(PageKey, Target)]) -> bool {
-        if entries.len() != self.pages.len() + self.generated.len() {
-            return false;
+    /// What a snapshot keeps to tell, with [`PageIndex::has_entries`], whether any page came, went or moved.
+    pub(crate) fn kept_entries(&self) -> KeptEntries {
+        KeptEntries {
+            pages: self
+                .pages
+                .iter()
+                .map(|(rel, t)| (rel.clone(), t.clone()))
+                .collect(),
+            generated: self.generated.clone(),
         }
-        let mut pages = self.pages.iter();
-        let mut generated = self.generated.iter();
-        entries.iter().all(|(key, a)| match key.instance {
-            None => pages.next().is_some_and(|(rel, b)| {
-                a == b
-                    && key
-                        .source
-                        .strip_prefix(&self.content)
-                        .is_ok_and(|r| r == rel)
-            }),
-            Some(_) => generated.next().is_some_and(|(k, b)| k == key && a == b),
-        })
+    }
+
+    /// Whether `kept` is what [`PageIndex::kept_entries`] gives. Each file's own page is kept by its path under
+    /// `content/`, which is shorter to compare than its key.
+    pub(crate) fn has_entries(&self, kept: &KeptEntries) -> bool {
+        self.pages.len() == kept.pages.len()
+            && self
+                .pages
+                .iter()
+                .zip(&kept.pages)
+                .all(|((rel, a), (kept_rel, b))| a == b && rel == kept_rel)
+            && self.generated == kept.generated
     }
 
     /// The path under `content/` of the page `key` names, for a message about a link to it.
@@ -747,21 +759,32 @@ mod tests {
     /// The entries a snapshot keeps match the index they came from, and stop matching when a URL changes or a page
     /// comes or goes.
     #[test]
-    fn entries_name_each_page_by_its_key() {
+    fn kept_entries_match_until_a_page_moves_comes_or_goes() {
         let content = Path::new("/s/content");
-        let index = PageIndex::new(content, index().pages);
-        let entries: Vec<(PageKey, Target)> =
-            index.entries().map(|(k, t)| (k, t.clone())).collect();
-        assert_eq!(entries[0].0, PageKey::new("/s/content/a/b.md"));
-        assert!(index.has_entries(&entries));
-        let mut moved = entries.clone();
-        moved[1].1.url = "/elsewhere/".into();
+        let pages = index().pages;
+        let index = PageIndex::new(content, pages.clone());
+        let kept = index.kept_entries();
+        assert_eq!(kept.pages[0].0, Path::new("a/b.md"));
+        assert!(index.has_entries(&kept));
+        let mut moved = kept.clone();
+        moved.pages[1].1.url = "/elsewhere/".into();
         assert!(!index.has_entries(&moved));
-        assert!(!index.has_entries(&entries[1..]));
-        let mut item = entries.clone();
-        item[2].0.instance = Some(InstanceId::Item("x".into()));
+        let mut gone = kept.clone();
+        gone.pages.remove(1);
+        assert!(!index.has_entries(&gone));
+        let mut item = kept.clone();
+        let (rel, target) = item.pages.remove(2);
+        item.generated.push((
+            PageKey {
+                source: content.join(rel),
+                instance: Some(InstanceId::Item("x".into())),
+            },
+            target,
+        ));
         assert!(!index.has_entries(&item));
-        assert_eq!(index.rel_of(entries[2].0.borrowed()), Path::new("c.md"));
+        let generated = PageIndex::new(content, pages).with_generated(item.generated.clone());
+        assert!(generated.has_entries(&generated.kept_entries()));
+        assert!(!generated.has_entries(&kept));
     }
 
     fn tree(markdown: &str) -> crate::doc::Document {

@@ -786,7 +786,7 @@ fn a_link_on_a_generated_page_to_its_own_anchor_is_checked_against_that_page() {
         .findings
         .iter()
         .filter(|f| f.rule == Rule::LinkTarget)
-        .map(|f| (f.page().instance, f.message.as_str()))
+        .map(|f| (f.item(), f.message.as_str()))
         .collect();
     assert_eq!(found, [], "{:#?}", report.findings);
 }
