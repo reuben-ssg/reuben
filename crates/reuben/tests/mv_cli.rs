@@ -254,3 +254,40 @@ fn only_the_path_outside_the_site_is_blamed() {
     assert!(stderr.contains("x.md"), "{stderr}");
     assert!(!stderr.contains("blog/a.md"), "{stderr}");
 }
+
+#[test]
+fn a_dry_run_lists_each_previous_address_pattern_and_alias() {
+    let tmp = site(&[
+        ("content/index.md", &fm("")),
+        ("content/team/about.md", &fm("")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /:path/:slug/\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/team",
+            "content/people",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/team -> content/people\n\
+         alias /team/about/ added to content/people/about.md\n\
+         previous address pattern /team/:slug/ added to content/people/member.md\n\
+         dry run: nothing was changed\n"
+    );
+    assert!(
+        !std::fs::read_to_string(tmp.path().join("content/team/member.md"))
+            .unwrap()
+            .contains("prev_address")
+    );
+}

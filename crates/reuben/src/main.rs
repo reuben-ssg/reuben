@@ -525,6 +525,14 @@ fn move_files(from: &Path, to: &Path, root: &Path, dry_run: bool) -> ExitCode {
             out.push_str(&format!("alias {alias} added to {}\n", slashed(page)));
         }
     }
+    for (file, patterns) in &plan.prev_patterns {
+        for p in patterns {
+            out.push_str(&format!(
+                "previous address pattern {p} added to {}\n",
+                slashed(file)
+            ));
+        }
+    }
     for n in &plan.notes {
         out.push_str(&format!(
             "note: {}:{}: {}\n",

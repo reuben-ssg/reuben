@@ -3115,48 +3115,342 @@ fn a_generate_file_whose_pages_stay_put_moves() {
     }
 }
 
-#[test]
-fn a_generate_file_whose_pages_would_lose_their_addresses_stays() {
-    for from in ["content/team/member.md", "content/team"] {
-        let (_outer, root) = team_site("/:path/:slug/");
-        let to = from.replace("team", "people");
-        let site = Site::load(&root).unwrap();
-        let plan = plan(&site, &request(from, &to));
-        assert_eq!(
-            plan.problems
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>(),
-            [
-                "`content/team/member.md` makes pages whose addresses the move changes, such as `/team/alice/` to \
-                 `/people/alice/`, with no redirect from them; give it an address pattern that doesn't depend on its \
-                 place (for a `paginate` file, drop `paginate.address` so the default addresses, which get \
-                 redirects, apply), or move it by hand and accept that the previous addresses break"
-            ],
-            "{from}"
-        );
+/// A site whose `content/team/member.md`, with `generate` lines `table`, makes a page for each of `data.team`'s two
+/// entries, beside a home page and a layout that shows each page's URL.
+fn generator_site(file: &str, table: &str) -> (TempDir, PathBuf) {
+    let member = format!("---\ntitle: T\ngenerate:\n  from: data.team\n{table}---\nmember\n");
+    site_in(&[
+        ("content/index.md", &fm("")),
+        (file, &member),
+        (
+            "data/team.toml",
+            "[alice]\nname = \"A\"\n\n[bob]\nname = \"B\"\n",
+        ),
+    ])
+}
+
+/// The plan for moving `from` to `to` in the site at `root`, checked to have no problems.
+fn clean_plan(root: &Path, from: &str, to: &str) -> MovePlan {
+    let site = Site::load(root).unwrap();
+    let plan = plan(&site, &request(from, to));
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    plan
+}
+
+/// The patterns `plan` adds, by file.
+fn patterns(plan: &MovePlan) -> Vec<(String, Vec<String>)> {
+    plan.prev_patterns
+        .iter()
+        .map(|(f, p)| (f.to_string_lossy().replace('\\', "/"), p.clone()))
+        .collect()
+}
+
+/// That each of `prev` in the built site `after` redirects to `now`.
+fn redirects_to(after: &std::collections::BTreeMap<String, String>, prev: &[&str], now: &str) {
+    for prev in prev {
+        let file = format!("{}index.html", prev.trim_start_matches('/'));
+        let text = after
+            .get(&file)
+            .unwrap_or_else(|| panic!("no {file} in {:?}", after.keys()));
+        assert!(text.contains(now), "{file}: {text}");
     }
 }
 
 #[test]
-fn numbered_pages_at_their_own_address_would_lose_it() {
+fn a_place_pattern_keeps_each_pages_previous_address() {
+    for (from, to, file) in [
+        (
+            "content/team/member.md",
+            "content/people/member.md",
+            "content/people/member.md",
+        ),
+        ("content/team", "content/people", "content/people/member.md"),
+    ] {
+        let (_outer, root) =
+            generator_site("content/team/member.md", "  address: \"/:path/:slug/\"\n");
+        let plan = clean_plan(&root, from, to);
+        assert_eq!(
+            patterns(&plan),
+            [(file.to_string(), vec!["/team/:slug/".to_string()])],
+            "{from}"
+        );
+        let (_, after) = move_and_build(&root, from, to);
+        assert_eq!(
+            std::fs::read_to_string(root.join(file)).unwrap(),
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: \"/:path/:slug/\"\n  prev_address: \
+             [\"/team/:slug/\"]\n---\nmember\n"
+        );
+        assert!(after.contains_key("people/alice/index.html"), "{after:?}");
+        redirects_to(&after, &["/team/alice/"], "/people/alice/");
+        redirects_to(&after, &["/team/bob/"], "/people/bob/");
+    }
+    // Moved again, it gains the second previous pattern, and both redirect.
+    let (_outer, root) = generator_site("content/team/member.md", "  address: \"/:path/:slug/\"\n");
+    move_and_build(&root, "content/team", "content/people");
+    let plan = clean_plan(&root, "content/people", "content/crew");
+    assert_eq!(
+        patterns(&plan),
+        [(
+            "content/crew/member.md".to_string(),
+            vec!["/people/:slug/".to_string()]
+        )]
+    );
+    let (_, after) = move_and_build(&root, "content/people", "content/crew");
+    redirects_to(&after, &["/team/alice/", "/people/alice/"], "/crew/alice/");
+}
+
+#[test]
+fn section_filename_date_and_title_tokens_are_frozen() {
+    // (where the file is, its `generate` lines, where it goes, the pattern added, a previous address and its page).
+    for (file, table, to, pattern, prev, now) in [
+        (
+            "content/team/sub/member.md",
+            "  address: /:section/:slug/\n",
+            "content/crew/sub/member.md",
+            "/team/:slug/",
+            "/team/alice/",
+            "/crew/alice/",
+        ),
+        (
+            "content/team/member.md",
+            "  address: /:filename/:slug/\n",
+            "content/team/crew.md",
+            "/member/:slug/",
+            "/member/alice/",
+            "/crew/alice/",
+        ),
+        // The file's own date, from its name, stands for each item's without `generate.date`.
+        (
+            "content/team/2024-05-01-member.md",
+            "  address: /:year/:month/:filename/:slug/\n",
+            "content/team/2025-06-02-crew.md",
+            "/2024/05/member/:slug/",
+            "/2024/05/member/alice/",
+            "/2025/06/crew/alice/",
+        ),
+        // The item's own date isn't frozen.
+        (
+            "content/team/member.md",
+            "  address: /:path/:year/:slug/\n  date: when\n",
+            "content/crew/member.md",
+            "/team/:year/:slug/",
+            "/team/2020/alice/",
+            "/crew/2020/alice/",
+        ),
+    ] {
+        let (_outer, root) = generator_site(file, table);
+        if table.contains("date: when") {
+            std::fs::write(
+                root.join("data/team.toml"),
+                "[alice]\nwhen = \"2020-01-01\"\n\n[bob]\nwhen = \"2021-01-01\"\n",
+            )
+            .unwrap();
+        }
+        let plan = clean_plan(&root, file, to);
+        assert_eq!(
+            patterns(&plan),
+            [(to.to_string(), vec![pattern.to_string()])],
+            "{file}"
+        );
+        let (_, after) = move_and_build(&root, file, to);
+        redirects_to(&after, &[prev], now);
+    }
+}
+
+#[test]
+fn toml_front_matter_gets_its_pattern_too() {
+    let member = "+++\ntitle = \"T\"\n\n[generate]\nfrom = \"data.team\"\naddress = \"/:path/:slug/\"\n+++\nmember\n";
     let (_outer, root) = site_in(&[
         ("content/index.md", &fm("")),
-        (
-            "content/blog/list.md",
-            "---\ntitle: Blog\npaginate:\n  from: data.nums.list\n  size: 1\n  address: \"/:path/p:number/\"\n---\nlist\n",
-        ),
-        ("data/nums.toml", "list = [1, 2]\n"),
+        ("content/team/member.md", member),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
     ]);
+    let (_, after) = move_and_build(&root, "content/team", "content/people");
+    assert_eq!(
+        std::fs::read_to_string(root.join("content/people/member.md")).unwrap(),
+        "+++\ntitle = \"T\"\n\n[generate]\nprev_address = [\"/team/:slug/\"]\nfrom = \"data.team\"\naddress = \
+         \"/:path/:slug/\"\n+++\nmember\n"
+    );
+    redirects_to(&after, &["/team/alice/"], "/people/alice/");
+}
+
+#[test]
+fn a_title_from_a_dir_toml_is_frozen_without_generate_title() {
+    let member = "---\ngenerate:\n  from: data.team\n  address: /:title/:slug/\n---\nmember\n";
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/team/_dir.toml", "title = \"The Crew\"\n"),
+        ("content/team/member.md", member),
+        ("content/people/_dir.toml", "title = \"People\"\n"),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let plan = clean_plan(&root, "content/team/member.md", "content/people/member.md");
+    assert_eq!(
+        patterns(&plan),
+        [(
+            "content/people/member.md".to_string(),
+            vec!["/the-crew/:slug/".to_string()]
+        )]
+    );
+    let (_, after) = move_and_build(&root, "content/team/member.md", "content/people/member.md");
+    redirects_to(&after, &["/the-crew/alice/"], "/people/alice/");
+}
+
+#[test]
+fn a_prev_address_string_becomes_a_list() {
+    let (_outer, root) = generator_site(
+        "content/team/member.md",
+        "  address: /:path/:slug/\n  prev_address: /crew/:slug/\n",
+    );
+    let (_, after) = move_and_build(&root, "content/team", "content/people");
+    assert_eq!(
+        std::fs::read_to_string(root.join("content/people/member.md")).unwrap(),
+        "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /:path/:slug/\n  prev_address: [/crew/:slug/, \
+         \"/team/:slug/\"]\n---\nmember\n"
+    );
+    redirects_to(&after, &["/crew/alice/", "/team/alice/"], "/people/alice/");
+}
+
+#[test]
+fn a_place_token_only_in_prev_address_is_frozen_there() {
+    // The address stays, but the redirects the previous pattern gives would move with the file.
+    let (_outer, root) = generator_site(
+        "content/team/member.md",
+        "  address: /team/:slug/\n  prev_address:\n    - /:section/x/:slug/\n",
+    );
+    let plan = clean_plan(&root, "content/team", "content/people");
+    assert_eq!(
+        patterns(&plan),
+        [(
+            "content/people/member.md".to_string(),
+            vec!["/team/x/:slug/".to_string()]
+        )]
+    );
+    let (_, after) = move_and_build(&root, "content/team", "content/people");
+    assert_eq!(
+        std::fs::read_to_string(root.join("content/people/member.md")).unwrap(),
+        "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  prev_address:\n    - \
+         \"/team/x/:slug/\"\n---\nmember\n"
+    );
+    redirects_to(&after, &["/team/x/alice/"], "/team/alice/");
+    redirects_to(&after, &["/team/x/bob/"], "/team/bob/");
+}
+
+#[test]
+fn a_prev_address_that_covers_the_move_already_gets_nothing() {
+    let table = "  address: /:path/:slug/\n  prev_address: [/team/:slug/]\n";
+    let (_outer, root) = generator_site("content/team/member.md", table);
+    let plan = clean_plan(&root, "content/team/member.md", "content/people/member.md");
+    assert!(plan.prev_patterns.is_empty(), "{:?}", plan.prev_patterns);
+    assert!(plan.edits.is_empty(), "{:?}", plan.edits);
+    let (_, after) = move_and_build(&root, "content/team/member.md", "content/people/member.md");
+    redirects_to(&after, &["/team/alice/"], "/people/alice/");
+}
+
+#[test]
+fn a_member_move_that_renames_an_unmoved_generators_page_is_a_problem() {
+    let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n---\ncard\n";
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &fm("")),
+        ("content/blog/b.md", &fm("")),
+        ("content/cards/card.md", card),
+    ]);
+    let site = Site::load(&root).unwrap();
+    let plan = plan(&site, &request("content/blog/a.md", "content/blog/c.md"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["Unredirected"], "{shown:?}");
+    assert!(
+        shown[0].starts_with(
+            "`content/cards/card.md` makes pages whose addresses the move changes, such as `/cards/a/` to \
+             `/cards/c/`, with no redirect from them"
+        ),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn an_item_error_the_site_has_already_doesnt_stop_a_move() {
+    let (_outer, root) = generator_site(
+        "content/team/member.md",
+        "  address: /:path/:slug/\n  title: name\n",
+    );
+    std::fs::write(
+        root.join("data/team.toml"),
+        "[alice]\nname = \"A\"\n\n[bob]\nx = 1\n",
+    )
+    .unwrap();
+    let plan = clean_plan(&root, "content/team", "content/people");
+    assert_eq!(
+        patterns(&plan),
+        [(
+            "content/people/member.md".to_string(),
+            vec!["/team/:slug/".to_string()]
+        )]
+    );
+}
+
+#[test]
+fn an_address_that_no_longer_expands_stops_the_move() {
+    let (_outer, root) = generator_site("content/team/member.md", "  address: /:filename/:slug/\n");
     let site = Site::load(&root).unwrap();
     let plan = plan(
         &site,
-        &request("content/blog/list.md", "content/news/list.md"),
+        &request("content/team/member.md", "content/team/a:b.md"),
     );
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
     assert_eq!(
         names(&plan.problems),
-        ["Unredirected"],
-        "{:?}",
-        plan.problems
+        ["WouldCollide", "WouldCollide"],
+        "{shown:?}"
     );
+    assert!(shown.iter().all(|s| s.contains("`a:b`")), "{shown:?}");
+}
+
+#[test]
+fn numbered_pages_at_their_own_address_move_with_a_note() {
+    let list = |address: &str| {
+        format!(
+            "---\ntitle: Blog\npaginate:\n  from: data.nums.list\n  size: 1\n  address: \"{address}\"\n---\nlist\n"
+        )
+    };
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/list.md", &list("/:path/p:number/")),
+        ("data/nums.toml", "list = [1, 2, 3]\n"),
+    ]);
+    let plan = clean_plan(&root, "content/blog/list.md", "content/news/list.md");
+    assert_eq!(
+        plan.aliases,
+        [(
+            PathBuf::from("content/news/list.md"),
+            vec!["/blog/list/".to_string()]
+        )]
+    );
+    assert_eq!(
+        notes_of(&plan),
+        [
+            "content/news/list.md:1: has its own `paginate.address`, so only page 1 gets a redirect; pages 2 \
+             onwards move with none: `/blog/p2/` to `/news/p2/`, `/blog/p3/` to `/news/p3/`"
+        ]
+    );
+    let (_, after) = move_and_build(&root, "content/blog/list.md", "content/news/list.md");
+    redirects_to(&after, &["/blog/list/"], "/news/list/");
+    assert!(after.contains_key("news/p3/index.html"), "{after:?}");
+    // Pages 2 onwards that keep their addresses need no note.
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/list.md", &list("/archive/p:number/")),
+        ("data/nums.toml", "list = [1, 2, 3]\n"),
+    ]);
+    let plan = clean_plan(&root, "content/blog/list.md", "content/news/list.md");
+    assert!(notes_of(&plan).is_empty(), "{:?}", notes_of(&plan));
+}
+
+#[test]
+fn a_site_without_generate_or_paginate_plans_no_patterns() {
+    let tmp = site_of(&[("content/index.md", &fm("")), ("content/a.md", &fm(""))]);
+    let plan = planned(&tmp, "content/a.md", "content/b/a.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert!(plan.prev_patterns.is_empty());
 }
