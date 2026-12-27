@@ -10,7 +10,6 @@ use rhai::{Dynamic, Map};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::Xxh3Default;
 
-use crate::collections;
 use crate::page;
 use crate::site::{InstanceItem, Page, PageKey, PageKeyRef, Site};
 
@@ -354,7 +353,7 @@ pub(crate) fn item_hashes(
     page: &Page,
     drafts: bool,
 ) -> Option<BTreeMap<String, Option<u64>>> {
-    if !(collections::is_member(page) && (drafts || !page.draft_excluded)) {
+    if !(site.items_read.reads(page) && (drafts || !page.draft_excluded)) {
         return None;
     }
     let pre = site.pre_block(page);

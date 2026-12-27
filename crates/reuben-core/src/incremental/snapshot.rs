@@ -16,7 +16,7 @@ use crate::site::{Page, PageKey, PageKeyRef, Site};
 pub(crate) struct Snapshot {
     /// [`config_print`] of the site's config.
     pub config: u64,
-    pub collections_named: bool,
+    pub items_read: crate::collections::ItemsRead,
     /// [`defs_print`] of the site's collections, which also follow the folders of `content/`.
     pub collections: u64,
     /// Every file in a `layouts/`, `includes/` or `modules/` folder of the site or the theme.
@@ -78,7 +78,7 @@ impl Snapshot {
     ) -> Snapshot {
         let entry = |page: &Page| SnapPage {
             draft_excluded: page.draft_excluded,
-            item: if site.collections_named {
+            item: if site.items_read.any() {
                 item_hashes(site, page, drafts)
             } else {
                 None
@@ -110,7 +110,7 @@ impl Snapshot {
         };
         Snapshot {
             config: config_print(&site.config),
-            collections_named: site.collections_named,
+            items_read: site.items_read.clone(),
             collections: defs_print(&site.collections),
             code_files,
             pages,
@@ -167,7 +167,7 @@ mod tests {
         write(root, "content/notes/n.md", "---\ntitle: N\n---\nN\n");
         let a = Site::load(root).unwrap();
         let b = Site::load(root).unwrap();
-        assert!(a.collections_named);
+        assert_eq!(a.items_read, crate::collections::ItemsRead::All);
         let (sa, sb) = (
             Snapshot::of(&a, code_files(&a), false, None, None),
             Snapshot::of(&b, code_files(&b), false, None, None),

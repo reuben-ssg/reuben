@@ -106,7 +106,12 @@ impl Site {
             &visible,
             &self.collections,
             &self.config,
-            self.collections_named,
+            // Every collection is listed, so each is built in full, with the summaries and tocs a render can read.
+            &if self.items_read.any() {
+                collections::ItemsRead::All
+            } else {
+                collections::ItemsRead::None
+            },
             collections::Built::default(),
         );
         for (name, value) in &collections {

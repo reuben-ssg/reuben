@@ -2235,3 +2235,27 @@ fn a_member_front_matter_edit_renders_its_generated_page() {
     assert_eq!(h.rebuild().rendered, 0);
     assert!(h.built("cards/c/index.html").is_none());
 }
+
+/// Only the blog's items are read, by the cards, so a page of another collection renders alone, and a script that
+/// starts naming `collections` makes every item readable.
+#[test]
+fn a_page_of_a_collection_no_card_reads_renders_alone() {
+    let mut files = cards();
+    files.push(("content/docs/d.md", "---\ntitle: D\n---\nD.\n"));
+    let mut h = Harness::new(&files);
+    h.edit("content/docs/d.md", "D.", "D, edited.");
+    assert_eq!(h.rebuild().rendered, 1, "the docs page alone");
+    h.write(
+        "content/index.md",
+        "---\ntitle: Home\n---\n{{ collections.docs.map(|p| p.summary) }}\n",
+    );
+    h.rebuild();
+    assert!(h.built("index.html").unwrap().contains("D, edited."));
+    h.edit("content/docs/d.md", "D, edited.", "D, again.");
+    assert_eq!(h.rebuild().rendered, 2, "the docs page and the home page");
+    assert!(h.built("index.html").unwrap().contains("D, again."));
+    h.remove("content/index.md");
+    h.rebuild();
+    h.edit("content/blog/b.md", "B.", "B, edited.");
+    assert_eq!(h.rebuild().rendered, 2, "the member and its card");
+}

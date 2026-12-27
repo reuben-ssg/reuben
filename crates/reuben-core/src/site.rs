@@ -407,9 +407,9 @@ pub struct Site {
     /// `generate` table. Links to the others resolve, so the file's own error isn't repeated on every page that links
     /// to it; a generator has no address of its own to resolve to.
     failed_markdown: Vec<(PathBuf, bool)>,
-    /// Some script may read `collections`, so members' summaries and tocs were parsed at load. See
+    /// Which collections' items a render can read, whose members' summaries and tocs were parsed at load. See
     /// [`collections_named`].
-    pub(crate) collections_named: bool,
+    pub(crate) items_read: collections::ItemsRead,
     /// The `site` scope variable, built once from the config.
     pub(crate) site_map: rhai::Map,
     /// Every collection, resolved from `[collections]` and the top-level folders of `content/`.
@@ -1015,26 +1015,24 @@ impl Site {
         // Collection items carry each member's summary and toc before blocks run, which takes a parse of its own.
         // Only a script that names `collections` can read them, so without one the items go without and each page
         // is parsed only when it renders.
-        // A generator over a collection gives each page its member's item, which is built at render.
-        let collections_named = collections_named(root, &config, &pages, &engine)
-            || pages.iter().any(|p| {
-                p.generator
-                    .as_deref()
-                    .is_some_and(|g| matches!(g.from, frontmatter::Source::Collection(_)))
-            });
+        // A generator over a collection gives each page its member's item, which is built at render, so its members
+        // are parsed too, and only they when no script names `collections`.
+        let items_read = collections::ItemsRead::of_generators(
+            collections_named(root, &config, &pages, &engine),
+            &pages,
+            &collection_defs,
+        );
         // A reused page keeps the summary it was given, worked out from the same body under the same config, and
         // loses one that this load wouldn't give it.
-        if collections_named {
+        if items_read.any() || outcome.reused > 0 {
             let math = config.markdown.math;
             pages.par_iter_mut().for_each(|p| {
-                if collections::is_member(p) && p.pre_block.is_none() {
+                if !items_read.reads(p) {
+                    p.pre_block = None;
+                } else if p.pre_block.is_none() {
                     p.pre_block = Some(Arc::new(page::pre_block(p, math)));
                 }
             });
-        } else if outcome.reused > 0 {
-            for page in &mut pages {
-                page.pre_block = None;
-            }
         }
         // After the scans above, which the pages made here would only repeat, as they share their file's text.
         if pages.iter().any(|p| p.generator.is_some()) {
@@ -1063,7 +1061,7 @@ impl Site {
             script_names,
             failed_markdown,
             site_map: site_scope,
-            collections_named,
+            items_read,
             collections: Arc::new(collection_defs),
         };
         Ok((site, outcome))
@@ -1336,7 +1334,7 @@ impl Site {
         errors.append(&mut collision_errors);
         let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
-        let (collections, items) = if self.collections_named {
+        let (collections, items) = if self.items_read.any() {
             let prev = session
                 .and_then(|s| {
                     s.collections
@@ -1345,8 +1343,13 @@ impl Site {
                         .take()
                 })
                 .unwrap_or_default();
-            let (collections, mut collection_errors, built) =
-                collections::build_reusing(&pages, &self.collections, &self.config, true, prev);
+            let (collections, mut collection_errors, built) = collections::build_reusing(
+                &pages,
+                &self.collections,
+                &self.config,
+                &self.items_read,
+                prev,
+            );
             errors.append(&mut collection_errors);
             (collections, built)
         } else {
@@ -2112,7 +2115,7 @@ impl Site {
         }
         // Kept only once every page has rendered, since a page generated from a member takes its item from these.
         if let Some(session) = session
-            && self.collections_named
+            && self.items_read.any()
         {
             *session
                 .collections
@@ -2889,7 +2892,7 @@ impl Site {
             &pages,
             &self.collections,
             &self.config,
-            true,
+            &collections::ItemsRead::All,
             collections::Built::default(),
         );
         let index = Arc::new(self.page_index(false));
@@ -5757,6 +5760,45 @@ mod tests {
         ]);
         render_site(reads.path()).unwrap();
         assert_eq!(items_built(reads.path()), 2);
+    }
+
+    /// A page made from a member reads only its own collection's items, so with no script naming `collections`, the
+    /// other collections' members are neither parsed early nor made into items.
+    #[test]
+    fn a_generator_over_a_collection_builds_only_that_collections_items() {
+        let page = |title: &str| {
+            format!("---\ntitle: {title}\n---\n# {title}\n\nonly-{title}-body text\n")
+        };
+        let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n---\n{{ item.summary }} {{ item.toc.len() }}\n";
+        let files = [
+            ("content/blog/a.md", page("A")),
+            ("content/blog/b.md", page("B")),
+            ("content/docs/c.md", page("C")),
+            ("content/cards.md", card.to_string()),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let tmp = site_dir(&files);
+        let site = Site::load(tmp.path()).unwrap();
+        let early: Vec<&Path> = site
+            .pages
+            .iter()
+            .filter(|p| p.pre_block.is_some())
+            .map(|p| p.rel.as_path())
+            .collect();
+        assert_eq!(early, [Path::new("blog/a.md"), Path::new("blog/b.md")]);
+        let (output, _) = render_site(tmp.path()).unwrap();
+        let mut built: Vec<PathBuf> = collections::ITEMS_BUILT
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.strip_prefix(tmp.path()).ok().map(Path::to_path_buf))
+            .collect();
+        built.sort();
+        built.dedup();
+        let blog = Path::new("content").join("blog");
+        assert_eq!(built, [blog.join("a.md"), blog.join("b.md")]);
+        let card = html_of(&output, "cards/a/index.html");
+        assert!(card.contains("only-A-body text 1"), "{card}");
     }
 
     #[test]
