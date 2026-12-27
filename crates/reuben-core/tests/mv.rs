@@ -3614,3 +3614,40 @@ fn text_naming_a_generated_or_numbered_page_a_move_changes_gets_a_note() {
     redirects_to(&after, &["/team/alice/"], "/people/alice/");
     redirects_to(&after, &["/blog/page/2/"], "/news/page/2/");
 }
+
+#[test]
+fn an_item_slug_error_excuses_only_its_own_page() {
+    let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n  slug: name\n---\ncard\n";
+    let (_outer, root) = site_in(&[
+        (
+            "reuben.toml",
+            "[collections.blog]\nfolders = [\"blog\"]\nwhere = \"page.keep == true\"\n",
+        ),
+        ("content/index.md", &fm("")),
+        ("content/blog/_dir.toml", "name = \"a\"\nkeep = true\n"),
+        ("content/blog/new/_dir.toml", "name = \"\"\nkeep = false\n"),
+        ("content/blog/new/x.md", &page("name: x")),
+        // At its new place, `a` stays in the collection with an empty slug field, and `b` leaves it.
+        ("content/blog/sub/a.md", &page("keep: true")),
+        ("content/blog/sub/b.md", &page("name: b")),
+        ("content/cards/card.md", card),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert!(site.load_errors.is_empty(), "{:?}", site.load_errors);
+    let plan = plan(&site, &request("content/blog/sub", "content/blog/new/sub"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.contains("item `blog/new/sub/a.md`") && s.contains("can't be empty")),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|s| s.contains("its page at `/cards/b/`")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|s| s.contains("its page at `/cards/a/`")),
+        "{shown:?}"
+    );
+}

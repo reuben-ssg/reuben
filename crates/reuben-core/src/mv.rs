@@ -12,6 +12,7 @@ use crate::css::is_partial_css;
 use crate::dirs::{self, DirDefaults};
 use crate::error::{Error, ErrorKind};
 use crate::frontmatter;
+use crate::generate::{MarkedError, UnmadeItem};
 use crate::linkspan::{self, DestKind, Shape};
 use crate::rhai_literals;
 use crate::route::route_for_address;
@@ -3228,7 +3229,7 @@ fn moved_site_errors(
     let mut made_errors = Vec::new();
     if made_now {
         let pages = std::mem::take(&mut after.pages);
-        after.pages = crate::generate::expand_all(
+        after.pages = crate::generate::expand_all_marked(
             pages,
             &after.data,
             &after.collections,
@@ -3303,16 +3304,44 @@ fn moved_site_errors(
         )
         .map(as_after)
         .collect();
-    let mut new_errors: Vec<Error> = Vec::new();
-    for e in made_errors.into_iter().chain(errors(&after)) {
+    let mut new_errors: Vec<MarkedError> = Vec::new();
+    for (e, unmade) in made_errors
+        .into_iter()
+        .chain(errors(&after).into_iter().map(|e| (e, None)))
+    {
         if !before.contains(&e.to_string())
-            && !new_errors.iter().any(|n| n.to_string() == e.to_string())
+            && !new_errors
+                .iter()
+                .any(|(n, _)| n.to_string() == e.to_string())
         {
-            new_errors.push(e);
+            new_errors.push((e, unmade));
         }
     }
     let derived = derived_after(site, &after, renames, &new_errors);
-    (new_errors, derived)
+    (new_errors.into_iter().map(|(e, _)| e).collect(), derived)
+}
+
+/// Whether `page`, made from one item of a `generate` file's source before the move, was made from `item`, as the
+/// moved site names it.
+fn is_item(page: &Page, item: &UnmadeItem, root: &Path, renames: &[(PathBuf, PathBuf)]) -> bool {
+    let Some(instance) = page.instance.as_deref() else {
+        return false;
+    };
+    match (item, &instance.item) {
+        (UnmadeItem::Member(after), InstanceItem::Member(member)) => {
+            let member = member.strip_prefix(root).unwrap_or(member);
+            *after == root.join(renamed(renames, member))
+        }
+        (UnmadeItem::Key(key), InstanceItem::Data(_)) => instance
+            .key
+            .read_lock::<rhai::ImmutableString>()
+            .is_some_and(|k| k.as_str() == &**key),
+        (UnmadeItem::Index(i), InstanceItem::Data(_)) => instance
+            .key
+            .as_int()
+            .is_ok_and(|k| usize::try_from(k).is_ok_and(|k| k == *i)),
+        _ => false,
+    }
 }
 
 /// What `derived_after` finds.
@@ -3336,7 +3365,7 @@ fn derived_after(
     site: &Site,
     after: &Site,
     renames: &[(PathBuf, PathBuf)],
-    errors: &[Error],
+    errors: &[MarkedError],
 ) -> Derived {
     let root = site.root.as_path();
     let made_after: HashMap<PageKeyRef<'_>, &Page> = after
@@ -3407,13 +3436,16 @@ fn derived_after(
                 }
                 continue;
             }
-            // An error on one page explains only that page; one on no page means the file made none.
+            // An error on one page explains only that page, and one on an item that made no page only that item's
+            // page; one on neither means the file made none.
             let instance = page.key().instance;
-            let explained = errors.iter().any(|e| {
+            let explained = errors.iter().any(|(e, unmade)| {
                 e.path == dest
-                    && e.instance
-                        .as_deref()
-                        .is_none_or(|i| Some(i.borrowed()) == instance)
+                    && match (e.instance.as_deref(), unmade) {
+                        (Some(i), _) => Some(i.borrowed()) == instance,
+                        (None, Some(item)) => is_item(page, item, root, renames),
+                        (None, None) => true,
+                    }
             });
             if page.instance.is_some() && !explained {
                 reported.insert(&page.source);

@@ -2,6 +2,7 @@
 //! address, slug, title and date.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rhai::{Array, Dynamic, Map};
@@ -24,11 +25,40 @@ use crate::site::{
 /// a source, an item or an address is added to `errors`. Every file is expanded from the pages as loaded, so neither
 /// kind sees the pages the other makes.
 pub(crate) fn expand_all(
-    mut pages: Vec<Page>,
+    pages: Vec<Page>,
     data: &SiteData,
     defs: &Defs,
     config: &Config,
     errors: &mut Vec<Error>,
+) -> Vec<Page> {
+    let mut marked = Vec::new();
+    let pages = expand_all_marked(pages, data, defs, config, &mut marked);
+    errors.extend(marked.into_iter().map(|(e, _)| e));
+    pages
+}
+
+/// An item of a `generate` file's source, by where it is in the source rather than by its slug.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnmadeItem {
+    /// A map's entry, by its key.
+    Key(Box<str>),
+    /// An array's item, by its index from 0.
+    Index(usize),
+    /// A collection's member, by its file.
+    Member(PathBuf),
+}
+
+/// An error, with the item of a `generate` file's source it is on when that item made no page, so the error has no
+/// slug to name it by; `None` for any other error, one on the whole source included.
+pub(crate) type MarkedError = (Error, Option<UnmadeItem>);
+
+/// What `expand_all` does, with each error marked.
+pub(crate) fn expand_all_marked(
+    mut pages: Vec<Page>,
+    data: &SiteData,
+    defs: &Defs,
+    config: &Config,
+    errors: &mut Vec<MarkedError>,
 ) -> Vec<Page> {
     use rayon::prelude::*;
     let made: Vec<Expanded> = pages
@@ -43,7 +73,7 @@ pub(crate) fn expand_all(
                     at,
                     pager: Some(pager),
                     pages,
-                    errors,
+                    errors: errors.into_iter().map(|e| (e, None)).collect(),
                 };
             }
             let (pages, errors) = expand(page, data, &pages, defs, config);
@@ -84,10 +114,10 @@ struct Expanded {
     at: usize,
     pager: Option<PagerRef>,
     pages: Vec<Page>,
-    errors: Vec<Error>,
+    errors: Vec<MarkedError>,
 }
 
-/// The pages `generator` makes, one per item of its source, and every problem with the source or an item. `pages`
+/// The pages `generator` makes, one per item of its source, and every problem with the source or an item, marked. `pages`
 /// are the site's loaded pages, which a collection source takes its members from, drafts included: a draft member's
 /// page is a draft too, so the render decides whether it is built, as for any page.
 pub(crate) fn expand(
@@ -96,7 +126,7 @@ pub(crate) fn expand(
     pages: &[Page],
     defs: &Defs,
     config: &Config,
-) -> (Vec<Page>, Vec<Error>) {
+) -> (Vec<Page>, Vec<MarkedError>) {
     let Some(spec) = generator.generator.as_deref() else {
         return (Vec::new(), Vec::new());
     };
@@ -140,7 +170,7 @@ pub(crate) fn expand(
         }),
     };
     if let Err(message) = found {
-        expansion.errors.push(expansion.fail(None, message));
+        expansion.errors.push((expansion.fail(None, message), None));
     }
     let Expansion {
         mut made, errors, ..
@@ -189,7 +219,7 @@ struct Expansion<'g> {
     collection: Arc<str>,
     collection_drafts_only: bool,
     made: Vec<Page>,
-    errors: Vec<Error>,
+    errors: Vec<MarkedError>,
     /// Each slug made so far, with the item that has it.
     slugs: HashMap<String, String>,
 }
@@ -344,9 +374,15 @@ impl Expansion<'_> {
         let slug = match slug {
             Ok(slug) => slug,
             Err(message) => {
+                // Marked with the item, as no slug names it, so they don't read as errors on the whole source.
+                let unmade = match item {
+                    Item::Entry(key, _) => UnmadeItem::Key((*key).into()),
+                    Item::Indexed(i, _) => UnmadeItem::Index(*i),
+                    Item::Member(page) => UnmadeItem::Member(page.source.clone()),
+                };
                 for message in std::iter::once(message).chain(problems) {
                     let e = self.fail(None, unnamed(message));
-                    self.errors.push(e);
+                    self.errors.push((e, Some(unmade.clone())));
                 }
                 return;
             }
@@ -357,7 +393,7 @@ impl Expansion<'_> {
                 format!("it has the same slug as item {prev}; each item needs a slug of its own");
             for message in std::iter::once(message).chain(problems) {
                 let e = self.fail(Some(&slug), unnamed(message));
-                self.errors.push(e);
+                self.errors.push((e, None));
             }
             return;
         }
@@ -365,7 +401,7 @@ impl Expansion<'_> {
         let (Some(title), Some(date)) = (title, date) else {
             for message in problems {
                 let e = self.fail(Some(&slug), message);
-                self.errors.push(e);
+                self.errors.push((e, None));
             }
             return;
         };
@@ -389,7 +425,7 @@ impl Expansion<'_> {
             Err(e) => {
                 let message = format!("`generate.address` `{}`: {e}", spec.address);
                 let e = self.fail(Some(&slug), message);
-                self.errors.push(e);
+                self.errors.push((e, None));
                 return;
             }
         };
