@@ -184,7 +184,7 @@ impl ScriptEngine {
         }
         let mut consts = rhai::Scope::new();
         let mut text = carried.to_string();
-        for (name, is_constant, value) in scope.iter_raw().take(added) {
+        for (name, is_constant, value) in scope.iter_raw().skip(scope.len() - added) {
             if is_constant {
                 text.push_str(&format!("const {name} = {name};\n"));
                 consts.push_constant(name.to_string(), value.clone());

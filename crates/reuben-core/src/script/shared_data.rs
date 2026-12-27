@@ -374,7 +374,11 @@ mod tests {
         own_data_before(&mut scope, &adds, &HashSet::new());
         assert!(!scope.get("data").unwrap().is_shared());
         assert!(scope.get("data").unwrap().is_read_only());
-        engine.run_ast_with_scope(&mut scope, &adds).unwrap();
+        let refused = engine.run_ast_with_scope(&mut scope, &adds).unwrap_err();
+        assert!(
+            matches!(*refused, rhai::EvalAltResult::ErrorAssignmentToConstant(ref name, _) if name == "data"),
+            "{refused}"
+        );
         let mut other = Scope::new();
         data.push(&mut other);
         let read = engine.compile("data.y").unwrap();

@@ -22,8 +22,8 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 serde-saphyr = "2.1"
 # `internals` exposes Rhai's syntax tree and lexer: `incremental/analysis.rs`, `scan.rs`, and `script/imports.rs`,
 # `hints.rs`, `include.rs` and `mod.rs` read them.
-# Those types can change in any minor release, so Rhai stays on 1.27.x until they're checked against a newer one.
-rhai = { version = "~1.27", features = ["sync", "serde", "internals"] }
+# Those types can change in any minor release, so Rhai stays on 1.28.x until they're checked against a newer one.
+rhai = { version = "~1.28", features = ["sync", "serde", "internals"] }
 toml = "1.2"
 # The parser `toml` is built on, for `mv`'s edits at the bytes of a key or a string.
 toml_parser = "1.1"
