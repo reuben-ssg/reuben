@@ -60,22 +60,21 @@ It moves a `generate` file, or a folder holding one, when its pages keep their a
 
 `generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
 `paginate` is no longer a free-form extra front matter field either (breaking): scripts can't read it as `page.paginate`, and a site that kept something else under that name, such as `paginate: true`, now gets an error naming the field; rename it.
+Adding a key to `data`, `page`, `site`, `item`, `collections` or `pager`, or to a map or array element in one, is now an error (breaking), as assigning into them already was, since Rhai 1.28 refuses adding a key to a constant.
+That covers `data.extra = 1`, `page.badge = true` and `data.team.extra = 1` in a block, sidecar, folder script, layout or include, and `this.seen = 1` in a function called on part of one, such as a module's `fn map.poke()` or a closure passed to `data.people.map`.
+To keep doing it, copy the value first and change the copy: `let d = data; d.extra = 1;`, or `let team = data.team; team.poke();`.
+The error, such as "Cannot modify constant data", now says to copy the value first and change the copy, and one through `this` names `this` instead of no constant.
 
 ### Performance
 
-Each page's scope shares the site's `data` instead of copying it, unless `data` holds a function value, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
-A script gets its own copy first when it adds a key to `data`, which Rhai allows on a constant, or when it calls a method on `data` that could be a typed method, such as `fn map.poke()`, in any `.rhai` file the site's modules can load, sidecars and data scripts included, so what it writes stays on its page as before.
-When such a file defines a typed method, a method on `data` given anything but a literal or the script's own closure counts too, since a function value can name one.
-Files that `ignore` matches, the build's output and its cache don't count.
-A `.rhai` file reached through a symlink counts, as a module loads through one.
-A module whose file changed during a `serve` build to define a typed method the build didn't read when it started fails to load with an error saying it changed during the build, and the next rebuild loads it fresh.
+Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
 
 ### Fixed
 
-Includes no longer share one `site` and `data` across the whole build: what one adds to them, which Rhai allows on a constant, stays in that include instead of reaching includes rendered after it.
+What an include adds to `site` or `data` no longer reaches the includes rendered after it, since adding a key to them is now an error.
 An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
-A `private` function of a folder script, sidecar or module no longer becomes callable, or visible to `is_def_fn`, from a later script or a block that called the public function using it, and a function of one script no longer runs a later script's function of the same name instead of its own.
-This happened every time the public function ran twice in one script or block, and in an occasional build when it ran once, so the same site could build differently.
+A `private` function of a module, sidecar or folder script no longer becomes callable, or visible to `is_def_fn`, from a later script or a block that called the public function using it, and a function of one script no longer runs a later script's function of the same name instead of its own.
+This happened every time the public function ran twice in one script or block, and in an occasional build when it ran once, so the same site could build differently; modules did it since 0.4.0, and sidecars since 0.6.0.
 
 ### Library API
 

@@ -24,7 +24,7 @@ type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
 /// The module file and line a native function was called from, or `None` when the caller isn't a module.
 fn origin_of(ctx: &NativeCallContext, files: &IncludeFiles) -> Option<Origin> {
     let source = ctx.call_source()?;
-    let known = files.read().is_ok_and(|f| f.contains_key(source));
+    let known = files.read().is_ok_and(|f| f.contains(source));
     known.then(|| Origin {
         file: PathBuf::from(source),
         line: ctx.call_position().line().unwrap_or(0),

@@ -11,7 +11,6 @@ mod include_args;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
-mod own_lookups;
 pub(crate) mod shared_data;
 mod sidecar;
 
@@ -21,7 +20,6 @@ pub(crate) use imports::{IMPORTS_VAR, MODULES_VAR, push_modules};
 use imports::{carried_imports, carry_imports, imports_for, own_imports};
 pub(crate) use lookup::{Roots, list_rhai_tree};
 pub use shared_data::PageData;
-pub(crate) use shared_data::SHARED_DATA_VAR;
 pub(crate) use sidecar::SIDECAR_FNS_VAR;
 use sidecar::SidecarFns;
 
@@ -119,10 +117,8 @@ pub struct IncludedHeading {
     pub scope: std::ops::Range<usize>,
 }
 
-/// The paths of the module files compiled so far, as the strings Rhai holds as their sources, with where each one's
-/// functions, as compiled, have text its file doesn't.
-pub(crate) type IncludeFiles =
-    std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, own_lookups::Inserts>>>;
+/// The paths of the module files compiled so far, as the strings Rhai holds as their sources.
+pub(crate) type IncludeFiles = std::sync::Arc<std::sync::RwLock<std::collections::HashSet<String>>>;
 
 /// Where a native function a script function can replace comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,18 +274,11 @@ pub struct LinkContext {
 /// being evaluated, with the call's position mapped into it.
 fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, miss: AssetMiss) {
     let pos = ctx.call_position();
-    let in_include = ctx.call_source().and_then(|source| {
-        let files = includes.read().ok()?;
-        Some((source, files.get(source)?.clone()))
-    });
+    let in_include = ctx
+        .call_source()
+        .filter(|source| includes.read().is_ok_and(|f| f.contains(*source)));
     let (file, location) = match in_include {
-        Some((source, inserts)) => (
-            PathBuf::from(source),
-            file_span(pos).map(|span| Span {
-                column: own_lookups::place(&inserts, span.line, span.column),
-                ..span
-            }),
-        ),
+        Some(source) => (PathBuf::from(source), file_span(pos)),
         None => {
             let start = CURRENT_START.with(std::cell::Cell::get);
             let prefix = CURRENT_PREFIX.with(std::cell::Cell::get);
@@ -406,8 +395,6 @@ impl ScriptEngine {
         self.includes = Arc::new(includes);
         include::register(&mut self.engine, self.includes.clone());
         helpers::register_load_data(&mut self.engine, &roots.site, roots.ignore.clone());
-        // Before any module compiles, so what a block reads covers each module as compiled, whenever it compiles.
-        self.modules.scan_methods(&self.engine);
         let mut errors = Vec::new();
         let dirs: Vec<PathBuf> = std::iter::once(&roots.site)
             .chain(roots.theme.as_ref())
@@ -600,7 +587,6 @@ impl ScriptEngine {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
-        shared_data::own_data_before(scope, &ast, &self.modules.methods());
         let result = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
@@ -625,9 +611,8 @@ impl ScriptEngine {
                         err.message = hint;
                     }
                     if let Some(fns) = &sidecar_fns {
-                        sidecar::place_frames(&mut err, &fns.placements);
+                        sidecar::place_frames(&mut err, &fns.prefixes);
                     }
-                    self.modules.place_frames(&mut err.stack);
                     self.add_global_hint(&mut err);
                     Err(err)
                 }
@@ -656,11 +641,7 @@ impl ScriptEngine {
         modules::failing_on_failed_modules(|| {
             self.engine
                 .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                .map_err(|e| {
-                    let mut err = runtime_error(*e, file_span);
-                    self.modules.place_frames(&mut err.stack);
-                    err
-                })
+                .map_err(|e| runtime_error(*e, file_span))
         })
     }
 
@@ -876,21 +857,6 @@ mod tests {
         engine.load_modules(&roots(dir.path())).unwrap();
         let card = dir.path().join("modules/card.rhai");
         (dir, engine, card)
-    }
-
-    #[test]
-    fn loading_modules_reads_their_typed_methods_before_any_file_changes() {
-        use assert_fs::prelude::*;
-        let dir = assert_fs::TempDir::new().unwrap();
-        dir.child("modules/m.rhai")
-            .write_str("fn map.poke() {}")
-            .unwrap();
-        let mut engine = ScriptEngine::new(dir.path());
-        engine.load_modules(&roots(dir.path())).unwrap();
-        dir.child("modules/m.rhai")
-            .write_str("fn map.prod() {}")
-            .unwrap();
-        assert!(engine.module_registry().methods().contains("poke"));
     }
 
     /// A block that imports the module `name` and runs `call` on it as `m`.

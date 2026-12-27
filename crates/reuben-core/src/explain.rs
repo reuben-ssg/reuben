@@ -17,9 +17,7 @@ use crate::locate::{self, Format};
 use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
 use crate::script::modules::watch_failed_modules;
-use crate::script::{
-    IMPORTS_VAR, MODULES_VAR, SHARED_DATA_VAR, SIDECAR_FNS_VAR, helpers, with_link_context,
-};
+use crate::script::{IMPORTS_VAR, MODULES_VAR, SIDECAR_FNS_VAR, helpers, with_link_context};
 use crate::site::{Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
@@ -447,10 +445,7 @@ impl Site {
             4 + 2 * usize::from(page.instance.is_some()) + usize::from(page.pager.is_some());
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
         let set = scope.iter().skip(constants).filter(|(name, ..)| {
-            *name != MODULES_VAR
-                && *name != IMPORTS_VAR
-                && *name != SIDECAR_FNS_VAR
-                && *name != SHARED_DATA_VAR
+            *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR
         });
         for (name, _, value) in set {
             variables.retain(|(earlier, _)| *earlier != name);

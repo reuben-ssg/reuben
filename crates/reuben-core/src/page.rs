@@ -292,7 +292,6 @@ fn scope_with_toc(
     if let Some(value) = pager_value(page, scopes.collections, scopes.drafts) {
         scope.push_constant("pager", value);
     }
-    PageData::mark(&mut scope);
     crate::script::push_modules(&mut scope, &page.modules);
 
     // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.
