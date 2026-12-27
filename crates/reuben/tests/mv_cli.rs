@@ -291,3 +291,34 @@ fn a_dry_run_lists_each_previous_address_pattern_and_alias() {
             .contains("prev_address")
     );
 }
+
+#[test]
+fn a_dry_run_lists_each_replaced_address_pattern() {
+    let tmp = site(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  prev_address:\n    - /:section/x/:slug/\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/team",
+            "content/people",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/team -> content/people\n\
+         content/team/member.md:7: /:section/x/:slug/ -> \"/team/x/:slug/\"\n\
+         previous address pattern /:section/x/:slug/ replaced by /team/x/:slug/ in content/people/member.md\n\
+         dry run: nothing was changed\n"
+    );
+}

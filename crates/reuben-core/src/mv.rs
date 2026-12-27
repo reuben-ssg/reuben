@@ -322,6 +322,9 @@ pub struct MovePlan {
     /// Each moved `generate` file that gets previous address patterns, by its path after the move, with the patterns
     /// added to its `generate.prev_address`.
     pub prev_patterns: Vec<(PathBuf, Vec<String>)>,
+    /// Each moved `generate` file whose `generate.prev_address` has patterns written again in their frozen form, by
+    /// its path after the move, with each pattern as it was and as it becomes.
+    pub replaced_patterns: Vec<(PathBuf, Vec<(String, String)>)>,
     pub notes: Vec<Note>,
     pub problems: Vec<MoveProblem>,
     /// A hash of each edited file as it was planned, so `apply` refuses one that changed since.
@@ -2110,12 +2113,22 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                                     range,
                                     text,
                                 }));
-                            out.prev_patterns.push((m.dest.clone(), frozen.added));
+                            if !frozen.added.is_empty() {
+                                out.prev_patterns.push((m.dest.clone(), frozen.added));
+                            }
+                            if !frozen.replaced.is_empty() {
+                                out.replaced_patterns
+                                    .push((m.dest.clone(), frozen.replaced));
+                            }
                             prev_list = Some(frozen.list);
                         }
                         Err(reason) => problems.push(MoveProblem::PrevPatterns {
                             file: m.source.clone(),
-                            patterns: frozen.added,
+                            patterns: frozen
+                                .added
+                                .into_iter()
+                                .chain(frozen.replaced.into_iter().map(|(_, new)| new))
+                                .collect(),
                             reason,
                         }),
                     }
@@ -2950,10 +2963,12 @@ impl Place<'_> {
     }
 }
 
-/// What a moved `generate` file's `generate.prev_address` becomes: the whole list, and the patterns new to it.
+/// What a moved `generate` file's `generate.prev_address` becomes: the whole list, the patterns appended to it, and
+/// each pattern written again in its frozen form, as (as it was, as it becomes).
 struct FrozenPatterns {
     list: Vec<String>,
     added: Vec<String>,
+    replaced: Vec<(String, String)>,
 }
 
 /// The `generate.prev_address` that keeps every address the pages of the `generate` file `page` have now, its own
@@ -3038,6 +3053,7 @@ fn frozen_patterns(
     let mut list = written.clone();
     let mut list_parsed = parsed.clone();
     let mut added: Vec<String> = Vec::new();
+    let mut replaced: Vec<(String, String)> = Vec::new();
     // Why a frozen form can't stand for its pattern, for the problem if a page still loses an address.
     let mut why: Option<String> = None;
     let mut take = |frozen: Result<String, String>,
@@ -3065,15 +3081,16 @@ fn frozen_patterns(
         }
         match at {
             Some(i) => {
-                list[i] = frozen.clone();
+                let prev = std::mem::replace(&mut list[i], frozen.clone());
                 parsed[i] = read;
+                replaced.push((prev, frozen));
             }
             None => {
                 list.push(frozen.clone());
                 parsed.push(read);
+                added.push(frozen);
             }
         }
-        added.push(frozen);
     };
     for (i, pattern) in parsed.iter().enumerate() {
         let Some(pattern) = pattern else {
@@ -3114,7 +3131,11 @@ fn frozen_patterns(
             }
         }
     }
-    Ok((list != written).then_some(FrozenPatterns { list, added }))
+    Ok((list != written).then_some(FrozenPatterns {
+        list,
+        added,
+        replaced,
+    }))
 }
 
 /// The collections after a move under `content/`: their definitions, and the config that sets them up.
@@ -3139,8 +3160,11 @@ fn moved_site_errors(
     let Ok(mut after) = Site::load(root) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
-    // The pages made from a file are made again from its own page once that is placed, as the next load makes them.
-    let made_now = after.pages.iter().any(Page::is_derived);
+    // The pages made from a file are made again from its own page once that is placed, as the next load makes them,
+    // whenever the site has a file that makes pages before or after the move, even one that makes none now, such as a
+    // `generate` file over an empty collection or a list that fills one page.
+    let makes_pages = |p: &Page| p.generator.is_some() || p.paginate.is_some();
+    let mut made_now = after.pages.iter().any(makes_pages);
     after.pages.retain(|p| !p.is_derived());
     for page in &mut after.pages {
         let rel = page
@@ -3167,6 +3191,7 @@ fn moved_site_errors(
         page.dated = r.placed.dated;
         page.route = r.placed.route.clone();
         page.redirects = r.placed.redirects.clone();
+        made_now |= makes_pages(page);
     }
     // Every page's collections at its new place, and the collections they make, which a `generate` or `paginate`
     // file over a collection takes its items from; nothing else reads them here.
@@ -3274,7 +3299,8 @@ fn moved_site_errors(
 /// pagination address. A `generate` file's page that `after` doesn't make is a problem too, unless `errors`, the new
 /// errors, say why. A numbered page under a file's own `paginate.address` takes no redirects, as the build gives it
 /// none, so its file gets a note listing each such page's previous and new address instead; one that `after` doesn't
-/// have is one the list no longer fills, as removing an item would leave it.
+/// have is one the list no longer fills, as removing an item would leave it, and gets a note only when it has
+/// redirects, which go with it.
 fn derived_after(
     site: &Site,
     after: &Site,
@@ -3302,6 +3328,8 @@ fn derived_after(
     let mut reported: HashSet<&Path> = HashSet::new();
     // Each paginated file's numbered pages that move with no redirect, as (file after the move, [(previous, new)]).
     let mut unnumbered: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
+    // A note for each numbered page that is no longer made whose redirects go with it.
+    let mut gone: Vec<Note> = Vec::new();
     let mut out: Vec<MoveProblem> = Vec::new();
     for page in site.pages.iter().filter(|p| p.is_derived()) {
         if reported.contains(page.source.as_path()) {
@@ -3321,7 +3349,40 @@ fn derived_after(
                 by_member.get(&(dest.as_path(), root.join(renamed(renames, member))))
             });
         let Some(now) = found else {
-            let explained = errors.iter().any(|e| e.path == dest);
+            let redirects: Vec<&str> = page
+                .redirects
+                .as_deref()
+                .into_iter()
+                .flat_map(|r| r.aliases.iter().chain(&r.prev))
+                .map(|a| &**a)
+                .collect();
+            if let Some(pager) = page.pager.as_ref().filter(|_| page.instance.is_none()) {
+                // A numbered page the list no longer fills isn't a problem, as removing an item would leave it, but
+                // the redirects to it go with it.
+                if !redirects.is_empty() {
+                    let redirects: Vec<String> =
+                        redirects.iter().map(|a| format!("`{a}`")).collect();
+                    gone.push(Note {
+                        file: file_after.clone(),
+                        line: 1,
+                        text: format!(
+                            "page {} (`{}`) is no longer made, so its redirects go away: {}",
+                            pager.number,
+                            page.route.url,
+                            redirects.join(", ")
+                        ),
+                    });
+                }
+                continue;
+            }
+            // An error on one page explains only that page; one on no page means the file made none.
+            let instance = page.key().instance;
+            let explained = errors.iter().any(|e| {
+                e.path == dest
+                    && e.instance
+                        .as_deref()
+                        .is_none_or(|i| Some(i.borrowed()) == instance)
+            });
             if page.instance.is_some() && !explained {
                 reported.insert(&page.source);
                 out.push(MoveProblem::LostPage {
@@ -3399,6 +3460,7 @@ fn derived_after(
                 ),
             }
         })
+        .chain(gone)
         .collect();
     (out, notes)
 }

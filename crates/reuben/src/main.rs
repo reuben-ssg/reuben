@@ -533,6 +533,14 @@ fn move_files(from: &Path, to: &Path, root: &Path, dry_run: bool) -> ExitCode {
             ));
         }
     }
+    for (file, patterns) in &plan.replaced_patterns {
+        for (prev, new) in patterns {
+            out.push_str(&format!(
+                "previous address pattern {prev} replaced by {new} in {}\n",
+                slashed(file)
+            ));
+        }
+    }
     for n in &plan.notes {
         out.push_str(&format!(
             "note: {}:{}: {}\n",

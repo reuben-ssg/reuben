@@ -3319,11 +3319,15 @@ fn a_place_token_only_in_prev_address_is_frozen_there() {
         "  address: /team/:slug/\n  prev_address:\n    - /:section/x/:slug/\n",
     );
     let plan = clean_plan(&root, "content/team", "content/people");
+    assert!(patterns(&plan).is_empty(), "{:?}", patterns(&plan));
     assert_eq!(
-        patterns(&plan),
+        plan.replaced_patterns,
         [(
-            "content/people/member.md".to_string(),
-            vec!["/team/x/:slug/".to_string()]
+            PathBuf::from("content/people/member.md"),
+            vec![(
+                "/:section/x/:slug/".to_string(),
+                "/team/x/:slug/".to_string()
+            )]
         )]
     );
     let (_, after) = move_and_build(&root, "content/team", "content/people");
@@ -3453,4 +3457,113 @@ fn a_site_without_generate_or_paginate_plans_no_patterns() {
     let plan = planned(&tmp, "content/a.md", "content/b/a.md");
     assert!(plan.problems.is_empty(), "{:?}", plan.problems);
     assert!(plan.prev_patterns.is_empty());
+}
+
+#[test]
+fn a_page_moved_into_an_empty_collection_a_generator_reads_is_checked() {
+    let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n---\ncard\n";
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[collections.blog]\nfolders = [\"blog\"]\n"),
+        ("content/index.md", &fm("")),
+        ("content/blog/_dir.toml", ""),
+        ("content/a.md", &fm("")),
+        ("content/cards/card.md", card),
+        ("content/cards/a.md", &fm("")),
+    ]);
+    let site = Site::load(&root).unwrap();
+    let plan = plan(&site, &request("content/a.md", "content/blog/a.md"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["WouldCollide"], "{shown:?}");
+    assert!(
+        shown[0].contains("card.md (item \"a\") also builds to"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_one_page_list_that_grows_is_checked() {
+    let list = "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 1\n---\nlist\n";
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/index.md", list),
+        ("content/blog/a.md", &fm("")),
+        ("content/b.md", &fm("")),
+        ("content/x.md", &page("aliases: [/blog/page/2/]")),
+    ]);
+    let site = Site::load(&root).unwrap();
+    let plan = plan(&site, &request("content/b.md", "content/blog/b.md"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["WouldCollide"], "{shown:?}");
+    assert!(shown[0].contains("/blog/page/2/"), "{shown:?}");
+}
+
+#[test]
+fn a_numbered_page_that_goes_with_redirects_gets_a_note() {
+    let list = "---\ntitle: Blog\nprev_address: /news/\npaginate:\n  from: collections.blog\n  size: 1\n---\nlist\n";
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/index.md", list),
+        ("content/blog/a.md", &fm("")),
+        ("content/blog/b.md", &fm("")),
+        ("content/blog/c.md", &fm("")),
+    ]);
+    let plan = clean_plan(&root, "content/blog/c.md", "content/c.md");
+    assert_eq!(
+        notes_of(&plan)
+            .into_iter()
+            .filter(|n| n.contains("page 3"))
+            .collect::<Vec<_>>(),
+        [
+            "content/blog/index.md:1: page 3 (`/blog/page/3/`) is no longer made, so its redirects go away: \
+             `/news/page/3/`"
+        ],
+        "{:?}",
+        notes_of(&plan)
+    );
+    // A numbered page with no redirects goes with no note.
+    let list = "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 1\n---\nlist\n";
+    std::fs::write(root.join("content/blog/index.md"), list).unwrap();
+    let plan = clean_plan(&root, "content/blog/c.md", "content/c.md");
+    assert!(
+        !notes_of(&plan).iter().any(|n| n.contains("page 3")),
+        "{:?}",
+        notes_of(&plan)
+    );
+}
+
+#[test]
+fn an_item_error_excuses_only_the_page_it_names() {
+    let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n  title: name\n---\ncard\n";
+    let (_outer, root) = site_in(&[
+        (
+            "reuben.toml",
+            "[collections.blog]\nfolders = [\"blog\"]\nwhere = \"page.keep == true\"\n",
+        ),
+        ("content/index.md", &fm("")),
+        ("content/blog/_dir.toml", "name = \"N\"\nkeep = true\n"),
+        ("content/blog/new/_dir.toml", "name = \"\"\nkeep = false\n"),
+        ("content/blog/new/x.md", &page("name: X")),
+        // At its new place, `a` stays in the collection with an empty name, and `b` leaves it.
+        ("content/blog/sub/a.md", &page("keep: true")),
+        ("content/blog/sub/b.md", &page("name: B")),
+        ("content/cards/card.md", card),
+    ]);
+    let site = Site::load(&root).unwrap();
+    let plan = plan(&site, &request("content/blog/sub", "content/blog/new/sub"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(
+        names(&plan.problems),
+        ["LostPage", "WouldCollide"],
+        "{shown:?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|s| s.contains("(item \"a\")") && s.contains("empty text")),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|s| s.contains("its page at `/cards/b/`")),
+        "{shown:?}"
+    );
 }
