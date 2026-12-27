@@ -555,29 +555,8 @@ fn with_files<'a>(
     all
 }
 
-/// A page's output by path, or its errors as `path: message`, sorted.
-fn outcome(tmp: &TempDir, jobs: Option<usize>) -> Result<Vec<(String, String)>, Vec<String>> {
-    match render_all(tmp, jobs) {
-        Ok(mut pages) => {
-            pages.sort();
-            Ok(pages)
-        }
-        Err(errors) => {
-            let mut errors: Vec<_> = errors
-                .iter()
-                .map(|e| match &e.kind {
-                    ErrorKind::Script(s) => format!("{}: {}", e.path.display(), s.message),
-                    kind => format!("{}: {kind:?}", e.path.display()),
-                })
-                .collect();
-            errors.sort();
-            Err(errors)
-        }
-    }
-}
-
 /// A function value that isn't in a page's code, from a data script or a module, called with `this` bound into
-/// `data`: each page sees `data` as it was, whatever the threads, or every page fails the same way.
+/// `data`, can't write into it, whatever the threads, so no other page sees what it would write.
 #[test]
 fn functions_from_outside_a_page_reach_no_other_page_through_data() {
     let crew = "[[people]]\nname = \"Ada\"\n\n[[people]]\nname = \"Lin\"\n";
@@ -621,14 +600,15 @@ fn functions_from_outside_a_page_reach_no_other_page_through_data() {
             ("modules/m.rhai", "")
         };
         tmp.child(other).write_str(text).unwrap();
-        let one = outcome(&tmp, Some(1));
-        for jobs in [Some(3), None] {
-            assert_eq!(one, outcome(&tmp, jobs), "{call} {jobs:?}");
-        }
-        if let Ok(pages) = one {
-            for (path, html) in pages.iter().filter(|(path, _)| path != "p03/index.html") {
-                assert!(html.contains("<p>0-</p>"), "{call} {path}: {html}");
-            }
+        for jobs in [Some(1), Some(3), None] {
+            let errors = errors_of(&tmp, jobs);
+            assert_eq!(errors.len(), 1, "{call} {jobs:?}: {errors:#?}");
+            let (file, message) = &errors[0];
+            assert_eq!(file, "p03.md", "{call} {jobs:?}: {errors:#?}");
+            assert!(
+                message.starts_with("Cannot modify `this`") && message.contains("copy"),
+                "{call} {jobs:?}: {message}"
+            );
         }
     }
 }

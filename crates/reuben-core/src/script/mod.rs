@@ -20,7 +20,6 @@ pub(crate) use imports::{IMPORTS_VAR, MODULES_VAR, push_modules};
 use imports::{carried_imports, carry_imports, imports_for, own_imports};
 pub(crate) use lookup::{Roots, list_rhai_tree};
 pub use shared_data::PageData;
-pub(crate) use shared_data::SHARED_DATA_VAR;
 pub(crate) use sidecar::SIDECAR_FNS_VAR;
 use sidecar::SidecarFns;
 
@@ -590,7 +589,6 @@ impl ScriptEngine {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
-        shared_data::own_data_before(scope, &ast, &self.modules.methods());
         let result = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),

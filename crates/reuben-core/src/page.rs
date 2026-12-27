@@ -259,7 +259,6 @@ fn scope_with_toc(
         scope.push_constant("item", item);
         scope.push_constant("item_key", instance.key.clone());
     }
-    PageData::mark(&mut scope);
     crate::script::push_modules(&mut scope, &page.modules);
 
     // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.
