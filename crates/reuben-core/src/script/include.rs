@@ -737,7 +737,7 @@ impl IncludeRegistry {
             .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
         {
             let ast = compile(&source, &file_span)?;
-            let writes = writes_into_scope(&ast, self.modules.methods(engine));
+            let writes = writes_into_scope(&ast, &self.modules.methods());
             return Ok(Parsed::Script {
                 ast,
                 code: source,
@@ -773,7 +773,7 @@ impl IncludeRegistry {
         let writes = asts
             .iter()
             .flatten()
-            .any(|block| writes_into_scope(&block.ast, self.modules.methods(engine)));
+            .any(|block| writes_into_scope(&block.ast, &self.modules.methods()));
         Ok(Parsed::Markdown {
             extracted,
             doc,
