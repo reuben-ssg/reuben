@@ -33,6 +33,8 @@ struct Inner {
     shared: OnceLock<Vec<(Provider, Shared<Module>)>>,
     /// What `methods` gives.
     methods: RwLock<Arc<HashSet<String>>>,
+    /// The typed methods `scan_methods` read in each file, by canonical path, or `None` before it runs.
+    scanned: RwLock<Option<HashMap<PathBuf, HashSet<String>>>>,
     /// The modules that failed while the site loaded, whose errors the load reported.
     failed_at_load: RwLock<HashSet<PathBuf>>,
     compiles: AtomicUsize,
@@ -255,6 +257,7 @@ impl ModuleRegistry {
             state: Mutex::default(),
             shared: OnceLock::new(),
             methods: RwLock::default(),
+            scanned: RwLock::default(),
             failed_at_load: RwLock::default(),
             compiles: AtomicUsize::new(0),
             #[cfg(test)]
@@ -553,6 +556,7 @@ impl ModuleRegistry {
     /// Reads what `methods` gives from the site's folder, the folder `content/` links to, and the site's and the
     /// theme's `modules/`, passing over what `ignore` matches, which no module can be loaded from, and a build's
     /// output and cache.
+    /// It follows symlinks, as loading a module does.
     pub(crate) fn scan_methods(&self, engine: &Engine) {
         let roots = &self.0.roots;
         let cache = crate::incremental::cache_dir(&roots.site);
@@ -561,7 +565,8 @@ impl ModuleRegistry {
                 && !(e.file_type().is_dir()
                     && (e.path() == cache || crate::output::is_build_output(e.path())))
         };
-        let found = [
+        let mut scanned: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+        for path in [
             Some(roots.site.clone()),
             Some(roots.site.join("content")),
             Some(roots.site.join("modules")),
@@ -569,7 +574,12 @@ impl ModuleRegistry {
         ]
         .into_iter()
         .flatten()
-        .flat_map(|dir| walkdir::WalkDir::new(dir).into_iter().filter_entry(keeps))
+        .flat_map(|dir| {
+            walkdir::WalkDir::new(dir)
+                .follow_links(true)
+                .into_iter()
+                .filter_entry(keeps)
+        })
         .flatten()
         .filter(|e| {
             e.file_type().is_file()
@@ -577,22 +587,49 @@ impl ModuleRegistry {
                     .extension()
                     .is_some_and(|x| x.eq_ignore_ascii_case("rhai"))
         })
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-        .flat_map(|source| typed_methods(engine, &source))
-        .collect();
+        .map(|e| e.into_path())
+        {
+            let (Ok(source), Ok(real)) = (std::fs::read_to_string(&path), path.canonicalize())
+            else {
+                continue;
+            };
+            scanned
+                .entry(real)
+                .or_default()
+                .extend(typed_methods(engine, &source));
+        }
+        let found = scanned.values().flatten().cloned().collect();
         *self
             .0
             .methods
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(found);
+        *self
+            .0
+            .scanned
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(scanned);
     }
 
-    /// Adds the typed methods of `source`, a module being compiled, that `methods` doesn't give yet, so it covers
-    /// every module compiled even when its file changed after `scan_methods` read it.
-    fn note_methods(&self, engine: &Engine, source: &str) {
-        let found = typed_methods(engine, source);
+    /// The typed methods of `source`, the module at `key` being compiled, that `scan_methods` didn't read in its file,
+    /// which means the file changed since: what blocks decided about sharing data didn't count them.
+    /// Without a scan, they're added to `methods` instead.
+    fn unscanned_methods(&self, engine: &Engine, key: &Path, source: &str) -> Vec<String> {
+        let mut found = typed_methods(engine, source);
+        if let Some(scanned) = &*self
+            .0
+            .scanned
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            let read = scanned.get(key);
+            found.retain(|m| !read.is_some_and(|r| r.contains(m)));
+            found.sort();
+            found.dedup();
+            return found;
+        }
         if found.iter().all(|m| self.methods().contains(m)) {
-            return;
+            return Vec::new();
         }
         let mut methods = self
             .0
@@ -602,6 +639,7 @@ impl ModuleRegistry {
         let mut grown = HashSet::clone(&methods);
         grown.extend(found);
         *methods = Arc::new(grown);
+        Vec::new()
     }
 
     /// Whether the source of any module compiled so far contains `word`.
@@ -663,7 +701,26 @@ impl ModuleRegistry {
         let ast = engine
             .compile(&src)
             .map_err(|e| fail(parse_message(&e), e.position()))?;
-        self.note_methods(engine, &src);
+        let unscanned = self.unscanned_methods(engine, key, &src);
+        if !unscanned.is_empty() {
+            let names = unscanned
+                .iter()
+                .map(|m| format!("`{m}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let noun = if unscanned.len() == 1 {
+                "method"
+            } else {
+                "methods"
+            };
+            return Err(fail(
+                format!(
+                    "the module changed during the build: it now defines the typed {noun} {names}, which the \
+                     build didn't read when it started; the next rebuild loads it fresh"
+                ),
+                Position::NONE,
+            ));
+        }
         // The module runs with its public functions starting by the import that gives each call its own lookups.
         let (own, inserts) = own_lookups::with_own_lookups(&src, &ast);
         let mut ast = engine
@@ -913,19 +970,66 @@ mod tests {
     }
 
     #[test]
-    fn compiling_a_module_adds_the_typed_methods_it_defines() {
-        let (dir, registry, engine) = site(&[("content/lib.rhai", "fn map.poke() {}")]);
+    fn a_module_whose_typed_methods_changed_since_the_scan_fails_to_compile() {
+        let (dir, registry, engine) = site(&[
+            ("content/lib.rhai", "fn map.poke() {}"),
+            ("content/same.rhai", "fn map.tap() {}"),
+        ]);
         registry.scan_methods(&engine);
         dir.child("content/lib.rhai")
             .write_str("fn map.prod() {}")
             .unwrap();
-        let key = registry
-            .key_for("./lib", Some(&dir.path().join("content/page.md")))
-            .unwrap();
-        registry.get(&engine, &key).unwrap();
+        let from = dir.path().join("content/page.md");
+        let key = registry.key_for("./lib", Some(&from)).unwrap();
+        let err = registry.get(&engine, &key).unwrap_err().to_string();
+        assert!(err.contains("changed during the build"), "{err}");
+        assert!(err.contains("`prod`"), "{err}");
         let mut found: Vec<_> = registry.methods().iter().cloned().collect();
         found.sort();
-        assert_eq!(found, ["poke", "prod"]);
+        assert_eq!(found, ["poke", "tap"]);
+
+        let same = registry.key_for("./same", Some(&from)).unwrap();
+        registry.get(&engine, &same).unwrap();
+    }
+
+    #[test]
+    fn a_module_that_only_lost_typed_methods_since_the_scan_still_compiles() {
+        let (dir, registry, engine) =
+            site(&[("content/lib.rhai", "fn map.poke() {}\nfn map.prod() {}")]);
+        registry.scan_methods(&engine);
+        dir.child("content/lib.rhai")
+            .write_str("fn map.poke() {}")
+            .unwrap();
+        let from = dir.path().join("content/page.md");
+        let key = registry.key_for("./lib", Some(&from)).unwrap();
+        registry.get(&engine, &key).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn methods_cover_a_module_file_reached_through_a_symlink() {
+        let (dir, registry, engine) = site(&[("shared/lib.rhai", "fn map.poke() {}")]);
+        dir.child("content").create_dir_all().unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("shared/lib.rhai"),
+            dir.path().join("content/lib.rhai"),
+        )
+        .unwrap();
+        // Only the link is where the scan looks.
+        let ignore = ["shared"].map(String::from);
+        let registry = ModuleRegistry::new(
+            Roots {
+                site: dir.path().to_path_buf(),
+                theme: None,
+                ignore: Ignore::new(&ignore).unwrap(),
+            },
+            registry.0.files.clone(),
+        );
+        registry.scan_methods(&engine);
+        assert!(registry.methods().contains("poke"));
+        let from = dir.path().join("content/page.md");
+        let key = registry.key_for("./lib", Some(&from)).unwrap();
+        registry.get(&engine, &key).unwrap();
     }
 
     #[test]

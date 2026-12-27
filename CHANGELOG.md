@@ -67,6 +67,8 @@ Each page's scope shares the site's `data` instead of copying it, unless `data` 
 A script gets its own copy first when it adds a key to `data`, which Rhai allows on a constant, or when it calls a method on `data` that could be a typed method, such as `fn map.poke()`, in any `.rhai` file the site's modules can load, sidecars and data scripts included, so what it writes stays on its page as before.
 When such a file defines a typed method, a method on `data` given anything but a literal or the script's own closure counts too, since a function value can name one.
 Files that `ignore` matches, the build's output and its cache don't count.
+A `.rhai` file reached through a symlink counts, as a module loads through one.
+A module whose file changed during a `serve` build to define a typed method the build didn't read when it started fails to load with an error saying it changed during the build, and the next rebuild loads it fresh.
 
 ### Fixed
 
