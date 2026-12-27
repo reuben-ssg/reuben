@@ -64,7 +64,7 @@ It moves a `generate` file, or a folder holding one, when its pages keep their a
 `reuben explain` of a generated or numbered page's address explains that page, and `reuben explain /` is the home page even beside a `generate` file whose folder sorts before it.
 `reuben explain` shows an error on one item or numbered page only for that page, and an error on an item that makes no page, such as one with no title, when the file is explained by its path.
 `reuben explain` explains a draft as `reuben build --drafts` writes it, with collections that include drafts, and any other page as a build without drafts writes it.
-`reuben explain` of a generated page lists `item` and `item_key` with the list they come from and its file, as `data.team (data/team.toml)`, a data script such as `data/team.rhai` named as such, or as `collections.blog (content/blog/post.md)` with the member's own file.
+`reuben explain` of a generated page lists `item` and `item_key` with the list they come from and its file, as `data.team (data/team.toml)` or `data.team (data/team.rhai)` for a data script, or as `collections.blog (content/blog/post.md)` with the member's own file; a sidecar or folder script that declares `item` again is listed in its place.
 `reuben explain` credits a generated page's `page.title` and `page.date` that `generate.title` and `generate.date` set to the item's field, as `item.name (data/team.toml)`, not to the file's front matter.
 `reuben explain` of a paginated file's page lists `pager`, as `paginate over collections.blog`.
 
@@ -118,7 +118,7 @@ An include that a block of another include runs from a method on `data`, as in `
 `site::PageRedirects::prev` and `prev_unknown` are lists, `Box<[Box<str>]>`, empty for none, so a generated page holds one previous address, or one reason it has none, per `generate.prev_address` pattern; a page's own `prev_address` gives at most one (breaking).
 `mv::MoveProblem` gains `Unredirected`, a file whose pages a move would give new addresses with no redirect from their previous ones (breaking for exhaustive matches).
 `explain::Explanation` gains `made`, the pages a `generate` or `paginate` file makes as an `explain::Made` of `explain::MadePage`s, with an `explain::MadeKind`, a `generate` file's item count and whether each page is a draft, so struct literals no longer compile; `Site::explain` of a `generate` file's path explains the first of its pages a build without drafts writes.
-`explain::Source` gained `Item`, a generated page's item or a field of it, with the list or field as written and the file it comes from, and `Pager`, a paginated file's page's `pager`, with the list it splits (breaking for exhaustive matches).
+`explain::Source` gains `Item`, a generated page's item or a field of it, with the list or field as written and the file it comes from, and `Pager`, a paginated file's page's `pager`, with the list it splits (breaking for exhaustive matches).
 `Site::find_page` by URL no longer finds a `generate` file, whose route is empty, so `/` is the home page (breaking).
 
 ## 0.7.1 (2026-12-25)

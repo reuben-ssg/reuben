@@ -1564,3 +1564,115 @@ fn a_sidecar_on_a_generated_or_paginated_page_keeps_its_names() {
         assert!(ex.errors.is_empty(), "{:?}", ex.errors);
     }
 }
+
+#[test]
+fn a_script_that_shadows_item_is_listed_once_as_the_scripts() {
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/team/member.md", MEMBER),
+        ("content/team/member.rhai", "let item = item.name;\n"),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    let rows: Vec<&Entry> = ex.entries.iter().filter(|e| e.name == "item").collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].value, "\"Alice\"");
+    assert!(matches!(rows[0].source, Source::Sidecar { .. }), "{rows:?}");
+    // `item_key` isn't shadowed, so it keeps its row.
+    assert!(matches!(entry(&ex, "item_key").source, Source::Item { .. }));
+}
+
+#[test]
+fn a_members_title_from_its_folder_is_credited_to_its_dir_toml() {
+    let tmp = site(&[
+        ("content/cards/card.md", MEMBERS),
+        ("content/blog/_dir.toml", "title = \"From the folder\"\n"),
+        (
+            "content/blog/post.md",
+            "---\ndate: 2026-01-02\n---\nBody.\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/cards/post/");
+    assert_eq!(entry(&ex, "page.title").value, "\"From the folder\"");
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.title", "content/blog/_dir.toml")
+    );
+    assert_eq!(
+        entry(&ex, "page.date").source,
+        item_source(&tmp, "item.date", "content/blog/post.md")
+    );
+}
+
+#[test]
+fn generate_title_and_date_win_over_front_matter_and_dir_toml() {
+    let tmp = site(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\njoined = 2026-03-04\n",
+        ),
+        ("content/team/_dir.toml", "title = \"Folder\"\n"),
+        (
+            "content/team/member.md",
+            "---\ndate: 2026-01-01\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n  date: joined\n---\nm\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    assert_eq!(entry(&ex, "page.title").value, "\"Alice\"");
+    assert_eq!(entry(&ex, "page.date").value, "\"2026-03-04\"");
+    for (key, field) in [("page.title", "item.name"), ("page.date", "item.joined")] {
+        let rows: Vec<&Entry> = ex.entries.iter().filter(|e| e.name == key).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].source, item_source(&tmp, field, "data/team.toml"));
+    }
+}
+
+#[test]
+fn a_folder_script_on_a_generated_page_keeps_its_names() {
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/team/_dir.toml", "scripts = [\"team.rhai\"]\n"),
+        ("content/team/team.rhai", "let crew = \"team\";\n"),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    assert_eq!(entry(&ex, "crew").value, "\"team\"");
+    assert!(matches!(
+        entry(&ex, "crew").source,
+        Source::FolderScript { .. }
+    ));
+    assert!(matches!(entry(&ex, "item").source, Source::Item { .. }));
+}
+
+#[test]
+fn a_nested_data_script_item_names_the_script() {
+    let tmp = site(&[
+        ("data/shop/products.rhai", "#{ mug: #{ name: \"Mug\" } }\n"),
+        (
+            "content/shop/product.md",
+            "---\ntitle: T\ngenerate:\n  from: data.shop.products\n  address: /shop/:slug/\n  title: name\n---\nm\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/shop/mug/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.shop.products", "data/shop/products.rhai")
+    );
+}
+
+#[test]
+fn a_page_paginated_over_data_shows_its_pager() {
+    let tmp = site(&[
+        ("data/links.toml", "list = [\"a\", \"b\", \"c\"]\n"),
+        (
+            "content/links.md",
+            "---\ntitle: Links\npaginate:\n  from: data.links.list\n  size: 2\n---\nl\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/links/page/2/");
+    assert_eq!(
+        entry(&ex, "pager").source,
+        Source::Pager {
+            from: "data.links.list".into()
+        }
+    );
+}

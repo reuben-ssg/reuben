@@ -133,8 +133,9 @@ impl Site {
     /// `page` is a source path (`content/blog/x.md`), a path under `content/` (`blog/x.md`) or a URL (`/blog/x/`).
     ///
     /// A `generate` file named by its path is explained as the first of its pages a build without drafts writes, or
-    /// as its first page when only drafts make them, and as itself when it makes none; a paginated file as its page 1. Either way [`Explanation::made`] lists the file's pages. A page is explained in
-    /// the build that writes it: a draft as `reuben build --drafts` would, any other page as a build without drafts.
+    /// as its first page when only drafts make them, and as itself when it makes none; a paginated file as its page 1.
+    /// Either way [`Explanation::made`] lists the file's pages. A page is explained in the build that writes it: a
+    /// draft as `reuben build --drafts` would, any other page as a build without drafts.
     pub fn explain(&self, page: &str) -> Result<Explanation, Vec<Error>> {
         let Some(file) = self.find_page(page) else {
             return Err(self.not_found(page));
@@ -479,11 +480,23 @@ impl Site {
             out.push(entry(format!("page.{key}"), &value, source));
         }
         if let Some((_, file)) = self.item_origin(page) {
+            // A member's field may come from a `_dir.toml` above it rather than its own front matter.
+            let member = match page.instance.as_deref().map(|i| &i.item) {
+                Some(crate::site::InstanceItem::Member(source)) => self
+                    .pages
+                    .iter()
+                    .find(|p| p.source == *source && p.instance.is_none()),
+                _ => None,
+            };
             for (key, field) in from_item {
                 if let Some(value) = lookup(map, &[key]) {
+                    let file = member
+                        .and_then(|m| m.front_matter_sources.get(field))
+                        .unwrap_or(&file)
+                        .clone();
                     let source = Source::Item {
                         from: format!("item.{field}"),
-                        file: file.clone(),
+                        file,
                     };
                     out.push(entry(format!("page.{key}"), &value, source));
                 }
@@ -668,8 +681,9 @@ impl Site {
         }
     }
 
-    /// The variables and functions the page's folder scripts and sidecar leave in `scope`. A variable is credited to the last script that declares it, and a function to the
-    /// last that defines it, which is the one blocks and layouts call.
+    /// The variables and functions the page's folder scripts and sidecar leave in `scope`. A variable is credited to
+    /// the last script that declares it, and a function to the last that defines it, which is the one blocks and
+    /// layouts call.
     fn script_entries(
         &self,
         page: &Page,
@@ -712,6 +726,10 @@ impl Site {
             variables.push((name, value));
         }
         for (name, value) in variables {
+            // A script that declares `item`, `item_key` or `pager` again hides Reuben's from blocks and layouts.
+            out.retain(|e| {
+                e.name != name || !matches!(e.source, Source::Item { .. } | Source::Pager { .. })
+            });
             let found = chain.iter().rev().find_map(|(file, named_by)| {
                 let line = texts.get(file).and_then(|t| locate::let_line(t, name))?;
                 Some(source(file, named_by, Some(line)))
