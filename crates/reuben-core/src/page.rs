@@ -18,7 +18,7 @@ use crate::headings::{self, TocEntry};
 use crate::links::{self, AnchorRequest, PageIndex};
 use crate::markdown;
 use crate::math;
-use crate::script::ScriptEngine;
+use crate::script::{PageData, ScriptEngine};
 use crate::site::{InstanceItem, Page, PageKind};
 use crate::splice::{self, Output};
 use crate::template::Escape;
@@ -206,7 +206,7 @@ fn opt<T: Clone + Send + Sync + 'static>(v: Option<T>) -> Dynamic {
 /// The site-wide scope variables every page and template sees.
 pub struct SiteScopes<'a> {
     pub site: &'a Map,
-    pub data: &'a Map,
+    pub data: PageData<'a>,
     pub collections: &'a Map,
     pub pages: &'a Arc<PageIndex>,
     /// The collection items built for the render, which a page generated from a collection's member takes its
@@ -245,7 +245,7 @@ fn scope_with_toc(
     }
     scope.push_constant("page", map);
     scope.push_constant("site", scopes.site.clone());
-    scope.push_constant("data", scopes.data.clone());
+    scopes.data.push(&mut scope);
     scope.push_constant("collections", scopes.collections.clone());
     if let Some(instance) = &page.instance {
         let item = match &instance.item {
@@ -259,6 +259,7 @@ fn scope_with_toc(
         scope.push_constant("item", item);
         scope.push_constant("item_key", instance.key.clone());
     }
+    PageData::mark(&mut scope);
     crate::script::push_modules(&mut scope, &page.modules);
 
     // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.

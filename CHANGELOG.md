@@ -31,6 +31,11 @@ A page that reads `item_key` also renders again when its key changes, as an arra
 
 `generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
 
+### Performance
+
+Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+A script that adds a key to `data`, which Rhai allows on a constant, gets its own copy first, so what it adds stays on its page as before.
+
 ### Library API
 
 `site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
@@ -40,6 +45,7 @@ A page that reads `item_key` also renders again when its key changes, as an arra
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey` (breaking).
 `site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
 `site::Instance` holds the item as a `site::InstanceItem`, its `key` and the page's `collection`, which `Instance::collection` gives for a build with or without drafts.
+`page::SiteScopes::data` is a `script::PageData`, made with `PageData::new` from the site's `data` map (breaking).
 `page::SiteScopes` gains `items`, the render's `collections::Built`, which a page generated from a collection's member takes its item from (`collections::Built::default()` is empty), and `drafts`, whether the render includes drafts, so struct literals no longer compile.
 `site::Page` gains `generator`, the file's `generate` table as a `frontmatter::GenerateSpec`, whose `from` is a `frontmatter::Source`; `frontmatter::read_generate` types the table, and `error::ErrorKind` gains a `Generate` variant (breaking for exhaustive matches).
 `site::Page`'s new `instance` and `generator` fields mean its struct literals no longer compile.

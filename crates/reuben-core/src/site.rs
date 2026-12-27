@@ -1352,7 +1352,7 @@ impl Site {
         );
         let scopes = page::SiteScopes {
             site: &self.site_map,
-            data: &self.data.value,
+            data: crate::script::PageData::new(&self.data.value),
             collections: &collections,
             pages: &index,
             items: &items,
@@ -2874,7 +2874,7 @@ impl Site {
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
             site: &self.site_map,
-            data: &self.data.value,
+            data: crate::script::PageData::new(&self.data.value),
             collections: &collections,
             pages: &index,
             items: &items,
