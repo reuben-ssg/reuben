@@ -558,3 +558,97 @@ fn keys_an_include_adds_to_data_stay_in_that_include() {
         }
     }
 }
+
+/// A typed method a module defines, such as `fn map.poke()`, can be called on a value in `data` without the module's
+/// name, with `this` bound into `data`, and so can a function value naming it. What it writes stays with the page
+/// block, sidecar, layout or include that called it, whatever the threads.
+#[test]
+fn a_module_method_called_on_data_writes_into_its_caller_only() {
+    // An include's output is kept for the arguments it was given, so each page passes its own.
+    let reads = "{{ `${data.team.seen}` }}\n\n{{ include(\"reads.md\", #{ t: page.title }) }}\n";
+    // A page's bound modules are imported into a script that names one with `m::`.
+    let poke = "m::id(0); data.team.poke()";
+    let writer = |body: &str| format!("---\ntitle: Poke\n---\n{body}");
+    let cases = [
+        (
+            "block",
+            "content/p03.md",
+            writer(&format!("{{{{ {poke}; \"\" }}}}\n\n{reads}")),
+        ),
+        (
+            "block",
+            "content/p03.md",
+            writer(&format!(
+                "{{{{ m::id(0); data.team.call(Fn(\"poke\")); \"\" }}}}\n\n{reads}"
+            )),
+        ),
+        (
+            "block",
+            "content/p03.md",
+            writer(&format!(
+                "{{{{ import \"m\" as m; let f = Fn(\"poke\"); data.list.list.map(f); \"\" }}}}\n\n{reads}"
+            )),
+        ),
+        ("sidecar", "content/p03.rhai", format!("{poke};\n")),
+        ("layout", "content/p03.md", writer(reads)),
+        (
+            "include",
+            "content/p03.md",
+            writer(&format!("{{{{ include(\"poke.md\") }}}}\n\n{reads}")),
+        ),
+    ];
+    for (caller, file, text) in &cases {
+        let mut pages: Vec<_> = (0..8)
+            .map(|i| {
+                (
+                    format!("content/p{i:02}.md"),
+                    format!("---\ntitle: P{i}\n---\n{reads}"),
+                )
+            })
+            .collect();
+        let layout = format!(
+            "{{{{ if page.title == \"Poke\" {{ {poke} }} \"\" }}}}{{{{ content }}}}<i>{{{{ `${{data.team.seen}}` }}}}</i>"
+        );
+        let mut files = vec![
+            (
+                "modules/m.rhai",
+                "fn map.poke() { this.seen = 1 }\nfn id(x) { x }\n",
+            ),
+            ("content/_dir.toml", "modules = [\"m\"]\n"),
+            ("data/list.toml", "list = [{ a = 1 }]\n"),
+            (
+                "includes/reads.md",
+                "[{{ `${data.team.seen}${data.list.list[0].seen}` }}]\n",
+            ),
+            (
+                "includes/poke.md",
+                "{{ import \"m\" as m; data.team.poke(); \"\" }}\n",
+            ),
+        ];
+        if *caller == "layout" {
+            files.push(("layouts/default.html", &layout));
+        }
+        if file.ends_with(".md") {
+            pages[3].1 = text.clone();
+        } else {
+            pages[3].1 = writer(reads);
+            files.push((file, text));
+        }
+        let tmp = team_site(&with_files(&pages, &files));
+        for (path, html) in same_on_any_threads(&tmp) {
+            let mine = path == "p03/index.html";
+            assert!(html.contains("[]"), "{caller} {text} {path}: {html}");
+            let page_sees =
+                mine && matches!(*caller, "block" | "sidecar") && !text.contains("data.list");
+            assert_eq!(
+                html.contains("<p>1</p>"),
+                page_sees,
+                "{caller} {text} {path}: {html}"
+            );
+            if *caller == "layout" {
+                let want = if mine { "<i>1</i>" } else { "<i></i>" };
+                assert!(html.contains(want), "{caller} {path}: {html}");
+            }
+        }
+    }
+}
