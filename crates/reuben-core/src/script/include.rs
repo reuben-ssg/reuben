@@ -18,7 +18,7 @@ use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
-use super::shared_data::shared;
+use super::shared_data::{PerThread, writes_through};
 use super::{
     Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, own_imports,
     parse_message, runtime_error, set_position, to_output,
@@ -77,11 +77,27 @@ enum Parsed {
         doc: Document,
         /// Each block compiled, in block order.
         asts: Vec<Result<BlockAst, Part>>,
+        /// Whether a block can write into `site` or `data`, so a render needs its own copies.
+        writes: bool,
     },
     Script {
         ast: AST,
         code: String,
+        writes: bool,
     },
+}
+
+impl Parsed {
+    fn writes(&self) -> bool {
+        match self {
+            Parsed::Markdown { writes, .. } | Parsed::Script { writes, .. } => *writes,
+        }
+    }
+}
+
+/// Whether `ast` can write into the `site` or `data` a render's scope holds.
+fn writes_into_scope(ast: &AST) -> bool {
+    writes_through(ast, &["site", "data"])
 }
 
 /// A block of a Markdown include, compiled after the imports the blocks before it made.
@@ -278,8 +294,8 @@ pub(crate) struct IncludeRegistry {
     site_root: Arc<Path>,
     /// What a render outside a page uses; a page render's link context supplies its own.
     markdown: RwLock<MarkdownConfig>,
-    /// `site` and `data` as shared maps, built once, so each render's scope takes a reference-count copy.
-    site: RwLock<(Dynamic, Dynamic)>,
+    /// `site` and `data`, which a render's scope takes a reference-count copy of unless it can write into them.
+    site: RwLock<Arc<SiteScope>>,
     files: Mutex<HashMap<PathBuf, FileCell>>,
     state: Mutex<State>,
     reads: AtomicUsize,
@@ -288,6 +304,20 @@ pub(crate) struct IncludeRegistry {
     /// Called by `get` between its bookkeeping and the render or wait, with whether this thread owns the render.
     #[cfg(test)]
     hook: OnceLock<Hook>,
+}
+
+struct SiteScope {
+    site: PerThread<Map>,
+    data: PerThread<Map>,
+}
+
+impl SiteScope {
+    fn new(site: Map, data: Map) -> Arc<Self> {
+        Arc::new(Self {
+            site: PerThread::new(site),
+            data: PerThread::new(data),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -341,7 +371,7 @@ impl IncludeRegistry {
             modules,
             real_roots,
             markdown: RwLock::default(),
-            site: RwLock::new((shared(Map::new()), shared(Map::new()))),
+            site: RwLock::new(SiteScope::new(Map::new(), Map::new())),
             files: Mutex::default(),
             state: Mutex::default(),
             reads: AtomicUsize::new(0),
@@ -355,7 +385,7 @@ impl IncludeRegistry {
     /// The `site` and `data` every include render sees.
     /// Renders made with the earlier ones are dropped, so none is reused with the wrong values.
     pub(crate) fn set_site_scope(&self, site: Map, data: Map) {
-        *self.site.write().unwrap_or_else(|e| e.into_inner()) = (shared(site), shared(data));
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = SiteScope::new(site, data);
         self.lock().entries.clear();
     }
 
@@ -644,7 +674,10 @@ impl IncludeRegistry {
             .map_err(Failure::own)?;
         let _saved = SavedPosition::save();
         let _in_include = InInclude::enter();
-        let mut scope = self.scope(IncludeArgs::new(args, &entry.named, self.site_root.clone()));
+        let mut scope = self.scope(
+            IncludeArgs::new(args, &entry.named, self.site_root.clone()),
+            parsed.writes(),
+        );
         let include = Include {
             engine,
             modules: &self.modules,
@@ -656,8 +689,9 @@ impl IncludeRegistry {
                 extracted,
                 doc,
                 asts,
+                ..
             } => include.markdown(extracted, doc, asts, &mut scope, &config),
-            Parsed::Script { ast, code } => include.script(ast, code, &mut scope, &config),
+            Parsed::Script { ast, code, .. } => include.script(ast, code, &mut scope, &config),
         }
     }
 
@@ -702,7 +736,12 @@ impl IncludeRegistry {
             .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
         {
             let ast = compile(&source, &file_span)?;
-            return Ok(Parsed::Script { ast, code: source });
+            let writes = writes_into_scope(&ast);
+            return Ok(Parsed::Script {
+                ast,
+                code: source,
+                writes,
+            });
         }
         if crate::frontmatter::has_front_matter(&source) {
             return Err((
@@ -730,16 +769,28 @@ impl IncludeRegistry {
             });
             asts.push(compiled);
         }
+        let writes = asts
+            .iter()
+            .flatten()
+            .any(|block| writes_into_scope(&block.ast));
         Ok(Parsed::Markdown {
             extracted,
             doc,
             asts,
+            writes,
         })
     }
 
-    /// A fresh scope holding only `include`, `site` and `data`.
-    fn scope(&self, args: IncludeArgs) -> Scope<'static> {
-        let (site, data) = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
+    /// A fresh scope holding only `include`, `site` and `data`, its own copies of the two when the include `writes`.
+    /// The shared ones are per include depth, since a block running a nested include holds its own locked.
+    fn scope(&self, args: IncludeArgs, writes: bool) -> Scope<'static> {
+        let scopes = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let (site, data) = if writes {
+            (scopes.site.copy(), scopes.data.copy())
+        } else {
+            let depth = super::INCLUDE_DEPTH.with(std::cell::Cell::get);
+            (scopes.site.get(depth), scopes.data.get(depth))
+        };
         let mut scope = Scope::with_capacity(3);
         scope.push_constant("include", args);
         scope.push_constant("site", site);

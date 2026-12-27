@@ -504,3 +504,57 @@ fn data_holding_a_function_stays_constant_and_on_each_page() {
     };
     assert!(e.message.contains("constant"), "{}", e.message);
 }
+
+/// An include whose block calls one with a closure runs that include while it holds the shared `data` it called the
+/// method on, so the inner include reads one of its own.
+#[test]
+fn an_include_an_include_runs_from_a_method_on_data_reads_data() {
+    let tmp = team_site(&[
+        (
+            "content/index.md",
+            &page(
+                "{{ include(\"outer.md\") }}\n\n{{ data.team.tags.map(|t| include(\"inner.md\", #{ t: t })) }}\n",
+            ),
+        ),
+        (
+            "includes/outer.md",
+            "{{ data.team.tags.map(|t| include(\"inner.md\", #{ t: t })) }}\n",
+        ),
+        (
+            "includes/inner.md",
+            "{{ `${include.t}${data.team.lead}` }}\n",
+        ),
+    ]);
+    let pages = same_on_any_threads(&tmp);
+    let html = html_of(&pages, "index.html");
+    assert_eq!(html.matches("aGrace").count(), 2, "{html}");
+    assert_eq!(html.matches("bGrace").count(), 2, "{html}");
+}
+
+/// An include renders with the site's `data` too, and what one adds to it reaches no other include.
+#[test]
+fn keys_an_include_adds_to_data_stay_in_that_include() {
+    let reads = "{{ include(\"reads.md\") }}\n";
+    let mut pages = pages_running(6, reads);
+    pages[2].1 =
+        page("{{ include(\"adds.md\") }}\n\n{{ include(\"reads.md\", #{ again: true }) }}\n");
+    let tmp = team_site(&with_files(
+        &pages,
+        &[
+            (
+                "includes/adds.md",
+                "{{ data.extra = 1; data.team.extra = 2; `${data.extra}${data.team.extra}` }}\n",
+            ),
+            (
+                "includes/reads.md",
+                "[{{ `${data.extra}${data.team.extra}${site.extra}` }}]\n",
+            ),
+        ],
+    ));
+    for (path, html) in same_on_any_threads(&tmp) {
+        assert!(html.contains("[]"), "{path}: {html}");
+        if path == "p02/index.html" {
+            assert!(html.contains("12"), "{path}: {html}");
+        }
+    }
+}
