@@ -9,7 +9,7 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use super::changes::{item_hashes, value_hash};
 use crate::config::Config;
-use crate::links::{PageIndex, Target};
+use crate::links::{KeptEntries, PageIndex};
 use crate::site::{Page, PageKey, PageKeyRef, Site};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,7 +28,7 @@ pub(crate) struct Snapshot {
     /// Each top-level `data` key with the hash of its value.
     pub data: BTreeMap<String, Option<u64>>,
     /// The entries of the site's page index.
-    pub index: Vec<(PageKey, Target)>,
+    pub index: KeptEntries,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,10 +120,7 @@ impl Snapshot {
                 .iter()
                 .map(|(k, v)| (k.to_string(), value_hash(v)))
                 .collect(),
-            index: index
-                .entries()
-                .map(|(key, target)| (key, target.clone()))
-                .collect(),
+            index: index.kept_entries(),
         }
     }
 }

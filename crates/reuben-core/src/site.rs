@@ -154,10 +154,21 @@ pub struct PageKey {
 }
 
 /// A [`PageKey`] borrowed from a page or another key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PageKeyRef<'a> {
     pub source: &'a Path,
     pub instance: Option<&'a str>,
+}
+
+/// Most pages are their file's only one, so a key without an item hashes as its source alone, as a map keyed by
+/// source did. A `str` hashes with a terminator, so a key with an item never hashes as its source alone does.
+impl std::hash::Hash for PageKeyRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        if let Some(instance) = self.instance {
+            instance.hash(state);
+        }
+    }
 }
 
 impl PageKey {
@@ -632,10 +643,11 @@ struct Merged<'a> {
     partial_pages: usize,
     /// Every page but the stylesheets that rendered, in merge order.
     entries: Vec<Entry<'a>>,
-    /// Only Markdown pages are anchor targets.
-    page_ids: HashMap<PageKeyRef<'a>, Arc<HashSet<String>>>,
+    /// Only Markdown pages are anchor targets. A list, made a map only if some link has a fragment, as most renders
+    /// look nothing up in it.
+    page_ids: Vec<(PageKeyRef<'a>, Arc<HashSet<String>>)>,
     /// Markdown pages whose ids weren't collected as they rendered.
-    unscanned: HashMap<PageKeyRef<'a>, &'a Page>,
+    unscanned: Vec<(PageKeyRef<'a>, &'a Page)>,
     /// HTML pages were written to staging as they rendered.
     staged: bool,
     /// `output` started as the last render's, where every reused page's entry already is.
@@ -683,8 +695,8 @@ impl<'a> Merged<'a> {
             },
             partial_pages: 0,
             entries: Vec::new(),
-            page_ids: HashMap::new(),
-            unscanned: HashMap::new(),
+            page_ids: Vec::new(),
+            unscanned: Vec::new(),
             staged,
             keep: site
                 .config
@@ -1653,7 +1665,7 @@ impl Site {
             mut errors,
             partial_pages,
             entries,
-            mut page_ids,
+            page_ids,
             unscanned,
             mut extras,
             #[cfg(test)]
@@ -1809,6 +1821,15 @@ impl Site {
                 Err(msg) => errors.push(Error::new("reuben.toml", ErrorKind::Config(msg))),
             }
         }
+        let (mut page_ids, unscanned): (HashMap<_, _>, HashMap<_, _>) =
+            if entries.iter().any(|e| !e.anchors.is_empty()) {
+                (
+                    page_ids.into_iter().collect(),
+                    unscanned.into_iter().collect(),
+                )
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
         // The ids of a page whose HTML pass was skipped are collected now, and only if a link asks for one.
         // Scanned in parallel, then added in page order, so the errors don't depend on which thread finished first.
         let wanted: Vec<&Page> = entries
@@ -2164,10 +2185,10 @@ impl Site {
                     if page.kind == PageKind::Markdown {
                         match done.ids {
                             Some(ids) => {
-                                m.page_ids.insert(page.key(), ids);
+                                m.page_ids.push((page.key(), ids));
                             }
                             None => {
-                                m.unscanned.insert(page.key(), page);
+                                m.unscanned.push((page.key(), page));
                             }
                         }
                     }
@@ -5125,11 +5146,14 @@ mod tests {
                 format!("{} (item \"bob\") /team/bob/", member.display()),
             ]
         );
-        assert!(index.has_entries(&entries));
+        let kept = index.kept_entries();
+        assert!(index.has_entries(&kept));
         // A generated page that comes or goes is a change of the index.
-        assert!(!index.has_entries(&entries[..2]));
-        let mut moved = entries.clone();
-        moved[2].1.url = "/crew/bob/".into();
+        let mut gone = kept.clone();
+        gone.generated.pop();
+        assert!(!index.has_entries(&gone));
+        let mut moved = kept.clone();
+        moved.generated[1].1.url = "/crew/bob/".into();
         assert!(!index.has_entries(&moved));
         assert_eq!(
             index.plain_anchor("/team/bob/#top", "").map(|(key, _)| key),
