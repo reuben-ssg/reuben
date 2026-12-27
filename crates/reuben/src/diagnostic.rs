@@ -209,6 +209,8 @@ pub fn render_explanation(explanation: &Explanation, root: &Path) -> String {
         Source::Computed => "computed".to_string(),
         Source::Collection { name } => format!("collection {name}"),
         Source::Helper => "built-in".to_string(),
+        Source::Item { from, file } => format!("{from} ({})", relative(file)),
+        Source::Pager { from } => format!("paginate over {from}"),
     };
     let width = |column: fn(&Entry) -> &str| {
         explanation
@@ -461,6 +463,51 @@ mod tests {
              collections.blog  2 pages  collection blog\n\
              helpers           raw      built-in\n\
              data.d            #{}      /elsewhere/d.json\n"
+        );
+    }
+
+    #[test]
+    fn renders_item_and_pager_origins() {
+        let entry = |name: &str, source| Entry {
+            name: name.into(),
+            value: "1".into(),
+            source,
+        };
+        let explanation = Explanation {
+            page: "/site/content/team/member.md".into(),
+            url: "/team/al/".into(),
+            made: None,
+            entries: vec![
+                entry(
+                    "page.title",
+                    Source::Item {
+                        from: "item.name".into(),
+                        file: "/site/data/team.toml".into(),
+                    },
+                ),
+                entry(
+                    "item",
+                    Source::Item {
+                        from: "collections.blog".into(),
+                        file: "/site/content/blog/post.md".into(),
+                    },
+                ),
+                entry(
+                    "pager",
+                    Source::Pager {
+                        from: "collections.blog".into(),
+                    },
+                ),
+            ],
+            errors: Vec::new(),
+        };
+        assert_eq!(
+            render_explanation(&explanation, Path::new("/site")),
+            "content/team/member.md (/team/al/)\n\
+             \n\
+             page.title  1  item.name (data/team.toml)\n\
+             item        1  collections.blog (content/blog/post.md)\n\
+             pager       1  paginate over collections.blog\n"
         );
     }
 

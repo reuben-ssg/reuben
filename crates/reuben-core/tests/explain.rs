@@ -1327,3 +1327,240 @@ fn a_paginated_file_marks_the_pages_only_drafts_fill() {
     );
     assert_eq!(ex.url, "/blog/");
 }
+
+fn item_source(tmp: &TempDir, from: &str, file: &str) -> Source {
+    Source::Item {
+        from: from.into(),
+        file: tmp.path().join(file),
+    }
+}
+
+#[test]
+fn a_data_map_item_is_shown_with_its_key_and_file() {
+    let tmp = site(&[TEAM_DATA, ("content/team/member.md", MEMBER)]);
+    let ex = explain(&tmp, "/team/bob/");
+    let item = entry(&ex, "item");
+    assert_eq!(item.value, "#{\"name\": \"Bob\"}");
+    assert_eq!(
+        item.source,
+        item_source(&tmp, "data.team", "data/team.toml")
+    );
+    let key = entry(&ex, "item_key");
+    assert_eq!(key.value, "\"bob\"");
+    assert_eq!(key.source, item_source(&tmp, "data.team", "data/team.toml"));
+    // `generate.title` sets the title from the item, over the generator's own `title`.
+    let title = entry(&ex, "page.title");
+    assert_eq!(title.value, "\"Bob\"");
+    assert_eq!(
+        title.source,
+        item_source(&tmp, "item.name", "data/team.toml")
+    );
+    assert_eq!(
+        ex.entries.iter().filter(|e| e.name == "page.title").count(),
+        1
+    );
+    assert!(ex.entries.iter().all(|e| e.name != "pager"));
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn an_array_item_is_shown_with_its_index() {
+    let tmp = site(&[
+        (
+            "data/staff.json",
+            "[{\"name\": \"ann\"}, {\"name\": \"ben\"}]",
+        ),
+        (
+            "content/staff/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.staff\n  address: /staff/:slug/\n  slug: name\n---\nx\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/staff/ben/");
+    assert_eq!(entry(&ex, "item").value, "#{\"name\": \"ben\"}");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.staff", "data/staff.json")
+    );
+    assert_eq!(entry(&ex, "item_key").value, "1");
+    // Without `generate.title`, the title is the generator's own.
+    assert!(matches!(
+        entry(&ex, "page.title").source,
+        Source::FrontMatter { line: Some(2), .. }
+    ));
+}
+
+#[test]
+fn a_nested_data_path_names_the_file_its_first_key_comes_from() {
+    let tmp = site(&[
+        (
+            "data/shop.toml",
+            "[products.mug]\nname = \"Mug\"\nwhen = 2026-02-03\n",
+        ),
+        (
+            "content/shop/product.md",
+            "---\ntitle: T\ngenerate:\n  from: data.shop.products\n  address: /shop/:slug/\n  title: name\n  date: when\n---\nx\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/shop/mug/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.shop.products", "data/shop.toml")
+    );
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.name", "data/shop.toml")
+    );
+    assert_eq!(
+        entry(&ex, "page.date").source,
+        item_source(&tmp, "item.when", "data/shop.toml")
+    );
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn an_item_from_a_folder_of_data_files_names_its_own_file() {
+    let tmp = site(&[
+        ("data/team/alice.toml", "name = \"Alice\"\n"),
+        ("data/team/bob.toml", "name = \"Bob\"\n"),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let ex = explain(&tmp, "/team/bob/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.team", "data/team/bob.toml")
+    );
+}
+
+#[test]
+fn a_data_script_item_names_the_script() {
+    let tmp = site(&[
+        ("data/team.rhai", "#{ alice: #{ name: \"Alice\" } }\n"),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.team", "data/team.rhai")
+    );
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.name", "data/team.rhai")
+    );
+}
+
+const MEMBERS: &str = "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n  title: title\n  date: date\n---\n{{ item.title }}\n";
+
+#[test]
+fn a_collection_members_item_names_the_member() {
+    let tmp = site(&[
+        ("content/cards/card.md", MEMBERS),
+        (
+            "content/blog/post.md",
+            "---\ntitle: Post\ndate: 2026-01-02\n---\nBody.\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/cards/post/");
+    let item = entry(&ex, "item");
+    assert_ne!(item.value, "()");
+    assert_eq!(
+        item.source,
+        item_source(&tmp, "collections.blog", "content/blog/post.md")
+    );
+    assert_eq!(entry(&ex, "item_key").value, "\"blog/post.md\"");
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.title", "content/blog/post.md")
+    );
+    assert_eq!(
+        entry(&ex, "page.date").source,
+        item_source(&tmp, "item.date", "content/blog/post.md")
+    );
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_draft_members_page_shows_its_item() {
+    let tmp = site(&[
+        ("content/cards/card.md", MEMBERS),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndate: 2026-01-02\ndraft: true\n---\nA\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndate: 2026-01-03\n---\nB\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/cards/a/");
+    let item = entry(&ex, "item");
+    // The draft's item is built, as `reuben build --drafts` builds it.
+    assert_ne!(item.value, "()");
+    assert_eq!(
+        item.source,
+        item_source(&tmp, "collections.blog", "content/blog/a.md")
+    );
+    assert_eq!(entry(&ex, "page.title").value, "\"A\"");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_paginated_page_shows_its_pager() {
+    let tmp = site_owned(&blog(1));
+    for url in ["/blog/", "/blog/page/2/"] {
+        let ex = explain(&tmp, url);
+        let pager = entry(&ex, "pager");
+        assert_eq!(
+            pager.source,
+            Source::Pager {
+                from: "collections.blog".into()
+            }
+        );
+        assert!(pager.value.starts_with("#{"), "{}", pager.value);
+        assert!(ex.entries.iter().all(|e| e.name != "item"));
+    }
+}
+
+#[test]
+fn a_sidecar_on_a_generated_or_paginated_page_keeps_its_names() {
+    let sidecar = "let greeting = \"Hi\";\nfn hello() {\n    greeting\n}\n";
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/team/member.md", MEMBER),
+        ("content/team/member.rhai", sidecar),
+    ]);
+    let mut files = blog(1);
+    files.push(("content/blog/index.rhai".into(), sidecar.into()));
+    let paged = site_owned(&files);
+    for (tmp, url, side) in [
+        (&tmp, "/team/bob/", "content/team/member.rhai"),
+        (&paged, "/blog/page/2/", "content/blog/index.rhai"),
+    ] {
+        let ex = explain(tmp, url);
+        let file = tmp.path().join(side);
+        assert_eq!(
+            entry(&ex, "greeting").source,
+            Source::Sidecar {
+                file: file.clone(),
+                line: Some(1)
+            }
+        );
+        assert_eq!(
+            entry(&ex, "hello/0").source,
+            Source::Sidecar {
+                file,
+                line: Some(2)
+            }
+        );
+        // The scope's own names are listed once, by where they come from.
+        for name in ["item", "item_key", "pager", "page", "site", "data"] {
+            assert!(
+                ex.entries
+                    .iter()
+                    .all(|e| e.name != name || !matches!(e.source, Source::Sidecar { .. })),
+                "{name}: {:?}",
+                ex.entries
+            );
+        }
+        assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+    }
+}

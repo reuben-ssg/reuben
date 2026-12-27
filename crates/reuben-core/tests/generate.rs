@@ -1410,7 +1410,7 @@ fn the_missing_field_check_reads_nothing_into_the_item() {
 }
 
 #[test]
-fn explain_does_not_take_the_item_for_a_script_variable() {
+fn explain_shows_the_item_apart_from_the_script_variables() {
     let tmp = team_site(
         "",
         "{{ greeting }}",
@@ -1424,8 +1424,18 @@ fn explain_does_not_take_the_item_for_a_script_variable() {
     assert!(explained.errors.is_empty(), "{:#?}", explained.errors);
     let names: Vec<&str> = explained.entries.iter().map(|e| e.name.as_str()).collect();
     assert!(names.contains(&"greeting"), "{names:?}");
-    assert!(!names.contains(&"item"), "{names:?}");
-    assert!(!names.contains(&"item_key"), "{names:?}");
+    for name in ["item", "item_key"] {
+        let rows: Vec<_> = explained
+            .entries
+            .iter()
+            .filter(|e| e.name == name)
+            .collect();
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert!(
+            matches!(rows[0].source, reuben_core::explain::Source::Item { .. }),
+            "{rows:?}"
+        );
+    }
 }
 
 #[test]

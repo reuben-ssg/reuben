@@ -253,18 +253,29 @@ pub fn build_scope(
     config: &Config,
     scopes: &SiteScopes<'_>,
 ) -> Result<Scope<'static>, Vec<Error>> {
+    build_scope_counted(page, engine, config, scopes).map(|(scope, _)| scope)
+}
+
+/// [`build_scope`], with how many names Reuben pushed before the folder scripts and sidecar ran, which are the
+/// scope's first entries.
+pub(crate) fn build_scope_counted(
+    page: &Page,
+    engine: &ScriptEngine,
+    config: &Config,
+    scopes: &SiteScopes<'_>,
+) -> Result<(Scope<'static>, usize), Vec<Error>> {
     let pre_block = page.pre_block(config.markdown.math);
     scope_with_toc(page, engine, config, scopes, &pre_block.toc)
 }
 
-/// [`build_scope`] with the page's table of contents before blocks run already in hand.
+/// [`build_scope_counted`] with the page's table of contents before blocks run already in hand.
 fn scope_with_toc(
     page: &Page,
     engine: &ScriptEngine,
     config: &Config,
     scopes: &SiteScopes<'_>,
     toc: &[TocEntry],
-) -> Result<Scope<'static>, Vec<Error>> {
+) -> Result<(Scope<'static>, usize), Vec<Error>> {
     let mut scope = Scope::new();
     let mut map = page_map(page, config, toc).map_err(|e| vec![e])?;
     if let Some(instance) = &page.instance {
@@ -294,6 +305,7 @@ fn scope_with_toc(
     }
     PageData::mark(&mut scope);
     crate::script::push_modules(&mut scope, &page.modules);
+    let pushed = scope.len();
 
     // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.
     for script in page.scripts.iter() {
@@ -313,7 +325,7 @@ fn scope_with_toc(
                 vec![Error::new(sidecar, ErrorKind::Script(Box::new(e)))]
             })?;
     }
-    Ok(scope)
+    Ok((scope, pushed))
 }
 
 /// Names a generated or numbered page as the one that ran into `e`, so the same error from each of its source's pages
@@ -382,7 +394,7 @@ pub fn render_body(
             &computed
         }
     };
-    let mut scope = scope_with_toc(page, engine, config, scopes, pre_block_toc)?;
+    let (mut scope, _) = scope_with_toc(page, engine, config, scopes, pre_block_toc)?;
     let extracted = extracted.map_err(|e| vec![Error::new(&page.source, ErrorKind::Block(e))])?;
     let mut doc = parsed.expect("an extracted body is parsed");
 
