@@ -198,6 +198,8 @@ pub(crate) fn failed_on_include() -> bool {
 }
 
 pub use include::IncludeStats;
+#[doc(hidden)]
+pub use retry::{RaceCounts, race_counts};
 
 /// Makes `file`, with its code starting at `start` after `prefix` characters of imports, what positions in errors,
 /// `print` and `asset()` misses are reported against.
@@ -364,14 +366,15 @@ impl ScriptEngine {
         include::register(&mut engine, includes.clone());
         // Only a render running again after a data race resolves a variable itself.
         engine.on_var(|name, _, ctx| Ok(retry::resolve(name, &ctx)));
+        // Written as the code runs, so a render that runs again after a data race writes its lines a second time.
         engine.on_print(|text| {
-            CURRENT_FILE.with(|f| retry::print(format!("{}: {text}", f.borrow())));
+            CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
         });
         engine.on_debug(|text, source, _| {
             let prefix = source.map(str::to_owned);
             CURRENT_FILE.with(|f| {
                 let file = f.borrow();
-                retry::print(format!("{}: {text}", prefix.as_deref().unwrap_or(&file)));
+                eprintln!("{}: {text}", prefix.as_deref().unwrap_or(&file));
             });
         });
         engine
@@ -590,19 +593,20 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(file_str);
+        let flagged = retry::can_race(&block.source, &ast);
         let merged = sidecar_fns.as_ref().and_then(|fns| fns.ast.as_ref());
         if let Some(fns_ast) = merged {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
         let result = modules::failing_on_failed_modules(|| {
-            let result = match block.kind {
+            let result = retry::guarded(flagged, scope, |scope| match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
                 BlockKind::Output => self
                     .engine
                     .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
                     .map(Some),
-            };
+            });
             match result {
                 Ok(None) => Ok(Output::Nothing),
                 Ok(Some(value)) => to_output(value, escape).map_err(|message| ScriptError {
@@ -614,7 +618,7 @@ impl ScriptEngine {
                 Err(e) => {
                     FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
                     let hint = self.missing_hint(&e, &source, scope, Some(page));
-                    let mut err = runtime_error(*e, map_pos);
+                    let mut err = runtime_error(*e, map_pos, Some(&source));
                     if let Some(hint) = hint {
                         err.message = hint;
                     }
@@ -645,15 +649,19 @@ impl ScriptEngine {
         scope: &mut rhai::Scope<'static>,
         path: &Path,
     ) -> Result<rhai::Dynamic, ScriptError> {
-        let ast = self.compile_file(path)?;
+        let (ast, src) = self.compile_file(path)?;
+        let flagged = retry::can_race(&src, &ast);
         modules::failing_on_failed_modules(|| {
-            self.engine
-                .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                .map_err(|e| runtime_error(*e, file_span))
+            retry::guarded(flagged, scope, |scope| {
+                self.engine
+                    .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                    .map_err(|e| runtime_error(*e, file_span, Some(&src)))
+            })
         })
     }
 
-    fn compile_file(&self, path: &Path) -> Result<rhai::AST, ScriptError> {
+    /// The file's syntax tree, with its source.
+    fn compile_file(&self, path: &Path) -> Result<(rhai::AST, String), ScriptError> {
         let path_str = path.display().to_string();
         set_position(&path_str, Span { line: 1, column: 1 }, 0);
         let plain = |message: String, pos: rhai::Position| ScriptError {
@@ -669,7 +677,7 @@ impl ScriptEngine {
             .compile(&src)
             .map_err(|e| plain(parse_message(&e), e.position()))?;
         ast.set_source(path_str);
-        Ok(ast)
+        Ok((ast, src))
     }
 }
 
