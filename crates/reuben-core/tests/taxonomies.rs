@@ -786,3 +786,44 @@ fn failing_pages_of_every_kind_report_their_taxonomy_fields() {
         "{errors:#?}"
     );
 }
+
+#[test]
+fn a_merge_warning_lists_the_pages_that_inherit_a_spelling() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/blog/_dir.toml", "tags = [\"Go\"]\n"),
+        ("content/blog/a.md", "---\ntitle: A\n---\na\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nb\n"),
+        ("content/notes/c.md", "---\ntitle: C\ntags: [go]\n---\nc\n"),
+    ]);
+    assert_eq!(
+        warnings(&tmp, false),
+        [
+            "tags term \"go\" is written 2 ways: \"Go\" (content/blog/a.md, content/blog/b.md) and \"go\" (content/notes/c.md); they are one term, named \"Go\"; to keep them apart, give one a slug of its own in `[taxonomies.tags.slugs]`"
+        ]
+    );
+}
+
+#[test]
+fn a_multi_byte_entry_may_make_a_slug_of_200_bytes_but_not_201() {
+    // `é` is two bytes and slugifies to the one byte `e`.
+    let fits = format!("{}x", "é".repeat(199));
+    let over = format!("{}xy", "é".repeat(199));
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        (
+            "content/blog/a.md",
+            &format!("---\ntitle: A\ntags: [{fits}]\n---\na\n"),
+        ),
+        (
+            "content/blog/b.md",
+            &format!("---\ntitle: B\ntags: [{over}]\n---\nb\n"),
+        ),
+    ]);
+    assert_eq!(
+        errors(&tmp),
+        [format!(
+            "content/blog/b.md: `tags`: \"{over}\" makes a slug of 201 bytes, over the 200 a slug can be; give it a shorter one in `[taxonomies.tags.slugs]`"
+        )]
+    );
+}

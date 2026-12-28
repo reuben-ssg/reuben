@@ -726,6 +726,14 @@ fn slug_value(slug: &str) -> Result<(), String> {
             c.escape_default()
         ));
     }
+    let max = crate::taxonomy::MAX_SLUG;
+    if slug.len() > max {
+        return Err(format!(
+            "`{}` is {} bytes, over the {max} a slug can be",
+            as_written(slug),
+            slug.len()
+        ));
+    }
     let slugified = crate::address::slugify(slug);
     if slugified == slug {
         Ok(())
@@ -1902,11 +1910,13 @@ mod tests {
                 "\"Go\" = \"Go Lang\"\n",
                 "\"X\" = \"\"\n",
                 "\"Y\" = \"a/b\"\n",
+                "\"Long\" = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n",
+                "\"Edge\" = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n",
                 "[taxonomies.cats]\n",
                 "slugs = 3\n",
             ),
         )]);
-        assert_eq!(errors.len(), 8, "{errors:#?}");
+        assert_eq!(errors.len(), 9, "{errors:#?}");
         assert!(
             errors
                 .iter()
@@ -1934,6 +1944,10 @@ mod tests {
         has("taxonomies.tags.slugs.Go", "use `go-lang`");
         has("taxonomies.tags.slugs.X", "can't be empty");
         has("taxonomies.tags.slugs.Y", "can't contain `/`");
+        has(
+            "taxonomies.tags.slugs.Long",
+            "is 201 bytes, over the 200 a slug can be",
+        );
         has("taxonomies.cats.slugs", "expected a map");
     }
 

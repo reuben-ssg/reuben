@@ -11,9 +11,9 @@ use crate::config::{Config, dotted};
 use crate::error::{Error, ErrorKind};
 use crate::site::Page;
 
-/// The longest slug a term makes, so a term page's address or a `:categories` segment stays a file name most
-/// systems accept.
-const MAX_SLUG: usize = 200;
+/// The longest slug a term can have, made or set in `slugs`: a term's slug becomes a segment of a term page's
+/// address and of `:categories`, and so a file or folder name, which most systems keep to 255 bytes.
+pub(crate) const MAX_SLUG: usize = 200;
 
 /// The slug of the term `entry`, trimmed: its `slugs` entry when it has one, else the entry slugified as `:title`
 /// is. `taxonomy` names the table to add a slug to in the error for an entry that slugifies to nothing.

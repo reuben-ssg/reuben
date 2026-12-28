@@ -5,7 +5,7 @@
 ### Added
 
 A `[taxonomies.<name>]` table in `reuben.toml` makes the front matter field `<name>` a taxonomy, such as `[taxonomies.tags]` and `[taxonomies.categories]`, with an optional `sort`, the page field that orders each term's pages as a collection's `sort` does, and an optional `slugs` table from a term as written to its slug, such as `"C++" = "cpp"`.
-A taxonomy name that isn't letters, digits, `_` and `-`, that is a field Reuben reads, such as `title` or `terms`, an unknown key in the entry, a `slugs` term that is empty or has spaces around it, and a `slugs` value that isn't a valid, already slugified slug are each a config error naming the file and the key, all reported in one run.
+A taxonomy name that isn't letters, digits, `_` and `-`, that is a field Reuben reads, such as `title` or `terms`, an unknown key in the entry, a `slugs` term that is empty or has spaces around it, and a `slugs` value that isn't a valid, already slugified slug of at most 200 bytes, the limit on every term's slug, are each a config error naming the file and the key, all reported in one run.
 A page carries the terms its taxonomy fields list when it is a Markdown page or `.html` template in a folder of `content/`, `index.md` files included, and a field may come from a `_dir.toml`.
 Pages directly under `content/`, the home page included, are in no collection and carry no terms, and neither do other templates, such as `feed.xml`, files under `static/`, `generate` files, the pages they make or pages 2 onwards of a paginated file.
 A page directly under `content/`, a template, a file under `static/` or a `generate` file that sets a taxonomy field itself gets a warning saying it carries no terms.
