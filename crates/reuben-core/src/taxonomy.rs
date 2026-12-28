@@ -11,6 +11,10 @@ use crate::config::{Config, dotted};
 use crate::error::{Error, ErrorKind};
 use crate::site::Page;
 
+/// The longest slug a term makes, so a term page's address or a `:categories` segment stays a file name most
+/// systems accept.
+const MAX_SLUG: usize = 200;
+
 /// The slug of the term `entry`, trimmed: its `slugs` entry when it has one, else the entry slugified as `:title`
 /// is. `taxonomy` names the table to add a slug to in the error for an entry that slugifies to nothing.
 pub(crate) fn slug_of(
@@ -25,12 +29,21 @@ pub(crate) fn slug_of(
     if entry.is_empty() {
         return Err("a term can't be empty".to_string());
     }
+    let table = || dotted(&["taxonomies", taxonomy, "slugs"]);
     let slug = slugify(entry);
     if slug.is_empty() {
         return Err(format!(
             "{} slugifies to nothing; give it a slug in `[{}]`",
             Value::from(entry),
-            dotted(&["taxonomies", taxonomy, "slugs"])
+            table()
+        ));
+    }
+    if slug.len() > MAX_SLUG {
+        return Err(format!(
+            "{} makes a slug of {} bytes, over the {MAX_SLUG} a slug can be; give it a shorter one in `[{}]`",
+            Value::from(entry),
+            slug.len(),
+            table()
         ));
     }
     Ok(slug)
@@ -156,8 +169,10 @@ pub(crate) struct Carrier {
 #[derive(Debug)]
 struct Warning {
     text: String,
-    /// About pages that are only in a build with drafts, so given only there.
-    drafts_only: bool,
+    /// Given in a build without drafts.
+    plain: bool,
+    /// Given in a build with drafts.
+    drafts: bool,
 }
 
 #[cfg(test)]
@@ -176,7 +191,7 @@ impl Taxonomies {
     pub(crate) fn warnings(&self, drafts: bool) -> impl Iterator<Item = &str> {
         self.warnings
             .iter()
-            .filter(move |w| drafts || !w.drafts_only)
+            .filter(move |w| if drafts { w.drafts } else { w.plain })
             .map(|w| w.text.as_str())
     }
 
@@ -370,15 +385,18 @@ pub(crate) fn gather(
             .into_iter()
             .map(|(slug, gathered)| gathered.into_term(slug))
             .collect();
-        // Given in a build only when that build's pages write the term two ways, so a merge only drafts cause
-        // warns only with drafts.
+        // Given in a build only when that build's pages write the term two ways, listing only those pages, so a
+        // merge only drafts cause warns only with drafts.
         for term in terms.iter().filter(|t| t.spellings.len() > 1) {
-            let published = term
-                .spellings
-                .iter()
-                .filter(|s| s.pages.iter().any(|&i| !pages[i].draft_excluded))
-                .count();
-            warnings.push(merge_warning(name, term, pages, &shown), published < 2);
+            let plain = merge_warning(name, term, pages, false, &shown);
+            let drafts = merge_warning(name, term, pages, true, &shown);
+            match (plain, drafts) {
+                (Some(plain), Some(drafts)) if plain == drafts => warnings.push(plain, false),
+                (plain, drafts) => {
+                    warnings.add(plain, true, false);
+                    warnings.add(drafts, false, true);
+                }
+            }
         }
         for term in taxonomy.slugs.keys() {
             if !mapped.contains(term.as_str()) {
@@ -433,20 +451,36 @@ impl Gathered {
     }
 }
 
-/// The warning for a term written more than one way, listing each spelling with its pages, drafts marked.
+/// The warning for a term a build with or without `drafts` writes more than one way, listing each spelling with its
+/// pages in that build, drafts marked; `None` when that build writes it one way.
 fn merge_warning(
     taxonomy: &str,
     term: &Term,
     pages: &[Page],
+    drafts: bool,
     shown: &dyn Fn(&Path) -> String,
-) -> String {
-    let written: Vec<String> = term
+) -> Option<String> {
+    let built = |i: &&usize| drafts || !pages[**i].draft_excluded;
+    let spellings: Vec<&Spelling> = term
         .spellings
+        .iter()
+        .filter(|s| s.pages.iter().any(|i| built(&i)))
+        .collect();
+    if spellings.len() < 2 {
+        return None;
+    }
+    // The name is chosen counting drafts, so a build without them may not write it.
+    let from = match spellings.iter().any(|s| s.text == term.name) {
+        true => "",
+        false => " as a draft left out of this build writes it",
+    };
+    let written: Vec<String> = spellings
         .iter()
         .map(|spelling| {
             let mut on: Vec<String> = spelling
                 .pages
                 .iter()
+                .filter(built)
                 .map(|&i| {
                     let page = &pages[i];
                     let draft = if page.draft_excluded { " (draft)" } else { "" };
@@ -464,15 +498,15 @@ fn merge_warning(
     let (last, rest) = written
         .split_last()
         .expect("a merged term has two spellings");
-    format!(
-        "{taxonomy} term {} is written {} ways: {} and {last}; they are one term, named {}; to keep them apart, give \
-         one a slug of its own in `[{}]`",
+    Some(format!(
+        "{taxonomy} term {} is written {} ways: {} and {last}; they are one term, named {}{from}; to keep them apart, \
+         give one a slug of its own in `[{}]`",
         Value::from(term.slug.as_str()),
         written.len(),
         rest.join(", "),
         Value::from(term.name.as_str()),
         dotted(&["taxonomies", taxonomy, "slugs"]),
-    )
+    ))
 }
 
 /// Warnings in the order they were found, each given once, and only with drafts when only drafts gave it.
@@ -483,12 +517,28 @@ struct Warnings {
 }
 
 impl Warnings {
+    /// A warning for every build, or, when `drafts_only`, only a build with drafts.
     fn push(&mut self, text: String, drafts_only: bool) {
+        self.add(Some(text), !drafts_only, true);
+    }
+
+    /// A warning for the builds `plain` and `drafts` say, if any.
+    fn add(&mut self, text: Option<String>, plain: bool, drafts: bool) {
+        let Some(text) = text else {
+            return;
+        };
         match self.at.get(&text) {
-            Some(&i) => self.list[i].drafts_only &= drafts_only,
+            Some(&i) => {
+                self.list[i].plain |= plain;
+                self.list[i].drafts |= drafts;
+            }
             None => {
                 self.at.insert(text.clone(), self.list.len());
-                self.list.push(Warning { text, drafts_only });
+                self.list.push(Warning {
+                    text,
+                    plain,
+                    drafts,
+                });
             }
         }
     }

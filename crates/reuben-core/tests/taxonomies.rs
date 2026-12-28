@@ -264,6 +264,9 @@ fn warnings(tmp: &TempDir, drafts: bool) -> Vec<String> {
         .warnings
 }
 
+/// Without drafts, the warning lists only the pages in the build.
+const RUST_MERGED_PLAIN: &str = "tags term \"rust\" is written 2 ways: \"Rust\" (content/blog/a.md) and \"rust\" (content/blog/a.md, content/blog/b.md); they are one term, named \"Rust\"; to keep them apart, give one a slug of its own in `[taxonomies.tags.slugs]`";
+
 const RUST_MERGED: &str = "tags term \"rust\" is written 2 ways: \"Rust\" (content/blog/a.md, content/blog/c.md (draft)) and \"rust\" (content/blog/a.md, content/blog/b.md); they are one term, named \"Rust\"; to keep them apart, give one a slug of its own in `[taxonomies.tags.slugs]`";
 
 const ROOT_PAGE: &str =
@@ -279,7 +282,12 @@ fn every_build_warns_once_of_each_term_written_two_ways() {
     for drafts in [false, true] {
         let warnings = warnings(&tmp, drafts);
         let merged: Vec<&String> = warnings.iter().filter(|w| w.contains("ways")).collect();
-        assert_eq!(merged, [RUST_MERGED], "drafts {drafts}: {warnings:#?}");
+        let want = if drafts {
+            RUST_MERGED
+        } else {
+            RUST_MERGED_PLAIN
+        };
+        assert_eq!(merged, [want], "drafts {drafts}: {warnings:#?}");
     }
 }
 
@@ -383,7 +391,7 @@ fn the_warnings_are_the_same_whatever_the_jobs() {
             .warnings
     };
     let one = with(1);
-    assert!(one.contains(&RUST_MERGED.to_string()), "{one:#?}");
+    assert!(one.contains(&RUST_MERGED_PLAIN.to_string()), "{one:#?}");
     assert_eq!(one, with(8));
 }
 
@@ -684,4 +692,97 @@ fn a_lone_term_that_slugs_maps_is_not_also_unused() {
     let failure = build(&tmp).expect_err("the build should fail");
     assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
     assert_eq!(failure.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn a_merge_warning_lists_only_the_builds_pages() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/blog/a.md", "---\ntitle: A\ntags: [Rust]\n---\na\n"),
+        ("content/blog/b.md", "---\ntitle: B\ntags: [rust]\n---\nb\n"),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ndraft: true\ntags: [RUST]\n---\nc\n",
+        ),
+    ]);
+    let end = "; to keep them apart, give one a slug of its own in `[taxonomies.tags.slugs]`";
+    assert_eq!(
+        warnings(&tmp, false),
+        [format!(
+            "tags term \"rust\" is written 2 ways: \"Rust\" (content/blog/a.md) and \"rust\" (content/blog/b.md); \
+             they are one term, named \"RUST\" as a draft left out of this build writes it{end}"
+        )]
+    );
+    assert_eq!(
+        warnings(&tmp, true),
+        [format!(
+            "tags term \"rust\" is written 3 ways: \"RUST\" (content/blog/c.md (draft)), \"Rust\" (content/blog/a.md) \
+             and \"rust\" (content/blog/b.md); they are one term, named \"RUST\"{end}"
+        )]
+    );
+}
+
+#[test]
+fn a_slug_over_200_bytes_is_an_error() {
+    let long = "x".repeat(201);
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags]\n[taxonomies.categories]\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ncategories: [1e300]\n---\na\n",
+        ),
+        (
+            "content/blog/b.md",
+            &format!("---\ntitle: B\ntags: [{long}, ok]\n---\nb\n"),
+        ),
+        (
+            "content/blog/c.md",
+            &format!("---\ntitle: C\ntags: [{}]\n---\nc\n", "x".repeat(200)),
+        ),
+    ]);
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    let a = on(&errors, "content/blog/a.md");
+    assert!(
+        a.len() == 1 && a[0].starts_with("`categories`: \"1000") && a[0].ends_with("\" makes a slug of 301 bytes, over the 200 a slug can be; give it a shorter one in `[taxonomies.categories.slugs]`"),
+        "{errors:#?}"
+    );
+    assert_eq!(
+        on(&errors, "content/blog/b.md"),
+        [format!(
+            "`tags`: \"{long}\" makes a slug of 201 bytes, over the 200 a slug can be; give it a shorter one in `[taxonomies.tags.slugs]`"
+        )]
+    );
+}
+
+#[test]
+fn failing_pages_of_every_kind_report_their_taxonomy_fields() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/guide/_dir.toml", "tags = true\n"),
+        ("content/guide/a.md", "---\naddress: /:nope/\n---\na\n"),
+        ("content/guide/b.md", "---\naddress: /:nope/\n---\nb\n"),
+        (
+            "content/blog/d.md",
+            "---\ndraft: true\ntags: [null]\n---\nd\n",
+        ),
+        ("content/root.md", "---\ntags: [\"\"]\n---\nr\n"),
+    ]);
+    let errors = errors(&tmp);
+    assert_eq!(
+        on(&errors, "content/guide/_dir.toml"),
+        ["`tags` must be a list of text or numbers, not true or false"]
+    );
+    assert!(
+        on(&errors, "content/blog/d.md")
+            .contains(&"`tags`: entry 1 is null, not text or a number".to_string()),
+        "{errors:#?}"
+    );
+    assert!(
+        on(&errors, "content/root.md").contains(&"`tags`: entry 1 is empty".to_string()),
+        "{errors:#?}"
+    );
 }
