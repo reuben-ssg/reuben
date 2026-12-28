@@ -31,9 +31,12 @@ A page that reads `item_key` also renders again when its key changes, as an arra
 
 `generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
 Adding a key to `data`, `page`, `site`, `item` or `collections`, or to a map or array element in one, is now an error (breaking), as assigning into them already was, since Rhai 1.28 refuses adding a key to a constant.
-That covers `data.extra = 1`, `page.badge = true` and `data.team.extra = 1` in a block, sidecar, folder script, layout or include, and `this.seen = 1` in a function called on part of one, such as a module's `fn map.poke()` or a closure passed to `data.people.map`.
+That covers `data.extra = 1`, `page.badge = true` and `data.team.extra = 1` in a block, sidecar, folder script, layout, include or data script, and `this.seen = 1` in a function called on part of one, such as a module's `fn map.poke()` or a closure passed to `data.people.map`, one with no parameters included, as in `data.people.map(|| { this.seen = 1; this })`.
+It covers writing into a character, slice or bit of one too, as in `page.title[0] = 'X'`.
 To keep doing it, copy the value first and change the copy: `let d = data; d.extra = 1;`, or `let team = data.team; team.poke();`.
-The error, such as "Cannot modify constant data", now says to copy the value first and change the copy, and one through `this` names `this` instead of no constant.
+The error, such as "Cannot modify constant data", now says to copy the part the code changes first and change the copy, as in `let team = data.team; team.extra = 1;`.
+One for a value Rhai names no constant for, such as `this` in a function called on part of `data` or a script's own constant, says the value is read-only and to copy it first.
+Calling a method that changes the value it's called on, as in `data.tags.push(x)` or `page.toc.sort()`, says to copy the value first too.
 
 ### Performance
 
@@ -47,7 +50,12 @@ A closure that reads a local the method call is made on, as in `let d = data; d.
 What an include adds to `site` or `data` no longer reaches the includes rendered after it, since adding a key to them is now an error.
 An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
 A `private` function of a module, sidecar or folder script no longer becomes callable, or visible to `is_def_fn`, from a later script or a block that called the public function using it, and a function of one script no longer runs a later script's function of the same name instead of its own.
-This happened every time the public function ran twice in one script or block, and in an occasional build when it ran once, so the same site could build differently; modules did it since 0.4.0, and sidecars since 0.6.0.
+This happened every time the public function ran twice in one script or block, and in an occasional build when it ran once, so the same site could build differently.
+It did since 0.1.0: in `includes/*.rhai` before 0.4.0, in modules since 0.4.0, and in sidecars since 0.6.0.
+A script that assigns into its own constant map, as in `const X = #{ a: 1 }; X.b = 2`, no longer crashes Reuben; it gets the error for a read-only value.
+`s[1..=1]` on a string gives the character at 1.
+`s[-1] = 'Z'` writes the string's last character.
+A bit field of a negative integer, as in `x[0..4]`, reads that integer's bits.
 
 ### Library API
 
