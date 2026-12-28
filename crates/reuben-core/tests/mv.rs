@@ -3762,3 +3762,28 @@ fn a_mapped_category_slug_stays_in_the_new_address_and_the_alias() {
         )]
     );
 }
+
+/// A page moved to the root of `content/` carries no terms there, so a term it alone carries loses its page, as a
+/// collection member that leaves its collection does.
+#[test]
+fn moving_a_terms_only_page_out_of_its_folder_loses_the_term_page() {
+    let term =
+        "---\ntitle: Tag\ngenerate:\n  from: taxonomies.tags\n  address: /tags/:slug/\n---\ntag\n";
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &page("tags: [x, y]")),
+        ("content/blog/b.md", &page("tags: [y]")),
+        ("content/tags/term.md", term),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert!(site.load_errors.is_empty(), "{:?}", site.load_errors);
+    let plan = plan(&site, &request("content/blog/a.md", "content/a.md"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["LostPage"], "{shown:?}");
+    assert_eq!(
+        shown[0],
+        "`content/tags/term.md` would no longer make its page at `/tags/x/` after the move, so that address \
+         would break; move it by hand and accept that it breaks",
+    );
+}

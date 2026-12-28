@@ -2978,3 +2978,79 @@ fn editing_a_pages_tags_rebuilds_as_a_clean_build_does() {
         h.rebuild();
     }
 }
+
+#[test]
+fn a_draft_carrier_published_or_the_term_file_edited_rebuilds_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&tagged_site(), drafts);
+        // `c.md` alone carries `go`, whose page joins a build without drafts.
+        h.edit("content/blog/c.md", "draft: true", "draft: false");
+        h.rebuild();
+        assert!(h.built("tags/go/index.html").is_some());
+        h.edit("content/blog/c.md", "draft: false", "draft: true");
+        h.rebuild();
+        assert_eq!(h.built("tags/go/index.html").is_some(), drafts);
+        h.edit("content/tags/term.md", "Term.", "A term.");
+        h.rebuild();
+        h.edit("content/tags/term.md", "/tags/:slug/", "/topics/:slug/");
+        h.rebuild();
+        assert!(h.built("topics/rust/index.html").is_some());
+        assert!(h.built("tags/rust/index.html").is_none());
+        // A `slugs` entry that merges two terms.
+        h.edit(
+            "reuben.toml",
+            "[taxonomies.tags]\n",
+            "[taxonomies.tags]\n[taxonomies.tags.slugs]\nWeb = \"c\"\n",
+        );
+        h.rebuild();
+        assert!(h.built("topics/web/index.html").is_none());
+    }
+}
+
+#[test]
+fn a_term_pages_date_follows_its_terms_name() {
+    // Both spellings share a slug, the page's title is its file's, and its date is its term's name.
+    let mut h = Harness::new(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags.slugs]\n\"2026-01-01\" = \"day\"\n\"2026-02-01\" = \"day\"\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [\"2026-01-01\"]\n---\nA.\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ntags: [\"2026-02-01\"]\n---\nB.\n",
+        ),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ntags: [\"2026-02-01\"]\n---\nC.\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Day\nlayout: day\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, date: name}\n---\nDay.\n",
+        ),
+        ("layouts/day.html", "{{ page.title }} {{ page.date }}"),
+    ]);
+    h.edit("content/blog/c.md", "2026-02-01", "2026-01-01");
+    h.rebuild();
+    let day = h.built("tags/day/index.html").unwrap();
+    assert!(day.contains("Day 2026-01-01"), "{day}");
+}
+
+#[test]
+fn a_term_page_that_goes_leaves_the_sitemap() {
+    let mut files = tagged_site();
+    files[0] = (
+        "reuben.toml",
+        "title = \"T\"\nsitemap = true\nbase_url = \"https://x.dev/\"\n[taxonomies.tags]\n",
+    );
+    let mut h = Harness::new(&files);
+    assert!(h.built("sitemap.xml").unwrap().contains("/tags/c/"));
+    h.edit("content/blog/b.md", ", C]", "]");
+    h.rebuild();
+    let sitemap = h.built("sitemap.xml").unwrap();
+    assert!(!sitemap.contains("/tags/c/"), "{sitemap}");
+    assert!(sitemap.contains("/tags/rust/"), "{sitemap}");
+}

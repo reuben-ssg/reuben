@@ -1089,3 +1089,85 @@ fn term_pages_follow_trailing_slash() {
         ]
     );
 }
+
+/// Every error of a build with or without `drafts` that fails, as [`errors`] gives them.
+fn errors_with(tmp: &TempDir, drafts: bool) -> Vec<String> {
+    let failure = build_with(tmp, drafts, None).expect_err("the build should fail");
+    let mut out: Vec<String> = failure.errors.iter().map(|e| shown(tmp, e)).collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn a_term_page_at_another_pages_address_is_a_collision() {
+    let tmp = term_pages();
+    tmp.child("content/tags/rust.md")
+        .write_str("---\ntitle: R\n---\nr\n")
+        .unwrap();
+    for drafts in [false, true] {
+        let errors = errors_with(&tmp, drafts);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].starts_with("content/tags/rust.md: builds to tags/rust/index.html")
+                && errors[0].contains("content/tags/term.md (item \"rust\")"),
+            "{errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn two_terms_whose_names_slugify_alike_collide_under_title() {
+    // `C++` and `C#` have slugs of their own, but `:title` slugifies both names to `c`.
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n\"C#\" = \"csharp\"\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [\"C++\", \"C#\"]\n---\na\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: \"/tags/:title/\", title: name}\n---\nterm\n",
+        ),
+    ]);
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].starts_with("content/tags/term.md (item \"cpp\"): builds to tags/c/index.html")
+            && errors[0].contains("(item \"csharp\")"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn two_generate_files_over_a_taxonomy_are_an_error_with_drafts_too() {
+    let tmp = term_pages();
+    tmp.child("content/topics/term.md")
+        .write_str("---\ntitle: Topic\ndraft: true\ngenerate: {from: taxonomies.tags, address: /topics/:slug/}\n---\nt\n")
+        .unwrap();
+    for drafts in [false, true] {
+        assert_eq!(
+            errors_with(&tmp, drafts),
+            [
+                "content/tags/term.md: content/topics/term.md also makes a page for each `taxonomies.tags` term, but a term has one page; keep one of the files",
+                "content/topics/term.md: content/tags/term.md also makes a page for each `taxonomies.tags` term, but a term has one page; keep one of the files",
+            ],
+            "drafts {drafts}"
+        );
+    }
+}
+
+#[test]
+fn term_pages_come_in_slug_order_not_name_order() {
+    // By name, `C++`, `Go`, `Rust`, `Web` and `guide` would put `guide` last.
+    let site = Site::load(term_pages().path()).unwrap();
+    let made: Vec<String> = site
+        .pages
+        .iter()
+        .filter_map(|p| p.instance.as_ref())
+        .map(|i| i.slug.to_string())
+        .collect();
+    assert_eq!(made, ["cpp", "go", "guide", "rust", "web"]);
+}

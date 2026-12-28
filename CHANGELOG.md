@@ -19,7 +19,7 @@ With `[taxonomies.categories]` declared, `:categories` gives the page's category
 A term page's slug and `item_key` are its term's slug, and `generate.title: name` gives it the term's name as its title, so its address and title are the same with and without `--drafts`.
 `generate.slug` is an error on a taxonomy source, and `generate.title` or `generate.date` naming `count`, `url` or `pages` is an error naming `name` and `slug`, the fields a term has before its page renders.
 A term whose pages are all drafts makes a draft page, built only with `--drafts`.
-A term's `url` is the address of its page from the `generate` file over its taxonomy, or `""` when there is none; a `paginate` file over a taxonomy gives no `url`.
+A term's `url` is the address of its page from the `generate` file over its taxonomy, or `""` when there is none or the build leaves that page out, as a build without `--drafts` does when the file or every page carrying the term is a draft; a `paginate` file over a taxonomy gives no `url`.
 A second `generate` file over the same taxonomy is an error on each file naming the other.
 `from: taxonomies.<name>` for an undeclared taxonomy is an error listing the declared ones.
 

@@ -3268,6 +3268,11 @@ fn moved_site_errors(
     }
     let mut made_errors = Vec::new();
     if made_now {
+        // A page's terms follow its place, as a page directly under `content/` carries none. The fields' own errors
+        // move with their pages, so only the pages they give are taken here.
+        if !after.config.taxonomies.is_empty() {
+            after.taxonomies = crate::taxonomy::gather(root, &after.pages, &[], &after.config).0;
+        }
         let pages = std::mem::take(&mut after.pages);
         after.pages = crate::generate::expand_all_marked(
             pages,
@@ -3276,6 +3281,14 @@ fn moved_site_errors(
             &after.config,
             &after.taxonomies,
             &mut made_errors,
+        );
+        after.taxonomies.reindex(&after.pages);
+        made_errors.extend(
+            after
+                .taxonomies
+                .link(root, &after.pages)
+                .into_iter()
+                .map(|e| (e, None)),
         );
     }
     for m in moved {

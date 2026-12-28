@@ -147,8 +147,11 @@ pub(crate) struct Term {
     pub spellings: Vec<Spelling>,
     /// The pages that carry the term, in page order.
     pub carriers: Vec<Carrier>,
-    /// The URL of the term's page, from the `generate` file over the taxonomy; `""` when no file makes one.
-    pub url: String,
+    /// The URL of the term's page, from the `generate` file over the taxonomy, in a build with drafts; `""` when no
+    /// file makes one. Read through [`Term::url`], as a build without drafts may leave the page out.
+    url: String,
+    /// The term's page is a draft: its file is one, or every page that carries the term is.
+    page_draft: bool,
 }
 
 #[derive(Debug, Default)]
@@ -181,6 +184,20 @@ struct Warning {
 pub(crate) static GATHERED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 impl Term {
+    /// The URL of the term's page in a build with or without `drafts`: `""` when that build leaves the page out, or
+    /// no file makes one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests read a term's URL yet")
+    )]
+    pub(crate) fn url(&self, drafts: bool) -> &str {
+        if self.page_draft && !drafts {
+            ""
+        } else {
+            &self.url
+        }
+    }
+
     /// Whether some page carries the term in a build with or without `drafts`.
     #[cfg(test)]
     pub(crate) fn in_build(&self, drafts: bool) -> bool {
@@ -272,6 +289,7 @@ impl Taxonomies {
                 };
                 if let Ok(i) = terms.binary_search_by(|t| t.slug.as_str().cmp(slug)) {
                     terms[i].url = page.route.url.clone();
+                    terms[i].page_draft = page.draft_excluded;
                 }
             }
         }
@@ -531,6 +549,7 @@ impl Gathered {
             carriers: self.carriers,
             spellings,
             url: String::new(),
+            page_draft: false,
         }
     }
 }
@@ -953,12 +972,12 @@ mod tests {
         assert_eq!(terms(&site, "tags", false)[0].2, ["b/x.md"]);
     }
 
-    /// Each term of `taxonomy` with its `url`, as (slug, url).
-    fn urls(site: &Site, taxonomy: &str) -> Vec<(String, String)> {
+    /// Each term of `taxonomy` with its `url` in a build with or without `drafts`, as (slug, url).
+    fn urls(site: &Site, taxonomy: &str, drafts: bool) -> Vec<(String, String)> {
         site.taxonomies.list[taxonomy]
             .terms
             .iter()
-            .map(|t| (t.slug.clone(), t.url.clone()))
+            .map(|t| (t.slug.clone(), t.url(drafts).to_string()))
             .collect()
     }
 
@@ -979,19 +998,49 @@ mod tests {
         let tmp = tagged();
         tmp.child(TERM_FILE.0).write_str(TERM_FILE.1).unwrap();
         let site = load(&tmp);
-        // A draft-only term has its page's URL too; a build without drafts doesn't list the term.
-        assert_eq!(
-            urls(&site, "tags"),
-            pairs(&[
-                ("cpp", "/tags/cpp/"),
-                ("go", "/tags/go/"),
-                ("guide", "/tags/guide/"),
-                ("rust", "/tags/rust/"),
-                ("web", "/tags/web/"),
-            ])
-        );
+        let all = [
+            ("cpp", "/tags/cpp/"),
+            ("go", "/tags/go/"),
+            ("guide", "/tags/guide/"),
+            ("rust", "/tags/rust/"),
+            ("web", "/tags/web/"),
+        ];
+        assert_eq!(urls(&site, "tags", true), pairs(&all));
+        // `go`'s page is a draft, built only with drafts, so a build without them has no URL for it.
+        let mut published = all;
+        published[1].1 = "";
+        assert_eq!(urls(&site, "tags", false), pairs(&published));
         // No file makes `categories` pages.
-        assert_eq!(urls(&site, "categories"), pairs(&[("sour-things", "")]));
+        for drafts in [false, true] {
+            assert_eq!(
+                urls(&site, "categories", drafts),
+                pairs(&[("sour-things", "")])
+            );
+        }
+    }
+
+    #[test]
+    fn a_draft_term_file_gives_urls_only_with_drafts() {
+        let tmp = tagged();
+        tmp.child(TERM_FILE.0)
+            .write_str(
+                &TERM_FILE
+                    .1
+                    .replace("title: Tag\n", "title: Tag\ndraft: true\n"),
+            )
+            .unwrap();
+        let site = load(&tmp);
+        assert!(
+            urls(&site, "tags", false)
+                .iter()
+                .all(|(_, url)| url.is_empty()),
+            "{:?}",
+            urls(&site, "tags", false)
+        );
+        assert_eq!(
+            urls(&site, "tags", true)[3],
+            ("rust".into(), "/tags/rust/".into())
+        );
     }
 
     #[test]
@@ -1001,7 +1050,13 @@ mod tests {
             .write_str("---\ntitle: All\npaginate: {from: taxonomies.tags, size: 2}\n---\nall\n")
             .unwrap();
         let site = load(&tmp);
-        assert!(urls(&site, "tags").iter().all(|(_, url)| url.is_empty()));
+        for drafts in [false, true] {
+            assert!(
+                urls(&site, "tags", drafts)
+                    .iter()
+                    .all(|(_, url)| url.is_empty())
+            );
+        }
     }
 
     #[test]
@@ -1013,7 +1068,12 @@ mod tests {
             .unwrap();
         let site = Site::load(tmp.path()).unwrap();
         assert_eq!(site.load_errors.len(), 2, "{:#?}", site.load_errors);
-        assert_eq!(urls(&site, "tags")[0], ("cpp".into(), "/a/cpp/".into()));
+        for drafts in [false, true] {
+            assert_eq!(
+                urls(&site, "tags", drafts)[0],
+                ("cpp".into(), "/a/cpp/".into())
+            );
+        }
     }
 
     #[test]

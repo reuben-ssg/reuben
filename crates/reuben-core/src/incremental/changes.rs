@@ -392,12 +392,18 @@ pub(crate) fn instance_hash(
     let item = match &instance.item {
         InstanceItem::Data(value) => value_hash(value)?,
         InstanceItem::Member(source) => member(source)?,
-        // A term page takes its slug and, through `generate.title`, its title from its term; the rest is its file's.
+        // A term page takes its slug and, through `generate.title` and `generate.date`, its title and date from its
+        // term; the rest is its file's.
         InstanceItem::Term { taxonomy, slug } => {
             let mut hasher = Xxh3Default::new();
             feed_str(taxonomy, &mut hasher);
             feed_str(slug, &mut hasher);
             feed_str(&page.front_matter.title, &mut hasher);
+            feed_str(
+                page.front_matter.date.as_deref().unwrap_or_default(),
+                &mut hasher,
+            );
+            hasher.update(&[u8::from(page.front_matter.date.is_some())]);
             hasher.digest()
         }
     };
