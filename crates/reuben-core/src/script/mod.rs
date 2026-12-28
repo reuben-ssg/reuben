@@ -593,14 +593,14 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(file_str);
-        let flagged = retry::can_race(&block.source, &ast);
+        let names = retry::RaceNames::of(&block.source, &ast);
         let merged = sidecar_fns.as_ref().and_then(|fns| fns.ast.as_ref());
         if let Some(fns_ast) = merged {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
         let result = modules::failing_on_failed_modules(|| {
-            let result = retry::guarded(flagged, scope, |scope| match block.kind {
+            let result = retry::guarded_in_page(&names, scope, |scope| match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
                 BlockKind::Output => self
                     .engine

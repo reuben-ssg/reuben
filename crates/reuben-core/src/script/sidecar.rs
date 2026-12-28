@@ -112,7 +112,7 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(path_str);
-        let flagged = retry::can_race(&src, &ast);
+        let names = retry::RaceNames::of(&src, &ast);
         // The script can call the functions of the ones before it; its own of the same name and arity win.
         let run = match &prev {
             Some(prev) => std::borrow::Cow::Owned(prev.merge(&ast)),
@@ -120,7 +120,7 @@ impl ScriptEngine {
         };
         let before = scope.len();
         modules::failing_on_failed_modules(|| {
-            let run = retry::guarded(flagged, scope, |scope| {
+            let run = retry::guarded_in_page(&names, scope, |scope| {
                 self.engine.run_ast_with_scope(scope, &run)
             });
             run.map_err(|e| {

@@ -13,10 +13,13 @@
 //! The race comes from the code alone, as each thread has its own shared values, so the same pages render twice
 //! however many threads there are and in whatever order.
 //!
-//! Most never render twice: code that [`can_race`] says can race, which is worked out once each time it's parsed,
-//! renders with copies from the start: an include, a data script or a `where` from its first line, and a page from
-//! just before such a block or script of its own runs, when its scope's constants become copies, with no render
-//! given up and no wait for the race.
+//! Most never render twice: code that [`RaceNames::can_race`] says can race, which is worked out once each time it's
+//! parsed, renders with copies from the start: an include, a data script or a `where` from its first line, and a page
+//! from just before the first of its folder scripts, sidecar, blocks and layout's blocks runs whose names, with those
+//! of the ones that ran before it, can race, when its scope's constants become copies, with no render given up and no
+//! wait for the race.
+//! A closure made in one of them can be passed to a method called in a later one, but not in one that already ran,
+//! so a page needs copies only from the first one that meets the names before it.
 //! A render that used copies and still runs into the race isn't rendered again.
 //!
 //! A render given up on leaves nothing behind: what it recorded for the incremental build, the asset misses of its
@@ -47,6 +50,8 @@ thread_local! {
     static UNDO: RefCell<Vec<(Undo, bool)>> = RefCell::new(Vec::new());
     /// The copies of each constant of the renders running again.
     static COPIED: RefCell<Vec<Copies>> = const { RefCell::new(Vec::new()) };
+    /// The names of the pieces of the innermost attempt's page that ran so far.
+    static PAGE_NAMES: RefCell<RaceNames> = RefCell::new(RaceNames::default());
 }
 
 type Undo = Box<dyn FnOnce()>;
@@ -144,6 +149,21 @@ impl RaceNames {
         names
     }
 
+    /// Adds the names of `other`, code that runs in the same render.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for (list, more) in [
+            (&mut self.captured, &other.captured),
+            (&mut self.roots, &other.roots),
+        ] {
+            if more.iter().all(|name| list.binary_search(name).is_ok()) {
+                continue;
+            }
+            list.extend(more.iter().cloned());
+            list.sort_unstable();
+            list.dedup();
+        }
+    }
+
     /// Whether the code can run into the race, so a render running it uses copies.
     ///
     /// A race needs a closure reading a variable it captured inside a method call that locks the value a chain starts
@@ -211,6 +231,28 @@ fn calls_method_in(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Runs `run`, a folder script, sidecar or block of the page rendering, or of its layout, on `scope`, with copies of
+/// the shared values when its `names`, with those of the ones that ran before it in the render, can race.
+/// Outside a render it runs as [`guarded`] does on its own names.
+pub(crate) fn guarded_in_page<'s, R>(
+    names: &RaceNames,
+    scope: &mut Scope<'s>,
+    run: impl FnOnce(&mut Scope<'s>) -> R,
+) -> R {
+    let flagged = if copies() {
+        false
+    } else if DEPTH.with(Cell::get) > 0 {
+        PAGE_NAMES.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            seen.extend(names);
+            seen.can_race()
+        })
+    } else {
+        names.can_race()
+    };
+    guarded(flagged, scope, run)
 }
 
 /// Runs `run` on `scope` with copies of the shared values when `flagged`, which [`can_race`] gives for the code it
@@ -367,6 +409,7 @@ pub(crate) fn on_give_up(undo: impl FnOnce() + 'static) {
 struct Attempt {
     raced: bool,
     copies: bool,
+    names: RaceNames,
     copied: usize,
     undo: usize,
     misses: usize,
@@ -379,6 +422,7 @@ impl Attempt {
         Self {
             raced: RACED.with(|r| r.replace(false)),
             copies: COPIES.with(|c| c.replace(copies)),
+            names: PAGE_NAMES.take(),
             copied: COPIED.with(|c| c.borrow().len()),
             undo: UNDO.with(|u| u.borrow().len()),
             misses: super::ASSET_MISSES.with(|m| m.borrow().len()),
@@ -393,6 +437,7 @@ impl Attempt {
         }
         RACED.with(|r| r.set(self.raced));
         COPIES.with(|c| c.set(self.copies));
+        PAGE_NAMES.set(std::mem::take(&mut self.names));
         COPIED.with(|c| c.borrow_mut().truncate(self.copied));
         let outermost = DEPTH.with(|d| {
             d.set(d.get() - 1);

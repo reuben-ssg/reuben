@@ -612,9 +612,10 @@ fn dated_page_warning_is_counted() {
 }
 
 /// A page's `print` lines are written as it runs, in the order a single render writes them, an include's among
-/// them; a page that runs into a data race and renders again writes its own lines again after them.
+/// them, and once each when the page switches to copies partway, as a closure made in one block and passed to a
+/// method in another makes it.
 #[test]
-fn print_lines_keep_their_order_when_a_page_renders_again() {
+fn print_lines_keep_their_order_when_a_page_switches_to_copies() {
     let tmp = assert_fs::TempDir::new().unwrap();
     for (path, text) in [
         ("reuben.toml", "title = \"T\"\n"),
@@ -640,5 +641,5 @@ fn print_lines_keep_their_order_when_a_page_renders_again() {
         .filter_map(|line| line.rsplit_once(": ").map(|(_, text)| text))
         .filter(|text| ["one", "inc", "two"].contains(text))
         .collect();
-    assert_eq!(printed, ["one", "inc", "two", "one", "two"], "{stderr}");
+    assert_eq!(printed, ["one", "inc", "two"], "{stderr}");
 }
