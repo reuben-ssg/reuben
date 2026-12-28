@@ -392,10 +392,10 @@ mod tests {
             location: Some(Span { line: 2, column: 1 }),
             rule: Rule::LinkText,
             message: "bad link".into(),
-            include: Some(Origin {
+            include: Some(Box::new(Origin {
                 file: "/site/modules/card.rhai".into(),
                 line: 2,
-            }),
+            })),
             built: None,
         };
         assert_eq!(
