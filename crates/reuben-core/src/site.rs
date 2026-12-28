@@ -4808,7 +4808,7 @@ fn page_rules(
         let Some(table) = layer.get("a11y") else {
             continue;
         };
-        match serde_json::from_value::<PageA11y>(table.clone()) {
+        match frontmatter::type_table::<PageA11y>(table, &[]) {
             Ok(parsed) => {
                 let (next, unknown) = check::switch_off(rules, &parsed.disable);
                 rules = next;
@@ -4818,10 +4818,12 @@ fn page_rules(
                         .map(|id| Error::new(*file, ErrorKind::UnknownRule(id))),
                 );
             }
-            Err(e) => errors.push(Error::new(
-                *file,
-                ErrorKind::Config(format!("`a11y` front matter: {e}")),
-            )),
+            Err(problems) => errors.extend(problems.into_iter().map(|e| {
+                Error::new(
+                    *file,
+                    ErrorKind::Config(format!("`a11y` front matter: {e}")),
+                )
+            })),
         }
     }
     if errors.is_empty() {

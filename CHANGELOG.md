@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+A page's `a11y` front matter table now reports every error in it in one run, as `a11y: { disable: image-alt, unknown: true }` reports both that `disable` must be a list and that `unknown` is an unknown key, where only the first was reported.
+
 ## 0.8.0 (2026-12-28)
 
 ### Added

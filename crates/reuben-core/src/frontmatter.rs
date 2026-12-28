@@ -197,11 +197,23 @@ pub fn read_paginate(value: &Value) -> Result<PaginateSpec, Vec<String>> {
     read_table("paginate", value, &["from", "size"])
 }
 
-/// Types `table`, the front matter table `name`, whose `required` keys have no default. When it doesn't type, each
-/// key is typed on its own and each missing key named, so every problem is returned rather than the first serde
-/// meets.
+/// Types `table`, the front matter table `name`, whose `required` keys have no default, naming the table in each message.
 fn read_table<T: serde::de::DeserializeOwned>(
     name: &str,
+    table: &Value,
+    required: &[&str],
+) -> Result<T, Vec<String>> {
+    type_table(table, required).map_err(|errors| {
+        errors
+            .into_iter()
+            .map(|e| format!("`{name}`: {e}"))
+            .collect()
+    })
+}
+
+/// Types the front matter table `table`, whose `required` keys have no default. When it doesn't type, each key is
+/// typed on its own and each missing key named, so every problem is returned rather than the first serde meets.
+pub(crate) fn type_table<T: serde::de::DeserializeOwned>(
     table: &Value,
     required: &[&str],
 ) -> Result<T, Vec<String>> {
@@ -225,10 +237,9 @@ fn read_table<T: serde::de::DeserializeOwned>(
                 .filter(|key| table.get(**key).is_none())
                 .map(|key| format!("missing field `{key}`")),
         )
-        .map(|e| format!("`{name}`: {e}"))
         .collect();
     if errors.is_empty() {
-        errors.push(format!("`{name}`: {whole}"));
+        errors.push(whole.to_string());
     }
     Err(errors)
 }
