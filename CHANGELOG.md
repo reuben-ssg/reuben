@@ -76,9 +76,11 @@ Each page's scope shares the site's `data` instead of copying it, so a site whos
 
 A closure in a block, sidecar, folder script, layout, include, data script or collection `where` that reads a value inside a method call on that value, as in `data.posts.filter(|p| p.author == data.site.owner)` or `page["tags"].filter(|t| t != page.title)`, no longer fails with "Data race detected", as it did since at least 0.6.0.
 Neither does a closure made in one block, script or layout of a page or include and passed to a method in a later one.
-A page or include using one renders with its own copies of the values it reads from the first code that can race, and renders again with them if it runs into a race anyway.
+An include using one renders with its own copies of the values it reads from its first line, and a page from just before the first block, script or layout whose code, with that of the ones run before it, can race.
+A constant such a page or include declares with `const` once it uses copies is a copy too, so a closure in a later block or layout can read it inside a method called on it.
+A page or include that runs into a race before it uses copies renders again with them; one that already uses copies isn't rendered again, and the race fails it.
 A data script or `where` isn't rendered again, so one runs with copies from its first line when a closure in it captures the variable a method call's chain in it starts at, as `page` in `page["tags"].filter(..)` above, and a race it runs into otherwise still fails.
-A closure that reads a local the method call is made on, as in `let d = data; d.posts.filter(|p| d.owner == p.author)`, still fails, and the error now says to copy what the closure reads into its own variable first.
+A closure that reads a local the method call is made on, a `let` variable or a `const` declared in the same block or script, as in `let d = data; d.posts.filter(|p| d.owner == p.author)` or `const d = data; d.posts.filter(|p| d.owner == p.author)`, still fails, and the error now says to copy what the closure reads into its own variable first.
 What an include adds to `site` or `data` no longer reaches the includes rendered after it, since adding a key to them is now an error.
 An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
 A `private` function of a module, sidecar or folder script no longer becomes callable, or visible to `is_def_fn`, from a later script or a block that called the public function using it, and a function of one script no longer runs a later script's function of the same name instead of its own.

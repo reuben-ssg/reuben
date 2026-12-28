@@ -909,6 +909,7 @@ impl Include<'_> {
             .map_err(|part| Failure::own(part.clone()))?;
         set_position(self.file, block.span, *prefix);
         let at = |pos: Position| in_file(block.span, *prefix, pos);
+        let before = scope.len();
         let result = match block.kind {
             BlockKind::Setup => self.engine.run_ast_with_scope(scope, ast).map(|()| None),
             BlockKind::Output => self
@@ -916,6 +917,9 @@ impl Include<'_> {
                 .eval_ast_with_scope::<Dynamic>(scope, ast)
                 .map(Some),
         };
+        // An include that can race renders with copies from its first line, so what a block declares becomes a copy
+        // too, which a later block's closure can read inside a method called on it.
+        super::retry::copy_constants(scope, before);
         match result {
             Ok(None) => Ok(Output::Nothing),
             Ok(Some(value)) => {
