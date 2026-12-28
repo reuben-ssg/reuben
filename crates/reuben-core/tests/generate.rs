@@ -107,6 +107,26 @@ fn a_dir_toml_cannot_set_generate() {
 }
 
 #[test]
+fn a_bad_generate_table_is_reported_beside_a_bad_a11y_table() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/:slug/", "  per: 3\na11y: {disable: 3}"),
+        ),
+    ]);
+    let all: Vec<String> = build(&tmp)
+        .unwrap_err()
+        .errors
+        .iter()
+        .map(|e| shown(&tmp, e))
+        .collect();
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert_has(&all, "content/team/member.md", "`per`");
+    assert_has(&all, "content/team/member.md", "a11y");
+}
+
+#[test]
 fn generate_is_an_error_on_templates_index_files_and_404() {
     let tmp = site_of(&[
         TEAM,

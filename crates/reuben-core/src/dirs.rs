@@ -89,9 +89,9 @@ pub(crate) fn from_files<'a>(
             Ok(file) => {
                 folders.insert(dir, file);
             }
-            Err(e) => {
+            Err(mut found) => {
                 broken.insert(dir);
-                errors.push(e);
+                errors.append(&mut found);
             }
         }
     }
@@ -103,10 +103,10 @@ pub(crate) fn under_broken(broken: &BTreeSet<PathBuf>, rel_dir: &Path) -> bool {
     rel_dir.ancestors().any(|dir| broken.contains(dir))
 }
 
-fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
-    let text = fs::read_to_string(path).map_err(|e| Error::new(path, e))?;
-    let table: toml::Table =
-        toml::from_str(&text).map_err(|e| Error::new(path, ErrorKind::Config(e.to_string())))?;
+fn read_folder_file(path: &Path) -> Result<FolderFile, Vec<Error>> {
+    let text = fs::read_to_string(path).map_err(|e| vec![Error::new(path, e)])?;
+    let table: toml::Table = toml::from_str(&text)
+        .map_err(|e| vec![Error::new(path, ErrorKind::Config(e.to_string()))])?;
     let Value::Object(value) = toml_to_json(toml::Value::Table(table)) else {
         unreachable!("a TOML table converts to a JSON object");
     };
@@ -114,48 +114,50 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
         None => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => {
-            return Err(Error::new(
+            return Err(vec![Error::new(
                 path,
                 ErrorKind::Config("`draft` must be true or false".to_string()),
-            ));
+            )]);
         }
     };
     if value.contains_key("slug") {
-        return Err(Error::new(
+        return Err(vec![Error::new(
             path,
             ErrorKind::Address(
                 "`slug` names one page, so it can't be set in `_dir.toml`".to_string(),
             ),
-        ));
+        )]);
     }
     if value.contains_key("aliases") {
-        return Err(Error::new(
+        return Err(vec![Error::new(
             path,
             ErrorKind::Address(
                 "`aliases` redirect to one page, so they can't be set in `_dir.toml`".to_string(),
             ),
-        ));
+        )]);
     }
     if value.contains_key("generate") {
-        return Err(Error::new(
+        return Err(vec![Error::new(
             path,
             ErrorKind::Generate(
                 "`generate` makes its file a pattern for pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
                     .to_string(),
             ),
-        ));
+        )]);
     }
     if value.contains_key("paginate") {
-        return Err(Error::new(
+        return Err(vec![Error::new(
             path,
             ErrorKind::Paginate(
                 "`paginate` splits one page's list across numbered pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
                     .to_string(),
             ),
-        ));
+        )]);
     }
+    // Reported beside the checks below, which don't depend on it.
+    let mut errors = Vec::new();
     if value.contains_key("terms") {
-        return Err(Error::new(
+        errors.push(Error::new(
             path,
             ErrorKind::Taxonomy(
                 "`terms` is each page's terms, which Reuben gives as `page.terms`, so it can't be set in `_dir.toml`; rename a field of your own that uses the name"
@@ -164,22 +166,21 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
         ));
     }
     // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
-    for key in ["address", "prev_address"] {
-        match value.get(key) {
-            None => {}
-            Some(Value::String(s)) => {
-                crate::address::Pattern::parse(s)
-                    .map_err(|e| Error::new(path, ErrorKind::Address(e)))?;
-            }
-            Some(_) => {
-                return Err(Error::new(
-                    path,
-                    ErrorKind::Address(format!("`{key}` must be a string")),
-                ));
-            }
-        }
+    let pattern = ["address", "prev_address"]
+        .into_iter()
+        .find_map(|key| match value.get(key) {
+            None => None,
+            Some(Value::String(s)) => crate::address::Pattern::parse(s).err(),
+            Some(_) => Some(format!("`{key}` must be a string")),
+        });
+    if let Some(problem) = pattern {
+        errors.push(Error::new(path, ErrorKind::Address(problem)));
+    } else if let Err(problem) = check_scripts(value.get(SCRIPTS_KEY)) {
+        errors.push(Error::new(path, ErrorKind::Config(problem)));
     }
-    check_scripts(value.get(SCRIPTS_KEY)).map_err(|e| Error::new(path, ErrorKind::Config(e)))?;
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     Ok(FolderFile {
         value,
         source: path.to_path_buf(),

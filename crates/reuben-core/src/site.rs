@@ -3936,19 +3936,16 @@ fn load_page_from(
         .value
         .get("generate")
         .is_some_and(serde_json::Value::is_object);
-    if raw.value.contains_key(dirs::SCRIPTS_KEY) {
-        return Err(LoadFailure {
-            generator,
-            ..Error::new(
-                path,
-                ErrorKind::Config(
-                    "`scripts` names folder scripts, so it can only be set in a `_dir.toml`; rename a field of your own that uses the name"
-                        .to_string(),
-                ),
-            )
-            .into()
-        });
-    }
+    // Reported with the page's other problems, which still go through.
+    let own_scripts = raw.value.remove(dirs::SCRIPTS_KEY).map(|_| {
+        Error::new(
+            path,
+            ErrorKind::Config(
+                "`scripts` names folder scripts, so it can only be set in a `_dir.toml`; rename a field of your own that uses the name"
+                    .to_string(),
+            ),
+        )
+    });
     let rel_dir = rel.parent().unwrap_or(Path::new(""));
     let dirs = folders.dirs;
     let mut layers = dirs.map_or_else(Vec::new, |d| d.layers_for(rel_dir));
@@ -3956,18 +3953,11 @@ fn load_page_from(
     layers.push((&raw.value, path));
     let rules = page_rules(rules, &layers);
     let routed = route_page(kind, path, rel, &raw.value, dirs, trailing_slash);
-    let (routed, rules, modules) = match (routed, rules, modules) {
-        (Ok(routed), Ok(rules), Ok(modules)) => (routed, rules, modules),
-        // Routing is only reported once the page's rules and modules are good, as before.
-        (Err(RouteFailure::Place(errors)), Ok(_), Ok(_)) => {
-            return Err(LoadFailure {
-                errors,
-                from_defaults: Vec::new(),
-                generator,
-            });
-        }
-        (routed, rules, modules) => {
-            let mut errors = rules.err().unwrap_or_default();
+    let (routed, rules, modules) = match (routed, rules, modules, own_scripts) {
+        (Ok(routed), Ok(rules), Ok(modules), None) => (routed, rules, modules),
+        (routed, rules, modules, own_scripts) => {
+            let mut errors: Vec<Error> = own_scripts.into_iter().collect();
+            errors.extend(rules.err().unwrap_or_default());
             errors.extend(modules.err().unwrap_or_default());
             let from_defaults = match routed {
                 Err(RouteFailure::FrontMatter(front_matter, generate)) => {
@@ -3975,7 +3965,11 @@ fn load_page_from(
                     errors.extend(generate);
                     front_matter
                 }
-                _ => Vec::new(),
+                Err(RouteFailure::Place(placed)) => {
+                    errors.extend(placed);
+                    Vec::new()
+                }
+                Ok(_) => Vec::new(),
             };
             return Err(LoadFailure {
                 errors,

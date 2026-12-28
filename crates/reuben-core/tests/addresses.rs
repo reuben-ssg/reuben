@@ -676,3 +676,20 @@ fn trailing_dots_and_spaces_name_the_same_file_as_on_windows() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn a_bad_address_is_reported_beside_a_bad_a11y_table() {
+    let tmp = site_of(&[(
+        "content/a.md",
+        "---\ntitle: A\naddress: /a?b/\na11y: {disable: 3}\n---\nbody\n",
+    )]);
+    let errors: Vec<String> = build(&tmp)
+        .unwrap_err()
+        .errors
+        .iter()
+        .map(|e| e.kind.to_string())
+        .collect();
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("`?`")), "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("a11y")), "{errors:#?}");
+}

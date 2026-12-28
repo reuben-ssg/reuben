@@ -92,3 +92,73 @@ fn a_declared_taxonomy_leaves_its_field_as_written() {
     let out = std::fs::read_to_string(tmp.path().join("dist/a/index.html")).unwrap();
     assert!(out.contains("first=a len=1 type=array"), "{out}");
 }
+
+/// The errors on `path`, each as its message after the path.
+fn on(errors: &[String], path: &str) -> Vec<String> {
+    let prefix = format!("{path}: ");
+    errors
+        .iter()
+        .filter_map(|e| e.strip_prefix(&prefix).map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn a_pages_terms_is_reported_beside_a_bad_a11y_table() {
+    let tmp = site_of(&[(
+        "content/a.md",
+        "---\ntitle: A\nterms: [a]\na11y: {disable: 3}\n---\nbody\n",
+    )]);
+    let errors = errors(&tmp);
+    let errors = on(&errors, "content/a.md");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("`terms`")), "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("a11y")), "{errors:#?}");
+}
+
+#[test]
+fn a_pages_terms_is_reported_beside_a_bad_module() {
+    let tmp = site_of(&[(
+        "content/a.md",
+        "---\ntitle: A\nterms: [a]\nmodules: [nope]\n---\nbody\n",
+    )]);
+    let errors = errors(&tmp);
+    let errors = on(&errors, "content/a.md");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("`terms`")), "{errors:#?}");
+    assert!(errors.iter().any(|e| e.contains("nope")), "{errors:#?}");
+}
+
+#[test]
+fn a_pages_scripts_is_reported_beside_its_terms_and_missing_title() {
+    let tmp = site_of(&[(
+        "content/a.md",
+        "---\nterms: [a]\nscripts: [x.rhai]\n---\nbody\n",
+    )]);
+    let errors = errors(&tmp);
+    let errors = on(&errors, "content/a.md");
+    assert_eq!(errors.len(), 3, "{errors:#?}");
+    for words in ["`terms`", "`scripts`", "`title` is required"] {
+        assert!(
+            errors.iter().any(|e| e.contains(words)),
+            "{words}: {errors:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_dir_tomls_terms_is_reported_beside_a_bad_address() {
+    let tmp = site_of(&[
+        ("content/guide/_dir.toml", "terms = 1\naddress = 3\n"),
+        ("content/guide/a.md", "---\ntitle: A\n---\nbody\n"),
+    ]);
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    let errors = on(&errors, "content/guide/_dir.toml");
+    assert!(errors.iter().any(|e| e.contains("`terms`")), "{errors:#?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("`address` must be a string")),
+        "{errors:#?}"
+    );
+}
