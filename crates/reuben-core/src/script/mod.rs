@@ -366,14 +366,15 @@ impl ScriptEngine {
         include::register(&mut engine, includes.clone());
         // Only a render running again after a data race resolves a variable itself.
         engine.on_var(|name, _, ctx| Ok(retry::resolve(name, &ctx)));
+        // Written as the code runs, so a render that runs again after a data race writes its lines a second time.
         engine.on_print(|text| {
-            CURRENT_FILE.with(|f| retry::print(format!("{}: {text}", f.borrow())));
+            CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
         });
         engine.on_debug(|text, source, _| {
             let prefix = source.map(str::to_owned);
             CURRENT_FILE.with(|f| {
                 let file = f.borrow();
-                retry::print(format!("{}: {text}", prefix.as_deref().unwrap_or(&file)));
+                eprintln!("{}: {text}", prefix.as_deref().unwrap_or(&file));
             });
         });
         engine
