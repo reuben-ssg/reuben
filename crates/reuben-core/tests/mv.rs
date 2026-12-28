@@ -3780,10 +3780,38 @@ fn moving_a_terms_only_page_out_of_its_folder_loses_the_term_page() {
     assert!(site.load_errors.is_empty(), "{:?}", site.load_errors);
     let plan = plan(&site, &request("content/blog/a.md", "content/a.md"));
     let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
-    assert_eq!(names(&plan.problems), ["LostPage"], "{shown:?}");
+    assert_eq!(names(&plan.problems), ["LostTermPage"], "{shown:?}");
     assert_eq!(
         shown[0],
-        "`content/tags/term.md` would no longer make its page at `/tags/x/` after the move, so that address \
-         would break; move it by hand and accept that it breaks",
+        "`content/tags/term.md` would no longer make its page at `/tags/x/` after the move, as no page would carry \
+         the `tags` term \"x\"; keep a page that carries it, or redirect that address in `static/_redirects`",
+    );
+}
+
+/// A move that gives a page a bad taxonomy field, here from a `_dir.toml` in its new folder that the page inherits
+/// in place of its folder's, is reported.
+#[test]
+fn a_bad_taxonomy_field_a_move_gives_a_page_is_reported() {
+    let term =
+        "---\ntitle: Tag\ngenerate:\n  from: taxonomies.tags\n  address: /tags/:slug/\n---\ntag\n";
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/blog/_dir.toml", "tags = [\"x\"]\n"),
+        ("content/blog/a.md", &page("")),
+        ("content/blog/b.md", &page("")),
+        ("content/notes/_dir.toml", "tags = \"Web\"\n"),
+        ("content/tags/term.md", term),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert!(site.load_errors.is_empty(), "{:?}", site.load_errors);
+    let plan = plan(&site, &request("content/blog/a.md", "content/notes/a.md"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["WouldCollide"], "{shown:?}");
+    assert!(
+        shown[0].ends_with(
+            "content/notes/_dir.toml: `tags` must be a list, even of one term; write it as `[\"Web\"]`"
+        ),
+        "{shown:?}"
     );
 }

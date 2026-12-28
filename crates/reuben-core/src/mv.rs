@@ -271,6 +271,25 @@ pub enum MoveProblem {
         if prev.len() == 1 { "s" } else { "" }
     )]
     LostPage { file: PathBuf, prev: Vec<String> },
+    /// A `generate` file over a taxonomy would no longer make the page of each of `terms`, at `prev` in the same
+    /// order, as no page would carry the term after the move.
+    #[error(
+        "`{}` would no longer make its {} at {} after the move, as no page would carry the `{taxonomy}` {} {}; keep a \
+         page that carries {}, or redirect {} in `static/_redirects`",
+        slashed(file),
+        if prev.len() == 1 { "page" } else { "pages" },
+        and_list(&prev.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>()),
+        if terms.len() == 1 { "term" } else { "terms" },
+        and_list(&terms.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>()),
+        if terms.len() == 1 { "it" } else { "each" },
+        if prev.len() == 1 { "that address" } else { "those addresses" }
+    )]
+    LostTermPage {
+        file: PathBuf,
+        taxonomy: String,
+        terms: Vec<String>,
+        prev: Vec<String>,
+    },
 }
 
 /// Why `mv` can't keep a page's address when it moves a file that makes pages, or a file another file's pages
@@ -2354,9 +2373,9 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
             })
             .collect();
         problems.extend(derived.problems.into_iter().filter(|p| match p {
-            MoveProblem::Unredirected { file, .. } | MoveProblem::LostPage { file, .. } => {
-                !named.contains(file)
-            }
+            MoveProblem::Unredirected { file, .. }
+            | MoveProblem::LostPage { file, .. }
+            | MoveProblem::LostTermPage { file, .. } => !named.contains(file),
             _ => true,
         }));
         out.notes.extend(derived.notes);
@@ -3268,10 +3287,21 @@ fn moved_site_errors(
     }
     let mut made_errors = Vec::new();
     if made_now {
-        // A page's terms follow its place, as a page directly under `content/` carries none. The fields' own errors
-        // move with their pages, so only the pages they give are taken here.
-        if !after.config.taxonomies.is_empty() {
-            after.taxonomies = crate::taxonomy::gather(root, &after.pages, &[], &after.config).0;
+        // A page's terms follow its place, as a page directly under `content/` carries none, and so may its fields,
+        // from a `_dir.toml` there.
+        let over_terms = |p: &Page| {
+            let generated = p.generator.as_deref().map(|g| &g.from);
+            let paginated = p.paginate.as_deref().map(|s| &s.from);
+            generated
+                .into_iter()
+                .chain(paginated)
+                .any(|from| matches!(from, crate::frontmatter::Source::Taxonomy(_)))
+        };
+        if !after.config.taxonomies.is_empty() && after.pages.iter().any(over_terms) {
+            let (taxonomies, errors) =
+                crate::taxonomy::gather(root, &after.pages, &[], &after.config);
+            after.taxonomies = taxonomies;
+            made_errors.extend(errors.into_iter().map(|e| (e, None)));
         }
         let pages = std::mem::take(&mut after.pages);
         after.pages = crate::generate::expand_all_marked(
@@ -3500,7 +3530,34 @@ fn derived_after(
                         (None, None) => true,
                     }
             });
-            if page.instance.is_some() && !explained {
+            let term = match page.instance.as_deref().map(|i| &i.item) {
+                Some(InstanceItem::Term { taxonomy, slug }) => Some((taxonomy, slug)),
+                _ => None,
+            };
+            if let (Some((taxonomy, slug)), false) = (term, explained) {
+                // A term with no page left to carry it is gone, so its page can't be kept by moving files by hand.
+                let listed = out.iter_mut().find_map(|p| match p {
+                    MoveProblem::LostTermPage {
+                        file: f,
+                        terms,
+                        prev,
+                        ..
+                    } if f == file => Some((terms, prev)),
+                    _ => None,
+                });
+                match listed {
+                    Some((terms, prev)) => {
+                        terms.push(slug.to_string());
+                        prev.push(page.route.url.clone());
+                    }
+                    None => out.push(MoveProblem::LostTermPage {
+                        file: file.to_path_buf(),
+                        taxonomy: taxonomy.to_string(),
+                        terms: vec![slug.to_string()],
+                        prev: vec![page.route.url.clone()],
+                    }),
+                }
+            } else if page.instance.is_some() && !explained {
                 // Each page lost is named, in one problem for its file.
                 let listed = out.iter_mut().find_map(|p| match p {
                     MoveProblem::LostPage { file: f, prev } if f == file => Some(prev),

@@ -22,6 +22,7 @@ A term whose pages are all drafts makes a draft page, built only with `--drafts`
 A term's `url` is the address of its page from the `generate` file over its taxonomy, or `""` when there is none or the build leaves that page out, as a build without `--drafts` does when the file or every page carrying the term is a draft; a `paginate` file over a taxonomy gives no `url`.
 A second `generate` file over the same taxonomy is an error on each file naming the other.
 `from: taxonomies.<name>` for an undeclared taxonomy is an error listing the declared ones.
+`reuben mv` checks the terms each page carries at its new place: a move that leaves a term with no page names its term page and says to keep a page that carries the term or to redirect the address, and a taxonomy field a page inherits at its new place is checked.
 
 ### Changed scripting
 
@@ -46,6 +47,7 @@ A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a b
 `error::ErrorKind` gains a `Taxonomy` variant (breaking for exhaustive matches).
 `frontmatter::parse`, `parse_all`, `from_value` and `from_value_all` no longer put a `terms` field in `FrontMatter::extra` (breaking).
 `frontmatter::Source` gains `Taxonomy`, and `site::InstanceItem` gains `Term`, so exhaustive matches no longer compile (breaking).
+`mv::MoveProblem` gains `LostTermPage`, a `generate` file over a taxonomy that would no longer make the pages at `prev` of the `terms` no page would carry after the move (breaking for exhaustive matches).
 
 ## 0.8.1 (2026-12-28)
 

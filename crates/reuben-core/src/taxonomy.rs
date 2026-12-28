@@ -1030,17 +1030,16 @@ mod tests {
             )
             .unwrap();
         let site = load(&tmp);
-        assert!(
-            urls(&site, "tags", false)
-                .iter()
-                .all(|(_, url)| url.is_empty()),
-            "{:?}",
-            urls(&site, "tags", false)
-        );
-        assert_eq!(
-            urls(&site, "tags", true)[3],
-            ("rust".into(), "/tags/rust/".into())
-        );
+        let slugs = ["cpp", "go", "guide", "rust", "web"];
+        let none: Vec<(&str, &str)> = slugs.iter().map(|s| (*s, "")).collect();
+        assert_eq!(urls(&site, "tags", false), pairs(&none));
+        let all: Vec<String> = slugs.iter().map(|s| format!("/tags/{s}/")).collect();
+        let all: Vec<(&str, &str)> = slugs
+            .iter()
+            .zip(&all)
+            .map(|(s, u)| (*s, u.as_str()))
+            .collect();
+        assert_eq!(urls(&site, "tags", true), pairs(&all));
     }
 
     #[test]
