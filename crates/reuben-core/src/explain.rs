@@ -141,11 +141,17 @@ impl Site {
                 drafts: found.draft_excluded,
             };
             let assets = self.asset_map(true);
-            let (built, reached_failed) = watch_failed_modules(|| {
-                with_link_context(self.link_context(found, &index, &assets), || {
-                    page::build_scope(found, &self.engine, &self.config, &scopes)
-                })
-            });
+            // As `render_page` does, scripts that ran into a data race run again with the page's own copies.
+            let (built, reached_failed) = crate::script::retry::on_race(
+                || {
+                    watch_failed_modules(|| {
+                        with_link_context(self.link_context(found, &index, &assets), || {
+                            page::build_scope(found, &self.engine, &self.config, &scopes)
+                        })
+                    })
+                },
+                |(built, _)| built.is_err(),
+            );
             match built {
                 // A sidecar that imports a broken module fails on the module's account, as the render does.
                 Err(_) if reached_failed => {}

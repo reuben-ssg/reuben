@@ -103,6 +103,9 @@ pub(super) fn runtime_error(
         inner = *next;
     }
     let overflowed = matches!(inner, rhai::EvalAltResult::ErrorStackOverflow(_));
+    if matches!(inner, rhai::EvalAltResult::ErrorDataRace(..)) {
+        super::retry::note_race();
+    }
     let stack = if overflowed {
         Vec::new()
     } else {
