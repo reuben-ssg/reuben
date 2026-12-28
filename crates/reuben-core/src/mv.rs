@@ -259,13 +259,18 @@ pub enum MoveProblem {
         replaced: Vec<(String, String)>,
         reason: String,
     },
-    /// A `generate` file would no longer make the page it makes at `prev`.
+    /// A `generate` file would no longer make the pages it makes at each of `prev`.
     #[error(
-        "`{}` would no longer make its page at `{prev}` after the move, so that address would break; move it by \
-         hand and accept that it breaks",
-        slashed(file)
+        "`{}` would no longer make its {} at {} after the move, so {} would break; move it by hand and accept \
+         that {} break{}",
+        slashed(file),
+        if prev.len() == 1 { "page" } else { "pages" },
+        and_list(&prev.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>()),
+        if prev.len() == 1 { "that address" } else { "those addresses" },
+        if prev.len() == 1 { "it" } else { "they" },
+        if prev.len() == 1 { "s" } else { "" }
     )]
-    LostPage { file: PathBuf, prev: String },
+    LostPage { file: PathBuf, prev: Vec<String> },
 }
 
 /// Why `mv` can't keep a page's address when it moves a file that makes pages, or a file another file's pages
@@ -279,23 +284,25 @@ fn prev_patterns_fix(added: &[String], replaced: &[(String, String)]) -> String 
     if replaced.is_empty() {
         return format!("add {them} to `generate.prev_address`");
     }
-    let replace = replaced
+    let mut steps: Vec<String> = replaced
         .iter()
-        .map(|(prev, new)| format!("`{prev}` with `{new}`"))
-        .collect::<Vec<_>>()
-        .join(" and ");
-    let add = match added.is_empty() {
-        true => String::new(),
-        false => format!(
-            " and add {}",
-            added
-                .iter()
-                .map(|p| format!("`{p}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    format!("in `generate.prev_address`, replace {replace}{add}")
+        .map(|(prev, new)| format!("replace `{prev}` with `{new}`"))
+        .collect();
+    if !added.is_empty() {
+        let added: Vec<String> = added.iter().map(|p| format!("`{p}`")).collect();
+        steps.push(format!("add {}", and_list(&added)));
+    }
+    format!("in `generate.prev_address`, {}", and_list(&steps))
+}
+
+/// `items` as a list in a sentence: `a`, `a and b`, or `a, b, and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
 }
 
 fn exists_message(from: &Path, path: &Path, existing: &Path) -> String {
@@ -3416,7 +3423,8 @@ fn derived_after(
         .iter()
         .filter_map(|p| Some(((p.source.as_path(), member_of(p)?), p)))
         .collect();
-    // The files a problem is reported for already, as a file's pages are next to each other.
+    // The files a page whose address changes with no redirect is reported for already, as a file's pages are next
+    // to each other.
     let mut reported: HashSet<&Path> = HashSet::new();
     // Each paginated file's numbered pages that move with no redirect, as (file after the move, [(previous, new)]).
     let mut unnumbered: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
@@ -3425,9 +3433,6 @@ fn derived_after(
     let mut urls: Vec<(String, String, bool)> = Vec::new();
     let mut out: Vec<MoveProblem> = Vec::new();
     for page in site.pages.iter().filter(|p| p.is_derived()) {
-        if reported.contains(page.source.as_path()) {
-            continue;
-        }
         let file = page.source.strip_prefix(root).unwrap_or(&page.source);
         let file_after = renamed(renames, file);
         let dest = root.join(&file_after);
@@ -3480,14 +3485,24 @@ fn derived_after(
                     }
             });
             if page.instance.is_some() && !explained {
-                reported.insert(&page.source);
-                out.push(MoveProblem::LostPage {
-                    file: file.to_path_buf(),
-                    prev: page.route.url.clone(),
+                // Each page lost is named, in one problem for its file.
+                let listed = out.iter_mut().find_map(|p| match p {
+                    MoveProblem::LostPage { file: f, prev } if f == file => Some(prev),
+                    _ => None,
                 });
+                match listed {
+                    Some(prev) => prev.push(page.route.url.clone()),
+                    None => out.push(MoveProblem::LostPage {
+                        file: file.to_path_buf(),
+                        prev: vec![page.route.url.clone()],
+                    }),
+                }
             }
             continue;
         };
+        if reported.contains(page.source.as_path()) {
+            continue;
+        }
         let reaches = |address: &str| {
             let file = route_for_address(address).file;
             same_file(&file, &now.route.file)
@@ -4012,6 +4027,52 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+
+    /// The fix for patterns `mv` can't write reads as a list of steps, whatever their number.
+    #[test]
+    fn prev_patterns_fix_lists_each_step() {
+        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let r = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect::<Vec<_>>()
+        };
+        for (added, replaced, want) in [
+            (s(&["e"]), r(&[]), "add it to `generate.prev_address`"),
+            (
+                s(&["e", "f"]),
+                r(&[]),
+                "add them to `generate.prev_address`",
+            ),
+            (
+                s(&[]),
+                r(&[("a", "b")]),
+                "in `generate.prev_address`, replace `a` with `b`",
+            ),
+            (
+                s(&["e"]),
+                r(&[("a", "b")]),
+                "in `generate.prev_address`, replace `a` with `b` and add `e`",
+            ),
+            (
+                s(&[]),
+                r(&[("a", "b"), ("c", "d")]),
+                "in `generate.prev_address`, replace `a` with `b` and replace `c` with `d`",
+            ),
+            (
+                s(&["e", "f"]),
+                r(&[("a", "b"), ("c", "d")]),
+                "in `generate.prev_address`, replace `a` with `b`, replace `c` with `d`, and add `e` and `f`",
+            ),
+            (
+                s(&["e", "f", "g"]),
+                r(&[("a", "b")]),
+                "in `generate.prev_address`, replace `a` with `b` and add `e`, `f`, and `g`",
+            ),
+        ] {
+            assert_eq!(prev_patterns_fix(&added, &replaced), want);
+        }
+    }
 
     fn site_of(files: &[(&str, &str)]) -> TempDir {
         let tmp = TempDir::new().unwrap();

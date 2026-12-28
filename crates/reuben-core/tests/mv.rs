@@ -3652,6 +3652,35 @@ fn an_item_slug_error_excuses_only_its_own_page() {
     );
 }
 
+/// Every page a `generate` file would no longer make is named, in one problem for the file, not only the first.
+#[test]
+fn every_page_a_generate_file_loses_is_reported() {
+    let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n---\ncard\n";
+    let (_outer, root) = site_in(&[
+        (
+            "reuben.toml",
+            "[collections.blog]\nfolders = [\"blog\"]\nwhere = \"page.keep == true\"\n",
+        ),
+        ("content/index.md", &fm("")),
+        ("content/blog/_dir.toml", "keep = true\n"),
+        ("content/blog/new/_dir.toml", "keep = false\n"),
+        ("content/blog/new/x.md", &page("keep: true")),
+        // At their new place, `a` and `b` leave the collection, so the cards lose both their pages.
+        ("content/blog/sub/a.md", &fm("")),
+        ("content/blog/sub/b.md", &fm("")),
+        ("content/cards/card.md", card),
+    ]);
+    let site = Site::load(&root).unwrap();
+    let plan = plan(&site, &request("content/blog/sub", "content/blog/new/sub"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["LostPage"], "{shown:?}");
+    assert_eq!(
+        shown[0],
+        "`content/cards/card.md` would no longer make its pages at `/cards/a/` and `/cards/b/` after the move, so \
+         those addresses would break; move it by hand and accept that they break",
+    );
+}
+
 #[test]
 fn a_pattern_mv_cant_replace_is_named_with_the_one_it_replaces() {
     // A pattern written over several lines can't be rewritten in place.
