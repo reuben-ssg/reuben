@@ -1607,6 +1607,13 @@ impl Site {
             None => (None, None),
         };
         let mut m = Merged::new(self, errors, &drafts, stage.is_some(), kept);
+        // At most one per Markdown page, so the list never grows by doubling.
+        m.page_ids.reserve_exact(
+            pages
+                .iter()
+                .filter(|p| p.kind == PageKind::Markdown)
+                .count(),
+        );
         let statics = self.static_sources(opts.drafts);
         let mut static_copied = 0;
         // The output names that carry a content hash.
