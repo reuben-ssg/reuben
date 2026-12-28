@@ -186,9 +186,9 @@ impl Taxonomies {
 }
 
 /// What a page carries in each taxonomy: the pages that can join a collection, which are those in a folder of
-/// `content/`. A taxonomy field on a page directly under `content/` gives it none, with a warning; every bad field
-/// and entry is an error on the file that sets it, and a field of the wrong type gives the page no terms of that
-/// taxonomy. Each error and warning about a field a `_dir.toml` sets is given once.
+/// `content/`. Any other file that sets a taxonomy field itself carries none, with a warning. Every bad field and
+/// entry, on any page, is an error on the file that sets it, and gives the page no terms of that taxonomy. Each
+/// error about a field a `_dir.toml` sets is given once.
 pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomies, Vec<Error>) {
     #[cfg(test)]
     GATHERED.lock().unwrap().push(root.to_path_buf());
@@ -207,20 +207,23 @@ pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomie
             let Some(value) = page.front_matter.extra.get(name) else {
                 continue;
             };
-            if !crate::collections::joins_collection(page) {
-                continue;
-            }
             let set_by = set_by(page, name);
-            if crate::collections::collection_of(&page.rel).is_none() {
+            let carries = crate::collections::joins_collection(page)
+                && crate::collections::collection_of(&page.rel).is_some();
+            // Only a field the page sets itself: one a `_dir.toml` sets is meant for the pages under it that carry.
+            if !carries && set_by == page.source {
+                let why = if page.generator.is_some() {
+                    "gives no terms, as the pages a `generate` file makes carry none"
+                } else if crate::collections::joins_collection(page) {
+                    "gives this page no terms, as a page directly under content/ is in no collection"
+                } else {
+                    "gives this page no terms, as only Markdown pages and `.html` templates in a folder of content/ \
+                     carry terms"
+                };
                 warnings.push(
-                    format!(
-                        "{}: `{name}` gives no terms to pages directly under content/, which are in no collection \
-                         and carry none",
-                        shown(set_by)
-                    ),
+                    format!("{}: `{name}` {why}", shown(set_by)),
                     page.draft_excluded,
                 );
-                continue;
             }
             let mut fail = |problem: String| {
                 let message = format!("`{name}`{problem}");
@@ -235,15 +238,15 @@ pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomie
                     continue;
                 }
             };
-            // Every entry is checked, so each problem shows in one run, but an entry that isn't a term at all gives
-            // the page none.
-            let mut typed = true;
+            // Checked on every page, whether it carries terms or not, so `:categories` never drops an entry unseen.
+            // Every entry is checked, so each problem shows in one run, and any bad one gives the page no terms.
+            let mut clean = true;
             let mut carried: Vec<(String, &str)> = Vec::new();
             for (at, entry) in &items {
                 let entry = match entry {
                     Ok(entry) => entry.trim(),
                     Err(kind) => {
-                        typed = false;
+                        clean = false;
                         fail(format!(": entry {at} is {kind}, not text or a number"));
                         continue;
                     }
@@ -252,15 +255,19 @@ pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomie
                     mapped.insert(key.as_str());
                 }
                 if entry.is_empty() {
+                    clean = false;
                     fail(format!(": entry {at} is empty"));
                     continue;
                 }
                 match slug_of(name, entry, &taxonomy.slugs) {
                     Ok(slug) => carried.push((slug, entry)),
-                    Err(problem) => fail(format!(": {problem}")),
+                    Err(problem) => {
+                        clean = false;
+                        fail(format!(": {problem}"));
+                    }
                 }
             }
-            if !typed {
+            if !carries || !clean {
                 continue;
             }
             let draft = page.draft_excluded;
@@ -647,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_with_a_bad_field_carries_no_terms_of_it_and_keeps_the_others() {
+    fn a_page_with_a_bad_entry_carries_no_terms_of_its_taxonomy_and_keeps_the_others() {
         let tmp = site_of(&[
             (
                 "reuben.toml",
@@ -664,10 +671,8 @@ mod tests {
         ]);
         let site = Site::load(tmp.path()).unwrap();
         assert_eq!(site.load_errors.len(), 2, "{:#?}", site.load_errors);
-        assert_eq!(
-            terms(&site, "tags", false),
-            [("ok".into(), "ok".into(), vec!["blog/b.md".to_string()])]
-        );
+        // A bad entry of any kind leaves the page with none of the taxonomy's terms.
+        assert!(terms(&site, "tags", true).is_empty());
         assert_eq!(terms(&site, "categories", false)[0].2, ["blog/a.md"]);
     }
 

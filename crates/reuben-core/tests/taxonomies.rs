@@ -266,7 +266,12 @@ fn warnings(tmp: &TempDir, drafts: bool) -> Vec<String> {
 
 const RUST_MERGED: &str = "tags term \"rust\" is written 2 ways: \"Rust\" (content/blog/a.md, content/blog/c.md (draft)) and \"rust\" (content/blog/a.md, content/blog/b.md); they are one term, named \"Rust\"; to keep them apart, give one a slug of its own in `[taxonomies.tags.slugs]`";
 
-const ROOT_PAGE: &str = "`tags` gives no terms to pages directly under content/, which are in no collection and carry none";
+const ROOT_PAGE: &str =
+    "`tags` gives this page no terms, as a page directly under content/ is in no collection";
+
+const TEMPLATE: &str = "`tags` gives this page no terms, as only Markdown pages and `.html` templates in a folder of content/ carry terms";
+
+const GENERATOR: &str = "`tags` gives no terms, as the pages a `generate` file makes carry none";
 
 #[test]
 fn every_build_warns_once_of_each_term_written_two_ways() {
@@ -293,7 +298,7 @@ fn a_root_page_with_a_taxonomy_field_is_warned_it_carries_no_terms() {
 }
 
 #[test]
-fn a_root_dir_toml_with_a_taxonomy_field_is_warned_once() {
+fn only_a_root_page_that_sets_a_taxonomy_field_itself_is_warned() {
     let tmp = site_of(&[
         ("reuben.toml", "[taxonomies.tags]\n"),
         ("content/_dir.toml", "tags = [\"x\"]\n"),
@@ -305,11 +310,8 @@ fn a_root_dir_toml_with_a_taxonomy_field_is_warned_once() {
         ),
     ]);
     let want = |file: &str| format!("{file}: {ROOT_PAGE}");
-    assert_eq!(warnings(&tmp, false), [want("content/_dir.toml")]);
-    assert_eq!(
-        warnings(&tmp, true),
-        [want("content/_dir.toml"), want("content/d.md")]
-    );
+    assert_eq!(warnings(&tmp, false), Vec::<String>::new());
+    assert_eq!(warnings(&tmp, true), [want("content/d.md")]);
 }
 
 #[test]
@@ -403,6 +405,11 @@ fn every_bad_taxonomy_field_is_reported_in_one_run_and_its_page_still_builds() {
         ("content/blog/blank.md", &page("tags: [\"  \"]")),
         ("content/blog/crab.md", &page("tags: [\"🦀\"]")),
         ("content/blog/two.md", &page("tags: [\"🦀\", {a: 1}, \"\"]")),
+        ("content/root.md", &page("tags: [Rust, null]")),
+        (
+            "content/blog/feed.xml",
+            "---\ntitle: F\ntags: true\n---\n<x/>\n",
+        ),
         (
             "content/blog/cat.md",
             &page("tags: [ok]\ncategories: [true]"),
@@ -454,8 +461,24 @@ fn every_bad_taxonomy_field_is_reported_in_one_run_and_its_page_still_builds() {
             "{stem} rendered: {errors:#?}"
         );
     }
+    // Pages that carry no terms are checked too.
+    for (file, message) in [
+        (
+            "content/root.md",
+            "`tags`: entry 2 is null, not text or a number",
+        ),
+        (
+            "content/blog/feed.xml",
+            "`tags` must be a list of text or numbers, not true or false",
+        ),
+    ] {
+        assert!(
+            on(&errors, file).iter().any(|e| e == message),
+            "{file}: {errors:#?}"
+        );
+    }
     let taxonomy = errors.iter().filter(|e| !e.contains("nope")).count();
-    assert_eq!(taxonomy, want.len(), "{errors:#?}");
+    assert_eq!(taxonomy, want.len() + 2, "{errors:#?}");
 }
 
 #[test]
@@ -532,4 +555,55 @@ fn categories_in_an_address_are_unchanged_without_the_declaration() {
             assert_eq!(url_of(&tmp, "blog/a.md"), url, "{config:?} {categories}");
         }
     }
+}
+
+#[test]
+fn every_file_that_sets_a_taxonomy_field_it_cant_carry_is_warned_once() {
+    let fm = |rest: &str| format!("---\ntitle: T\ntags: [x]\ncategories: [y]\n{rest}---\nbody\n");
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags]\n[taxonomies.categories]\n",
+        ),
+        ("content/blog/feed.xml", &fm("")),
+        ("content/blog/_dir.toml", "tags = [\"z\"]\n"),
+        ("content/blog/plain.xml", "---\ntitle: P\n---\n<x/>\n"),
+        (
+            "content/people/team.md",
+            &fm("generate: {from: data.team, address: /t/:slug/}\n"),
+        ),
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\n[bob]\nname = \"Bob\"\n",
+        ),
+        ("static/s.html", &fm("")),
+    ]);
+    let mut warnings = warnings(&tmp, false);
+    warnings.sort();
+    let mut want = Vec::new();
+    for field in ["categories", "tags"] {
+        let field = |text: &str| text.replace("`tags`", &format!("`{field}`"));
+        want.push(format!("content/blog/feed.xml: {}", field(TEMPLATE)));
+        want.push(format!("content/people/team.md: {}", field(GENERATOR)));
+        want.push(format!("static/s.html: {}", field(TEMPLATE)));
+    }
+    want.sort();
+    assert_eq!(warnings, want);
+}
+
+#[test]
+fn categories_on_a_root_page_are_checked_when_declared() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.categories]\n"),
+        (
+            "content/a.md",
+            "---\ntitle: A\naddress: /:categories/:slug/\ncategories: [Web, \"🦀\"]\n---\na\n",
+        ),
+    ]);
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/a.md: `categories`: \"🦀\" slugifies to nothing; give it a slug in `[taxonomies.categories.slugs]`"
+        ]
+    );
 }
