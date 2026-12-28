@@ -3,9 +3,9 @@
 //! Rhai write-locks a shared value for the whole of a method call on part of it, and a closure passed to the call
 //! that captured the same value, as in `data.tags.map(|t| data.lead + t)`, fails it with "Data race detected".
 //! Capturing a variable makes it shared, so a plain copy in the scope races the same way.
-//! Such a page or include is rendered again from scratch with its own read-only copy of each constant in its scope,
-//! and every read of one gives a copy no live value holds, so what a closure captures is never what a method call
-//! locks.
+//! Such a page or include is rendered again from scratch with each constant in its scope its own, a read-only copy or,
+//! for a value shared from outside it such as the thread's `data`, that value as it is, and every read of one gives a
+//! copy no live value holds, so what a closure captures is never what a method call locks.
 //! A local holding one is a single value, so a closure reading it inside a method called on it, as in
 //! `let d = data; d.posts.filter(|p| p.author == d.owner)`, still races, and the error says to copy what the closure
 //! reads first.
@@ -75,25 +75,34 @@ pub fn race_counts() -> RaceCounts {
     }
 }
 
-/// Read-only, shared copies of one value, each with the address of the value it holds.
-struct Copies(Vec<(Shared<Locked<Dynamic>>, usize)>);
+/// Read-only, shared copies of one value, each with the address of the value it holds, and the value itself when the
+/// scope holds it as it is, as it does a value shared from outside the render, such as the thread's `data`.
+#[derive(Default)]
+struct Copies {
+    made: Vec<(Shared<Locked<Dynamic>>, usize)>,
+    kept: Option<(Dynamic, usize)>,
+}
 
 impl Copies {
     /// A copy that nothing but this list holds, made if there's none.
     fn unheld(&mut self) -> Option<Dynamic> {
         if let Some((cell, _)) = self
-            .0
+            .made
             .iter()
             .find(|(cell, _)| Shared::strong_count(cell) == 1)
         {
             return Some(Dynamic::from(cell.clone()).into_read_only());
         }
-        // Every copy is held, and the scope's, which no read is given, is never locked.
-        let value = self
-            .0
-            .iter()
-            .find_map(|(cell, _)| cell.try_read().ok())?
-            .clone();
+        // Every copy is held, and the scope's, which no read is given, is never locked by the render.
+        let value = match self.made.iter().find_map(|(cell, _)| cell.try_read().ok()) {
+            Some(value) => value.clone(),
+            None => self
+                .kept
+                .as_ref()?
+                .0
+                .read_lock::<Dynamic>()?
+                .flatten_clone(),
+        };
         Some(self.add(value))
     }
 
@@ -101,8 +110,13 @@ impl Copies {
         let cell = Shared::new(Locked::new(value.into_read_only()));
         let shared = Dynamic::from(cell.clone()).into_read_only();
         let at = address(&shared).expect("a copy is shared");
-        self.0.push((cell, at));
+        self.made.push((cell, at));
         shared
+    }
+
+    /// Whether one of the values is at `at`.
+    fn holds(&self, at: usize) -> bool {
+        self.kept.as_ref().is_some_and(|(_, a)| *a == at) || self.made.iter().any(|(_, a)| *a == at)
     }
 }
 
@@ -301,7 +315,7 @@ pub(crate) fn copy_constants(scope: &mut Scope<'_>, from: usize) {
     let entries = std::mem::replace(scope, Scope::new());
     for (i, (name, value, aliases)) in entries.into_iter().enumerate() {
         if i >= from && copied(&name, &value) {
-            scope.push_constant_dynamic(name.clone(), constant(value.flatten()));
+            scope.push_constant_dynamic(name.clone(), constant(value));
         } else {
             scope.push_dynamic(name.clone(), value);
         }
@@ -316,7 +330,7 @@ fn is_copy(value: &Dynamic) -> bool {
     let Some(at) = address(value) else {
         return false;
     };
-    COPIED.with(|c| c.borrow().iter().any(|c| c.0.iter().any(|(_, a)| *a == at)))
+    COPIED.with(|c| c.borrow().iter().any(|c| c.holds(at)))
 }
 
 /// The address of the value a shared `value` holds.
@@ -328,13 +342,24 @@ fn address(value: &Dynamic) -> Option<usize> {
     Some(std::ptr::from_ref::<Dynamic>(&inner) as usize)
 }
 
-/// `value` for a scope's constant: as it is, or the render's own copy when it renders again after a data race.
+/// `value` for a scope's constant: as it is, or, when the render uses copies, the render's own copy.
+/// A shared value no code is in a method call on, such as the thread's `data`, stays as it is, but as the render's
+/// own, so a read of it gives a copy without its being copied first as well.
 pub(crate) fn constant(value: Dynamic) -> Dynamic {
     if !copies() {
         return value;
     }
-    let mut copies = Copies(Vec::new());
-    let value = copies.add(value);
+    let mut copies = Copies::default();
+    let kept = (value.is_shared() && value.is_read_only() && !value.is_locked())
+        .then(|| address(&value))
+        .flatten();
+    let value = match kept {
+        Some(at) => {
+            copies.kept = Some((value.clone(), at));
+            value
+        }
+        None => copies.add(value.flatten()),
+    };
     COPIED.with(|c| c.borrow_mut().push(copies));
     value
 }
@@ -348,9 +373,7 @@ pub(crate) fn resolve(name: &str, ctx: &rhai::EvalContext) -> Option<Dynamic> {
             return None;
         }
         let at = address(ctx.scope().get(name)?)?;
-        let copies = copied
-            .iter_mut()
-            .find(|c| c.0.iter().any(|(_, a)| *a == at))?;
+        let copies = copied.iter_mut().find(|c| c.holds(at))?;
         copies.unheld()
     })
 }
@@ -540,6 +563,36 @@ mod tests {
             let ast = engine.compile(code).unwrap();
             assert_eq!(can_race(code, &ast), want, "{code}");
         }
+    }
+
+    /// A shared constant, such as the thread's `data`, stays in the scope when a render switches to copies, so only a
+    /// read of it makes a copy, and a closure capturing it still reads it inside a method called on it.
+    #[test]
+    fn switching_to_copies_keeps_a_shared_constant_without_copying_it() {
+        let mut engine = rhai::Engine::new();
+        engine.on_var(|name, _, ctx| Ok(resolve(name, &ctx)));
+        let team = rhai::Map::from_iter([
+            ("lead".into(), "G".into()),
+            (
+                "tags".into(),
+                vec![Dynamic::from("a"), Dynamic::from("b")].into(),
+            ),
+        ]);
+        let data =
+            super::super::shared_data::shared(rhai::Map::from_iter([("team".into(), team.into())]));
+        let mut scope = Scope::new();
+        scope.push_constant("data", data.clone());
+        let mut attempt = Attempt::start(true);
+        copy_constants(&mut scope, 0);
+        assert_eq!(address(scope.get("data").unwrap()), address(&data));
+        let tags = engine
+            .eval_with_scope::<rhai::Array>(
+                &mut scope,
+                "data.team.tags.map(|t| data.team.lead + t)",
+            )
+            .unwrap();
+        assert_eq!(format!("{tags:?}"), r#"["Ga", "Gb"]"#);
+        attempt.end(true);
     }
 
     #[test]
