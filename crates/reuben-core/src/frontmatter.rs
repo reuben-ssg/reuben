@@ -1,7 +1,7 @@
 //! Front matter: YAML between `---` lines or TOML between `+++` lines, only at the very start of a file.
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -339,8 +339,18 @@ pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, FrontMatterE
         weight: raw.weight,
         slug: raw.slug.map(String::into_boxed_str),
         address: raw.address.map(String::into_boxed_str),
-        extra: Arc::new(raw.extra),
+        extra: shared_extra(raw.extra),
     })
+}
+
+/// `extra` behind an `Arc`, sharing one empty map among every page that has no other fields.
+fn shared_extra(extra: Map<String, Value>) -> Arc<Map<String, Value>> {
+    static EMPTY: LazyLock<Arc<Map<String, Value>>> = LazyLock::new(Arc::default);
+    if extra.is_empty() {
+        Arc::clone(&EMPTY)
+    } else {
+        Arc::new(extra)
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +464,13 @@ mod raw_tests {
         assert_eq!(p.front_matter.slug.as_deref(), Some("s"));
         assert_eq!(p.front_matter.address.as_deref(), Some("/a/"));
         assert!(p.front_matter.extra.is_empty());
+    }
+
+    #[test]
+    fn pages_without_other_fields_share_one_empty_extra() {
+        let a = parse("---\ntitle: A\n---\n").unwrap();
+        let b = parse("---\ntitle: B\n---\n").unwrap();
+        assert!(Arc::ptr_eq(&a.front_matter.extra, &b.front_matter.extra));
     }
 
     #[test]
