@@ -202,6 +202,35 @@ fn a_plain_site_renders_without_copies() {
     }
 }
 
+/// A closure that captures only a local the method call isn't made on, as in
+/// `collections.blog.pages.filter(|p| p.date > cutoff)`, can't race, so its page renders without copies.
+#[test]
+fn a_closure_capturing_another_variable_renders_without_copies() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page(
+                "{% let cutoff = \"2024-01-01\"; %}\n\n{{ collections.blog.pages.filter(|p| p.date > cutoff).len() }}\n",
+            ),
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndate: 2024-05-01\n---\nA\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndate: 2023-05-01\n---\nB\n",
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let (pages, added) = render(&tmp, jobs);
+        let html = html_of(&pages, "index.html");
+        assert!(html.contains("<p>1</p>"), "{jobs:?}: {html}");
+        assert_eq!(added, RaceCounts::default(), "{jobs:?}");
+    }
+}
+
 /// A race the flag can't see, a closure made in one block and passed in another, still renders once the page runs
 /// again with copies.
 #[test]

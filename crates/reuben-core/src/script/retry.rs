@@ -29,7 +29,9 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rhai::{AST, ASTFlags, ASTNode, Dynamic, Expr, FnCallExpr, Locked, Scope, Shared, Stmt};
+use rhai::{
+    AST, ASTFlags, ASTNode, Dynamic, Expr, FnCallExpr, ImmutableString, Locked, Scope, Shared, Stmt,
+};
 
 use crate::incremental::record;
 
@@ -99,50 +101,90 @@ impl Copies {
     }
 }
 
-/// Whether `ast`, parsed from `source`, can run into the race, so a render running it uses copies from the start.
-///
-/// The rule over-approximates what races: some closure captures a variable, which the parser turns into a `curry`
-/// call passing the captured variables after the closure, and the same code calls a method, with any arguments, on a
-/// chain that starts at a variable, which is a constant or a local, as in `data.posts.filter(..)`,
-/// `data["posts"].filter(..)` or `tags.len()`.
-/// A race needs a captured variable read inside a method call that locks the value its chain starts at, so code with
-/// only one of the two can't race on its own.
-/// Code that makes the closure in one piece and calls the method in another, such as two blocks of a page, is missed
-/// and renders again after the race instead.
-pub(crate) fn can_race(source: &str, ast: &AST) -> bool {
-    // A closure is written between `|`s.
-    if !source.contains('|') {
-        return false;
-    }
-    let (mut captures, mut calls) = (false, false);
-    ast.walk(&mut |path: &[ASTNode]| {
-        match path.last() {
-            Some(ASTNode::Expr(Expr::FnCall(call, _)) | ASTNode::Stmt(Stmt::FnCall(call, _))) => {
-                captures |= captures_variables(call);
-            }
-            Some(ASTNode::Expr(chain @ (Expr::Dot(..) | Expr::Index(..)))) => {
-                calls |= starts_at_variable(chain) && calls_method(chain);
-            }
-            _ => {}
+/// The variables the closures of some code capture and those its method calls are made on, which decide whether it
+/// can run into the race. Each list is sorted, without repeats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RaceNames {
+    /// The variables some closure captures, which the parser passes to a `curry` call after the closure.
+    captured: Vec<ImmutableString>,
+    /// The variables a chain calling a method starts at, as `data` in `data.posts.filter(..)`,
+    /// `data["posts"].filter(..)` or `data.len()`.
+    roots: Vec<ImmutableString>,
+}
+
+impl RaceNames {
+    /// The names of `ast`, parsed from `source`, its functions' bodies included.
+    pub(crate) fn of(source: &str, ast: &AST) -> Self {
+        let mut names = Self::default();
+        // A closure is written between `|`s, and a method call with `(`.
+        let (closures, calls) = (source.contains('|'), source.contains('('));
+        if !(closures || calls) {
+            return names;
         }
-        !(captures && calls)
-    });
-    captures && calls
+        ast.walk(&mut |path: &[ASTNode]| {
+            match path.last() {
+                Some(
+                    ASTNode::Expr(Expr::FnCall(call, _)) | ASTNode::Stmt(Stmt::FnCall(call, _)),
+                ) if closures => {
+                    names.captured.extend(captured(call).cloned());
+                }
+                Some(ASTNode::Expr(chain @ (Expr::Dot(..) | Expr::Index(..))))
+                    if calls && calls_method(chain) =>
+                {
+                    names.roots.extend(root(chain).cloned());
+                }
+                _ => {}
+            }
+            true
+        });
+        for list in [&mut names.captured, &mut names.roots] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        names
+    }
+
+    /// Whether the code can run into the race, so a render running it uses copies.
+    ///
+    /// A race needs a closure reading a variable it captured inside a method call that locks the value a chain starts
+    /// at, so the rule is that some closure captures a variable of the name some method call's chain starts at.
+    /// It over-approximates: the two may be different variables of one name.
+    /// A closure that captures one variable can't race on a method call made on another, even one holding the same
+    /// value, as `let` and a function's parameters hold a copy, as in
+    /// `let d = data; d.posts.filter(|p| p.author == data.owner)`.
+    pub(crate) fn can_race(&self) -> bool {
+        self.captured
+            .iter()
+            .any(|name| self.roots.binary_search(name).is_ok())
+    }
 }
 
-/// Whether `call` is the `curry` a closure that captures variables compiles to.
-fn captures_variables(call: &FnCallExpr) -> bool {
-    call.name == "curry" && call.args.len() > 1
+/// Whether `ast`, parsed from `source`, can run into the race on its own, as [`RaceNames::can_race`] says.
+pub(crate) fn can_race(source: &str, ast: &AST) -> bool {
+    RaceNames::of(source, ast).can_race()
 }
 
-/// Whether the chain `expr`, of properties and indexes alike, as in `data.posts` or `data["posts"]`, starts at a
-/// variable of the code, not one of a module. A chain in parentheses, as in `(data.team).tags`, starts where the one
+/// The variables `call` captures, when it's the `curry` a closure that captures variables compiles to.
+fn captured(call: &FnCallExpr) -> impl Iterator<Item = &ImmutableString> {
+    let curried = if call.name == "curry" {
+        call.args.get(1..).unwrap_or_default()
+    } else {
+        &[]
+    };
+    curried.iter().filter_map(|arg| match arg {
+        Expr::Variable(var, ..) => Some(&var.1),
+        _ => None,
+    })
+}
+
+/// The variable of the code, not one of a module, that the chain `expr`, of properties and indexes alike, as in
+/// `data.posts` or `data["posts"]`, starts at. A chain in parentheses, as in `(data.team).tags`, starts where the one
 /// inside them does.
-fn starts_at_variable(expr: &Expr) -> bool {
+fn root(expr: &Expr) -> Option<&ImmutableString> {
     match expr {
-        Expr::Variable(var, ..) => var.2.is_empty(),
-        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => starts_at_variable(&chain.lhs),
-        _ => false,
+        Expr::Variable(var, ..) => var.2.is_empty().then_some(&var.1),
+        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => root(&chain.lhs),
+        _ => None,
     }
 }
 
@@ -410,12 +452,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_can_race_when_a_closure_captures_and_a_method_is_called_on_a_variable() {
+    fn code_can_race_when_a_closure_captures_the_variable_a_method_call_starts_at() {
         let engine = rhai::Engine::new();
         for (code, want) in [
             ("data.posts.filter(|p| p.author == data.site.owner)", true),
             ("let d = data; d.posts.filter(|p| d.x)", true),
-            ("let n = 1; tags.len() + [1].map(|x| x + n).len()", true),
+            ("let n = 1; tags.len() + [1].map(|x| x + n).len()", false),
+            ("let f = |p| p.x == data.owner; data.posts.filter(f)", true),
+            (
+                "let d = data; d.posts.filter(|p| p.author == data.owner)",
+                false,
+            ),
+            (
+                "fn cnt(d, f) { d.posts.filter(f) } cnt(data, |p| p.x == data.owner)",
+                false,
+            ),
+            (
+                "let cutoff = 1; collections.blog.pages.filter(|p| p.date > cutoff)",
+                false,
+            ),
+            ("data.posts.map(|p| p.tags.filter(|t| t != p.title))", true),
             ("data.posts[0].tags.map(|t| data.lead + t)", true),
             ("data[\"posts\"].filter(|p| p.author == data.owner)", true),
             ("page[\"tags\"].filter(|t| t != page.title)", true),
