@@ -58,6 +58,8 @@ struct RawFrontMatter {
 
 /// A page's `generate` table: the list to make one page per item of, and how each item's page is placed and named.
 /// The file holding it is the pattern for those pages and has no page of its own.
+/// A field with no default must also be named in the required keys `read_table` gets, now `from` and `address`, or its
+/// missing-field error is lost beside another error.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerateSpec {
@@ -77,6 +79,8 @@ pub struct GenerateSpec {
 
 /// A page's `paginate` table: the list to split across numbered pages, how many of its items each page shows, and
 /// where pages 2 onwards are placed. The file's own page is page 1.
+/// A field with no default must also be named in the required keys `read_table` gets, now `from` and `size`, or its
+/// missing-field error is lost beside another error.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaginateSpec {

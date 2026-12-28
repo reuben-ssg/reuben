@@ -391,6 +391,21 @@ fn every_error_in_one_paginate_table_is_reported() {
 }
 
 #[test]
+fn every_error_in_a_toml_paginate_table_is_reported() {
+    let tmp = site_of(&[
+        ("content/blog/a.md", &fm("", "a")),
+        (
+            "content/list.md",
+            "+++\ntitle = \"T\"\n[paginate]\nfrom = \"collections.blog\"\nsize = 2.5\nper = 3\n+++\nx\n",
+        ),
+    ]);
+    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/list.md", "`size`");
+    assert_has(&errors, "content/list.md", "unknown field `per`");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+}
+
+#[test]
 fn paginate_table_errors_in_several_files_are_reported_beside_a_generate_error() {
     let tmp = site_of(&[
         ("data/team.toml", "[alice]\nname = \"Alice\"\n"),
