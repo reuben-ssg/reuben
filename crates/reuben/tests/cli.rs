@@ -610,3 +610,35 @@ fn dated_page_warning_is_counted() {
     );
     assert_eq!(stderr.lines().last(), Some("1 warning"), "{stderr}");
 }
+
+/// A page's `print` lines are written as it runs, in the order a single render writes them, an include's among
+/// them; a page that runs into a data race and renders again writes its own lines again after them.
+#[test]
+fn print_lines_keep_their_order_when_a_page_renders_again() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    for (path, text) in [
+        ("reuben.toml", "title = \"T\"\n"),
+        ("data/team.toml", "lead = \"G\"\ntags = [\"a\"]\n"),
+        ("includes/x.md", "{% print(\"inc\"); %}\n\nX\n"),
+        (
+            "content/index.md",
+            "---\ntitle: P\n---\n{% print(\"one\"); %}\n\n{{ include(\"x.md\") }}\n\n{% print(\"two\"); let f = |t| data.team.lead + t; %}\n\n{{ data.team.tags.map(f) }}\n",
+        ),
+    ] {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    let out = reuben()
+        .args(["build", "--jobs", "1", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let printed: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.rsplit_once(": ").map(|(_, text)| text))
+        .filter(|text| ["one", "inc", "two"].contains(text))
+        .collect();
+    assert_eq!(printed, ["one", "inc", "two", "one", "two"], "{stderr}");
+}

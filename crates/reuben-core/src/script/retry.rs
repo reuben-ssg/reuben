@@ -1,24 +1,35 @@
-//! Rendering again, with copies of the shared values, what failed on Rhai's data race.
+//! Rendering with copies of the shared values what can run into Rhai's data race, and again what did.
 //!
 //! Rhai write-locks a shared value for the whole of a method call on part of it, and a closure passed to the call
 //! that captured the same value, as in `data.tags.map(|t| data.lead + t)`, fails it with "Data race detected".
 //! Capturing a variable makes it shared, so a plain copy in the scope races the same way.
 //! Such a page or include is rendered again from scratch with its own read-only copy of each constant in its scope,
-//! and every read of one, or of a variable holding one, gives a copy no live value holds, so what a closure captures
-//! is never what a method call locks.
+//! and every read of one gives a copy no live value holds, so what a closure captures is never what a method call
+//! locks.
+//! A local holding one is a single value, so a closure reading it inside a method called on it, as in
+//! `let d = data; d.posts.filter(|p| p.author == d.owner)`, still races, and the error says to copy what the closure
+//! reads first.
 //! Copies are kept and handed out again once nothing holds them, so a render makes as many as it holds at once.
 //! The race comes from the code alone, as each thread has its own shared values, so the same pages render twice
 //! however many threads there are and in whatever order.
 //!
-//! A render given up on leaves nothing behind: what it recorded for the incremental build, the asset misses and
-//! printed lines of its own code, the pages it named as callers of failed includes and the failed modules it
-//! reached are dropped.
-//! What an include it rendered for the first time printed or missed is kept, as that include's render is cached
-//! and isn't run again.
+//! Most never render twice: code that [`can_race`] says can race, which is worked out once each time it's parsed,
+//! renders with copies from the start: an include, a data script or a `where` from its first line, and a page from
+//! just before such a block or script of its own runs, when its scope's constants become copies, with no render
+//! given up and no wait for the race.
+//! A render that used copies and still runs into the race isn't rendered again.
+//!
+//! A render given up on leaves nothing behind: what it recorded for the incremental build, the asset misses of its
+//! own code, the pages it named as callers of failed includes and the failed modules it reached are dropped.
+//! What an include it rendered for the first time missed or reached is kept, as that include's render is cached and
+//! isn't run again.
+//! Only the lines it printed stay, as `print` and `debug` write as the code runs, so a render that runs again
+//! writes its own lines a second time, after those of the render given up on.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rhai::{Dynamic, Locked, Shared};
+use rhai::{AST, ASTNode, Dynamic, Expr, FnCallExpr, Locked, Scope, Shared, Stmt};
 
 use crate::incremental::record;
 
@@ -29,12 +40,32 @@ thread_local! {
     static RACED: Cell<bool> = const { Cell::new(false) };
     /// The innermost attempt renders with copies of the shared values.
     static COPIES: Cell<bool> = const { Cell::new(false) };
-    /// What undoes each mark a running attempt left on state outside it, oldest first.
-    static UNDO: RefCell<Vec<Box<dyn FnOnce()>>> = RefCell::new(Vec::new());
-    /// The lines printed while an attempt runs, each with whether it's kept if an enclosing attempt is given up.
-    static PRINTS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+    /// What undoes each mark a running attempt left on state outside it, oldest first, each with whether it's kept if
+    /// an enclosing attempt is given up.
+    static UNDO: RefCell<Vec<(Undo, bool)>> = RefCell::new(Vec::new());
     /// The copies of each constant of the renders running again.
     static COPIED: RefCell<Vec<Copies>> = const { RefCell::new(Vec::new()) };
+}
+
+type Undo = Box<dyn FnOnce()>;
+
+/// How many renders ran again after a data race, and how many started on copies because their code can race, in
+/// this process, for tests that check which renders use copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RaceCounts {
+    pub retries: usize,
+    pub copied: usize,
+}
+
+static RETRIES: AtomicUsize = AtomicUsize::new(0);
+static COPIED_RENDERS: AtomicUsize = AtomicUsize::new(0);
+
+/// The counts so far.
+pub fn race_counts() -> RaceCounts {
+    RaceCounts {
+        retries: RETRIES.load(Ordering::Relaxed),
+        copied: COPIED_RENDERS.load(Ordering::Relaxed),
+    }
 }
 
 /// Read-only, shared copies of one value, each with the address of the value it holds.
@@ -66,6 +97,125 @@ impl Copies {
         self.0.push((cell, at));
         shared
     }
+}
+
+/// Whether `ast`, parsed from `source`, can run into the race, so a render running it uses copies from the start.
+///
+/// The rule over-approximates what races: some closure captures a variable, which the parser turns into a `curry`
+/// call passing the captured variables after the closure, and the same code calls a method, with any arguments, on a
+/// chain that starts at a variable, which is a constant or a local, as in `data.posts.filter(..)` or `tags.len()`.
+/// A race needs a captured variable read inside a method call that locks the value its chain starts at, so code with
+/// only one of the two can't race on its own.
+/// Code that makes the closure in one piece and calls the method in another, such as two blocks of a page, is missed
+/// and renders again after the race instead.
+pub(crate) fn can_race(source: &str, ast: &AST) -> bool {
+    // A closure is written between `|`s.
+    if !source.contains('|') {
+        return false;
+    }
+    let (mut captures, mut calls) = (false, false);
+    ast.walk(&mut |path: &[ASTNode]| {
+        match path.last() {
+            Some(ASTNode::Expr(Expr::FnCall(call, _)) | ASTNode::Stmt(Stmt::FnCall(call, _))) => {
+                captures |= captures_variables(call);
+            }
+            Some(ASTNode::Expr(Expr::Dot(chain, ..))) => {
+                calls |= starts_at_variable(&chain.lhs) && calls_method(&chain.rhs);
+            }
+            _ => {}
+        }
+        !(captures && calls)
+    });
+    captures && calls
+}
+
+/// Whether `call` is the `curry` a closure that captures variables compiles to.
+fn captures_variables(call: &FnCallExpr) -> bool {
+    call.name == "curry" && call.args.len() > 1
+}
+
+/// Whether the chain `expr` starts at a variable of the code, not one of a module.
+fn starts_at_variable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Variable(var, ..) => var.2.is_empty(),
+        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => starts_at_variable(&chain.lhs),
+        _ => false,
+    }
+}
+
+/// Whether the rest of a chain, `expr`, calls a method.
+fn calls_method(expr: &Expr) -> bool {
+    match expr {
+        Expr::MethodCall(..) => true,
+        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => {
+            calls_method(&chain.lhs) || calls_method(&chain.rhs)
+        }
+        _ => false,
+    }
+}
+
+/// Runs `run` on `scope` with copies of the shared values when `flagged`, which [`can_race`] gives for the code it
+/// runs, says it can race: a render running already switches to copies from here on, its scope's constants made its
+/// own, and code run outside one runs in an attempt of its own.
+pub(crate) fn guarded<'s, R>(
+    flagged: bool,
+    scope: &mut Scope<'s>,
+    run: impl FnOnce(&mut Scope<'s>) -> R,
+) -> R {
+    if !flagged || copies() {
+        return run(scope);
+    }
+    COPIED_RENDERS.fetch_add(1, Ordering::Relaxed);
+    if DEPTH.with(Cell::get) > 0 {
+        COPIES.with(|c| c.set(true));
+        copy_constants(scope, 0);
+        return run(scope);
+    }
+    let mut attempt = Attempt::start(true);
+    copy_constants(scope, 0);
+    let result = run(scope);
+    attempt.end(true);
+    result
+}
+
+/// Makes each constant of `scope` from entry `from` on a copy of the render's own, when it renders with copies: those
+/// pushed before it switched to copies, and those a script declared, such as a sidecar's.
+/// Names a script can't spell, such as the bound modules', are left as they are.
+pub(crate) fn copy_constants(scope: &mut Scope<'_>, from: usize) {
+    if !copies() {
+        return;
+    }
+    let copied = |name: &str, value: &Dynamic| {
+        value.is_read_only()
+            && name.starts_with(|c: char| c == '_' || c.is_alphabetic())
+            && !is_copy(value)
+    };
+    if !(&*scope)
+        .into_iter()
+        .skip(from)
+        .any(|(name, value, _)| copied(name, value))
+    {
+        return;
+    }
+    let entries = std::mem::replace(scope, Scope::new());
+    for (i, (name, value, aliases)) in entries.into_iter().enumerate() {
+        if i >= from && copied(&name, &value) {
+            scope.push_constant_dynamic(name.clone(), constant(value.flatten()));
+        } else {
+            scope.push_dynamic(name.clone(), value);
+        }
+        for alias in aliases {
+            scope.set_alias(name.clone(), alias);
+        }
+    }
+}
+
+/// Whether `value` is one of the copies of a render running with copies.
+fn is_copy(value: &Dynamic) -> bool {
+    let Some(at) = address(value) else {
+        return false;
+    };
+    COPIED.with(|c| c.borrow().iter().any(|c| c.0.iter().any(|(_, a)| *a == at)))
 }
 
 /// The address of the value a shared `value` holds.
@@ -109,7 +259,8 @@ pub(crate) fn resolve(name: &str, ctx: &rhai::EvalContext) -> Option<Dynamic> {
 pub(crate) fn on_race<R>(mut render: impl FnMut() -> R, failed: impl Fn(&R) -> bool) -> R {
     let mut first = Attempt::start(false);
     let (result, deps) = tentatively(&mut render);
-    if !(RACED.with(Cell::get) && failed(&result)) {
+    // A render that switched to copies runs into the race again.
+    if !(RACED.with(Cell::get) && failed(&result)) || copies() {
         first.end(true);
         if let Some(deps) = deps {
             record::merge(&deps);
@@ -118,6 +269,7 @@ pub(crate) fn on_race<R>(mut render: impl FnMut() -> R, failed: impl Fn(&R) -> b
     }
     first.end(false);
     drop(result);
+    RETRIES.fetch_add(1, Ordering::Relaxed);
     let mut again = Attempt::start(true);
     let result = render();
     again.end(true);
@@ -148,16 +300,7 @@ pub(super) fn copies() -> bool {
 /// Keeps `undo` to run if the running attempt, or one enclosing it, is given up. Outside an attempt it's dropped.
 pub(crate) fn on_give_up(undo: impl FnOnce() + 'static) {
     if DEPTH.with(Cell::get) > 0 {
-        UNDO.with(|u| u.borrow_mut().push(Box::new(undo)));
-    }
-}
-
-/// Prints `line` to stderr, or holds it until no attempt is running.
-pub(super) fn print(line: String) {
-    if DEPTH.with(Cell::get) > 0 {
-        PRINTS.with(|p| p.borrow_mut().push((line, false)));
-    } else {
-        eprintln!("{line}");
+        UNDO.with(|u| u.borrow_mut().push((Box::new(undo), false)));
     }
 }
 
@@ -167,7 +310,6 @@ struct Attempt {
     copies: bool,
     copied: usize,
     undo: usize,
-    prints: usize,
     misses: usize,
     ended: bool,
 }
@@ -180,7 +322,6 @@ impl Attempt {
             copies: COPIES.with(|c| c.replace(copies)),
             copied: COPIED.with(|c| c.borrow().len()),
             undo: UNDO.with(|u| u.borrow().len()),
-            prints: PRINTS.with(|p| p.borrow().len()),
             misses: super::ASSET_MISSES.with(|m| m.borrow().len()),
             ended: false,
         }
@@ -199,12 +340,14 @@ impl Attempt {
             d.get() == 0
         });
         if keep {
-            // The marks stay for an enclosing attempt to undo; with none they're for good.
+            // With no enclosing attempt the marks are for good. Otherwise they stay, but one given up keeps them as it
+            // keeps the asset misses: a kept attempt is an include's, whose render is cached, so a render again of
+            // the enclosing one doesn't make them again.
             if outermost {
                 UNDO.with(|u| u.borrow_mut().truncate(self.undo));
             }
-            PRINTS.with(|p| {
-                p.borrow_mut()[self.prints..]
+            UNDO.with(|u| {
+                u.borrow_mut()[self.undo..]
                     .iter_mut()
                     .for_each(|e| e.1 = true)
             });
@@ -215,14 +358,16 @@ impl Attempt {
             });
         } else {
             let undo = UNDO.with(|u| u.borrow_mut().split_off(self.undo));
-            undo.into_iter().rev().for_each(|f| f());
-            PRINTS.with(|p| retain_kept(&mut p.borrow_mut(), self.prints));
-            super::ASSET_MISSES.with(|m| retain_kept(&mut m.borrow_mut(), self.misses));
-        }
-        if outermost {
-            for (line, _) in PRINTS.with(|p| std::mem::take(&mut *p.borrow_mut())) {
-                eprintln!("{line}");
+            let mut kept = Vec::new();
+            for (f, keep) in undo.into_iter().rev() {
+                if keep {
+                    kept.push((f, keep));
+                } else {
+                    f();
+                }
             }
+            UNDO.with(|u| u.borrow_mut().extend(kept.into_iter().rev()));
+            super::ASSET_MISSES.with(|m| retain_kept(&mut m.borrow_mut(), self.misses));
         }
     }
 }
@@ -248,24 +393,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn code_can_race_when_a_closure_captures_and_a_method_is_called_on_a_variable() {
+        let engine = rhai::Engine::new();
+        for (code, want) in [
+            ("data.posts.filter(|p| p.author == data.site.owner)", true),
+            ("let d = data; d.posts.filter(|p| d.x)", true),
+            ("let n = 1; tags.len() + [1].map(|x| x + n).len()", true),
+            ("data.posts[0].tags.map(|t| data.lead + t)", true),
+            ("fn f(d) { d.tags.map(|t| d.lead + t) } f(data)", true),
+            ("data.posts.filter(|p| p.author == \"Grace\")", false),
+            ("let n = 1; [1, 2].map(|x| x + n)", false),
+            ("data.team.lead.len() || page.draft", false),
+            ("data.tags.len()", false),
+        ] {
+            let ast = engine.compile(code).unwrap();
+            assert_eq!(can_race(code, &ast), want, "{code}");
+        }
+    }
+
+    #[test]
     fn a_given_up_attempt_keeps_only_what_a_kept_one_inside_it_held() {
         let mut top = Attempt::start(false);
         let mut outer = Attempt::start(false);
-        print("page".into());
-        let mut inner = Attempt::start(false);
-        print("include".into());
         let undone = std::rc::Rc::new(Cell::new(0));
         let u = undone.clone();
         on_give_up(move || u.set(u.get() + 1));
+        let mut inner = Attempt::start(false);
+        let u = undone.clone();
+        on_give_up(move || u.set(u.get() + 10));
         inner.end(true);
         assert_eq!(undone.get(), 0);
-        print("page again".into());
         outer.end(false);
-        assert_eq!(undone.get(), 1);
-        let held: Vec<_> = PRINTS.with(|p| p.borrow().clone());
-        assert_eq!(held, [("include".to_string(), true)]);
+        assert_eq!(undone.get(), 1, "only the page's own mark is undone");
         top.end(true);
-        assert!(PRINTS.with(|p| p.borrow().is_empty()));
         assert!(UNDO.with(|u| u.borrow().is_empty()));
         assert_eq!(DEPTH.with(Cell::get), 0);
     }

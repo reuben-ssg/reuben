@@ -885,7 +885,13 @@ fn a_page_changing_its_urls_changes_only_its_own() {
 /// `pager` is a constant, so adding a key to it, or to an item in it, is an error; a copy takes one.
 #[test]
 fn adding_a_key_to_the_pager_is_an_error() {
-    for adds in ["pager.extra = 1", "pager.items[0].extra = 1"] {
+    for (adds, copy) in [
+        ("pager.extra = 1", "`let copy = pager; copy.extra = 1;`"),
+        (
+            "pager.items[0].extra = 1",
+            "`let copy = pager.items[0]; copy.extra = 1;`",
+        ),
+    ] {
         let layout = format!("{{{{ {adds}; \"\" }}}}\n{{{{ content }}}}");
         let tmp = site_with(
             &[
@@ -903,8 +909,7 @@ fn adding_a_key_to_the_pager_is_an_error() {
             panic!("{adds}: {errors:?}")
         };
         assert!(
-            e.message.starts_with("Cannot modify constant pager;")
-                && e.message.contains("`let copy = pager; copy.key = 1;`"),
+            e.message.starts_with("Cannot modify constant pager;") && e.message.contains(copy),
             "{adds}: {}",
             e.message
         );
