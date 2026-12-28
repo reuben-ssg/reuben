@@ -33,7 +33,14 @@ elsa.workspace = true
 tiny_http.workspace = true
 notify.workspace = true
 
+[features]
+# Test-only: `script::set_race_hook`, which gives engines `race_once()` and `on_copies()` for the tests of a render
+# running again after a data race. Never on in a release build.
+race-hook = []
+
 [dev-dependencies]
+# Turns `race-hook` on for this crate's own tests, such as `tests/races.rs`.
+reuben-core = { path = ".", features = ["race-hook"] }
 insta.workspace = true
 assert_fs.workspace = true
 criterion.workspace = true

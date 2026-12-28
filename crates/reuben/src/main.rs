@@ -171,10 +171,6 @@ enum CssCommand {
 }
 
 fn main() -> ExitCode {
-    // For the tests of a page rendering again after a data race, which code that can race no longer reaches.
-    if std::env::var_os("REUBEN_RACE_HOOK").is_some() {
-        reuben_core::script::set_race_hook(true);
-    }
     let resolve = |n: Option<usize>| Some(n.unwrap_or_else(jobs::default_jobs));
     match Cli::parse().command {
         Command::Build {
