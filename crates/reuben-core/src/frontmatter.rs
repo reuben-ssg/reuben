@@ -171,26 +171,62 @@ fn patterns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Box<str
     }
 }
 
-/// Types a page's `generate` value. The message names the key, as it becomes the page's error.
-pub fn read_generate(value: &Value) -> Result<GenerateSpec, String> {
+/// Types a page's `generate` value. Each message names the key, as it becomes one of the page's errors.
+pub fn read_generate(value: &Value) -> Result<GenerateSpec, Vec<String>> {
     if !value.is_object() {
-        return Err(
+        return Err(vec![
             "`generate` makes one page per item of a list, so it must be a table with `from` and `address`; rename a field of your own that uses the name"
                 .to_string(),
-        );
+        ]);
     }
-    GenerateSpec::deserialize(value).map_err(|e| format!("`generate`: {e}"))
+    read_table("generate", value, &["from", "address"])
 }
 
-/// Types a page's `paginate` value. The message names the key, as it becomes the page's error.
-pub fn read_paginate(value: &Value) -> Result<PaginateSpec, String> {
+/// Types a page's `paginate` value. Each message names the key, as it becomes one of the page's errors.
+pub fn read_paginate(value: &Value) -> Result<PaginateSpec, Vec<String>> {
     if !value.is_object() {
-        return Err(
+        return Err(vec![
             "`paginate` splits a page's list across numbered pages, so it must be a table with `from` and `size`; rename a field of your own that uses the name"
                 .to_string(),
-        );
+        ]);
     }
-    PaginateSpec::deserialize(value).map_err(|e| format!("`paginate`: {e}"))
+    read_table("paginate", value, &["from", "size"])
+}
+
+/// Types `table`, the front matter table `name`, whose `required` keys have no default. When it doesn't type, each
+/// key is typed on its own and each missing key named, so every problem is returned rather than the first serde
+/// meets.
+fn read_table<T: serde::de::DeserializeOwned>(
+    name: &str,
+    table: &Value,
+    required: &[&str],
+) -> Result<T, Vec<String>> {
+    let whole = match T::deserialize(table) {
+        Ok(spec) => return Ok(spec),
+        Err(e) => e,
+    };
+    let fields = table.as_object().map(|m| m.iter()).into_iter().flatten();
+    let mut errors: Vec<String> = fields
+        .filter_map(|(key, value)| {
+            let alone = Value::Object(Map::from_iter([(key.clone(), value.clone())]));
+            // A key on its own lacks the others, which is no fault of its own; a missing key is named below.
+            T::deserialize(&alone)
+                .err()
+                .map(|e| e.to_string())
+                .filter(|e| !e.starts_with("missing field `"))
+        })
+        .chain(
+            required
+                .iter()
+                .filter(|key| table.get(**key).is_none())
+                .map(|key| format!("missing field `{key}`")),
+        )
+        .map(|e| format!("`{name}`: {e}"))
+        .collect();
+    if errors.is_empty() {
+        errors.push(format!("`{name}`: {whole}"));
+    }
+    Err(errors)
 }
 
 #[derive(Debug, PartialEq)]
@@ -507,13 +543,25 @@ mod raw_tests {
             "data.t.len()",
         ] {
             let e = spec(json!({"from": from, "address": "/t/:slug/"})).unwrap_err();
-            assert!(e.contains("`collections.<name>`"), "{from}: {e}");
+            assert!(e[0].contains("`collections.<name>`"), "{from}: {e:?}");
         }
         let e = spec(json!({"from": "data.t", "address": "/t/:slug/", "prev_address": [1]}))
             .unwrap_err();
-        assert!(e.contains("`prev_address`"), "{e}");
+        assert!(e[0].contains("`prev_address`"), "{e:?}");
         let e = spec(json!(true)).unwrap_err();
-        assert!(e.contains("`generate`"), "{e}");
+        assert!(e[0].contains("`generate`"), "{e:?}");
+        // Every problem in the table, not only the first.
+        let e = spec(json!({"from": "site.t", "nope": 1, "title": 3})).unwrap_err();
+        assert_eq!(e.len(), 4, "{e:?}");
+        let e =
+            read_paginate(&json!({"from": "collections.blog", "size": 0, "per": 3})).unwrap_err();
+        assert_eq!(
+            e,
+            [
+                "`paginate`: `size` must be a whole number of at least 1, not `0`",
+                "`paginate`: unknown field `per`, expected one of `from`, `size`, `address`",
+            ],
+        );
     }
 
     #[test]

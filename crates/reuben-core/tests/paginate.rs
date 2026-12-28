@@ -358,6 +358,79 @@ fn every_paginate_error_in_a_site_is_reported_in_one_run() {
     assert_eq!(all.len(), 13, "{all:#?}");
 }
 
+#[test]
+fn every_error_in_one_paginate_table_is_reported() {
+    let tmp = site_of(&[
+        ("content/blog/a.md", &fm("", "a")),
+        (
+            "content/404.md",
+            &fm(
+                "paginate:\n  from: site.posts\n  size: 0\n  per: 3\n  sort: date\n  address: /x/",
+                "x",
+            ),
+        ),
+        (
+            "content/list.md",
+            &fm("paginate:\n  from: collections.blog\n  per: 3", "x"),
+        ),
+    ]);
+    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/404.md", "`404.md`");
+    assert_has(&errors, "content/404.md", "`data.<key>[.<key>…]`");
+    assert_has(
+        &errors,
+        "content/404.md",
+        "`size` must be a whole number of at least 1, not `0`",
+    );
+    assert_has(&errors, "content/404.md", "unknown field `per`");
+    assert_has(&errors, "content/404.md", "unknown field `sort`");
+    assert_has(&errors, "content/404.md", "`/x/` has no `:number`");
+    assert_has(&errors, "content/list.md", "unknown field `per`");
+    assert_has(&errors, "content/list.md", "missing field `size`");
+    assert_eq!(errors.len(), 8, "{errors:#?}");
+}
+
+#[test]
+fn paginate_table_errors_in_several_files_are_reported_beside_a_generate_error() {
+    let tmp = site_of(&[
+        ("data/team.toml", "[alice]\nname = \"Alice\"\n"),
+        ("content/blog/a.md", &fm("", "a")),
+        (
+            "content/a.md",
+            &fm(
+                "paginate:\n  from: collections.blog\n  size: -1\n  per: 3\n  address: /a/:nope/",
+                "x",
+            ),
+        ),
+        (
+            "content/b.md",
+            &fm(
+                "address: /b.html\npaginate:\n  from: nope\n  size: 2.5",
+                "x",
+            ),
+        ),
+        (
+            "content/team/member.md",
+            &fm(
+                "generate:\n  from: data.team\n  address: /team/:slug/\n  nope: 1\n  title: 3",
+                "x",
+            ),
+        ),
+    ]);
+    let all = all_errors(&tmp, &build(&tmp).unwrap_err());
+    let errors = paginate_errors(&tmp, &build(&tmp).unwrap_err());
+    assert_has(&errors, "content/a.md", "not `-1`");
+    assert_has(&errors, "content/a.md", "unknown field `per`");
+    assert_has(&errors, "content/a.md", "`:nope`");
+    assert_has(&errors, "content/b.md", "not `nope`");
+    assert_has(&errors, "content/b.md", "not `2.5`");
+    assert_has(&errors, "content/b.md", "page 1 is at `/b.html`");
+    assert_eq!(errors.len(), 6, "{errors:#?}");
+    assert_has(&all, "content/team/member.md", "unknown field `nope`");
+    assert_has(&all, "content/team/member.md", "`title`");
+    assert_eq!(all.len(), 8, "{all:#?}");
+}
+
 // ----- page 1 builds as before -----
 
 /// Every file under `dist/`, by its path there, with its bytes.
