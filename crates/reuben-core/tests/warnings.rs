@@ -925,3 +925,49 @@ fn a_sidecar_escape_with_two_params_is_callable_from_blocks() {
     ]);
     assert!(index_html(&tmp).contains("[a-]"), "{}", index_html(&tmp));
 }
+
+/// A page whose body is an image with no alt text, which gives it one `img-alt` finding.
+fn page_with_bare_image(n: usize) -> String {
+    page(&format!("P{n}"), "", "![](/x.png)")
+}
+
+#[test]
+fn serve_keeps_every_page_finding_after_a_rebuild_of_many_pages() {
+    const PAGES: usize = 80;
+    let mut files = vec![(
+        "layouts/default.html".to_string(),
+        "<!doctype html>\n<html><body>\n{{ content }}\n</body></html>\n".to_string(),
+    )];
+    for n in 0..PAGES {
+        files.push((format!("content/p{n}.md"), page_with_bare_image(n)));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let tmp = site(&refs);
+    let root = tmp.path();
+    let mut session = Incremental::new(root, LoadOptions::default(), render_options());
+    let first = session.rebuild(&BTreeSet::new());
+    assert_eq!(of_rule(first.result, Rule::ImgAlt).len(), PAGES);
+
+    // More pages than a rebuild splices in, so the whole list is put together again.
+    let mut changed = BTreeSet::new();
+    for n in 0..PAGES {
+        let path = root.join(format!("content/p{n}.md"));
+        std::fs::write(&path, page_with_bare_image(n) + "\nMore.\n").unwrap();
+        changed.insert(path);
+    }
+    let all = session.rebuild(&changed);
+    assert_eq!(of_rule(all.result, Rule::ImgAlt).len(), PAGES);
+
+    // The next rebuild reuses every other page's findings.
+    let one = root.join("content/p0.md");
+    std::fs::write(&one, page_with_bare_image(0)).unwrap();
+    let next = session.rebuild(&BTreeSet::from([one]));
+    assert_eq!(of_rule(next.result, Rule::ImgAlt).len(), PAGES);
+
+    // And with nothing changed, all of them again.
+    let again = session.rebuild(&BTreeSet::from([root.join("content/p1.md")]));
+    assert_eq!(of_rule(again.result, Rule::ImgAlt).len(), PAGES);
+}
