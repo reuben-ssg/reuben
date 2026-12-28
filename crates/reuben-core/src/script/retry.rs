@@ -4,8 +4,11 @@
 //! that captured the same value, as in `data.tags.map(|t| data.lead + t)`, fails it with "Data race detected".
 //! Capturing a variable makes it shared, so a plain copy in the scope races the same way.
 //! Such a page or include is rendered again from scratch with its own read-only copy of each constant in its scope,
-//! and every read of one, or of a variable holding one, gives a copy no live value holds, so what a closure captures
-//! is never what a method call locks.
+//! and every read of one gives a copy no live value holds, so what a closure captures is never what a method call
+//! locks.
+//! A local holding one is a single value, so a closure reading it inside a method called on it, as in
+//! `let d = data; d.posts.filter(|p| p.author == d.owner)`, still races, and the error says to copy what the closure
+//! reads first.
 //! Copies are kept and handed out again once nothing holds them, so a render makes as many as it holds at once.
 //! The race comes from the code alone, as each thread has its own shared values, so the same pages render twice
 //! however many threads there are and in whatever order.

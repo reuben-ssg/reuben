@@ -124,6 +124,10 @@ pub(super) fn runtime_error(
             "call depth limit (32) exceeded; a function probably calls itself, directly or through others".to_string()
         }
         rhai::EvalAltResult::ErrorAssignmentToConstant(name, pos) => constant_message(&name, pos),
+        // Only a race the render's own copies can't avoid is reported.
+        race @ rhai::EvalAltResult::ErrorDataRace(..) => format!(
+            "{race}; the closure reads a value the method call is using, so copy what it reads into its own variable first, as in `let owner = data.site.owner; data.posts.filter(|p| p.author == owner)`"
+        ),
         other => other.to_string(),
     };
     ScriptError {

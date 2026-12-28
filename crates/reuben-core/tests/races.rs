@@ -208,3 +208,41 @@ fn a_failed_module_an_include_reached_before_a_race_is_reported() {
         );
     }
 }
+
+/// A race the copies can't avoid, a closure reading a local the method call is made on, fails at once, without
+/// rendering again, with a hint to copy what the closure reads first, from a page and from an include alike.
+#[test]
+fn a_race_copies_cannot_avoid_says_to_copy_what_the_closure_reads() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let code = "{{ let d = data; d.team.tags.map(|t| d.team.lead + t) }}\n";
+    for files in [
+        vec![("content/index.md", page(code))],
+        vec![
+            ("content/index.md", page("{{ include(\"own.md\") }}\n")),
+            ("includes/own.md", code.to_string()),
+        ],
+    ] {
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let tmp = site(&files);
+        for jobs in [Some(1), None] {
+            let before = race_counts();
+            let site = Site::load(tmp.path()).unwrap();
+            let errors = site
+                .render(&RenderOptions {
+                    drafts: false,
+                    jobs,
+                })
+                .map(|_| ())
+                .unwrap_err()
+                .errors;
+            assert_eq!(race_counts().retries, before.retries, "{jobs:?}");
+            assert_eq!(errors.len(), 1, "{jobs:?}: {errors:#?}");
+            let message = errors[0].kind.to_string();
+            assert!(
+                message.starts_with("Data race detected")
+                    && message.contains("; the closure reads a value the method call is using, so copy what it reads into its own variable first, as in `let owner = data.site.owner; data.posts.filter(|p| p.author == owner)`"),
+                "{jobs:?}: {message}"
+            );
+        }
+    }
+}
