@@ -1172,6 +1172,7 @@ mod tests {
             theme: None,
             params: toml::Table::new(),
             collections,
+            taxonomies: Default::default(),
             sitemap: false,
             trailing_slash: true,
             css: Default::default(),

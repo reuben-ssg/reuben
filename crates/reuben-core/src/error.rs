@@ -96,6 +96,10 @@ pub enum ErrorKind {
     /// A bad `paginate` table, or one where it can't be set, reported on the file that holds it.
     #[error("{0}")]
     Paginate(String),
+    /// A page or `_dir.toml` that sets `terms`, which Reuben gives each page from its taxonomies, reported on the file
+    /// that sets it.
+    #[error("{0}")]
+    Taxonomy(String),
     #[error("layout `{0}` not found in the site or its theme")]
     LayoutNotFound(String),
     #[error("invalid layout name `{0}`: a layout is a plain file name in `layouts/`")]
@@ -198,6 +202,7 @@ impl Clone for ErrorKind {
             Self::Address(s) => Self::Address(s.clone()),
             Self::Generate(s) => Self::Generate(s.clone()),
             Self::Paginate(s) => Self::Paginate(s.clone()),
+            Self::Taxonomy(s) => Self::Taxonomy(s.clone()),
             Self::LayoutNotFound(s) => Self::LayoutNotFound(s.clone()),
             Self::InvalidLayoutName(s) => Self::InvalidLayoutName(s.clone()),
             Self::PageNotFound(s) => Self::PageNotFound(s.clone()),

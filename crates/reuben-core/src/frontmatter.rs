@@ -60,6 +60,9 @@ struct RawFrontMatter {
     /// Splits the page into numbered pages, which the site reads with [`read_paginate`], so kept out of `extra` too.
     #[serde(default, rename = "paginate")]
     _paginate: Option<serde::de::IgnoredAny>,
+    /// Reuben gives a page its terms as `page.terms`, so a page can't set its own; the site reports one that does.
+    #[serde(default, rename = "terms")]
+    _terms: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -600,6 +603,13 @@ mod raw_tests {
         let a = parse("---\ntitle: A\n---\n").unwrap();
         let b = parse("---\ntitle: B\n---\n").unwrap();
         assert!(Arc::ptr_eq(&a.front_matter.extra, &b.front_matter.extra));
+    }
+
+    #[test]
+    fn terms_is_reserved() {
+        let p = parse("---\ntitle: Hi\nterms: [a]\ntags: [a]\n---\n").unwrap();
+        assert!(!p.front_matter.extra.contains_key("terms"));
+        assert_eq!(p.front_matter.extra["tags"], serde_json::json!(["a"]));
     }
 
     #[test]

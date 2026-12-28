@@ -154,6 +154,15 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
             ),
         ));
     }
+    if value.contains_key("terms") {
+        return Err(Error::new(
+            path,
+            ErrorKind::Taxonomy(
+                "`terms` is each page's terms, which Reuben gives as `page.terms`, so it can't be set in `_dir.toml`; rename a field of your own that uses the name"
+                    .to_string(),
+            ),
+        ));
+    }
     // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
     for key in ["address", "prev_address"] {
         match value.get(key) {

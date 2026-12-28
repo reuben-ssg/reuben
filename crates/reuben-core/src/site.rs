@@ -4091,8 +4091,18 @@ pub(crate) fn route_page(
             .get("paginate")
             .and_then(serde_json::Value::as_object)
             .is_some_and(|table| table.get("address").is_none_or(serde_json::Value::is_null));
-    // The tables' problems, which are reported whatever else fails.
+    // The tables' problems, and a `terms` the page sets, which are reported whatever else fails.
     let mut table_errors = Vec::new();
+    // Only the page's own, as a `_dir.toml` can't set it.
+    if own.contains_key("terms") {
+        table_errors.push(Error::new(
+            path,
+            ErrorKind::Taxonomy(
+                "`terms` is the page's terms, which Reuben gives as `page.terms`; rename a field of your own that uses the name"
+                    .to_string(),
+            ),
+        ));
+    }
     let generate =
         generate.map(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
     let paginate =

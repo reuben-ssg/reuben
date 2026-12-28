@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+A `[taxonomies.<name>]` table in `reuben.toml` makes the front matter field `<name>` a taxonomy, such as `[taxonomies.tags]` and `[taxonomies.categories]`, with an optional `sort`, the page field that orders each term's pages as a collection's `sort` does, and an optional `slugs` table from a term as written to its slug, such as `"C++" = "cpp"`.
+A taxonomy name that isn't letters, digits, `_` and `-`, that is a field Reuben reads, such as `title` or `terms`, an unknown key in the entry, and a `slugs` value that isn't a valid, already slugified slug are each a config error naming the file and the key, all reported in one run.
+
+### Changed scripting
+
+`terms` is no longer a free-form extra front matter field (breaking): a page or `_dir.toml` that sets `terms` now gets an error naming the field; rename it.
+
 ### Fixed
 
 A page's front matter now reports every field of the wrong type in one run, as `draft: maybe` beside `weight: heavy` reports both, where only the first was reported.
@@ -12,6 +21,8 @@ A page's `a11y` front matter table now reports every error in it in one run, as 
 
 `frontmatter::from_value_all` and `frontmatter::parse_all` return every problem with the front matter; `from_value` and `parse` still return the first.
 With several bad fields, the first is now the first in the order `title`, `draft`, `description`, `date`, `layout`, `weight`, `slug`, `address`, where it was the first in the file.
+`config::Config` gains `taxonomies`, a map of `config::TaxonomyConfig` by name, so struct literals no longer compile (breaking).
+`error::ErrorKind` gains a `Taxonomy` variant (breaking for exhaustive matches).
 
 ## 0.8.0 (2026-12-28)
 

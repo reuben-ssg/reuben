@@ -16,6 +16,8 @@ pub struct Config {
     pub theme: Option<PathBuf>,
     pub params: toml::Table,
     pub collections: BTreeMap<String, CollectionConfig>,
+    /// Each `[taxonomies.<name>]` entry by name, which is the front matter field it reads.
+    pub taxonomies: BTreeMap<String, TaxonomyConfig>,
     pub sitemap: bool,
     /// Whether pages are served at `/a/b/` (`true`) or `/a/b` (`false`).
     pub trailing_slash: bool,
@@ -167,6 +169,18 @@ pub struct CollectionConfig {
     pub filter: Option<String>,
 }
 
+/// A `[taxonomies.<name>]` entry: the front matter field `<name>` is a taxonomy, each of its values a term.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct TaxonomyConfig {
+    /// The page field that orders each term's pages, as a collection's `sort` does.
+    pub sort: Option<String>,
+    /// A term as written to its slug, for a term whose slug `slugify` gets wrong or can't make.
+    #[serde(default)]
+    pub slugs: BTreeMap<String, String>,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
@@ -177,6 +191,8 @@ struct Raw {
     params: toml::Table,
     #[serde(default)]
     collections: BTreeMap<String, CollectionConfig>,
+    #[serde(default)]
+    taxonomies: BTreeMap<String, TaxonomyConfig>,
     sitemap: Option<bool>,
     trailing_slash: Option<bool>,
     #[serde(default)]
@@ -386,6 +402,7 @@ fn finish(
         errors.push(Error::new(blamed, ErrorKind::Config(problems.join("; "))));
     }
     collection_checks(&layered, &source_paths, &path, &mut errors);
+    taxonomy_checks(&layered, &source_paths, &path, &mut errors);
     let ignore = match &raw.ignore {
         None => crate::ignore::Ignore::default(),
         Some(globs) => crate::ignore::Ignore::new(globs).unwrap_or_else(|problems| {
@@ -409,6 +426,7 @@ fn finish(
         theme,
         params: raw.params,
         collections: raw.collections,
+        taxonomies: raw.taxonomies,
         sitemap: raw.sitemap.unwrap_or(false),
         trailing_slash: raw.trailing_slash.unwrap_or(true),
         css: raw.css,
@@ -423,12 +441,13 @@ fn finish(
     })
 }
 
-const SECTIONS: [&str; 13] = [
+const SECTIONS: [&str; 14] = [
     "title",
     "base_url",
     "theme",
     "params",
     "collections",
+    "taxonomies",
     "sitemap",
     "trailing_slash",
     "css",
@@ -604,6 +623,105 @@ fn collection_checks(
                 "`where` is empty; remove it or give an expression".to_string(),
             );
         }
+    }
+}
+
+/// The front matter fields Reuben reads, which a taxonomy can't take as its field.
+const READ_FIELDS: [&str; 14] = [
+    "title",
+    "draft",
+    "description",
+    "date",
+    "layout",
+    "weight",
+    "slug",
+    "address",
+    "aliases",
+    "prev_address",
+    "modules",
+    "generate",
+    "paginate",
+    "terms",
+];
+
+/// The checks on `[taxonomies]` that serde can't make: each name is a field name Reuben doesn't read, and each
+/// `slugs` value is a valid slug that is already slugified, so a mapped slug can't hold what an address can't. They
+/// read the merged values directly, so an unknown key in the same entry hides none of them.
+fn taxonomy_checks(
+    layered: &Layered,
+    source_paths: &BTreeMap<String, String>,
+    path: &Path,
+    errors: &mut Vec<Error>,
+) {
+    let Some(Value::Object(taxonomies)) = layered.value.get("taxonomies") else {
+        return;
+    };
+    let mut push = |parts: &[&str], message: String| {
+        let at = parts.join(".");
+        let shown = source_paths
+            .get(&at)
+            .cloned()
+            .unwrap_or_else(|| dotted(parts));
+        let blamed = blame_at(layered, &at).unwrap_or_else(|| path.to_path_buf());
+        errors.push(Error::new(
+            blamed,
+            ErrorKind::Config(format!("`{shown}`: {message}")),
+        ));
+    };
+    for (name, entry) in taxonomies {
+        let named = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+        if !named {
+            push(
+                &["taxonomies", name],
+                format!("a taxonomy name must be letters, digits, `_` and `-`, not `{name}`"),
+            );
+        } else if READ_FIELDS.contains(&name.as_str()) {
+            push(
+                &["taxonomies", name],
+                format!("`{name}` is a front matter field Reuben reads, so it can't be a taxonomy"),
+            );
+        }
+        let Some(Value::Object(slugs)) = entry.get("slugs") else {
+            continue;
+        };
+        for (term, slug) in slugs {
+            let Value::String(slug) = slug else {
+                continue;
+            };
+            if let Err(problem) = slug_value(slug) {
+                push(&["taxonomies", name, "slugs", term], problem);
+            }
+        }
+    }
+}
+
+/// A `slugs` value must be a slug as `slugify` makes it, so it is one segment of an address.
+fn slug_value(slug: &str) -> Result<(), String> {
+    if slug.is_empty() {
+        return Err("a slug can't be empty".to_string());
+    }
+    if let Some(c) = slug
+        .chars()
+        .find(|c| matches!(c, '/' | '?' | '#' | '\\' | '\0'))
+    {
+        return Err(format!(
+            "`{}` isn't a valid slug, as a slug can't contain `{}`",
+            slug.escape_default(),
+            c.escape_default()
+        ));
+    }
+    let slugified = crate::address::slugify(slug);
+    if slugified == slug {
+        Ok(())
+    } else if slugified.is_empty() {
+        Err(format!(
+            "`{slug}` isn't slugified, and slugifies to nothing; use ASCII letters, digits and `-`"
+        ))
+    } else {
+        Err(format!("`{slug}` isn't slugified; use `{slugified}`"))
     }
 }
 
@@ -1687,5 +1805,150 @@ mod tests {
             let checked = load_with(tmp.path(), &[], true).unwrap().a11y;
             assert!(!checked.is_on(rule), "{id}");
         }
+    }
+
+    #[test]
+    fn taxonomies_parse() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp,
+            "reuben.toml",
+            "[taxonomies.tags]\n\n[taxonomies.categories]\nsort = \"-date\"\n\n[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n",
+        );
+        let c = load(tmp.path(), &[]).unwrap();
+        assert_eq!(
+            c.taxonomies.keys().collect::<Vec<_>>(),
+            ["categories", "tags"]
+        );
+        assert_eq!(c.taxonomies["tags"].slugs["C++"], "cpp");
+        assert_eq!(c.taxonomies["tags"].sort, None);
+        assert_eq!(c.taxonomies["categories"].sort.as_deref(), Some("-date"));
+        assert!(c.taxonomies["categories"].slugs.is_empty());
+    }
+
+    #[test]
+    fn an_empty_taxonomies_table_declares_none() {
+        let tmp = TempDir::new().unwrap();
+        write(&tmp, "reuben.toml", "[taxonomies]\n");
+        assert!(load(tmp.path(), &[]).unwrap().taxonomies.is_empty());
+        write(&tmp, "reuben.toml", "title = \"A\"\n");
+        assert!(load(tmp.path(), &[]).unwrap().taxonomies.is_empty());
+    }
+
+    #[test]
+    fn every_bad_taxonomy_entry_is_reported() {
+        let errors = config_errors(&[(
+            "reuben.toml",
+            concat!(
+                "[taxonomies.\"my tags\"]\n",
+                "[taxonomies.title]\n",
+                "[taxonomies.terms]\n",
+                "[taxonomies.tags]\n",
+                "feed = true\n",
+                "[taxonomies.tags.slugs]\n",
+                "\"Go\" = \"Go Lang\"\n",
+                "\"X\" = \"\"\n",
+                "\"Y\" = \"a/b\"\n",
+                "[taxonomies.cats]\n",
+                "slugs = 3\n",
+            ),
+        )]);
+        assert_eq!(errors.len(), 8, "{errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.starts_with("reuben.toml: ") && e.contains(" config: `taxonomies.")),
+            "{errors:#?}"
+        );
+        let has = |key: &str, words: &str| {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("`{key}`: ")) && e.contains(words)),
+                "no error naming {key} with {words:?} in {errors:#?}"
+            );
+        };
+        has("taxonomies.\"my tags\"", "letters, digits, `_` and `-`");
+        has(
+            "taxonomies.title",
+            "`title` is a front matter field Reuben reads",
+        );
+        has(
+            "taxonomies.terms",
+            "`terms` is a front matter field Reuben reads",
+        );
+        has("taxonomies.tags.feed", "expected `sort` or `slugs`");
+        has("taxonomies.tags.slugs.Go", "use `go-lang`");
+        has("taxonomies.tags.slugs.X", "can't be empty");
+        has("taxonomies.tags.slugs.Y", "can't contain `/`");
+        has("taxonomies.cats.slugs", "expected a map");
+    }
+
+    #[test]
+    fn a_taxonomy_slug_that_slugifies_to_nothing_says_so() {
+        let errors = config_errors(&[(
+            "reuben.toml",
+            "[taxonomies.tags.slugs]\n\"日本\" = \"日本\"\n\"C++\" = \"--\"\n",
+        )]);
+        assert_eq!(errors.len(), 2, "{errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.contains("isn't slugified") && e.contains("slugifies to nothing")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn taxonomy_slugs_from_an_include_or_an_env_file_blame_it() {
+        let errors = config_errors(&[
+            (
+                "reuben.toml",
+                "include = [\"config/*.toml\"]\n[taxonomies.tags]\nsort = \"title\"\n",
+            ),
+            (
+                "config/tax.toml",
+                "[taxonomies.tags.slugs]\n\"Go\" = \"Go Lang\"\n",
+            ),
+        ]);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].starts_with("config/tax.toml: ")
+                && errors[0].contains("`taxonomies.tags.slugs.Go`"),
+            "{errors:#?}"
+        );
+
+        // An include table supplies the slugs, named as that file writes them.
+        let errors = config_errors(&[
+            (
+                "reuben.toml",
+                "[taxonomies.tags]\nslugs = { include = \"slugs.toml\" }\n",
+            ),
+            ("slugs.toml", "\"Go\" = \"Go Lang\"\n\"Rust\" = \"rust\"\n"),
+        ]);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(
+            errors[0].starts_with("slugs.toml: ") && errors[0].contains("`Go`: "),
+            "{errors:#?}"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp,
+            "reuben.toml",
+            "[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n",
+        );
+        write(
+            &tmp,
+            "reuben.prod.toml",
+            "[taxonomies.tags.slugs]\n\"Go\" = \"a/b\"\n[taxonomies.title]\n",
+        );
+        let errors = load(tmp.path(), &["prod".into()]).unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:#?}");
+        assert!(
+            errors.iter().all(|e| e.path.ends_with("reuben.prod.toml")),
+            "{errors:#?}"
+        );
+        assert!(load(tmp.path(), &[]).is_ok());
     }
 }
