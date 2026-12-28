@@ -199,7 +199,7 @@ pub(crate) fn failed_on_include() -> bool {
 
 pub use include::IncludeStats;
 #[doc(hidden)]
-pub use retry::{RaceCounts, race_counts};
+pub use retry::{RaceCounts, race_counts, set_race_hook};
 
 /// Makes `file`, with its code starting at `start` after `prefix` characters of imports, what positions in errors,
 /// `print` and `asset()` misses are reported against.
@@ -364,6 +364,7 @@ impl ScriptEngine {
         engine.set_module_resolver(modules.clone());
         let includes = Arc::new(include::IncludeRegistry::new(roots, modules.clone()));
         include::register(&mut engine, includes.clone());
+        retry::register_race_hook(&mut engine);
         // Only a render running again after a data race resolves a variable itself.
         engine.on_var(|name, _, ctx| Ok(retry::resolve(name, &ctx)));
         // Written as the code runs, so a render that runs again after a data race writes its lines a second time.

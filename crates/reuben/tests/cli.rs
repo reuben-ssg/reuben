@@ -643,3 +643,35 @@ fn print_lines_keep_their_order_when_a_page_switches_to_copies() {
         .collect();
     assert_eq!(printed, ["one", "inc", "two"], "{stderr}");
 }
+
+/// A page that runs into a data race and renders again writes its own `print` lines again, after those of the render
+/// given up on, in which an include it rendered for the first time wrote its own once.
+#[test]
+fn print_lines_keep_their_order_when_a_page_renders_again() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    for (path, text) in [
+        ("reuben.toml", "title = \"T\"\n"),
+        ("includes/x.md", "{% print(\"inc\"); %}\n\nX\n"),
+        (
+            "content/index.md",
+            "---\ntitle: P\n---\n{% print(\"one\"); %}\n\n{{ include(\"x.md\") }}\n\n{% print(\"two\"); race_once(); %}\n",
+        ),
+    ] {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    let out = reuben()
+        .env("REUBEN_RACE_HOOK", "1")
+        .args(["build", "--jobs", "1", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let printed: Vec<&str> = stderr
+        .lines()
+        .filter_map(|line| line.rsplit_once(": ").map(|(_, text)| text))
+        .filter(|text| ["one", "inc", "two"].contains(text))
+        .collect();
+    assert_eq!(printed, ["one", "inc", "two", "one", "two"], "{stderr}");
+}

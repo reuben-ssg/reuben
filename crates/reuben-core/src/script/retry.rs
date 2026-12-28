@@ -31,7 +31,7 @@
 //! writes its own lines a second time, after those of the render given up on.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rhai::{
     AST, ASTFlags, ASTNode, Dynamic, Expr, FnCallExpr, ImmutableString, Locked, Scope, Shared, Stmt,
@@ -74,6 +74,38 @@ pub fn race_counts() -> RaceCounts {
         retries: RETRIES.load(Ordering::Relaxed),
         copied: COPIED_RENDERS.load(Ordering::Relaxed),
     }
+}
+
+static RACE_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// For tests of the render again after a data race, which no known code reaches, as code that can race uses copies
+/// from the start: engines made while it's on have `race_once()`, which fails as Rhai's data race does in a render not
+/// using copies and does nothing in one using them, and `on_copies()`, which says whether the render uses copies.
+#[doc(hidden)]
+pub fn set_race_hook(on: bool) {
+    RACE_HOOK.store(on, Ordering::Relaxed);
+}
+
+/// Registers `race_once()` and `on_copies()` on `engine` when the hook is on, so a test can render again and tell
+/// what only the render given up on did.
+pub(crate) fn register_race_hook(engine: &mut rhai::Engine) {
+    if !RACE_HOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    engine.register_fn("on_copies", copies);
+    engine.register_fn(
+        "race_once",
+        |ctx: rhai::NativeCallContext| -> Result<(), Box<rhai::EvalAltResult>> {
+            if copies() {
+                return Ok(());
+            }
+            Err(rhai::EvalAltResult::ErrorDataRace(
+                "argument #1 of function 'race_once'".into(),
+                ctx.call_position(),
+            )
+            .into())
+        },
+    );
 }
 
 /// Read-only, shared copies of one value, each with the address of the value it holds, and the value itself when the

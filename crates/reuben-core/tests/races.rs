@@ -5,8 +5,9 @@ use std::sync::Mutex;
 
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
+use reuben_core::ErrorKind;
 use reuben_core::output::OutputFile;
-use reuben_core::script::{RaceCounts, race_counts};
+use reuben_core::script::{RaceCounts, race_counts, set_race_hook};
 use reuben_core::site::{RenderOptions, Site};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -283,40 +284,56 @@ fn a_race_across_pieces_of_a_page_renders_with_copies_without_running_again() {
     }
 }
 
-/// A page that switches to copies after an include it rendered first reached a failed module still reports the
-/// module's error.
+/// The errors of rendering the site at `tmp` on `jobs` threads, each as its file and message.
+fn errors(tmp: &TempDir, jobs: Option<usize>) -> Vec<String> {
+    let site = Site::load(tmp.path()).unwrap();
+    site.render(&RenderOptions {
+        drafts: false,
+        jobs,
+    })
+    .map(|_| ())
+    .unwrap_err()
+    .errors
+    .iter()
+    .map(|e| format!("{}: {}", e.path.display(), e.kind))
+    .collect()
+}
+
+/// A page that switches to copies, or runs into the race and renders again, after an include it rendered first
+/// reached a failed module still reports the module's error once, though the include comes from its cache when the
+/// page renders again, and so does an include that reaches the module and then runs into the race itself.
 #[test]
 fn a_failed_module_an_include_reached_before_a_race_is_reported() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = site(&[
-        ("includes/m.rhai", "fn f() { 1 }\nnope();\n"),
-        ("includes/x.md", "{{ import \"./m\" as m; m::f() }}\n"),
+    set_race_hook(true);
+    let reaches = "{{ import \"./m\" as m; m::f() }}\n";
+    for (index, include) in [
         (
-            "content/index.md",
-            &page(
-                "{{ include(\"x.md\") }}\n\n{% let f = |t| data.team.lead + t; %}\n\n{{ data.team.tags.map(f) }}\n",
-            ),
+            "{{ include(\"x.md\") }}\n\n{% let f = |t| data.team.lead + t; %}\n\n{{ data.team.tags.map(f) }}\n",
+            reaches.to_string(),
         ),
-    ]);
-    for jobs in [Some(1), Some(3), None] {
-        let site = Site::load(tmp.path()).unwrap();
-        let errors = site
-            .render(&RenderOptions {
-                drafts: false,
-                jobs,
-            })
-            .map(|_| ())
-            .unwrap_err()
-            .errors;
-        let found: Vec<_> = errors
-            .iter()
-            .map(|e| format!("{}: {}", e.path.display(), e.kind))
-            .collect();
-        assert_eq!(found.len(), 1, "{jobs:?}: {found:#?}");
-        assert!(
-            found[0].contains("m.rhai") && found[0].contains("nope"),
-            "{jobs:?}: {found:#?}"
-        );
+        (
+            "{{ include(\"x.md\") }}\n\n{% race_once(); %}\n",
+            reaches.to_string(),
+        ),
+        (
+            "{{ include(\"x.md\") }}\n",
+            format!("{reaches}\n{{% race_once(); %}}\n"),
+        ),
+    ] {
+        let tmp = site(&[
+            ("includes/m.rhai", "fn f() { 1 }\nnope();\n"),
+            ("includes/x.md", &include),
+            ("content/index.md", &page(index)),
+        ]);
+        for jobs in [Some(1), Some(3), None] {
+            let found = errors(&tmp, jobs);
+            assert_eq!(found.len(), 1, "{index} {jobs:?}: {found:#?}");
+            assert!(
+                found[0].contains("m.rhai") && found[0].contains("nope"),
+                "{index} {jobs:?}: {found:#?}"
+            );
+        }
     }
 }
 
@@ -410,5 +427,113 @@ fn a_constant_declared_after_the_switch_to_copies_renders_without_running_again(
         }
         assert_eq!(added.retries, 0, "{jobs:?}");
         assert_eq!(added.copied, 4, "{jobs:?}: {added:?}");
+    }
+}
+
+/// A page or include that runs into the race renders again with copies, giving what a single render gives, while one
+/// that already switched to copies doesn't run into it.
+#[test]
+fn a_render_that_runs_into_the_race_renders_again_with_copies() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    set_race_hook(true);
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page("{% race_once(); %}\n\n{{ data.team.lead }}\n"),
+        ),
+        (
+            "includes/hit.md",
+            "{% race_once(); %}\n\nIn {{ data.team.lead }}\n",
+        ),
+        ("content/include.md", &page("{{ include(\"hit.md\") }}\n")),
+        (
+            "content/switched.md",
+            &page(&format!("{{{{ {RACE} }}}}\n\n{{% race_once(); %}}\n")),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let (pages, added) = render(&tmp, jobs);
+        for (file, want) in [
+            ("index.html", "<p>Grace</p>"),
+            ("include/index.html", "<p>In Grace</p>"),
+            ("switched/index.html", "<p>GraceaGraceb</p>"),
+        ] {
+            let html = html_of(&pages, file);
+            assert!(html.contains(want), "{jobs:?} {file}: {want} in {html}");
+        }
+        assert_eq!(
+            added,
+            RaceCounts {
+                retries: 2,
+                copied: 1
+            },
+            "{jobs:?}"
+        );
+    }
+}
+
+/// A page given up on after the race drops the `asset()` misses of its own code, which its render again makes once
+/// more, but keeps those of an include it rendered for the first time, which comes from the cache when it runs again.
+#[test]
+fn a_page_given_up_on_keeps_only_the_asset_misses_of_an_include_it_rendered() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    set_race_hook(true);
+    let tmp = site(&[
+        ("includes/miss.md", "{{ asset(\"gone.css\") }}\n"),
+        (
+            "content/index.md",
+            &page(
+                "{{ asset(\"nope.css\") }}\n\n{{ include(\"miss.md\") }}\n\n{% race_once(); %}\n",
+            ),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let before = race_counts();
+        let site = Site::load(tmp.path()).unwrap();
+        let errors = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs,
+            })
+            .map(|_| ())
+            .unwrap_err()
+            .errors;
+        assert_eq!(race_counts().retries - before.retries, 1, "{jobs:?}");
+        assert_eq!(site.engine.include_stats().renders, 1, "{jobs:?}");
+        let misses: Vec<_> = errors
+            .iter()
+            .filter_map(|e| match &e.kind {
+                ErrorKind::Asset { spec, .. } => Some(spec.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(misses.len(), 2, "{jobs:?}: {errors:#?}");
+        assert!(
+            misses.contains(&"nope.css") && misses.contains(&"gone.css"),
+            "{jobs:?}: {errors:#?}"
+        );
+    }
+}
+
+/// A page given up on after the race leaves nothing of what it did that its render again doesn't do: the `asset()`
+/// misses of its own code and its call of a failed include.
+#[test]
+fn a_page_given_up_on_leaves_nothing_behind() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    set_race_hook(true);
+    let tmp = site(&[
+        ("includes/bad.md", "{{ missing_fn() }}\n"),
+        (
+            "content/index.md",
+            &page(
+                "{% if !on_copies() { asset(\"nope.css\"); } %}\n\n{{ if on_copies() { \"\" } else { include(\"bad.md\") } }}\n\n{% race_once(); %}\n\nDone\n",
+            ),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let (pages, added) = render(&tmp, jobs);
+        let html = html_of(&pages, "index.html");
+        assert!(html.contains("<p>Done</p>"), "{jobs:?}: {html}");
+        assert_eq!(added.retries, 1, "{jobs:?}");
     }
 }
