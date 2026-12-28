@@ -1124,7 +1124,8 @@ fn a_write_into_an_unnamed_read_only_value_says_to_copy_it() {
     }
 }
 
-/// A write into part of a constant says to copy that part, as the code names it.
+/// A write into part of a constant says to copy that part, as the code names it, up to the end of the statement: a
+/// `;`, the `}` closing the block it's in, the end of the line or a comment.
 #[test]
 fn a_write_into_part_of_a_constant_says_to_copy_that_part() {
     let tmp = team_site(&[
@@ -1137,6 +1138,22 @@ fn a_write_into_part_of_a_constant_says_to_copy_that_part() {
         ("content/d.md", &page("{{ page.title[0] = 'X'; \"\" }}\n")),
         ("content/e.rhai", "let a = 1;\ndata.team.lead = \"Lin\";\n"),
         ("content/e.md", &page("E\n")),
+        (
+            "content/f.md",
+            &page("{% if true { data.team.extra = 3 } %}\n"),
+        ),
+        (
+            "content/g.md",
+            &page("{% data.team.extra = \"a//b\" // a note\n%}\n"),
+        ),
+        (
+            "content/h.md",
+            &page("{% data.team.extra=data.team.lead %}\n"),
+        ),
+        (
+            "content/i.md",
+            &page("{% if true { data.team.extra = #{ a: \"}\" } } %}\n"),
+        ),
     ]);
     for jobs in [Some(1), None] {
         let errors = errors_of(&tmp, jobs);
@@ -1153,6 +1170,22 @@ fn a_write_into_part_of_a_constant_says_to_copy_that_part() {
                 "e.rhai",
                 "data",
                 "`let team = data.team; team.lead = \"Lin\";`",
+            ),
+            ("f.md", "data", "`let team = data.team; team.extra = 3;`"),
+            (
+                "g.md",
+                "data",
+                "`let team = data.team; team.extra = \"a//b\";`",
+            ),
+            (
+                "h.md",
+                "data",
+                "`let team = data.team; team.extra = data.team.lead;`",
+            ),
+            (
+                "i.md",
+                "data",
+                "`let team = data.team; team.extra = #{ a: \"}\" };`",
             ),
         ];
         assert_eq!(errors.len(), want.len(), "{errors:#?}");

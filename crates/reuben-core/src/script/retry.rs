@@ -3,9 +3,9 @@
 //! Rhai write-locks a shared value for the whole of a method call on part of it, and a closure passed to the call
 //! that captured the same value, as in `data.tags.map(|t| data.lead + t)`, fails it with "Data race detected".
 //! Capturing a variable makes it shared, so a plain copy in the scope races the same way.
-//! Such a page or include is rendered again from scratch with its own read-only copy of each constant in its scope,
-//! and every read of one gives a copy no live value holds, so what a closure captures is never what a method call
-//! locks.
+//! Such a page or include is rendered again from scratch with each constant in its scope its own, a read-only copy or,
+//! for a value shared from outside it such as the thread's `data`, that value as it is, and every read of one gives a
+//! copy no live value holds, so what a closure captures is never what a method call locks.
 //! A local holding one is a single value, so a closure reading it inside a method called on it, as in
 //! `let d = data; d.posts.filter(|p| p.author == d.owner)`, still races, and the error says to copy what the closure
 //! reads first.
@@ -13,10 +13,13 @@
 //! The race comes from the code alone, as each thread has its own shared values, so the same pages render twice
 //! however many threads there are and in whatever order.
 //!
-//! Most never render twice: code that [`can_race`] says can race, which is worked out once each time it's parsed,
-//! renders with copies from the start: an include, a data script or a `where` from its first line, and a page from
-//! just before such a block or script of its own runs, when its scope's constants become copies, with no render
-//! given up and no wait for the race.
+//! Most never render twice: code that [`RaceNames::can_race`] says can race, which is worked out once each time it's
+//! parsed, renders with copies from the start: an include, a data script or a `where` from its first line, and a page
+//! from just before the first of its folder scripts, sidecar, blocks and layout's blocks runs whose names, with those
+//! of the ones that ran before it, can race, when its scope's constants become copies, with no render given up and no
+//! wait for the race.
+//! A closure made in one of them can be passed to a method called in a later one, but not in one that already ran,
+//! so a page needs copies only from the first one that meets the names before it.
 //! A render that used copies and still runs into the race isn't rendered again.
 //!
 //! A render given up on leaves nothing behind: what it recorded for the incremental build, the asset misses of its
@@ -29,7 +32,9 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rhai::{AST, ASTNode, Dynamic, Expr, FnCallExpr, Locked, Scope, Shared, Stmt};
+use rhai::{
+    AST, ASTFlags, ASTNode, Dynamic, Expr, FnCallExpr, ImmutableString, Locked, Scope, Shared, Stmt,
+};
 
 use crate::incremental::record;
 
@@ -45,6 +50,8 @@ thread_local! {
     static UNDO: RefCell<Vec<(Undo, bool)>> = RefCell::new(Vec::new());
     /// The copies of each constant of the renders running again.
     static COPIED: RefCell<Vec<Copies>> = const { RefCell::new(Vec::new()) };
+    /// The names of the pieces of the innermost attempt's page that ran so far.
+    static PAGE_NAMES: RefCell<RaceNames> = RefCell::new(RaceNames::default());
 }
 
 type Undo = Box<dyn FnOnce()>;
@@ -68,25 +75,34 @@ pub fn race_counts() -> RaceCounts {
     }
 }
 
-/// Read-only, shared copies of one value, each with the address of the value it holds.
-struct Copies(Vec<(Shared<Locked<Dynamic>>, usize)>);
+/// Read-only, shared copies of one value, each with the address of the value it holds, and the value itself when the
+/// scope holds it as it is, as it does a value shared from outside the render, such as the thread's `data`.
+#[derive(Default)]
+struct Copies {
+    made: Vec<(Shared<Locked<Dynamic>>, usize)>,
+    kept: Option<(Dynamic, usize)>,
+}
 
 impl Copies {
     /// A copy that nothing but this list holds, made if there's none.
     fn unheld(&mut self) -> Option<Dynamic> {
         if let Some((cell, _)) = self
-            .0
+            .made
             .iter()
             .find(|(cell, _)| Shared::strong_count(cell) == 1)
         {
             return Some(Dynamic::from(cell.clone()).into_read_only());
         }
-        // Every copy is held, and the scope's, which no read is given, is never locked.
-        let value = self
-            .0
-            .iter()
-            .find_map(|(cell, _)| cell.try_read().ok())?
-            .clone();
+        // Every copy is held, and the scope's, which no read is given, is never locked by the render.
+        let value = match self.made.iter().find_map(|(cell, _)| cell.try_read().ok()) {
+            Some(value) => value.clone(),
+            None => self
+                .kept
+                .as_ref()?
+                .0
+                .read_lock::<Dynamic>()?
+                .flatten_clone(),
+        };
         Some(self.add(value))
     }
 
@@ -94,64 +110,163 @@ impl Copies {
         let cell = Shared::new(Locked::new(value.into_read_only()));
         let shared = Dynamic::from(cell.clone()).into_read_only();
         let at = address(&shared).expect("a copy is shared");
-        self.0.push((cell, at));
+        self.made.push((cell, at));
         shared
     }
-}
 
-/// Whether `ast`, parsed from `source`, can run into the race, so a render running it uses copies from the start.
-///
-/// The rule over-approximates what races: some closure captures a variable, which the parser turns into a `curry`
-/// call passing the captured variables after the closure, and the same code calls a method, with any arguments, on a
-/// chain that starts at a variable, which is a constant or a local, as in `data.posts.filter(..)` or `tags.len()`.
-/// A race needs a captured variable read inside a method call that locks the value its chain starts at, so code with
-/// only one of the two can't race on its own.
-/// Code that makes the closure in one piece and calls the method in another, such as two blocks of a page, is missed
-/// and renders again after the race instead.
-pub(crate) fn can_race(source: &str, ast: &AST) -> bool {
-    // A closure is written between `|`s.
-    if !source.contains('|') {
-        return false;
+    /// Whether one of the values is at `at`.
+    fn holds(&self, at: usize) -> bool {
+        self.kept.as_ref().is_some_and(|(_, a)| *a == at) || self.made.iter().any(|(_, a)| *a == at)
     }
-    let (mut captures, mut calls) = (false, false);
-    ast.walk(&mut |path: &[ASTNode]| {
-        match path.last() {
-            Some(ASTNode::Expr(Expr::FnCall(call, _)) | ASTNode::Stmt(Stmt::FnCall(call, _))) => {
-                captures |= captures_variables(call);
-            }
-            Some(ASTNode::Expr(Expr::Dot(chain, ..))) => {
-                calls |= starts_at_variable(&chain.lhs) && calls_method(&chain.rhs);
-            }
-            _ => {}
+}
+
+/// The variables the closures of some code capture and those its method calls are made on, which decide whether it
+/// can run into the race. Each list is sorted, without repeats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RaceNames {
+    /// The variables some closure captures, which the parser passes to a `curry` call after the closure.
+    captured: Vec<ImmutableString>,
+    /// The variables a chain calling a method starts at, as `data` in `data.posts.filter(..)`,
+    /// `data["posts"].filter(..)` or `data.len()`.
+    roots: Vec<ImmutableString>,
+}
+
+impl RaceNames {
+    /// The names of `ast`, parsed from `source`, its functions' bodies included.
+    pub(crate) fn of(source: &str, ast: &AST) -> Self {
+        let mut names = Self::default();
+        // A closure is written between `|`s, and a method call with `(`.
+        let (closures, calls) = (source.contains('|'), source.contains('('));
+        if !(closures || calls) {
+            return names;
         }
-        !(captures && calls)
-    });
-    captures && calls
+        ast.walk(&mut |path: &[ASTNode]| {
+            match path.last() {
+                Some(
+                    ASTNode::Expr(Expr::FnCall(call, _)) | ASTNode::Stmt(Stmt::FnCall(call, _)),
+                ) if closures => {
+                    names.captured.extend(captured(call).cloned());
+                }
+                Some(ASTNode::Expr(chain @ (Expr::Dot(..) | Expr::Index(..))))
+                    if calls && calls_method(chain) =>
+                {
+                    names.roots.extend(root(chain).cloned());
+                }
+                _ => {}
+            }
+            true
+        });
+        for list in [&mut names.captured, &mut names.roots] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        names
+    }
+
+    /// Adds the names of `other`, code that runs in the same render.
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for (list, more) in [
+            (&mut self.captured, &other.captured),
+            (&mut self.roots, &other.roots),
+        ] {
+            if more.iter().all(|name| list.binary_search(name).is_ok()) {
+                continue;
+            }
+            list.extend(more.iter().cloned());
+            list.sort_unstable();
+            list.dedup();
+        }
+    }
+
+    /// Whether the code can run into the race, so a render running it uses copies.
+    ///
+    /// A race needs a closure reading a variable it captured inside a method call that locks the value a chain starts
+    /// at, so the rule is that some closure captures a variable of the name some method call's chain starts at.
+    /// It over-approximates: the two may be different variables of one name.
+    /// A closure that captures one variable can't race on a method call made on another, even one holding the same
+    /// value, as `let` and a function's parameters hold a copy, as in
+    /// `let d = data; d.posts.filter(|p| p.author == data.owner)`.
+    pub(crate) fn can_race(&self) -> bool {
+        self.captured
+            .iter()
+            .any(|name| self.roots.binary_search(name).is_ok())
+    }
 }
 
-/// Whether `call` is the `curry` a closure that captures variables compiles to.
-fn captures_variables(call: &FnCallExpr) -> bool {
-    call.name == "curry" && call.args.len() > 1
+/// Whether `ast`, parsed from `source`, can run into the race on its own, as [`RaceNames::can_race`] says.
+pub(crate) fn can_race(source: &str, ast: &AST) -> bool {
+    RaceNames::of(source, ast).can_race()
 }
 
-/// Whether the chain `expr` starts at a variable of the code, not one of a module.
-fn starts_at_variable(expr: &Expr) -> bool {
+/// The variables `call` captures, when it's the `curry` a closure that captures variables compiles to.
+fn captured(call: &FnCallExpr) -> impl Iterator<Item = &ImmutableString> {
+    let curried = if call.name == "curry" {
+        call.args.get(1..).unwrap_or_default()
+    } else {
+        &[]
+    };
+    curried.iter().filter_map(|arg| match arg {
+        Expr::Variable(var, ..) => Some(&var.1),
+        _ => None,
+    })
+}
+
+/// The variable of the code, not one of a module, that the chain `expr`, of properties and indexes alike, as in
+/// `data.posts` or `data["posts"]`, starts at. A chain in parentheses, as in `(data.team).tags`, starts where the one
+/// inside them does.
+fn root(expr: &Expr) -> Option<&ImmutableString> {
     match expr {
-        Expr::Variable(var, ..) => var.2.is_empty(),
-        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => starts_at_variable(&chain.lhs),
+        Expr::Variable(var, ..) => var.2.is_empty().then_some(&var.1),
+        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => root(&chain.lhs),
+        _ => None,
+    }
+}
+
+/// Whether the chain `expr` calls a method after where it starts.
+fn calls_method(expr: &Expr) -> bool {
+    match expr {
+        Expr::Dot(chain, ..) => calls_method_in(&chain.rhs),
+        Expr::Index(chain, flags, _) => {
+            !flags.contains(ASTFlags::BREAK) && calls_method_in(&chain.rhs)
+        }
         _ => false,
     }
 }
 
 /// Whether the rest of a chain, `expr`, calls a method.
-fn calls_method(expr: &Expr) -> bool {
+/// Rhai ends a chain at an index with `BREAK`, whose right side is only the index, as in `data[k.len()]`.
+fn calls_method_in(expr: &Expr) -> bool {
     match expr {
         Expr::MethodCall(..) => true,
-        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => {
-            calls_method(&chain.lhs) || calls_method(&chain.rhs)
+        Expr::Dot(chain, ..) => calls_method_in(&chain.lhs) || calls_method_in(&chain.rhs),
+        Expr::Index(chain, flags, _) => {
+            calls_method_in(&chain.lhs)
+                || (!flags.contains(ASTFlags::BREAK) && calls_method_in(&chain.rhs))
         }
         _ => false,
     }
+}
+
+/// Runs `run`, a folder script, sidecar or block of the page rendering, or of its layout, on `scope`, with copies of
+/// the shared values when its `names`, with those of the ones that ran before it in the render, can race.
+/// Outside a render it runs as [`guarded`] does on its own names.
+pub(crate) fn guarded_in_page<'s, R>(
+    names: &RaceNames,
+    scope: &mut Scope<'s>,
+    run: impl FnOnce(&mut Scope<'s>) -> R,
+) -> R {
+    let flagged = if copies() {
+        false
+    } else if DEPTH.with(Cell::get) > 0 {
+        PAGE_NAMES.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            seen.extend(names);
+            seen.can_race()
+        })
+    } else {
+        names.can_race()
+    };
+    guarded(flagged, scope, run)
 }
 
 /// Runs `run` on `scope` with copies of the shared values when `flagged`, which [`can_race`] gives for the code it
@@ -200,7 +315,7 @@ pub(crate) fn copy_constants(scope: &mut Scope<'_>, from: usize) {
     let entries = std::mem::replace(scope, Scope::new());
     for (i, (name, value, aliases)) in entries.into_iter().enumerate() {
         if i >= from && copied(&name, &value) {
-            scope.push_constant_dynamic(name.clone(), constant(value.flatten()));
+            scope.push_constant_dynamic(name.clone(), constant(value));
         } else {
             scope.push_dynamic(name.clone(), value);
         }
@@ -215,7 +330,7 @@ fn is_copy(value: &Dynamic) -> bool {
     let Some(at) = address(value) else {
         return false;
     };
-    COPIED.with(|c| c.borrow().iter().any(|c| c.0.iter().any(|(_, a)| *a == at)))
+    COPIED.with(|c| c.borrow().iter().any(|c| c.holds(at)))
 }
 
 /// The address of the value a shared `value` holds.
@@ -227,13 +342,24 @@ fn address(value: &Dynamic) -> Option<usize> {
     Some(std::ptr::from_ref::<Dynamic>(&inner) as usize)
 }
 
-/// `value` for a scope's constant: as it is, or the render's own copy when it renders again after a data race.
+/// `value` for a scope's constant: as it is, or, when the render uses copies, the render's own copy.
+/// A shared value no code is in a method call on, such as the thread's `data`, stays as it is, but as the render's
+/// own, so a read of it gives a copy without its being copied first as well.
 pub(crate) fn constant(value: Dynamic) -> Dynamic {
     if !copies() {
         return value;
     }
-    let mut copies = Copies(Vec::new());
-    let value = copies.add(value);
+    let mut copies = Copies::default();
+    let kept = (value.is_shared() && value.is_read_only() && !value.is_locked())
+        .then(|| address(&value))
+        .flatten();
+    let value = match kept {
+        Some(at) => {
+            copies.kept = Some((value.clone(), at));
+            value
+        }
+        None => copies.add(value.flatten()),
+    };
     COPIED.with(|c| c.borrow_mut().push(copies));
     value
 }
@@ -247,9 +373,7 @@ pub(crate) fn resolve(name: &str, ctx: &rhai::EvalContext) -> Option<Dynamic> {
             return None;
         }
         let at = address(ctx.scope().get(name)?)?;
-        let copies = copied
-            .iter_mut()
-            .find(|c| c.0.iter().any(|(_, a)| *a == at))?;
+        let copies = copied.iter_mut().find(|c| c.holds(at))?;
         copies.unheld()
     })
 }
@@ -308,6 +432,7 @@ pub(crate) fn on_give_up(undo: impl FnOnce() + 'static) {
 struct Attempt {
     raced: bool,
     copies: bool,
+    names: RaceNames,
     copied: usize,
     undo: usize,
     misses: usize,
@@ -320,6 +445,7 @@ impl Attempt {
         Self {
             raced: RACED.with(|r| r.replace(false)),
             copies: COPIES.with(|c| c.replace(copies)),
+            names: PAGE_NAMES.take(),
             copied: COPIED.with(|c| c.borrow().len()),
             undo: UNDO.with(|u| u.borrow().len()),
             misses: super::ASSET_MISSES.with(|m| m.borrow().len()),
@@ -334,6 +460,7 @@ impl Attempt {
         }
         RACED.with(|r| r.set(self.raced));
         COPIES.with(|c| c.set(self.copies));
+        PAGE_NAMES.set(std::mem::take(&mut self.names));
         COPIED.with(|c| c.borrow_mut().truncate(self.copied));
         let outermost = DEPTH.with(|d| {
             d.set(d.get() - 1);
@@ -393,13 +520,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_can_race_when_a_closure_captures_and_a_method_is_called_on_a_variable() {
+    fn code_can_race_when_a_closure_captures_the_variable_a_method_call_starts_at() {
         let engine = rhai::Engine::new();
         for (code, want) in [
             ("data.posts.filter(|p| p.author == data.site.owner)", true),
             ("let d = data; d.posts.filter(|p| d.x)", true),
-            ("let n = 1; tags.len() + [1].map(|x| x + n).len()", true),
+            ("let n = 1; tags.len() + [1].map(|x| x + n).len()", false),
+            ("let f = |p| p.x == data.owner; data.posts.filter(f)", true),
+            (
+                "let d = data; d.posts.filter(|p| p.author == data.owner)",
+                false,
+            ),
+            (
+                "fn cnt(d, f) { d.posts.filter(f) } cnt(data, |p| p.x == data.owner)",
+                false,
+            ),
+            (
+                "let cutoff = 1; collections.blog.pages.filter(|p| p.date > cutoff)",
+                false,
+            ),
+            ("data.posts.map(|p| p.tags.filter(|t| t != p.title))", true),
             ("data.posts[0].tags.map(|t| data.lead + t)", true),
+            ("data[\"posts\"].filter(|p| p.author == data.owner)", true),
+            ("page[\"tags\"].filter(|t| t != page.title)", true),
+            (
+                "collections[\"blog\"].pages.filter(|p| p.x == collections.y)",
+                true,
+            ),
+            ("data[\"team\"][\"tags\"].map(|t| data.lead + t)", true),
+            ("(data.team).tags.map(|t| data.lead + t)", true),
+            ("data?.team.tags.map(|t| data.lead + t)", true),
+            (
+                "let n = 1; data[[1].len()] + [1].map(|x| x + n).len()",
+                false,
+            ),
             ("fn f(d) { d.tags.map(|t| d.lead + t) } f(data)", true),
             ("data.posts.filter(|p| p.author == \"Grace\")", false),
             ("let n = 1; [1, 2].map(|x| x + n)", false),
@@ -409,6 +563,36 @@ mod tests {
             let ast = engine.compile(code).unwrap();
             assert_eq!(can_race(code, &ast), want, "{code}");
         }
+    }
+
+    /// A shared constant, such as the thread's `data`, stays in the scope when a render switches to copies, so only a
+    /// read of it makes a copy, and a closure capturing it still reads it inside a method called on it.
+    #[test]
+    fn switching_to_copies_keeps_a_shared_constant_without_copying_it() {
+        let mut engine = rhai::Engine::new();
+        engine.on_var(|name, _, ctx| Ok(resolve(name, &ctx)));
+        let team = rhai::Map::from_iter([
+            ("lead".into(), "G".into()),
+            (
+                "tags".into(),
+                vec![Dynamic::from("a"), Dynamic::from("b")].into(),
+            ),
+        ]);
+        let data =
+            super::super::shared_data::shared(rhai::Map::from_iter([("team".into(), team.into())]));
+        let mut scope = Scope::new();
+        scope.push_constant("data", data.clone());
+        let mut attempt = Attempt::start(true);
+        copy_constants(&mut scope, 0);
+        assert_eq!(address(scope.get("data").unwrap()), address(&data));
+        let tags = engine
+            .eval_with_scope::<rhai::Array>(
+                &mut scope,
+                "data.team.tags.map(|t| data.team.lead + t)",
+            )
+            .unwrap();
+        assert_eq!(format!("{tags:?}"), r#"["Ga", "Gb"]"#);
+        attempt.end(true);
     }
 
     #[test]

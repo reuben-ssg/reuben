@@ -47,13 +47,9 @@ impl<M: Borrow<Map>> PerThread<M> {
         value
     }
 
-    /// The shared value for `level`, or the render's own copy when it renders again after a data race.
+    /// The shared value for `level`, which a render using copies holds as its own, so each read of it gives a copy.
     pub(crate) fn for_render(&self, level: usize) -> Dynamic {
-        if super::retry::copies() {
-            super::retry::constant(Dynamic::from_map(self.map.borrow().clone()))
-        } else {
-            self.get(level)
-        }
+        super::retry::constant(self.get(level))
     }
 }
 
@@ -66,8 +62,8 @@ impl<'a> PageData<'a> {
         Self(PerThread::new(map))
     }
 
-    /// Pushes `data` onto a page's `scope`: the thread's shared value, or the page's own copy when it renders again
-    /// after a data race.
+    /// Pushes `data` onto a page's `scope`: the thread's shared value, held as the page's own when it renders with
+    /// copies.
     pub(crate) fn push(&self, scope: &mut Scope<'static>) {
         scope.push_constant("data", self.0.for_render(0));
     }

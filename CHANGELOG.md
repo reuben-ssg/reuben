@@ -99,8 +99,10 @@ Each page's scope shares the site's `data` instead of copying it, so a site whos
 
 ### Fixed
 
-A closure in a block, sidecar, folder script, layout, include, data script or collection `where` that reads a value inside a method call on that value, as in `data.posts.filter(|p| p.author == data.site.owner)`, no longer fails with "Data race detected", as it did since at least 0.6.0.
-A page, include or script using one may render with its own copies of the values it reads.
+A closure in a block, sidecar, folder script, layout, include, data script or collection `where` that reads a value inside a method call on that value, as in `data.posts.filter(|p| p.author == data.site.owner)` or `page["tags"].filter(|t| t != page.title)`, no longer fails with "Data race detected", as it did since at least 0.6.0.
+Neither does a closure made in one block, script or layout of a page or include and passed to a method in a later one.
+A page or include using one renders with its own copies of the values it reads from the first code that can race, and renders again with them if it runs into a race anyway.
+A data script or `where` isn't rendered again, so one runs with copies from its first line when a closure in it captures the variable a method call's chain in it starts at, as `page` in `page["tags"].filter(..)` above, and a race it runs into otherwise still fails.
 A closure that reads a local the method call is made on, as in `let d = data; d.posts.filter(|p| d.owner == p.author)`, still fails, and the error now says to copy what the closure reads into its own variable first.
 What an include adds to `site` or `data` no longer reaches the includes rendered after it, since adding a key to them is now an error.
 An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.

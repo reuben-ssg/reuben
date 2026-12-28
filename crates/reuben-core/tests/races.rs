@@ -138,6 +138,53 @@ fn code_that_can_race_renders_with_copies_without_running_again() {
     }
 }
 
+/// A chain that starts at an index of a variable, as in `data["team"].tags.map(..)`, can race as one starting at a
+/// property can, so it renders with copies without running again, from a block, a data script and a `where` alike.
+#[test]
+fn a_chain_starting_at_an_index_renders_with_copies_without_running_again() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let race = "data[\"team\"].tags.map(|t| data.team.lead + t)";
+    let tmp = site(&[
+        ("content/data.md", &page(&format!("{{{{ {race} }}}}\n"))),
+        (
+            "content/tags.md",
+            "---\ntitle: x\ntags: [x, y]\n---\n{{ page[\"tags\"].filter(|t| t != page.title) }}\n",
+        ),
+        (
+            "content/listed.md",
+            &page(
+                "{{ collections[\"blog\"].pages.filter(|p| p.title != collections.blog.pages[0].title).len() }}\n",
+            ),
+        ),
+        ("data/indexed.rhai", race),
+        ("content/indexed.md", &page("{{ data.indexed }}\n")),
+        (
+            "reuben.toml",
+            "title = \"Deli\"\n\n[collections.tagged]\nfolders = [\"blog\"]\nwhere = 'page[\"tags\"].filter(|t| t != page.title).len() > 0'\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ntags: [x]\n---\nA\n"),
+        ("content/blog/b.md", "---\ntitle: B\ntags: [B]\n---\nB\n"),
+        (
+            "content/count.md",
+            &page("{{ collections.tagged.len() }}\n"),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let (pages, added) = render(&tmp, jobs);
+        for (file, want) in [
+            ("data/index.html", "<p>GraceaGraceb</p>"),
+            ("tags/index.html", "<p>y</p>"),
+            ("listed/index.html", "<p>1</p>"),
+            ("indexed/index.html", "<p>GraceaGraceb</p>"),
+            ("count/index.html", "<p>1</p>"),
+        ] {
+            let html = html_of(&pages, file);
+            assert!(html.contains(want), "{jobs:?} {file}: {want} in {html}");
+        }
+        assert_eq!(added.retries, 0, "{jobs:?}");
+    }
+}
+
 /// A site whose code never reads a value again inside a method called on it renders without copies.
 #[test]
 fn a_plain_site_renders_without_copies() {
@@ -155,25 +202,89 @@ fn a_plain_site_renders_without_copies() {
     }
 }
 
-/// A race the flag can't see, a closure made in one block and passed in another, still renders once the page runs
-/// again with copies.
+/// A closure that captures only a local the method call isn't made on, as in
+/// `collections.blog.pages.filter(|p| p.date > cutoff)`, can't race, so its page renders without copies.
 #[test]
-fn a_race_across_blocks_renders_after_running_again() {
+fn a_closure_capturing_another_variable_renders_without_copies() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let tmp = site(&[(
-        "content/index.md",
-        &page("{% let f = |t| data.team.lead + t; %}\n\n{{ data.team.tags.map(f) }}\n"),
-    )]);
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page(
+                "{% let cutoff = \"2024-01-01\"; %}\n\n{{ collections.blog.pages.filter(|p| p.date > cutoff).len() }}\n",
+            ),
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndate: 2024-05-01\n---\nA\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndate: 2023-05-01\n---\nB\n",
+        ),
+    ]);
     for jobs in [Some(1), None] {
         let (pages, added) = render(&tmp, jobs);
         let html = html_of(&pages, "index.html");
-        assert!(html.contains("<p>GraceaGraceb</p>"), "{jobs:?}: {html}");
-        assert_eq!(added.retries, 1, "{jobs:?}");
+        assert!(html.contains("<p>1</p>"), "{jobs:?}: {html}");
+        assert_eq!(added, RaceCounts::default(), "{jobs:?}");
     }
 }
 
-/// A page that runs into a race after an include it rendered first reached a failed module still reports the
-/// module's error, though the include comes from its cache when the page renders again.
+/// A closure made in one piece of a page and passed to a method in a later one, a block, the sidecar, a folder script
+/// or the layout, renders with copies from the piece that calls the method, never running again, and so does one
+/// made in one block of an include and passed in another.
+#[test]
+fn a_race_across_pieces_of_a_page_renders_with_copies_without_running_again() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let lets = "let f = |t| data.team.lead + t;\n";
+    let calls = "{{ data.team.tags.map(f) }}\n";
+    let tmp = site(&[
+        (
+            "content/index.md",
+            &page(&format!("{{% {lets} %}}\n\n{calls}")),
+        ),
+        ("content/sidecar.md", &page(calls)),
+        ("content/sidecar.rhai", lets),
+        ("content/folder/_dir.toml", "scripts = [\"f.rhai\"]\n"),
+        ("content/folder/f.rhai", lets),
+        ("content/folder/index.md", &page(calls)),
+        ("content/folder/sidecar.md", &page("{{ r }}\n")),
+        (
+            "content/folder/sidecar.rhai",
+            "let r = data.team.tags.map(f);\n",
+        ),
+        ("includes/two.md", &format!("{{% {lets} %}}\n\n{calls}")),
+        ("content/include.md", &page("{{ include(\"two.md\") }}\n")),
+        (
+            "layouts/calls.html",
+            &format!("<p>{calls}</p>{{{{ content }}}}"),
+        ),
+        (
+            "content/layout.md",
+            &format!("---\ntitle: L\nlayout: calls\n---\n{{% {lets} %}}\n\nBody\n"),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let (pages, added) = render(&tmp, jobs);
+        for file in [
+            "index.html",
+            "sidecar/index.html",
+            "folder/index.html",
+            "folder/sidecar/index.html",
+            "layout/index.html",
+            "include/index.html",
+        ] {
+            let html = html_of(&pages, file);
+            assert!(html.contains("GraceaGraceb"), "{jobs:?} {file}: {html}");
+        }
+        assert_eq!(added.retries, 0, "{jobs:?}");
+        assert_eq!(added.copied, 6, "{jobs:?}: {added:?}");
+    }
+}
+
+/// A page that switches to copies after an include it rendered first reached a failed module still reports the
+/// module's error.
 #[test]
 fn a_failed_module_an_include_reached_before_a_race_is_reported() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
