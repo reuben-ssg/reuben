@@ -25,7 +25,8 @@ A second `generate` file over the same taxonomy is an error on each file naming 
 `reuben mv` checks the terms each page carries at its new place: a move that leaves a term with no page names its term page and says to keep a page that carries the term or to redirect the address, and a taxonomy field a page inherits at its new place is checked.
 Every page has `page.terms`, a map from each declared taxonomy's name to the page's terms in it, each `#{ name, slug, url }` with the term's `url` in that build, in the order the page's field lists them, so a layout links to a tag page with `t.url`.
 Every declared taxonomy is a key on every page, `[]` where the page carries none of its terms, root pages, generated pages, term pages and pages 2 onwards included, so a layout every page shares can read `page.terms.tags`; on a site with no taxonomies `page.terms` is `#{}`.
-Collection items carry `terms` too, so an index lists each post's terms with links; a collection's `where` doesn't see `terms`, and sees a taxonomy field such as `page.tags` as written.
+Collection items carry `terms` too, so an index lists each post's terms with links.
+A collection's `where` doesn't see `terms`: one that reads `page.terms` is an error saying to read the taxonomy field as written, such as `page.tags`.
 `page.tags` and every other taxonomy field stay as written.
 `serve` renders a page again when its `page.terms` changes without an edit to the page, as when the term file moves or becomes a draft or another page changes a term's name.
 `reuben explain` lists `page.terms` as set by Reuben, and the `missing-field` check knows it.
@@ -33,6 +34,7 @@ Collection items carry `terms` too, so an index lists each post's terms with lin
 ### Changed scripting
 
 `terms` is no longer a free-form extra front matter field (breaking): a page or `_dir.toml` that sets `terms` now gets an error naming the field; rename it.
+`page` and every collection item now have a `terms` key on every site, `#{}` on a site with no taxonomies, so `page.keys()` and a page or item printed whole include it.
 
 ### Changed checks
 

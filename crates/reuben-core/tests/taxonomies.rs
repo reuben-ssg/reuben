@@ -1338,7 +1338,7 @@ fn a_collections_where_sees_the_field_as_written_but_not_terms() {
     let config = std::fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
     tmp.child("reuben.toml")
         .write_str(&format!(
-            "{config}[collections.tagged]\nfolders = [\"blog\"]\nwhere = \"page.terms == () && page.tags != ()\"\n"
+            "{config}[collections.tagged]\nfolders = [\"blog\"]\nwhere = \"page[\\\"terms\\\"] == () && page.tags != ()\"\n"
         ))
         .unwrap();
     tmp.child("content/blog/index.md")
@@ -1349,4 +1349,121 @@ fn a_collections_where_sees_the_field_as_written_but_not_terms() {
     built_with(&tmp, false);
     let index = output(&tmp, "blog/index.html").unwrap();
     assert!(index.contains("tagged=AB"), "{index}");
+}
+
+#[test]
+fn a_pages_terms_are_read_only_with_the_copy_first_hint() {
+    let tmp = term_pages();
+    tmp.child("content/blog/a.md")
+        .write_str("---\ntitle: A\ntags: [Rust]\n---\n{{ page.terms.tags.push(1); \"\" }}\n")
+        .unwrap();
+    tmp.child("content/blog/b.md")
+        .write_str(
+            "---\ntitle: B\ntags: [Rust]\n---\n{{ page.terms.tags[0].name = \"x\"; \"\" }}\n",
+        )
+        .unwrap();
+    let failure = build_with(&tmp, false, None).expect_err("the build should fail");
+    let mut messages: Vec<(String, String)> = failure
+        .errors
+        .iter()
+        .map(|e| {
+            let reuben_core::ErrorKind::Script(s) = &e.kind else {
+                panic!("{e:?}")
+            };
+            (shown(&tmp, e), s.message.clone())
+        })
+        .collect();
+    messages.sort();
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    let (a, push) = &messages[0];
+    assert!(a.starts_with("content/blog/a.md"), "{messages:#?}");
+    assert!(
+        push.starts_with("Non-pure method 'push' cannot be called on constant")
+            && push.contains("so copy it first and call the method on the copy, as in `let tags = page.terms.tags; tags.push(1);`"),
+        "{push}"
+    );
+    let (b, write) = &messages[1];
+    assert!(b.starts_with("content/blog/b.md"), "{messages:#?}");
+    assert!(
+        write.starts_with("Cannot modify constant page") && write.contains("copy"),
+        "{write}"
+    );
+}
+
+#[test]
+fn a_copy_of_a_pages_terms_changes_on_that_page_alone() {
+    let tmp = showing_terms();
+    // The home page shares its empty terms with every page that carries none, and `a.md` has its own.
+    let change = "{{ let t = page.terms; t.tags.push(#{name: \"X\", slug: \"x\", url: \"/x/\"}); t.categories.clear(); `changed=${t.tags.len()}` }}";
+    tmp.child("content/index.md")
+        .write_str(&format!("---\ntitle: Home\n---\n{change}\n"))
+        .unwrap();
+    tmp.child("content/blog/a.md")
+        .write_str(&format!(
+            "---\ntitle: A\ndate: 2026-01-01\ntags: [Rust, Web, rust]\ncategories: [Sour Things]\n---\n{change}\n"
+        ))
+        .unwrap();
+    for jobs in [Some(1), Some(8)] {
+        let _ = std::fs::remove_dir_all(tmp.path().join("dist"));
+        build_with(&tmp, false, jobs).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+        let home = output(&tmp, "index.html").unwrap();
+        assert!(home.contains("changed=1"), "{home}");
+        assert_eq!(terms_on(&tmp, "index.html"), NO_TERMS);
+        let a = output(&tmp, "blog/a/index.html").unwrap();
+        assert!(a.contains("changed=3"), "{a}");
+        assert_eq!(
+            terms_on(&tmp, "blog/a/index.html"),
+            "terms=categories=Sour Things|sour-things|,;tags=Rust|rust|/tags/rust/,Web|web|/tags/web/,;"
+        );
+        for rel in [
+            "about/index.html",
+            "tags/index.html",
+            "tags/rust/index.html",
+        ] {
+            assert_eq!(terms_on(&tmp, rel), NO_TERMS, "jobs {jobs:?}: {rel}");
+        }
+    }
+}
+
+#[test]
+fn a_closure_reading_a_pages_terms_inside_a_method_on_them_renders() {
+    let tmp = term_pages();
+    tmp.child("content/blog/a.md")
+        .write_str("---\ntitle: A\ntags: [Rust, Web]\n---\nlens={{ page.terms.tags.map(|t| page.terms.tags.len() + 1) }}\n")
+        .unwrap();
+    built_with(&tmp, false);
+    let a = output(&tmp, "blog/a/index.html").unwrap();
+    assert!(a.contains("lens=33"), "{a}");
+}
+
+#[test]
+fn every_numbered_page_of_a_carrier_over_a_collection_has_every_taxonomy_and_no_terms() {
+    let tmp = showing_terms();
+    tmp.child("content/blog/all.md")
+        .write_str("---\ntitle: All\ntags: [Rust]\npaginate: {from: collections.blog, size: 1}\n---\nall\n")
+        .unwrap();
+    built_with(&tmp, false);
+    assert_eq!(
+        terms_on(&tmp, "blog/all/index.html"),
+        "terms=categories=;tags=Rust|rust|/tags/rust/,;"
+    );
+    assert_eq!(terms_on(&tmp, "blog/all/page/2/index.html"), NO_TERMS);
+}
+
+#[test]
+fn a_collections_where_that_reads_terms_is_an_error_naming_the_field_as_written() {
+    let tmp = term_pages();
+    let config = std::fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
+    tmp.child("reuben.toml")
+        .write_str(&format!(
+            "{config}[collections.rusty]\nfolders = [\"blog\"]\nwhere = \"page.terms.tags.len() > 0\"\n"
+        ))
+        .unwrap();
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("`where` doesn't see `page.terms`")
+            && errors[0].contains("read the taxonomy field as written, such as `page.tags`"),
+        "{errors:#?}"
+    );
 }

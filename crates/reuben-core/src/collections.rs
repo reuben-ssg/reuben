@@ -144,6 +144,33 @@ fn where_message(message: impl std::fmt::Display, pos: rhai::Position) -> String
     }
 }
 
+/// Where `ast` reads `page.terms`, which `where` doesn't see, so an expression that reads it says why instead of
+/// failing on `()` for every page.
+fn reads_terms(ast: &rhai::AST) -> Option<rhai::Position> {
+    use rhai::{ASTNode, Expr};
+    let mut at = None;
+    ast.walk(&mut |path: &[ASTNode]| {
+        if let Some(ASTNode::Expr(Expr::Dot(chain, ..))) = path.last()
+            && let Expr::Variable(var, ..) = &chain.lhs
+            && var.2.is_empty()
+            && var.1 == "page"
+        {
+            let first = match &chain.rhs {
+                Expr::Dot(next, ..) | Expr::Index(next, ..) => &next.lhs,
+                rhs => rhs,
+            };
+            if let Expr::Property(prop, pos) = first
+                && prop.2 == "terms"
+            {
+                at = Some(*pos);
+                return false;
+            }
+        }
+        true
+    });
+    at
+}
+
 /// `where` evaluations, for tests that count them.
 #[cfg(test)]
 pub(crate) static WHERE_EVALS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -168,6 +195,13 @@ impl Filter {
         let ast = engine
             .compile_expression_with_scope(&scope, src)
             .map_err(|rhai::ParseError(kind, pos)| where_message(kind, pos))?;
+        if let Some(pos) = reads_terms(&ast) {
+            return Err(where_message(
+                "`where` doesn't see `page.terms`, as term URLs come from pages made once collections are decided; \
+                 read the taxonomy field as written, such as `page.tags`",
+                pos,
+            ));
+        }
         Ok(Filter {
             src: src.to_string(),
             can_race: crate::script::retry::can_race(src, &ast),

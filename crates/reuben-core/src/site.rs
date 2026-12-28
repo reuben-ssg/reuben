@@ -112,7 +112,8 @@ pub struct Page {
     /// list fills one page; `None` otherwise.
     pub(crate) pager: Option<PagerRef>,
     /// What `page.terms` gives in each drafts mode, set after the pages are expanded, the same value on every page
-    /// that carries no terms; `None` on a site that declares no taxonomy, where `page.terms` is `#{}`.
+    /// that carries no terms; `None` on a site that declares no taxonomy, where `page.terms` is `#{}`. Scripts get a
+    /// copy of it, read-only as `page` is, never the value itself.
     pub(crate) terms: Option<Arc<crate::taxonomy::PageTerms>>,
 }
 
