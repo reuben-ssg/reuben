@@ -26,18 +26,26 @@ pub struct FrontMatter {
     pub extra: Arc<Map<String, Value>>,
 }
 
+/// Each field Reuben types is a [`Field`], so one bad field doesn't hide another, and every one is reported.
 /// `title` is optional here only so a missing title can get its own error instead of a generic one.
 #[derive(Deserialize)]
 struct RawFrontMatter {
-    title: Option<String>,
     #[serde(default)]
-    draft: bool,
-    description: Option<String>,
-    date: Option<String>,
-    layout: Option<String>,
-    weight: Option<i64>,
-    slug: Option<String>,
-    address: Option<String>,
+    title: Field<Option<String>>,
+    #[serde(default)]
+    draft: Field<bool>,
+    #[serde(default)]
+    description: Field<Option<String>>,
+    #[serde(default)]
+    date: Field<Option<String>>,
+    #[serde(default)]
+    layout: Field<Option<String>>,
+    #[serde(default)]
+    weight: Field<Option<i64>>,
+    #[serde(default)]
+    slug: Field<Option<String>>,
+    #[serde(default)]
+    address: Field<Option<String>>,
     /// Binds the page's modules, so it is kept out of `extra`. The site reads it before typing the front matter.
     #[serde(default, rename = "modules")]
     _modules: Option<serde::de::IgnoredAny>,
@@ -54,6 +62,35 @@ struct RawFrontMatter {
     _paginate: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+/// A front matter field typed on its own: a value of the wrong type is kept as its error, with the message serde gives
+/// for it, while the rest of the front matter is still typed. Valid front matter is read in the one pass as before.
+struct Field<T>(Result<T, String>);
+
+impl<T: Default> Default for Field<T> {
+    fn default() -> Self {
+        Self(Ok(T::default()))
+    }
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Field<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        Ok(Self(
+            serde_json::from_value(value).map_err(|e| e.to_string()),
+        ))
+    }
+}
+
+impl<T: Default> Field<T> {
+    /// The value, or a default with its error added to `errors`.
+    fn take(self, errors: &mut Vec<FrontMatterError>) -> T {
+        self.0.unwrap_or_else(|e| {
+            errors.push(FrontMatterError::Invalid(e));
+            T::default()
+        })
+    }
 }
 
 /// A page's `generate` table: the list to make one page per item of, and how each item's page is placed and named.
@@ -197,11 +234,23 @@ pub fn read_paginate(value: &Value) -> Result<PaginateSpec, Vec<String>> {
     read_table("paginate", value, &["from", "size"])
 }
 
-/// Types `table`, the front matter table `name`, whose `required` keys have no default. When it doesn't type, each
-/// key is typed on its own and each missing key named, so every problem is returned rather than the first serde
-/// meets.
+/// Types `table`, the front matter table `name`, whose `required` keys have no default, naming the table in each message.
 fn read_table<T: serde::de::DeserializeOwned>(
     name: &str,
+    table: &Value,
+    required: &[&str],
+) -> Result<T, Vec<String>> {
+    type_table(table, required).map_err(|errors| {
+        errors
+            .into_iter()
+            .map(|e| format!("`{name}`: {e}"))
+            .collect()
+    })
+}
+
+/// Types the front matter table `table`, whose `required` keys have no default. When it doesn't type, each key is
+/// typed on its own and each missing key named, so every problem is returned rather than the first serde meets.
+pub(crate) fn type_table<T: serde::de::DeserializeOwned>(
     table: &Value,
     required: &[&str],
 ) -> Result<T, Vec<String>> {
@@ -225,10 +274,9 @@ fn read_table<T: serde::de::DeserializeOwned>(
                 .filter(|key| table.get(**key).is_none())
                 .map(|key| format!("missing field `{key}`")),
         )
-        .map(|e| format!("`{name}`: {e}"))
         .collect();
     if errors.is_empty() {
-        errors.push(format!("`{name}`: {whole}"));
+        errors.push(whole.to_string());
     }
     Err(errors)
 }
@@ -272,10 +320,18 @@ pub struct RawParsed<'a> {
     pub body_line: usize,
 }
 
+/// Reads and types a file's front matter, returning its first problem: a field of the wrong type before a missing
+/// title. With several bad fields the first follows the field order of [`from_value_all`], where 0.8.0 followed the
+/// order of the keys in the file. [`parse_all`] returns every problem.
 pub fn parse(src: &str) -> Result<Parsed<'_>, FrontMatterError> {
-    let raw = parse_raw(src)?;
+    parse_all(src).map_err(first_problem)
+}
+
+/// Reads and types a file's front matter, returning every problem with it.
+pub fn parse_all(src: &str) -> Result<Parsed<'_>, Vec<FrontMatterError>> {
+    let raw = parse_raw(src).map_err(|e| vec![e])?;
     Ok(Parsed {
-        front_matter: from_value(raw.value)?,
+        front_matter: from_value_all(raw.value)?,
         body: raw.body,
         body_line: raw.body_line,
     })
@@ -363,24 +419,57 @@ fn to_map(text: &str, format: Format) -> Result<Map<String, Value>, FrontMatterE
     }
 }
 
-/// Types a merged map. The title check lives here so a title supplied only by a folder's `_dir.toml` counts.
+/// Types a merged map, returning its first problem: a field of the wrong type before a missing title. With several bad
+/// fields the first follows the field order of [`from_value_all`], where 0.8.0 followed the order of the keys in the
+/// file. [`from_value_all`] returns every problem.
 pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, FrontMatterError> {
+    from_value_all(value).map_err(first_problem)
+}
+
+/// The problem [`from_value`] and [`parse`] return: the first field of the wrong type, else the only other problem.
+fn first_problem(mut errors: Vec<FrontMatterError>) -> FrontMatterError {
+    let at = errors
+        .iter()
+        .position(|e| matches!(e, FrontMatterError::Invalid(_)))
+        .unwrap_or(0);
+    errors.swap_remove(at)
+}
+
+/// Types a merged map, returning every field of the wrong type and a missing title, each as its own error. The title
+/// check lives here so a title supplied only by a folder's `_dir.toml` counts. Fields are typed, and their errors
+/// listed, in the order `title`, `draft`, `description`, `date`, `layout`, `weight`, `slug`, `address`, with a
+/// missing title in the place of `title`. A key that isn't one of these is kept in `extra` and is never an error.
+pub fn from_value_all(value: Map<String, Value>) -> Result<FrontMatter, Vec<FrontMatterError>> {
     let raw: RawFrontMatter = serde_json::from_value(Value::Object(value))
-        .map_err(|e| FrontMatterError::Invalid(e.to_string()))?;
-    Ok(FrontMatter {
-        title: raw
-            .title
-            .filter(|t| !t.trim().is_empty())
-            .ok_or(FrontMatterError::MissingTitle)?,
-        draft: raw.draft,
-        description: raw.description,
-        date: raw.date,
-        layout: raw.layout,
-        weight: raw.weight,
-        slug: raw.slug.map(String::into_boxed_str),
-        address: raw.address.map(String::into_boxed_str),
+        .map_err(|e| vec![FrontMatterError::Invalid(e.to_string())])?;
+    let mut errors = Vec::new();
+    let title = match raw.title.0 {
+        Ok(Some(t)) if !t.trim().is_empty() => t,
+        Ok(_) => {
+            errors.push(FrontMatterError::MissingTitle);
+            String::new()
+        }
+        Err(e) => {
+            errors.push(FrontMatterError::Invalid(e));
+            String::new()
+        }
+    };
+    let front_matter = FrontMatter {
+        title,
+        draft: raw.draft.take(&mut errors),
+        description: raw.description.take(&mut errors),
+        date: raw.date.take(&mut errors),
+        layout: raw.layout.take(&mut errors),
+        weight: raw.weight.take(&mut errors),
+        slug: raw.slug.take(&mut errors).map(String::into_boxed_str),
+        address: raw.address.take(&mut errors).map(String::into_boxed_str),
         extra: shared_extra(raw.extra),
-    })
+    };
+    if errors.is_empty() {
+        Ok(front_matter)
+    } else {
+        Err(errors)
+    }
 }
 
 /// `extra` behind an `Arc`, sharing one empty map among every page that has no other fields.
@@ -601,6 +690,103 @@ mod review_fixes {
         assert!(matches!(
             parse("---\ntitle: \"  \"\n---\n"),
             Err(FrontMatterError::MissingTitle)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod all_problems {
+    use super::*;
+    use serde_json::json;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn shown(errors: Vec<FrontMatterError>) -> Vec<String> {
+        errors.iter().map(ToString::to_string).collect()
+    }
+
+    const BAD_DRAFT: &str =
+        "invalid front matter: invalid type: string \"maybe\", expected a boolean";
+    const BAD_WEIGHT: &str = "invalid front matter: invalid type: string \"heavy\", expected i64";
+
+    #[test]
+    fn parse_all_returns_each_problem() {
+        assert!(matches!(
+            parse_all("Intro\n\n---\ntitle: x\n---\n").unwrap_err()[..],
+            [FrontMatterError::Missing]
+        ));
+        assert!(matches!(
+            parse_all("---\ntitle: Hi\n").unwrap_err()[..],
+            [FrontMatterError::Unterminated { delimiter: "---" }]
+        ));
+        assert!(matches!(
+            parse_all("---\ntitle: [\n---\n").unwrap_err()[..],
+            [FrontMatterError::Yaml(_)]
+        ));
+        assert!(matches!(
+            parse_all("---\ndraft: true\n---\n").unwrap_err()[..],
+            [FrontMatterError::MissingTitle]
+        ));
+        assert!(matches!(
+            parse_all("---\ntitle: \"  \"\n---\n").unwrap_err()[..],
+            [FrontMatterError::MissingTitle]
+        ));
+        assert_eq!(
+            shown(parse_all("+++\nweight = \"heavy\"\ndraft = \"maybe\"\n+++\n").unwrap_err()),
+            ["`title` is required", BAD_DRAFT, BAD_WEIGHT],
+        );
+        assert_eq!(
+            parse_all("---\ntitle: Hi\n---\n")
+                .unwrap()
+                .front_matter
+                .title,
+            "Hi"
+        );
+    }
+
+    #[test]
+    fn from_value_all_lists_problems_in_field_order() {
+        // `tags` isn't a typed field, so it lands in `extra` and adds no error beside the bad ones.
+        let errors = from_value_all(map(
+            json!({"weight": "heavy", "tags": "x", "draft": "maybe"}),
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            errors[..],
+            [
+                FrontMatterError::MissingTitle,
+                FrontMatterError::Invalid(_),
+                FrontMatterError::Invalid(_),
+            ]
+        ));
+        assert_eq!(
+            shown(errors),
+            ["`title` is required", BAD_DRAFT, BAD_WEIGHT]
+        );
+        assert!(matches!(
+            from_value_all(map(json!({"title": 5}))).unwrap_err()[..],
+            [FrontMatterError::Invalid(_)]
+        ));
+        let fm = from_value_all(map(json!({"title": "Hi", "draft": true, "tags": "x"}))).unwrap();
+        assert!(fm.draft);
+        assert_eq!(*fm.extra, map(json!({"tags": "x"})));
+    }
+
+    #[test]
+    fn the_wrappers_return_a_bad_field_before_a_missing_title() {
+        let bad = || map(json!({"weight": "heavy", "draft": "maybe"}));
+        assert_eq!(from_value(bad()).unwrap_err().to_string(), BAD_DRAFT);
+        assert_eq!(
+            parse("---\nweight: heavy\ndraft: maybe\n---\n")
+                .unwrap_err()
+                .to_string(),
+            BAD_DRAFT,
+        );
+        assert!(matches!(
+            from_value(map(json!({"title": " ", "weight": "heavy"}))),
+            Err(FrontMatterError::Invalid(_))
         ));
     }
 }

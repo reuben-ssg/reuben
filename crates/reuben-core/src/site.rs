@@ -3970,10 +3970,10 @@ fn load_page_from(
             let mut errors = rules.err().unwrap_or_default();
             errors.extend(modules.err().unwrap_or_default());
             let from_defaults = match routed {
-                Err(RouteFailure::FrontMatter(e, generate)) => {
+                Err(RouteFailure::FrontMatter(front_matter, generate)) => {
                     // The `generate` table is the file's own, so its problems don't depend on folder defaults.
                     errors.extend(generate);
-                    vec![*e]
+                    front_matter
                 }
                 _ => Vec::new(),
             };
@@ -4041,7 +4041,7 @@ pub(crate) struct Routed {
 /// Why a page couldn't be routed: its merged front matter doesn't type, with any problems with the file's own
 /// `generate` and `paginate` tables, or placing it failed.
 pub(crate) enum RouteFailure {
-    FrontMatter(Box<Error>, Vec<Error>),
+    FrontMatter(Vec<Error>, Vec<Error>),
     Place(Vec<Error>),
 }
 
@@ -4097,11 +4097,11 @@ pub(crate) fn route_page(
         generate.map(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
     let paginate =
         paginate.and_then(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
-    let mut front_matter = match frontmatter::from_value(merged.value) {
+    let mut front_matter = match frontmatter::from_value_all(merged.value) {
         Ok(front_matter) => front_matter,
-        Err(e) => {
+        Err(errors) => {
             return Err(RouteFailure::FrontMatter(
-                Box::new(Error::new(path, e)),
+                errors.into_iter().map(|e| Error::new(path, e)).collect(),
                 table_errors,
             ));
         }
@@ -4808,7 +4808,7 @@ fn page_rules(
         let Some(table) = layer.get("a11y") else {
             continue;
         };
-        match serde_json::from_value::<PageA11y>(table.clone()) {
+        match frontmatter::type_table::<PageA11y>(table, &[]) {
             Ok(parsed) => {
                 let (next, unknown) = check::switch_off(rules, &parsed.disable);
                 rules = next;
@@ -4818,10 +4818,12 @@ fn page_rules(
                         .map(|id| Error::new(*file, ErrorKind::UnknownRule(id))),
                 );
             }
-            Err(e) => errors.push(Error::new(
-                *file,
-                ErrorKind::Config(format!("`a11y` front matter: {e}")),
-            )),
+            Err(problems) => errors.extend(problems.into_iter().map(|e| {
+                Error::new(
+                    *file,
+                    ErrorKind::Config(format!("`a11y` front matter: {e}")),
+                )
+            })),
         }
     }
     if errors.is_empty() {
@@ -4927,7 +4929,7 @@ mod tests {
             },
             from_static: true,
             source: PathBuf::from("/s/static/side.css"),
-            front_matter: frontmatter::from_value(
+            front_matter: frontmatter::from_value_all(
                 serde_json::json!({"title": "T"})
                     .as_object()
                     .unwrap()
