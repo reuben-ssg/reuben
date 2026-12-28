@@ -3137,6 +3137,8 @@ fn frozen_patterns(
                 None
             }
         };
+        // A frozen form already in the list redirects every page the pattern did, from the same addresses, so the
+        // pattern can stay: what it makes at the new place is checked with every other address after the move.
         if list.contains(&frozen) {
             return;
         }
