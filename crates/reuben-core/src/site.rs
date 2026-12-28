@@ -1607,6 +1607,13 @@ impl Site {
             None => (None, None),
         };
         let mut m = Merged::new(self, errors, &drafts, stage.is_some(), kept);
+        // At most one per Markdown page, so the list never grows by doubling.
+        m.page_ids.reserve_exact(
+            pages
+                .iter()
+                .filter(|p| p.kind == PageKind::Markdown)
+                .count(),
+        );
         let statics = self.static_sources(opts.drafts);
         let mut static_copied = 0;
         // The output names that carry a content hash.
@@ -1757,7 +1764,7 @@ impl Site {
             mut output,
             mut errors,
             partial_pages,
-            entries,
+            mut entries,
             page_ids,
             unscanned,
             mut extras,
@@ -1980,7 +1987,7 @@ impl Site {
             }
         }
         // Unlike `link-target`, this runs on a failed build too: a target that didn't render is skipped, not blamed.
-        let anchor_findings: Vec<Vec<Finding>> = entries
+        let mut anchor_findings: Vec<Vec<Finding>> = entries
             .iter()
             .map(|e| {
                 let mut found = Vec::new();
@@ -2071,10 +2078,20 @@ impl Site {
                 _ => Vec::new(),
             }
         };
-        let run = |own: &[Finding], anchors: &[Finding], unbuilt: Vec<Finding>| -> Vec<Finding> {
-            let mut run = Vec::with_capacity(own.len() + anchors.len() + unbuilt.len());
-            run.extend_from_slice(own);
-            run.extend_from_slice(anchors);
+        // A page's own findings, moved out when nothing else holds them, as in a plain build, and copied when a
+        // session keeps them for the next render. The entry stays `Some`, so it still counts as rendered.
+        let take_own = |e: &mut Entry| -> Vec<Finding> {
+            match &mut e.findings {
+                Some(own) => match Arc::get_mut(own) {
+                    Some(own) => std::mem::take(own),
+                    None => own.to_vec(),
+                },
+                None => Vec::new(),
+            }
+        };
+        let run = |mut run: Vec<Finding>, anchors: Vec<Finding>, unbuilt: Vec<Finding>| {
+            run.reserve_exact(anchors.len() + unbuilt.len());
+            run.extend(anchors);
             run.extend(unbuilt);
             check::sort(&mut run);
             run
@@ -2137,9 +2154,10 @@ impl Site {
                     worked = respliced.len();
                 }
                 for i in respliced {
+                    let own = take_own(&mut entries[i]);
+                    let anchors = std::mem::take(&mut anchor_findings[i]);
                     let e = &entries[i];
-                    let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
-                    let fresh = run(own, &anchor_findings[i], unbuilt(e));
+                    let fresh = run(own, anchors, unbuilt(e));
                     let key = e.page.key();
                     let start = list.partition_point(|f| f.page() < key);
                     let len = list[start..].partition_point(|f| f.page() == key);
@@ -2148,11 +2166,19 @@ impl Site {
                 (list, last.pages, last.keys)
             }
             _ => {
-                let mut list = Vec::new();
-                for &i in &order {
-                    let e = &entries[i];
-                    let own = e.findings.as_deref().map_or(&[][..], Vec::as_slice);
-                    list.extend(run(own, &anchor_findings[i], unbuilt(e)));
+                // The link findings are gathered first, so the list is allocated once at its full length and each
+                // page's run is moved into it in turn.
+                let link_findings: Vec<Vec<Finding>> =
+                    order.iter().map(|&i| unbuilt(&entries[i])).collect();
+                let len = order.iter().zip(&link_findings).map(|(&i, links)| {
+                    let own = entries[i].findings.as_ref().map_or(0, |own| own.len());
+                    own + anchor_findings[i].len() + links.len()
+                });
+                let mut list = Vec::with_capacity(len.sum());
+                for (&i, links) in order.iter().zip(link_findings) {
+                    let own = take_own(&mut entries[i]);
+                    let anchors = std::mem::take(&mut anchor_findings[i]);
+                    list.extend(run(own, anchors, links));
                 }
                 let (merged, keys) = match session {
                     Some(_) if check_links => (

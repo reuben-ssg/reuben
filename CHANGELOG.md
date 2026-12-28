@@ -96,6 +96,7 @@ Calling a method that changes the value it's called on, as in `data.tags.push(x)
 ### Performance
 
 Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+A build that reports many accessibility or link warnings holds less memory at its end, since each warning takes less room and a plain build keeps it once rather than twice.
 
 ### Fixed
 
@@ -130,7 +131,7 @@ A bit field of a negative integer, as in `x[0..4]`, reads that integer's bits.
 `site::Page` gains `generator`, the file's `generate` table as a `frontmatter::GenerateSpec`, whose `from` is a `frontmatter::Source`; `frontmatter::read_generate` types the table, and `error::ErrorKind` gains a `Generate` variant (breaking for exhaustive matches).
 `site::Page`'s new `instance` and `generator` fields mean its struct literals no longer compile.
 `site::Site::pages` holds each generated page right after its file, in slug order.
-`frontmatter::FrontMatter::extra` is an `Arc<Map<String, Value>>`, shared by the pages made from one file (breaking).
+`frontmatter::FrontMatter::extra` is an `Arc<Map<String, Value>>`, shared by the pages made from one file, and by every page with no other fields (breaking).
 `ErrorKind::OutputCollision`, `OutputFolderCollision`, `RedirectConflict`, `RedirectFolderConflict`, `RedirectOverPage` and `RedirectOverOtherForm` name the other pages as `PageKey`s, not paths (breaking), `Error::on_page` makes an error on a page by its key, and `PageKeyRef::of_file` is the key of a file's own page.
 `data::SiteData` gains `failed`, the keys of each data file that failed to load, so struct literals no longer compile.
 `frontmatter::Source` implements `Display` as written.
@@ -142,6 +143,7 @@ A bit field of a negative integer, as in `x[0..4]`, reads that integer's bits.
 `links::Generator` is such a file as a link sees it.
 `site::InstanceId` tells apart the pages built from one source: `Item`, by the slug of the page's item, or `Page`, by its number from 2 for a file split into numbered pages, where page 1 is the file's own page and numbered pages sort by number.
 `PageKey::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` and `check::Finding::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`.
+`check::Finding::include` is an `Option<Box<Origin>>` (breaking).
 `check::Finding::item` reads a finding's `instance` as an `InstanceRef`, and `check::boxed_instance` makes one from an `InstanceRef`.
 `error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form.
 `site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.

@@ -28,8 +28,9 @@ pub struct Finding {
     #[serde(with = "crate::incremental::cache::rule_name")]
     pub rule: Rule,
     pub message: String,
-    /// The include line that wrote the offending HTML, when it came from an include.
-    pub include: Option<Origin>,
+    /// The include line that wrote the offending HTML, when it came from an include. Boxed, since few findings have
+    /// one.
+    pub include: Option<Box<Origin>>,
     /// The output file and the line in it, for findings from the HTML pass.
     pub built: Option<(PathBuf, usize)>,
 }
@@ -193,7 +194,7 @@ pub fn tree_pass(
             location: Some(f.at.span),
             rule: f.rule,
             message: f.message,
-            include: f.at.include,
+            include: f.at.include.map(Box::new),
             built: None,
         })
         .collect();
@@ -883,9 +884,11 @@ mod tests {
                     },
                     rule: rules[next(3)],
                     message: ["x", "y"][next(2)].into(),
-                    include: (next(3) == 0).then(|| Origin {
-                        file: "i.md".into(),
-                        line: next(2),
+                    include: (next(3) == 0).then(|| {
+                        Box::new(Origin {
+                            file: "i.md".into(),
+                            line: next(2),
+                        })
                     }),
                     built: (next(2) == 0).then(|| (PathBuf::from("a.html"), next(3))),
                 })
@@ -998,11 +1001,10 @@ mod tests {
         assert_eq!(order, [None, page(2), page(10)]);
     }
 
-    /// A build keeps a finding for every problem on every page, and `serve` keeps them between rebuilds, so a page
-    /// that isn't one of several pages built from its source pays a pointer for the item, not the item. The other
-    /// fields take 137 bytes, which round up to 144; the pointer makes 145, which round up to 152.
+    /// A build keeps a finding for every problem on every page, and `serve` keeps them between rebuilds, so the
+    /// fields most findings leave empty, the item and the include, each cost a pointer rather than their contents.
     #[test]
-    fn a_finding_holds_its_item_behind_one_pointer() {
-        assert_eq!(std::mem::size_of::<Finding>(), 152);
+    fn a_finding_holds_its_item_and_include_behind_a_pointer_each() {
+        assert_eq!(std::mem::size_of::<Finding>(), 128);
     }
 }
