@@ -19,8 +19,8 @@
 //! A render given up on leaves nothing behind: what it recorded for the incremental build, the asset misses and
 //! printed lines of its own code, the pages it named as callers of failed includes and the failed modules it
 //! reached are dropped.
-//! What an include it rendered for the first time printed or missed is kept, as that include's render is cached
-//! and isn't run again.
+//! What an include it rendered for the first time printed, missed or reached is kept, as that include's render is
+//! cached and isn't run again.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,13 +36,16 @@ thread_local! {
     static RACED: Cell<bool> = const { Cell::new(false) };
     /// The innermost attempt renders with copies of the shared values.
     static COPIES: Cell<bool> = const { Cell::new(false) };
-    /// What undoes each mark a running attempt left on state outside it, oldest first.
-    static UNDO: RefCell<Vec<Box<dyn FnOnce()>>> = RefCell::new(Vec::new());
+    /// What undoes each mark a running attempt left on state outside it, oldest first, each with whether it's kept if
+    /// an enclosing attempt is given up.
+    static UNDO: RefCell<Vec<(Undo, bool)>> = RefCell::new(Vec::new());
     /// The lines printed while an attempt runs, each with whether it's kept if an enclosing attempt is given up.
     static PRINTS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
     /// The copies of each constant of the renders running again.
     static COPIED: RefCell<Vec<Copies>> = const { RefCell::new(Vec::new()) };
 }
+
+type Undo = Box<dyn FnOnce()>;
 
 /// How many renders ran again after a data race, and how many started on copies because their code can race, in
 /// this process, for tests that check which renders use copies.
@@ -295,7 +298,7 @@ pub(super) fn copies() -> bool {
 /// Keeps `undo` to run if the running attempt, or one enclosing it, is given up. Outside an attempt it's dropped.
 pub(crate) fn on_give_up(undo: impl FnOnce() + 'static) {
     if DEPTH.with(Cell::get) > 0 {
-        UNDO.with(|u| u.borrow_mut().push(Box::new(undo)));
+        UNDO.with(|u| u.borrow_mut().push((Box::new(undo), false)));
     }
 }
 
@@ -346,10 +349,17 @@ impl Attempt {
             d.get() == 0
         });
         if keep {
-            // The marks stay for an enclosing attempt to undo; with none they're for good.
+            // With no enclosing attempt the marks are for good. Otherwise they stay, but one given up keeps them as it
+            // keeps the lines and misses: a kept attempt is an include's, whose render is cached, so a render again
+            // of the enclosing one doesn't make them again.
             if outermost {
                 UNDO.with(|u| u.borrow_mut().truncate(self.undo));
             }
+            UNDO.with(|u| {
+                u.borrow_mut()[self.undo..]
+                    .iter_mut()
+                    .for_each(|e| e.1 = true)
+            });
             PRINTS.with(|p| {
                 p.borrow_mut()[self.prints..]
                     .iter_mut()
@@ -362,7 +372,15 @@ impl Attempt {
             });
         } else {
             let undo = UNDO.with(|u| u.borrow_mut().split_off(self.undo));
-            undo.into_iter().rev().for_each(|f| f());
+            let mut kept = Vec::new();
+            for (f, keep) in undo.into_iter().rev() {
+                if keep {
+                    kept.push((f, keep));
+                } else {
+                    f();
+                }
+            }
+            UNDO.with(|u| u.borrow_mut().extend(kept.into_iter().rev()));
             PRINTS.with(|p| retain_kept(&mut p.borrow_mut(), self.prints));
             super::ASSET_MISSES.with(|m| retain_kept(&mut m.borrow_mut(), self.misses));
         }
@@ -418,16 +436,18 @@ mod tests {
         let mut top = Attempt::start(false);
         let mut outer = Attempt::start(false);
         print("page".into());
-        let mut inner = Attempt::start(false);
-        print("include".into());
         let undone = std::rc::Rc::new(Cell::new(0));
         let u = undone.clone();
         on_give_up(move || u.set(u.get() + 1));
+        let mut inner = Attempt::start(false);
+        print("include".into());
+        let u = undone.clone();
+        on_give_up(move || u.set(u.get() + 10));
         inner.end(true);
         assert_eq!(undone.get(), 0);
         print("page again".into());
         outer.end(false);
-        assert_eq!(undone.get(), 1);
+        assert_eq!(undone.get(), 1, "only the page's own mark is undone");
         let held: Vec<_> = PRINTS.with(|p| p.borrow().clone());
         assert_eq!(held, [("include".to_string(), true)]);
         top.end(true);

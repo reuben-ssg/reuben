@@ -171,3 +171,40 @@ fn a_race_across_blocks_renders_after_running_again() {
         assert_eq!(added.retries, 1, "{jobs:?}");
     }
 }
+
+/// A page that runs into a race after an include it rendered first reached a failed module still reports the
+/// module's error, though the include comes from its cache when the page renders again.
+#[test]
+fn a_failed_module_an_include_reached_before_a_race_is_reported() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = site(&[
+        ("includes/m.rhai", "fn f() { 1 }\nnope();\n"),
+        ("includes/x.md", "{{ import \"./m\" as m; m::f() }}\n"),
+        (
+            "content/index.md",
+            &page(
+                "{{ include(\"x.md\") }}\n\n{% let f = |t| data.team.lead + t; %}\n\n{{ data.team.tags.map(f) }}\n",
+            ),
+        ),
+    ]);
+    for jobs in [Some(1), Some(3), None] {
+        let site = Site::load(tmp.path()).unwrap();
+        let errors = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs,
+            })
+            .map(|_| ())
+            .unwrap_err()
+            .errors;
+        let found: Vec<_> = errors
+            .iter()
+            .map(|e| format!("{}: {}", e.path.display(), e.kind))
+            .collect();
+        assert_eq!(found.len(), 1, "{jobs:?}: {found:#?}");
+        assert!(
+            found[0].contains("m.rhai") && found[0].contains("nope"),
+            "{jobs:?}: {found:#?}"
+        );
+    }
+}
