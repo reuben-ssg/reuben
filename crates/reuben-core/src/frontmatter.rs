@@ -26,18 +26,26 @@ pub struct FrontMatter {
     pub extra: Arc<Map<String, Value>>,
 }
 
+/// Each field Reuben types is a [`Field`], so one bad field doesn't hide another, and every one is reported.
 /// `title` is optional here only so a missing title can get its own error instead of a generic one.
 #[derive(Deserialize)]
 struct RawFrontMatter {
-    title: Option<String>,
     #[serde(default)]
-    draft: bool,
-    description: Option<String>,
-    date: Option<String>,
-    layout: Option<String>,
-    weight: Option<i64>,
-    slug: Option<String>,
-    address: Option<String>,
+    title: Field<Option<String>>,
+    #[serde(default)]
+    draft: Field<bool>,
+    #[serde(default)]
+    description: Field<Option<String>>,
+    #[serde(default)]
+    date: Field<Option<String>>,
+    #[serde(default)]
+    layout: Field<Option<String>>,
+    #[serde(default)]
+    weight: Field<Option<i64>>,
+    #[serde(default)]
+    slug: Field<Option<String>>,
+    #[serde(default)]
+    address: Field<Option<String>>,
     /// Binds the page's modules, so it is kept out of `extra`. The site reads it before typing the front matter.
     #[serde(default, rename = "modules")]
     _modules: Option<serde::de::IgnoredAny>,
@@ -54,6 +62,35 @@ struct RawFrontMatter {
     _paginate: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+/// A front matter field typed on its own: a value of the wrong type is kept as its error, with the message serde gives
+/// for it, while the rest of the front matter is still typed. Valid front matter is read in the one pass as before.
+struct Field<T>(Result<T, String>);
+
+impl<T: Default> Default for Field<T> {
+    fn default() -> Self {
+        Self(Ok(T::default()))
+    }
+}
+
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Field<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        Ok(Self(
+            serde_json::from_value(value).map_err(|e| e.to_string()),
+        ))
+    }
+}
+
+impl<T: Default> Field<T> {
+    /// The value, or a default with its error added to `errors`.
+    fn take(self, errors: &mut Vec<FrontMatterError>) -> T {
+        self.0.unwrap_or_else(|e| {
+            errors.push(FrontMatterError::Invalid(e));
+            T::default()
+        })
+    }
 }
 
 /// A page's `generate` table: the list to make one page per item of, and how each item's page is placed and named.
@@ -283,8 +320,9 @@ pub struct RawParsed<'a> {
     pub body_line: usize,
 }
 
-pub fn parse(src: &str) -> Result<Parsed<'_>, FrontMatterError> {
-    let raw = parse_raw(src)?;
+/// Reads and types a file's front matter, returning every problem with it.
+pub fn parse(src: &str) -> Result<Parsed<'_>, Vec<FrontMatterError>> {
+    let raw = parse_raw(src).map_err(|e| vec![e])?;
     Ok(Parsed {
         front_matter: from_value(raw.value)?,
         body: raw.body,
@@ -374,24 +412,39 @@ fn to_map(text: &str, format: Format) -> Result<Map<String, Value>, FrontMatterE
     }
 }
 
-/// Types a merged map. The title check lives here so a title supplied only by a folder's `_dir.toml` counts.
-pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, FrontMatterError> {
+/// Types a merged map, returning every field of the wrong type and a missing title, each as its own error. The title
+/// check lives here so a title supplied only by a folder's `_dir.toml` counts.
+pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, Vec<FrontMatterError>> {
     let raw: RawFrontMatter = serde_json::from_value(Value::Object(value))
-        .map_err(|e| FrontMatterError::Invalid(e.to_string()))?;
-    Ok(FrontMatter {
-        title: raw
-            .title
-            .filter(|t| !t.trim().is_empty())
-            .ok_or(FrontMatterError::MissingTitle)?,
-        draft: raw.draft,
-        description: raw.description,
-        date: raw.date,
-        layout: raw.layout,
-        weight: raw.weight,
-        slug: raw.slug.map(String::into_boxed_str),
-        address: raw.address.map(String::into_boxed_str),
+        .map_err(|e| vec![FrontMatterError::Invalid(e.to_string())])?;
+    let mut errors = Vec::new();
+    let title = match raw.title.0 {
+        Ok(Some(t)) if !t.trim().is_empty() => t,
+        Ok(_) => {
+            errors.push(FrontMatterError::MissingTitle);
+            String::new()
+        }
+        Err(e) => {
+            errors.push(FrontMatterError::Invalid(e));
+            String::new()
+        }
+    };
+    let front_matter = FrontMatter {
+        title,
+        draft: raw.draft.take(&mut errors),
+        description: raw.description.take(&mut errors),
+        date: raw.date.take(&mut errors),
+        layout: raw.layout.take(&mut errors),
+        weight: raw.weight.take(&mut errors),
+        slug: raw.slug.take(&mut errors).map(String::into_boxed_str),
+        address: raw.address.take(&mut errors).map(String::into_boxed_str),
         extra: shared_extra(raw.extra),
-    })
+    };
+    if errors.is_empty() {
+        Ok(front_matter)
+    } else {
+        Err(errors)
+    }
 }
 
 /// `extra` behind an `Arc`, sharing one empty map among every page that has no other fields.
@@ -435,32 +488,32 @@ mod tests {
     #[test]
     fn later_thematic_break_is_not_front_matter() {
         assert!(matches!(
-            parse("Intro\n\n---\ntitle: x\n---\n"),
-            Err(FrontMatterError::Missing)
+            parse("Intro\n\n---\ntitle: x\n---\n").unwrap_err()[..],
+            [FrontMatterError::Missing]
         ));
     }
 
     #[test]
     fn unterminated() {
         assert!(matches!(
-            parse("---\ntitle: Hi\n"),
-            Err(FrontMatterError::Unterminated { delimiter: "---" })
+            parse("---\ntitle: Hi\n").unwrap_err()[..],
+            [FrontMatterError::Unterminated { delimiter: "---" }]
         ));
     }
 
     #[test]
     fn missing_title() {
         assert!(matches!(
-            parse("---\ndraft: true\n---\n"),
-            Err(FrontMatterError::MissingTitle)
+            parse("---\ndraft: true\n---\n").unwrap_err()[..],
+            [FrontMatterError::MissingTitle]
         ));
     }
 
     #[test]
     fn bad_yaml_is_an_error_not_a_panic() {
         assert!(matches!(
-            parse("---\ntitle: [\n---\n"),
-            Err(FrontMatterError::Yaml(_))
+            parse("---\ntitle: [\n---\n").unwrap_err()[..],
+            [FrontMatterError::Yaml(_)]
         ));
     }
 }
@@ -490,8 +543,8 @@ mod raw_tests {
     fn from_value_requires_a_title() {
         let map = |v: Value| v.as_object().unwrap().clone();
         assert!(matches!(
-            from_value(map(json!({"draft": true}))),
-            Err(FrontMatterError::MissingTitle)
+            from_value(map(json!({"draft": true}))).unwrap_err()[..],
+            [FrontMatterError::MissingTitle]
         ));
         let fm = from_value(map(json!({"title": "Hi"}))).unwrap();
         assert_eq!(fm.title, "Hi");
@@ -599,7 +652,10 @@ mod raw_tests {
     #[test]
     fn from_value_rejects_wrong_types() {
         let map = json!({"title": 5}).as_object().unwrap().clone();
-        assert!(matches!(from_value(map), Err(FrontMatterError::Invalid(_))));
+        assert!(matches!(
+            from_value(map).unwrap_err()[..],
+            [FrontMatterError::Invalid(_)]
+        ));
     }
 }
 
@@ -610,8 +666,8 @@ mod review_fixes {
     #[test]
     fn blank_title_is_missing() {
         assert!(matches!(
-            parse("---\ntitle: \"  \"\n---\n"),
-            Err(FrontMatterError::MissingTitle)
+            parse("---\ntitle: \"  \"\n---\n").unwrap_err()[..],
+            [FrontMatterError::MissingTitle]
         ));
     }
 }

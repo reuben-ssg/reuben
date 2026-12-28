@@ -23,8 +23,8 @@ fn build(tmp: &TempDir) -> Result<(), Failure> {
         .map(|_| ())
 }
 
-/// Each error as `<path under the site>[ (item "<slug>")]: <message>`, sorted, so the test doesn't depend on the order
-/// files load in.
+/// Each error as `<path under the site>[ (item "<slug>")]: <message>`, sorted, so the test depends neither on the order
+/// files load in nor on the order a file's errors come in.
 fn errors(tmp: &TempDir) -> Vec<String> {
     let failure = build(tmp).unwrap_err();
     let mut shown: Vec<String> = failure.errors.iter().map(|e| show(tmp, e)).collect();
@@ -42,8 +42,16 @@ const BAD_DISABLE: &str =
     "config: `a11y` front matter: invalid type: string \"image-alt\", expected a sequence";
 const UNKNOWN_KEY: &str =
     "config: `a11y` front matter: unknown field `unknown`, expected `disable`";
+const BAD_DRAFT: &str =
+    "front matter: invalid front matter: invalid type: string \"maybe\", expected a boolean";
 const BAD_WEIGHT: &str =
     "front matter: invalid front matter: invalid type: string \"heavy\", expected i64";
+const NO_TITLE: &str = "front matter: `title` is required";
+
+fn sorted<const N: usize>(mut errors: [String; N]) -> [String; N] {
+    errors.sort();
+    errors
+}
 
 fn on(path: &str, message: &str) -> String {
     format!("{path}: {message}")
@@ -63,12 +71,96 @@ fn every_error_in_an_a11y_table_is_reported() {
     ]);
     assert_eq!(
         errors(&tmp),
-        [
+        sorted([
             on("content/a.md", BAD_DISABLE),
             on("content/a.md", UNKNOWN_KEY),
             on("content/b.md", BAD_DISABLE),
             on("content/b.md", UNKNOWN_KEY),
-        ]
+        ])
+    );
+}
+
+#[test]
+fn every_bad_field_of_a_page_is_reported() {
+    let tmp = site_of(&[
+        (
+            "content/a.md",
+            "---\ntitle: Post\ndraft: maybe\nweight: heavy\n---\nA\n",
+        ),
+        (
+            "content/b.md",
+            "+++\ntitle = \"Post\"\ndraft = \"maybe\"\nweight = \"heavy\"\n+++\nB\n",
+        ),
+    ]);
+    assert_eq!(
+        errors(&tmp),
+        sorted([
+            on("content/a.md", BAD_DRAFT),
+            on("content/a.md", BAD_WEIGHT),
+            on("content/b.md", BAD_DRAFT),
+            on("content/b.md", BAD_WEIGHT),
+        ])
+    );
+}
+
+#[test]
+fn a_missing_title_is_reported_beside_a_bad_field() {
+    let tmp = site_of(&[
+        ("content/a.md", "---\ndraft: maybe\n---\nA\n"),
+        ("content/b.md", "+++\nweight = \"heavy\"\n+++\nB\n"),
+    ]);
+    assert_eq!(
+        errors(&tmp),
+        sorted([
+            on("content/a.md", BAD_DRAFT),
+            on("content/a.md", NO_TITLE),
+            on("content/b.md", BAD_WEIGHT),
+            on("content/b.md", NO_TITLE),
+        ])
+    );
+}
+
+#[test]
+fn every_front_matter_error_in_a_site_is_reported_on_its_file() {
+    let tmp = site_of(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\n\n[bob]\nname = \"Bob\"\n",
+        ),
+        (
+            "content/a.md",
+            "---\ntitle: A\ndraft: maybe\nweight: heavy\na11y:\n  disable: image-alt\n  unknown: true\n---\nA\n",
+        ),
+        ("content/b.md", "+++\ndraft = \"maybe\"\n+++\nB\n"),
+        // A value from the folder defaults is reported on the page it makes bad, beside the page's own.
+        ("content/blog/_dir.toml", "weight = \"heavy\"\n"),
+        ("content/blog/post.md", "---\ndraft: maybe\n---\nPost\n"),
+        // A `generate` file's errors are its own, not its pages'.
+        (
+            "content/team/member.md",
+            "---\ndraft: maybe\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  nope: 1\n---\nMember\n",
+        ),
+        ("content/ok.md", "---\ntitle: Ok\n---\nFine\n"),
+    ]);
+    assert_eq!(
+        errors(&tmp),
+        sorted([
+            on("content/a.md", BAD_DISABLE),
+            on("content/a.md", UNKNOWN_KEY),
+            on("content/a.md", BAD_DRAFT),
+            on("content/a.md", BAD_WEIGHT),
+            on("content/b.md", BAD_DRAFT),
+            on("content/b.md", NO_TITLE),
+            on("content/blog/post.md", BAD_DRAFT),
+            on("content/blog/post.md", BAD_WEIGHT),
+            on("content/blog/post.md", NO_TITLE),
+            on(
+                "content/team/member.md",
+                "`generate`: unknown field `nope`, expected one of `from`, `address`, `slug`, `title`, `date`, `prev_address`"
+            ),
+            on("content/team/member.md", BAD_DRAFT),
+            on("content/team/member.md", NO_TITLE),
+        ])
     );
 }
 
@@ -84,13 +176,13 @@ fn a_single_error_reads_as_before() {
     ]);
     assert_eq!(
         errors(&tmp),
-        [
+        sorted([
             on("content/a.md", BAD_WEIGHT),
             on("content/b.md", UNKNOWN_KEY),
             on(
                 "content/c.md",
                 "config: `a11y` front matter: invalid type: boolean `true`, expected struct PageA11y"
             ),
-        ]
+        ])
     );
 }

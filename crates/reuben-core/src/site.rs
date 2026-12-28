@@ -3970,10 +3970,10 @@ fn load_page_from(
             let mut errors = rules.err().unwrap_or_default();
             errors.extend(modules.err().unwrap_or_default());
             let from_defaults = match routed {
-                Err(RouteFailure::FrontMatter(e, generate)) => {
+                Err(RouteFailure::FrontMatter(front_matter, generate)) => {
                     // The `generate` table is the file's own, so its problems don't depend on folder defaults.
                     errors.extend(generate);
-                    vec![*e]
+                    front_matter
                 }
                 _ => Vec::new(),
             };
@@ -4041,7 +4041,7 @@ pub(crate) struct Routed {
 /// Why a page couldn't be routed: its merged front matter doesn't type, with any problems with the file's own
 /// `generate` and `paginate` tables, or placing it failed.
 pub(crate) enum RouteFailure {
-    FrontMatter(Box<Error>, Vec<Error>),
+    FrontMatter(Vec<Error>, Vec<Error>),
     Place(Vec<Error>),
 }
 
@@ -4099,9 +4099,9 @@ pub(crate) fn route_page(
         paginate.and_then(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
     let mut front_matter = match frontmatter::from_value(merged.value) {
         Ok(front_matter) => front_matter,
-        Err(e) => {
+        Err(errors) => {
             return Err(RouteFailure::FrontMatter(
-                Box::new(Error::new(path, e)),
+                errors.into_iter().map(|e| Error::new(path, e)).collect(),
                 table_errors,
             ));
         }
