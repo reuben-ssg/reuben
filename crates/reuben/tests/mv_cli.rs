@@ -254,3 +254,128 @@ fn only_the_path_outside_the_site_is_blamed() {
     assert!(stderr.contains("x.md"), "{stderr}");
     assert!(!stderr.contains("blog/a.md"), "{stderr}");
 }
+
+#[test]
+fn a_dry_run_lists_each_previous_address_pattern_and_alias() {
+    let tmp = site(&[
+        ("content/index.md", &fm("")),
+        ("content/team/about.md", &fm("")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /:path/:slug/\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/team",
+            "content/people",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/team -> content/people\n\
+         alias /team/about/ added to content/people/about.md\n\
+         previous address pattern /team/:slug/ added to content/people/member.md\n\
+         dry run: nothing was changed\n"
+    );
+    assert!(
+        !std::fs::read_to_string(tmp.path().join("content/team/member.md"))
+            .unwrap()
+            .contains("prev_address")
+    );
+}
+
+#[test]
+fn a_dry_run_lists_each_replaced_address_pattern() {
+    let tmp = site(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  prev_address:\n    - /:section/x/:slug/\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/team",
+            "content/people",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert_eq!(
+        stdout,
+        "moved content/team -> content/people\n\
+         content/team/member.md:7: /:section/x/:slug/ -> \"/team/x/:slug/\"\n\
+         previous address pattern /:section/x/:slug/ replaced by /team/x/:slug/ in content/people/member.md\n\
+         dry run: nothing was changed\n"
+    );
+}
+
+#[test]
+fn a_pattern_it_cant_replace_says_which_to_replace() {
+    let tmp = site(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  prev_address:\n    - >-\n      /:section/x/:slug/\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args(["mv", "content/team", "content/people", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .failure()
+        .code(1);
+    let (_, stderr) = output(&assert);
+    assert!(
+        stderr.contains(
+            "error: `content/team/member.md` can't take the previous address pattern `/team/x/:slug/`: \
+             `generate.prev_address` has items written over several lines; in `generate.prev_address`, replace \
+             `/:section/x/:slug/` with `/team/x/:slug/` by hand and run `mv` again\n"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_dry_run_notes_text_naming_a_generated_page_that_moves() {
+    let tmp = site(&[
+        ("content/index.md", &fm("See /team/alice/ now\n")),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: \"/:path/:slug/\"\n---\nmember\n",
+        ),
+        ("data/team.toml", "[alice]\nname = \"A\"\n"),
+    ]);
+    let assert = reuben()
+        .args([
+            "mv",
+            "content/team",
+            "content/people",
+            "--dry-run",
+            "--root",
+        ])
+        .arg(tmp.path())
+        .assert()
+        .success();
+    let (stdout, _) = output(&assert);
+    assert!(
+        stdout.contains(
+            "note: content/index.md:4: mentions `/team/alice/`, which moves to `/people/alice/`\n"
+        ),
+        "{stdout}"
+    );
+}

@@ -1,7 +1,7 @@
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_core::ErrorKind;
-use reuben_core::explain::{Entry, Explanation, Source};
+use reuben_core::explain::{Entry, Explanation, Made, MadeKind, MadePage, Source};
 use reuben_core::site::{LoadOptions, Site};
 
 fn site(files: &[(&str, &str)]) -> TempDir {
@@ -1023,4 +1023,656 @@ fn script_names_follow_what_blocks_get() {
             ex.entries
         );
     }
+}
+
+// ----- `generate` and `paginate` files and their pages -----
+
+const TEAM_DATA: (&str, &str) = (
+    "data/team.toml",
+    "[alice]\nname = \"Alice\"\n\n[bob]\nname = \"Bob\"\n",
+);
+
+const MEMBER: &str = "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n---\nmember\n";
+
+fn made(label: &str, url: &str) -> MadePage {
+    MadePage {
+        label: label.into(),
+        url: url.into(),
+        draft: false,
+    }
+}
+
+fn draft(label: &str, url: &str) -> MadePage {
+    MadePage {
+        draft: true,
+        ..made(label, url)
+    }
+}
+
+#[test]
+fn the_home_page_url_never_finds_a_generator() {
+    // `a/` sorts before `index.md`, and a generator's own route is empty.
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/a/member.md", MEMBER),
+        ("content/index.md", POST),
+    ]);
+    let ex = explain(&tmp, "/");
+    assert_eq!(ex.page, tmp.path().join("content/index.md"));
+    assert_eq!(ex.url, "/");
+    assert_eq!(ex.made, None);
+}
+
+#[test]
+fn a_generated_page_is_explained_by_its_url() {
+    let tmp = site(&[TEAM_DATA, ("content/team/member.md", MEMBER)]);
+    let ex = explain(&tmp, "/team/bob/");
+    assert_eq!(ex.page, tmp.path().join("content/team/member.md"));
+    assert_eq!(ex.url, "/team/bob/");
+    assert_eq!(ex.made, None);
+    assert_eq!(entry(&ex, "page.title").value, "\"Bob\"");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_generate_file_lists_its_pages_and_explains_the_first() {
+    let tmp = site(&[TEAM_DATA, ("content/team/member.md", MEMBER)]);
+    let ex = explain(&tmp, "content/team/member.md");
+    assert_eq!(
+        ex.made,
+        Some(Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            items: Some(2),
+            pages: vec![made("alice", "/team/alice/"), made("bob", "/team/bob/")],
+        })
+    );
+    assert_eq!(ex.page, tmp.path().join("content/team/member.md"));
+    assert_eq!(ex.url, "/team/alice/");
+    assert_eq!(entry(&ex, "page.title").value, "\"Alice\"");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_generate_file_with_no_items_is_explained_itself() {
+    let tmp = site(&[
+        ("data/team.toml", "# nobody yet\n"),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n---\n{{ item.name }}\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "team/member.md");
+    assert_eq!(
+        ex.made,
+        Some(Made {
+            kind: MadeKind::Generate,
+            from: "data.team".into(),
+            items: Some(0),
+            pages: Vec::new(),
+        })
+    );
+    assert_eq!(ex.url, "");
+    assert_eq!(entry(&ex, "page.title").value, "\"T\"");
+    // A generator is a pattern for pages, so it isn't rendered, and its body can't fail on the `item` it lacks.
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+fn blog(size: u32) -> Vec<(String, String)> {
+    let mut files = vec![(
+        "content/blog/index.md".to_string(),
+        format!(
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: {size}\n---\nlist\n"
+        ),
+    )];
+    for (n, date) in ["2026-01-01", "2026-01-02", "2026-01-03"]
+        .iter()
+        .enumerate()
+    {
+        files.push((
+            format!("content/blog/p{n}.md"),
+            format!("---\ntitle: P{n}\ndate: {date}\n---\nBody.\n"),
+        ));
+    }
+    files
+}
+
+fn site_owned(files: &[(String, String)]) -> TempDir {
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    site(&borrowed)
+}
+
+#[test]
+fn a_paginated_file_lists_its_pages_and_explains_page_1() {
+    let tmp = site_owned(&blog(1));
+    let ex = explain(&tmp, "content/blog/index.md");
+    assert_eq!(
+        ex.made,
+        Some(Made {
+            kind: MadeKind::Paginate,
+            from: "collections.blog".into(),
+            items: None,
+            pages: vec![
+                made("1", "/blog/"),
+                made("2", "/blog/page/2/"),
+                made("3", "/blog/page/3/"),
+            ],
+        })
+    );
+    assert_eq!(ex.url, "/blog/");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+
+    // By its URL, page 1 is just a page.
+    assert_eq!(explain(&tmp, "/blog/").made, None);
+}
+
+#[test]
+fn a_numbered_page_is_explained_by_its_url() {
+    let tmp = site_owned(&blog(1));
+    let ex = explain(&tmp, "/blog/page/2/");
+    assert_eq!(ex.page, tmp.path().join("content/blog/index.md"));
+    assert_eq!(ex.url, "/blog/page/2/");
+    assert_eq!(ex.made, None);
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn an_item_error_is_shown_only_for_its_own_page_or_its_file() {
+    let tmp = site(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\nn = 1\n\n[bob]\nname = \"Bob\"\nn = \"x\"\n\n[carol]\nn = 3\n",
+        ),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n---\n{{ item.n * 2 }}\n",
+        ),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    let shown = |ex: &Explanation| -> Vec<String> {
+        ex.errors
+            .iter()
+            .map(|e| format!("{}{}", reuben_core::error::Item::from(&e.instance), e.kind))
+            .collect()
+    };
+    let carol = |errors: &[String]| errors.iter().any(|e| e.contains("carol"));
+    let bob = |errors: &[String]| errors.iter().any(|e| e.contains("Function not found: *"));
+
+    // Carol has no `name`, so she has no page: her error is the file's, shown when the file is explained.
+    let file = shown(&site.explain("content/team/member.md").unwrap());
+    assert!(carol(&file), "{file:?}");
+    assert!(!bob(&file), "{file:?}");
+
+    let alice = shown(&site.explain("/team/alice/").unwrap());
+    assert!(alice.is_empty(), "{alice:?}");
+
+    // Bob's own page fails to render on his `n`.
+    let bobs = shown(&site.explain("/team/bob/").unwrap());
+    assert!(bob(&bobs), "{bobs:?}");
+    assert!(!carol(&bobs), "{bobs:?}");
+}
+
+#[test]
+fn a_draft_generated_page_is_explained_as_a_build_with_drafts_writes_it() {
+    let tmp = site(&[
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /team/:slug/\n---\n[{{ page.collection }}] {{ item.title }}\n",
+        ),
+        (
+            "content/team/lead.md",
+            "---\ntitle: Lead\ndraft: true\n---\nlead\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ndraft: true\n---\nA\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB\n"),
+    ]);
+    let ex = explain(&tmp, "/team/a/");
+    assert_eq!(entry(&ex, "page.collection").value, "\"team\"");
+    // The `team` collection exists only through the draft `lead.md`, as in `reuben build --drafts`.
+    assert_eq!(entry(&ex, "collections.team").value, "1 page");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+
+    // A page in a build without drafts sees that build's collections.
+    let ex = explain(&tmp, "/team/b/");
+    assert_eq!(entry(&ex, "page.collection").value, "\"\"");
+    assert!(ex.entries.iter().all(|e| e.name != "collections.team"));
+}
+
+#[test]
+fn the_home_page_url_never_finds_a_generator_without_trailing_slashes() {
+    let tmp = site(&[
+        ("reuben.toml", "title = \"S\"\ntrailing_slash = false\n"),
+        TEAM_DATA,
+        ("content/a/member.md", MEMBER),
+        ("content/index.md", POST),
+    ]);
+    let ex = explain(&tmp, "/");
+    assert_eq!(ex.page, tmp.path().join("content/index.md"));
+    assert_eq!(ex.made, None);
+}
+
+#[test]
+fn a_generate_file_lists_its_pages_in_slug_order_and_counts_its_items() {
+    let tmp = site(&[
+        (
+            "data/team.json",
+            r#"[{"name": "Zed"}, {"name": "Amy"}, {"nick": "no name"}]"#,
+        ),
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  slug: name\n  title: name\n---\nm\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "team/member.md");
+    let made_by = ex.made.unwrap();
+    assert_eq!(made_by.items, Some(3));
+    assert_eq!(
+        made_by.pages,
+        vec![made("Amy", "/team/Amy/"), made("Zed", "/team/Zed/")]
+    );
+    assert_eq!(ex.url, "/team/Amy/");
+}
+
+#[test]
+fn a_generate_file_marks_draft_pages_and_explains_the_first_a_build_writes() {
+    let tmp = site(&[
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /team/:slug/\n---\n{{ item.title }}\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ndraft: true\n---\nA\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB\n"),
+    ]);
+    let ex = explain(&tmp, "content/team/member.md");
+    let made_by = ex.made.as_ref().unwrap();
+    assert_eq!(made_by.items, Some(2));
+    assert_eq!(
+        made_by.pages,
+        vec![draft("a", "/team/a/"), made("b", "/team/b/")]
+    );
+    assert_eq!(ex.url, "/team/b/");
+    assert_eq!(entry(&ex, "page.slug").value, "\"b\"");
+}
+
+#[test]
+fn a_generate_file_whose_pages_are_all_drafts_explains_the_first() {
+    let tmp = site(&[
+        (
+            "content/team/member.md",
+            "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /team/:slug/\n---\n{{ item.title }}\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ndraft: true\n---\nA\n"),
+    ]);
+    let ex = explain(&tmp, "content/team/member.md");
+    assert_eq!(ex.made.unwrap().pages, vec![draft("a", "/team/a/")]);
+    assert_eq!(ex.url, "/team/a/");
+}
+
+#[test]
+fn a_paginated_file_marks_the_pages_only_drafts_fill() {
+    let mut files = blog(1);
+    files[3].1 = "---\ntitle: P2\ndate: 2026-01-03\ndraft: true\n---\nBody.\n".into();
+    let tmp = site_owned(&files);
+    let ex = explain(&tmp, "content/blog/index.md");
+    assert_eq!(
+        ex.made.unwrap().pages,
+        vec![
+            made("1", "/blog/"),
+            made("2", "/blog/page/2/"),
+            draft("3", "/blog/page/3/"),
+        ]
+    );
+    assert_eq!(ex.url, "/blog/");
+}
+
+fn item_source(tmp: &TempDir, from: &str, file: &str) -> Source {
+    Source::Item {
+        from: from.into(),
+        file: tmp.path().join(file),
+    }
+}
+
+#[test]
+fn a_data_map_item_is_shown_with_its_key_and_file() {
+    let tmp = site(&[TEAM_DATA, ("content/team/member.md", MEMBER)]);
+    let ex = explain(&tmp, "/team/bob/");
+    let item = entry(&ex, "item");
+    assert_eq!(item.value, "#{\"name\": \"Bob\"}");
+    assert_eq!(
+        item.source,
+        item_source(&tmp, "data.team", "data/team.toml")
+    );
+    let key = entry(&ex, "item_key");
+    assert_eq!(key.value, "\"bob\"");
+    assert_eq!(key.source, item_source(&tmp, "data.team", "data/team.toml"));
+    // `generate.title` sets the title from the item, over the generator's own `title`.
+    let title = entry(&ex, "page.title");
+    assert_eq!(title.value, "\"Bob\"");
+    assert_eq!(
+        title.source,
+        item_source(&tmp, "item.name", "data/team.toml")
+    );
+    assert_eq!(
+        ex.entries.iter().filter(|e| e.name == "page.title").count(),
+        1
+    );
+    assert!(ex.entries.iter().all(|e| e.name != "pager"));
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn an_array_item_is_shown_with_its_index() {
+    let tmp = site(&[
+        (
+            "data/staff.json",
+            "[{\"name\": \"ann\"}, {\"name\": \"ben\"}]",
+        ),
+        (
+            "content/staff/member.md",
+            "---\ntitle: T\ngenerate:\n  from: data.staff\n  address: /staff/:slug/\n  slug: name\n---\nx\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/staff/ben/");
+    assert_eq!(entry(&ex, "item").value, "#{\"name\": \"ben\"}");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.staff", "data/staff.json")
+    );
+    assert_eq!(entry(&ex, "item_key").value, "1");
+    // Without `generate.title`, the title is the generator's own.
+    assert!(matches!(
+        entry(&ex, "page.title").source,
+        Source::FrontMatter { line: Some(2), .. }
+    ));
+}
+
+#[test]
+fn a_nested_data_path_names_the_file_its_first_key_comes_from() {
+    let tmp = site(&[
+        (
+            "data/shop.toml",
+            "[products.mug]\nname = \"Mug\"\nwhen = 2026-02-03\n",
+        ),
+        (
+            "content/shop/product.md",
+            "---\ntitle: T\ngenerate:\n  from: data.shop.products\n  address: /shop/:slug/\n  title: name\n  date: when\n---\nx\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/shop/mug/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.shop.products", "data/shop.toml")
+    );
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.name", "data/shop.toml")
+    );
+    assert_eq!(
+        entry(&ex, "page.date").source,
+        item_source(&tmp, "item.when", "data/shop.toml")
+    );
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn an_item_from_a_folder_of_data_files_names_its_own_file() {
+    let tmp = site(&[
+        ("data/team/alice.toml", "name = \"Alice\"\n"),
+        ("data/team/bob.toml", "name = \"Bob\"\n"),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let ex = explain(&tmp, "/team/bob/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.team", "data/team/bob.toml")
+    );
+}
+
+#[test]
+fn a_data_script_item_names_the_script() {
+    let tmp = site(&[
+        ("data/team.rhai", "#{ alice: #{ name: \"Alice\" } }\n"),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.team", "data/team.rhai")
+    );
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.name", "data/team.rhai")
+    );
+}
+
+const MEMBERS: &str = "---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n  title: title\n  date: date\n---\n{{ item.title }}\n";
+
+#[test]
+fn a_collection_members_item_names_the_member() {
+    let tmp = site(&[
+        ("content/cards/card.md", MEMBERS),
+        (
+            "content/blog/post.md",
+            "---\ntitle: Post\ndate: 2026-01-02\n---\nBody.\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/cards/post/");
+    let item = entry(&ex, "item");
+    assert_ne!(item.value, "()");
+    assert_eq!(
+        item.source,
+        item_source(&tmp, "collections.blog", "content/blog/post.md")
+    );
+    assert_eq!(entry(&ex, "item_key").value, "\"blog/post.md\"");
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.title", "content/blog/post.md")
+    );
+    assert_eq!(
+        entry(&ex, "page.date").source,
+        item_source(&tmp, "item.date", "content/blog/post.md")
+    );
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_draft_members_page_shows_its_item() {
+    let tmp = site(&[
+        ("content/cards/card.md", MEMBERS),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndate: 2026-01-02\ndraft: true\n---\nA\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndate: 2026-01-03\n---\nB\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/cards/a/");
+    let item = entry(&ex, "item");
+    // The draft's item is built, as `reuben build --drafts` builds it.
+    assert_ne!(item.value, "()");
+    assert_eq!(
+        item.source,
+        item_source(&tmp, "collections.blog", "content/blog/a.md")
+    );
+    assert_eq!(entry(&ex, "page.title").value, "\"A\"");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_paginated_page_shows_its_pager() {
+    let tmp = site_owned(&blog(1));
+    for url in ["/blog/", "/blog/page/2/"] {
+        let ex = explain(&tmp, url);
+        let pager = entry(&ex, "pager");
+        assert_eq!(
+            pager.source,
+            Source::Pager {
+                from: "collections.blog".into()
+            }
+        );
+        assert!(pager.value.starts_with("#{"), "{}", pager.value);
+        assert!(ex.entries.iter().all(|e| e.name != "item"));
+    }
+}
+
+#[test]
+fn a_sidecar_on_a_generated_or_paginated_page_keeps_its_names() {
+    let sidecar = "let greeting = \"Hi\";\nfn hello() {\n    greeting\n}\n";
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/team/member.md", MEMBER),
+        ("content/team/member.rhai", sidecar),
+    ]);
+    let mut files = blog(1);
+    files.push(("content/blog/index.rhai".into(), sidecar.into()));
+    let paged = site_owned(&files);
+    for (tmp, url, side) in [
+        (&tmp, "/team/bob/", "content/team/member.rhai"),
+        (&paged, "/blog/page/2/", "content/blog/index.rhai"),
+    ] {
+        let ex = explain(tmp, url);
+        let file = tmp.path().join(side);
+        assert_eq!(
+            entry(&ex, "greeting").source,
+            Source::Sidecar {
+                file: file.clone(),
+                line: Some(1)
+            }
+        );
+        assert_eq!(
+            entry(&ex, "hello/0").source,
+            Source::Sidecar {
+                file,
+                line: Some(2)
+            }
+        );
+        // The scope's own names are listed once, by where they come from.
+        for name in ["item", "item_key", "pager", "page", "site", "data"] {
+            assert!(
+                ex.entries
+                    .iter()
+                    .all(|e| e.name != name || !matches!(e.source, Source::Sidecar { .. })),
+                "{name}: {:?}",
+                ex.entries
+            );
+        }
+        assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+    }
+}
+
+#[test]
+fn a_script_that_shadows_item_is_listed_once_as_the_scripts() {
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/team/member.md", MEMBER),
+        ("content/team/member.rhai", "let item = item.name;\n"),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    let rows: Vec<&Entry> = ex.entries.iter().filter(|e| e.name == "item").collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].value, "\"Alice\"");
+    assert!(matches!(rows[0].source, Source::Sidecar { .. }), "{rows:?}");
+    // `item_key` isn't shadowed, so it keeps its row.
+    assert!(matches!(entry(&ex, "item_key").source, Source::Item { .. }));
+}
+
+#[test]
+fn a_members_title_from_its_folder_is_credited_to_its_dir_toml() {
+    let tmp = site(&[
+        ("content/cards/card.md", MEMBERS),
+        ("content/blog/_dir.toml", "title = \"From the folder\"\n"),
+        (
+            "content/blog/post.md",
+            "---\ndate: 2026-01-02\n---\nBody.\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/cards/post/");
+    assert_eq!(entry(&ex, "page.title").value, "\"From the folder\"");
+    assert_eq!(
+        entry(&ex, "page.title").source,
+        item_source(&tmp, "item.title", "content/blog/_dir.toml")
+    );
+    assert_eq!(
+        entry(&ex, "page.date").source,
+        item_source(&tmp, "item.date", "content/blog/post.md")
+    );
+}
+
+#[test]
+fn generate_title_and_date_win_over_front_matter_and_dir_toml() {
+    let tmp = site(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\njoined = 2026-03-04\n",
+        ),
+        ("content/team/_dir.toml", "title = \"Folder\"\n"),
+        (
+            "content/team/member.md",
+            "---\ndate: 2026-01-01\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n  date: joined\n---\nm\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    assert_eq!(entry(&ex, "page.title").value, "\"Alice\"");
+    assert_eq!(entry(&ex, "page.date").value, "\"2026-03-04\"");
+    for (key, field) in [("page.title", "item.name"), ("page.date", "item.joined")] {
+        let rows: Vec<&Entry> = ex.entries.iter().filter(|e| e.name == key).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].source, item_source(&tmp, field, "data/team.toml"));
+    }
+}
+
+#[test]
+fn a_folder_script_on_a_generated_page_keeps_its_names() {
+    let tmp = site(&[
+        TEAM_DATA,
+        ("content/team/_dir.toml", "scripts = [\"team.rhai\"]\n"),
+        ("content/team/team.rhai", "let crew = \"team\";\n"),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let ex = explain(&tmp, "/team/alice/");
+    assert_eq!(entry(&ex, "crew").value, "\"team\"");
+    assert!(matches!(
+        entry(&ex, "crew").source,
+        Source::FolderScript { .. }
+    ));
+    assert!(matches!(entry(&ex, "item").source, Source::Item { .. }));
+}
+
+#[test]
+fn a_nested_data_script_item_names_the_script() {
+    let tmp = site(&[
+        ("data/shop/products.rhai", "#{ mug: #{ name: \"Mug\" } }\n"),
+        (
+            "content/shop/product.md",
+            "---\ntitle: T\ngenerate:\n  from: data.shop.products\n  address: /shop/:slug/\n  title: name\n---\nm\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/shop/mug/");
+    assert_eq!(
+        entry(&ex, "item").source,
+        item_source(&tmp, "data.shop.products", "data/shop/products.rhai")
+    );
+}
+
+#[test]
+fn a_page_paginated_over_data_shows_its_pager() {
+    let tmp = site(&[
+        ("data/links.toml", "list = [\"a\", \"b\", \"c\"]\n"),
+        (
+            "content/links.md",
+            "---\ntitle: Links\npaginate:\n  from: data.links.list\n  size: 2\n---\nl\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "/links/page/2/");
+    assert_eq!(
+        entry(&ex, "pager").source,
+        Source::Pager {
+            from: "data.links.list".into()
+        }
+    );
 }

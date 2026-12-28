@@ -2,6 +2,7 @@
 //! address, slug, title and date.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rhai::{Array, Dynamic, Map};
@@ -14,18 +15,50 @@ use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{GenerateSpec, Source};
 use crate::route::route_for_address;
 use crate::script::FailedData;
-use crate::site::{Instance, InstanceId, InstanceItem, Page, PagerRef, check_file_names};
+use crate::site::{
+    Instance, InstanceId, InstanceItem, Page, PageRedirects, PagerRef, check_file_names,
+    page_redirects,
+};
 
 /// `pages` with the pages each `generate` file among them makes right after it, in slug order, and the numbered
 /// pages of each `paginate` file right after its own page, in number order, which gets its pager; every problem with
 /// a source, an item or an address is added to `errors`. Every file is expanded from the pages as loaded, so neither
 /// kind sees the pages the other makes.
 pub(crate) fn expand_all(
-    mut pages: Vec<Page>,
+    pages: Vec<Page>,
     data: &SiteData,
     defs: &Defs,
     config: &Config,
     errors: &mut Vec<Error>,
+) -> Vec<Page> {
+    let mut marked = Vec::new();
+    let pages = expand_all_marked(pages, data, defs, config, &mut marked);
+    errors.extend(marked.into_iter().map(|(e, _)| e));
+    pages
+}
+
+/// An item of a `generate` file's source, by where it is in the source rather than by its slug.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnmadeItem {
+    /// A map's entry, by its key.
+    Key(Box<str>),
+    /// An array's item, by its index from 0.
+    Index(usize),
+    /// A collection's member, by its file.
+    Member(PathBuf),
+}
+
+/// An error, with the item of a `generate` file's source it is on when that item made no page, so the error has no
+/// slug to name it by; `None` for any other error, one on the whole source included.
+pub(crate) type MarkedError = (Error, Option<UnmadeItem>);
+
+/// What `expand_all` does, with each error marked.
+pub(crate) fn expand_all_marked(
+    mut pages: Vec<Page>,
+    data: &SiteData,
+    defs: &Defs,
+    config: &Config,
+    errors: &mut Vec<MarkedError>,
 ) -> Vec<Page> {
     use rayon::prelude::*;
     let made: Vec<Expanded> = pages
@@ -40,7 +73,7 @@ pub(crate) fn expand_all(
                     at,
                     pager: Some(pager),
                     pages,
-                    errors,
+                    errors: errors.into_iter().map(|e| (e, None)).collect(),
                 };
             }
             let (pages, errors) = expand(page, data, &pages, defs, config);
@@ -81,10 +114,10 @@ struct Expanded {
     at: usize,
     pager: Option<PagerRef>,
     pages: Vec<Page>,
-    errors: Vec<Error>,
+    errors: Vec<MarkedError>,
 }
 
-/// The pages `generator` makes, one per item of its source, and every problem with the source or an item. `pages`
+/// The pages `generator` makes, one per item of its source, and every problem with the source or an item, marked. `pages`
 /// are the site's loaded pages, which a collection source takes its members from, drafts included: a draft member's
 /// page is a draft too, so the render decides whether it is built, as for any page.
 pub(crate) fn expand(
@@ -93,7 +126,7 @@ pub(crate) fn expand(
     pages: &[Page],
     defs: &Defs,
     config: &Config,
-) -> (Vec<Page>, Vec<Error>) {
+) -> (Vec<Page>, Vec<MarkedError>) {
     let Some(spec) = generator.generator.as_deref() else {
         return (Vec::new(), Vec::new());
     };
@@ -101,12 +134,27 @@ pub(crate) fn expand(
     let Ok(pattern) = Pattern::parse(&spec.address) else {
         return (Vec::new(), Vec::new());
     };
+    // Checked at load as the address is, so none fails here.
+    let prev_patterns = spec
+        .prev_address
+        .iter()
+        .flatten()
+        .filter_map(|written| {
+            let parsed = Pattern::parse(written);
+            debug_assert!(
+                parsed.is_ok(),
+                "`generate.prev_address` `{written}` passed the load check but doesn't parse"
+            );
+            Some((parsed.ok()?, &**written))
+        })
+        .collect();
     let (folder_collection, collection_drafts_only) =
         crate::collections::public_name_if_built(&generator.rel, pages, defs, config);
     let mut expansion = Expansion {
         generator,
         spec,
         pattern,
+        prev_patterns,
         config,
         collection: folder_collection.into(),
         collection_drafts_only,
@@ -122,7 +170,7 @@ pub(crate) fn expand(
         }),
     };
     if let Err(message) = found {
-        expansion.errors.push(expansion.fail(None, message));
+        expansion.errors.push((expansion.fail(None, message), None));
     }
     let Expansion {
         mut made, errors, ..
@@ -164,12 +212,14 @@ struct Expansion<'g> {
     generator: &'g Page,
     spec: &'g GenerateSpec,
     pattern: Pattern,
+    /// Each `generate.prev_address` pattern, with the pattern as written.
+    prev_patterns: Vec<(Pattern, &'g str)>,
     config: &'g Config,
     /// The generated pages' `page.collection`, and whether its collection exists only through drafts.
     collection: Arc<str>,
     collection_drafts_only: bool,
     made: Vec<Page>,
-    errors: Vec<Error>,
+    errors: Vec<MarkedError>,
     /// Each slug made so far, with the item that has it.
     slugs: HashMap<String, String>,
 }
@@ -324,9 +374,15 @@ impl Expansion<'_> {
         let slug = match slug {
             Ok(slug) => slug,
             Err(message) => {
+                // Marked with the item, as no slug names it, so they don't read as errors on the whole source.
+                let unmade = match item {
+                    Item::Entry(key, _) => UnmadeItem::Key((*key).into()),
+                    Item::Indexed(i, _) => UnmadeItem::Index(*i),
+                    Item::Member(page) => UnmadeItem::Member(page.source.clone()),
+                };
                 for message in std::iter::once(message).chain(problems) {
                     let e = self.fail(None, unnamed(message));
-                    self.errors.push(e);
+                    self.errors.push((e, Some(unmade.clone())));
                 }
                 return;
             }
@@ -337,7 +393,7 @@ impl Expansion<'_> {
                 format!("it has the same slug as item {prev}; each item needs a slug of its own");
             for message in std::iter::once(message).chain(problems) {
                 let e = self.fail(Some(&slug), unnamed(message));
-                self.errors.push(e);
+                self.errors.push((e, None));
             }
             return;
         }
@@ -345,7 +401,7 @@ impl Expansion<'_> {
         let (Some(title), Some(date)) = (title, date) else {
             for message in problems {
                 let e = self.fail(Some(&slug), message);
-                self.errors.push(e);
+                self.errors.push((e, None));
             }
             return;
         };
@@ -369,10 +425,11 @@ impl Expansion<'_> {
             Err(e) => {
                 let message = format!("`generate.address` `{}`: {e}", spec.address);
                 let e = self.fail(Some(&slug), message);
-                self.errors.push(e);
+                self.errors.push((e, None));
                 return;
             }
         };
+        let redirects = self.redirects(&facts, &route.file);
         let (value, key, draft) = match item {
             Item::Entry(key, value) => (
                 InstanceItem::Data((*value).clone()),
@@ -413,7 +470,7 @@ impl Expansion<'_> {
             })),
             slug,
             dated: false,
-            redirects: None,
+            redirects,
             front_matter_sources: Arc::clone(&generator.front_matter_sources),
             draft_excluded: generator.draft_excluded || draft,
             memberships: Default::default(),
@@ -426,6 +483,35 @@ impl Expansion<'_> {
             paginate: None,
             pager: None,
         });
+    }
+}
+
+impl Expansion<'_> {
+    /// The redirects to a page at `file` from each previous address pattern, read with the page's `facts`. A pattern
+    /// that gives the page's own file is left out, and one that can't be read for this item, such as a date token on
+    /// an item without a date, is noted, so the build can warn and the other items still redirect.
+    fn redirects(&self, facts: &Facts, file: &std::path::Path) -> Option<Box<PageRedirects>> {
+        let mut prev = Vec::new();
+        let mut unknown = Vec::new();
+        for (pattern, written) in &self.prev_patterns {
+            let expanded = pattern.expand(facts).and_then(|address| {
+                let from = route_for_address(&address).file;
+                check_file_names(&from).map(|()| (address, from))
+            });
+            match expanded {
+                // Only the exact file is dropped quietly; a variant of it in case or trailing dots is kept, gets no
+                // redirect from `redirects::collect`, and is named by a warning.
+                Ok((_, from)) if from == file => {}
+                Ok((address, _)) => prev.push(address.into_boxed_str()),
+                Err(e) => {
+                    // The expansion's reason names "the address", which here is the previous address pattern.
+                    let e = e.replacen("the address ", "the pattern ", 1);
+                    unknown
+                        .push(format!("`generate.prev_address` `{written}`: {e}").into_boxed_str());
+                }
+            }
+        }
+        page_redirects(Box::default(), prev.into(), unknown.into())
     }
 }
 

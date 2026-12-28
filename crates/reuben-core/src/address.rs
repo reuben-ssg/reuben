@@ -189,6 +189,21 @@ impl Token {
             _ => return None,
         })
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Token::Year => "year",
+            Token::Month => "month",
+            Token::Day => "day",
+            Token::Slug => "slug",
+            Token::Filename => "filename",
+            Token::Title => "title",
+            Token::Section => "section",
+            Token::Path => "path",
+            Token::Categories => "categories",
+            Token::Number => "number",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +313,43 @@ impl Pattern {
         self.parts.iter().all(|p| matches!(p, Part::Literal(_)))
     }
 
+    /// The pattern as written with the tokens a `generate` file's own place gives replaced by their values in
+    /// `facts`: `:path`, `:section` and `:filename` always, `:title` when `title` (the file's title stands for every
+    /// item's) and `:year`, `:month` and `:day` when `date`. The rest stay tokens. A value may itself read as a token
+    /// or splice with the text around it into one, so only expanding the result shows whether it gives what the
+    /// pattern gave.
+    pub(crate) fn frozen(&self, facts: &Facts, title: bool, date: bool) -> Result<String, String> {
+        let mut out = String::new();
+        for part in &self.parts {
+            match part {
+                Part::Literal(l) => out.push_str(l),
+                Part::Token(t) => {
+                    let fixed = match t {
+                        Token::Path | Token::Section | Token::Filename => true,
+                        Token::Title => title,
+                        Token::Year | Token::Month | Token::Day => date,
+                        Token::Slug | Token::Categories | Token::Number => false,
+                    };
+                    match fixed {
+                        true => out.push_str(&expand_token(*t, facts)?),
+                        false => {
+                            out.push(':');
+                            out.push_str(t.name());
+                        }
+                    }
+                }
+            }
+        }
+        let mut collapsed = String::with_capacity(out.len());
+        for c in out.chars() {
+            if c == '/' && collapsed.ends_with('/') {
+                continue;
+            }
+            collapsed.push(c);
+        }
+        Ok(collapsed)
+    }
+
     pub(crate) fn expand(&self, facts: &Facts) -> Result<String, String> {
         let mut out = String::new();
         for part in &self.parts {
@@ -382,6 +434,49 @@ mod tests {
 
     fn d(y: i16, m: i8, day: i8) -> civil::Date {
         civil::date(y, m, day)
+    }
+
+    #[test]
+    fn a_frozen_pattern_fills_in_the_files_own_values() {
+        let facts = |rel_dir: &'static str| Facts {
+            slug: "alice",
+            filename: "member",
+            title: "The Crew",
+            date: Some("2024-05-01"),
+            rel_dir: Path::new(rel_dir),
+            categories: None,
+            number: None,
+        };
+        let frozen = |p: &str, title: bool, date: bool| {
+            Pattern::parse(p)
+                .unwrap()
+                .frozen(&facts("team/sub"), title, date)
+                .unwrap()
+        };
+        assert_eq!(frozen("/:path/:slug/", true, true), "/team/sub/:slug/");
+        assert_eq!(
+            frozen("/:section/:filename/:slug", true, true),
+            "/team/member/:slug"
+        );
+        assert_eq!(
+            frozen("/:year/:month/:day/:title/:slug/", true, true),
+            "/2024/05/01/the-crew/:slug/"
+        );
+        assert_eq!(
+            frozen("/:year/:title/:slug/", false, false),
+            "/:year/:title/:slug/"
+        );
+        // An empty folder leaves no doubled `/`.
+        let root = Pattern::parse("/:path/:slug/")
+            .unwrap()
+            .frozen(&facts(""), true, true);
+        assert_eq!(root.unwrap(), "/:slug/");
+        // A value can read as a token once written in, which only parsing the result shows.
+        let colon = Pattern::parse("/:path/:slug/")
+            .unwrap()
+            .frozen(&facts("a:b"), true, true);
+        assert_eq!(colon.as_deref(), Ok("/a:b/:slug/"));
+        assert!(Pattern::parse("/a:b/:slug/").is_err());
     }
 
     #[test]

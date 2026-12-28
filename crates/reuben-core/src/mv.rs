@@ -4,19 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use crate::address::{Facts, Pattern};
 use crate::assets::percent_encode;
 use crate::css::is_partial_css;
 use crate::dirs::{self, DirDefaults};
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::frontmatter;
+use crate::generate::{MarkedError, UnmadeItem};
 use crate::linkspan::{self, DestKind, Shape};
 use crate::rhai_literals;
 use crate::route::route_for_address;
 use crate::script::bindings;
 use crate::site::{
-    Page, PageKeyRef, PageKind, RouteFailure, Routed, Site, content_walk_loads, is_junk,
-    is_static_sidecar, output_key, route_page, same_file,
+    InstanceItem, Page, PageKeyRef, PageKind, RouteFailure, Routed, Site, check_file_names,
+    content_walk_loads, is_junk, is_static_sidecar, output_key, route_page, same_file,
 };
 use crate::{check, config, fmedit, links, redirects, splice};
 
@@ -228,20 +231,78 @@ pub enum MoveProblem {
         script: PathBuf,
         outer: PathBuf,
     },
-    /// A file that makes pages would give them new addresses with no redirect from their previous ones, which `mv`
-    /// can't add: `prev` and `url` are one of them, before and after.
+    /// A file that makes pages would give them new addresses, or lose redirects they have, with no redirect from
+    /// those, which `mv` can't add: `prev` and `url` are one of them, before and after, and `reason` why.
     #[error(
-        "`{}` makes pages whose addresses the move changes, such as `{prev}` to `{url}`, with no redirect from them; \
-         give it an address pattern that doesn't depend on its place (for a `paginate` file, drop `paginate.address` \
-         so the default addresses, which get redirects, apply), or move it by hand and accept that the previous \
-         addresses break",
+        "`{}` makes pages whose addresses the move changes, such as `{prev}` to `{url}`, with no redirect from them: \
+         {reason}",
         slashed(file)
     )]
     Unredirected {
         file: PathBuf,
         prev: String,
         url: String,
+        reason: String,
     },
+    /// A moved `generate` file whose `generate.prev_address` `mv` can't write into: `patterns` to add to it, and
+    /// `replaced`, each pattern it has that must become another, as (as it is, as it becomes).
+    #[error(
+        "`{}` can't take the previous address {} {}: {reason}; {} by hand and run `mv` again",
+        slashed(file),
+        if patterns.len() + replaced.len() == 1 { "pattern" } else { "patterns" },
+        patterns.iter().chain(replaced.iter().map(|(_, new)| new)).map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", "),
+        prev_patterns_fix(patterns, replaced)
+    )]
+    PrevPatterns {
+        file: PathBuf,
+        patterns: Vec<String>,
+        replaced: Vec<(String, String)>,
+        reason: String,
+    },
+    /// A `generate` file would no longer make the pages it makes at each of `prev`.
+    #[error(
+        "`{}` would no longer make its {} at {} after the move, so {} would break; move it by hand and accept \
+         that {} break{}",
+        slashed(file),
+        if prev.len() == 1 { "page" } else { "pages" },
+        and_list(&prev.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>()),
+        if prev.len() == 1 { "that address" } else { "those addresses" },
+        if prev.len() == 1 { "it" } else { "they" },
+        if prev.len() == 1 { "s" } else { "" }
+    )]
+    LostPage { file: PathBuf, prev: Vec<String> },
+}
+
+/// Why `mv` can't keep a page's address when it moves a file that makes pages, or a file another file's pages
+/// depend on.
+const MOVE_BY_HAND: &str = "move it by hand and accept that the previous addresses break";
+
+/// What the author writes into `generate.prev_address` by hand when `mv` can't: `added` appended, and each of
+/// `replaced` (as it is, as it becomes) written in place of the pattern it is now.
+fn prev_patterns_fix(added: &[String], replaced: &[(String, String)]) -> String {
+    let them = if added.len() == 1 { "it" } else { "them" };
+    if replaced.is_empty() {
+        return format!("add {them} to `generate.prev_address`");
+    }
+    let mut steps: Vec<String> = replaced
+        .iter()
+        .map(|(prev, new)| format!("replace `{prev}` with `{new}`"))
+        .collect();
+    if !added.is_empty() {
+        let added: Vec<String> = added.iter().map(|p| format!("`{p}`")).collect();
+        steps.push(format!("add {}", and_list(&added)));
+    }
+    format!("in `generate.prev_address`, {}", and_list(&steps))
+}
+
+/// `items` as a list in a sentence: `a`, `a and b`, or `a, b, and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
 }
 
 fn exists_message(from: &Path, path: &Path, existing: &Path) -> String {
@@ -293,6 +354,12 @@ pub struct MovePlan {
     pub edits: Vec<Edit>,
     /// Each moved page that gets aliases, by its path after the move, with the aliases added.
     pub aliases: Vec<(PathBuf, Vec<String>)>,
+    /// Each moved `generate` file that gets previous address patterns, by its path after the move, with the patterns
+    /// added to its `generate.prev_address`.
+    pub prev_patterns: Vec<(PathBuf, Vec<String>)>,
+    /// Each moved `generate` file whose `generate.prev_address` has patterns written again in their frozen form, by
+    /// its path after the move, with each pattern as it was and as it becomes.
+    pub replaced_patterns: Vec<(PathBuf, Vec<(String, String)>)>,
     pub notes: Vec<Note>,
     pub problems: Vec<MoveProblem>,
     /// A hash of each edited file as it was planned, so `apply` refuses one that changed since.
@@ -344,8 +411,25 @@ fn top_of(path: &Path) -> Option<(Top, PathBuf)> {
 pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
     let mut problems: Vec<MoveProblem> = Vec::new();
     let out = plan_moves(site, req, &mut problems);
-    problems.extend(site.load_errors.iter().cloned().map(MoveProblem::LoadError));
+    problems.extend(
+        site.load_errors
+            .iter()
+            .filter(|e| !made_pages_error(site, e))
+            .cloned()
+            .map(MoveProblem::LoadError),
+    );
     (out, problems)
+}
+
+/// Whether `e`, one of the site's load errors, came from making the pages of a `generate` or `paginate` file that
+/// loaded, such as an item with no title. The file itself is read, so `mv` sees every link in it, and only such
+/// errors the move brings stop it.
+fn made_pages_error(site: &Site, e: &Error) -> bool {
+    matches!(e.kind, ErrorKind::Generate(_) | ErrorKind::Paginate(_))
+        && site
+            .pages
+            .iter()
+            .any(|p| p.source == e.path && (p.generator.is_some() || p.paginate.is_some()))
 }
 
 fn plan_moves(site: &Site, req: &MoveRequest, problems: &mut Vec<MoveProblem>) -> Vec<Moved> {
@@ -718,11 +802,12 @@ fn place_at(
     side: Top,
     dirs: Option<&DirDefaults>,
 ) -> Result<String, Vec<Error>> {
-    route_at(site, page, root, dest, side, dirs, &[]).map(|r| r.placed.route.url)
+    route_at(site, page, root, dest, side, dirs, &[], None).map(|r| r.placed.route.url)
 }
 
 /// `page` routed as the build would route it at `dest` (relative to the root), with `added` appended to its
-/// `aliases`.
+/// `aliases`, and with `prev_patterns`, when given, as its `generate.prev_address`.
+#[allow(clippy::too_many_arguments)]
 fn route_at(
     site: &Site,
     page: &Page,
@@ -731,10 +816,20 @@ fn route_at(
     side: Top,
     dirs: Option<&DirDefaults>,
     added: &[String],
+    prev_patterns: Option<&[String]>,
 ) -> Result<Routed, Vec<Error>> {
     let text = fs::read_to_string(&page.source).map_err(|e| vec![Error::new(&page.source, e)])?;
     let mut raw = frontmatter::parse_raw(&text).map_err(|e| vec![Error::new(&page.source, e)])?;
     raw.value.remove(bindings::KEY);
+    if let Some(patterns) = prev_patterns
+        && let Some(serde_json::Value::Object(generate)) = raw.value.get_mut("generate")
+    {
+        let list = patterns.iter().cloned().map(serde_json::Value::String);
+        generate.insert(
+            "prev_address".into(),
+            serde_json::Value::Array(list.collect()),
+        );
+    }
     if !added.is_empty() {
         let mut aliases = match raw.value.remove("aliases") {
             Some(serde_json::Value::Array(items)) => items,
@@ -1968,7 +2063,7 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
         let Some(page) = by_source.get(root.join(&m.source).as_path()).copied() else {
             continue;
         };
-        let Ok(placed) = route_at(site, page, root, &m.dest, side, dirs.as_ref(), &[]) else {
+        let Ok(placed) = route_at(site, page, root, &m.dest, side, dirs.as_ref(), &[], None) else {
             continue;
         };
         let mut added = Vec::new();
@@ -1988,20 +2083,20 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
             if !same_file(&page.route.file, new_file) && !listed(&m.prev_url) {
                 added.push(m.prev_url.clone());
             }
-            // A `prev_address` redirect the new place would lose.
-            let prev = page.redirects.as_ref().and_then(|r| r.prev.as_deref());
+            // Each `prev_address` redirect the new place would lose.
             let prev_after = placed
                 .placed
                 .redirects
-                .as_ref()
-                .and_then(|r| r.prev.as_deref());
-            if let Some(prev) = prev
-                && prev_after != Some(prev)
-                && !same_file(&route_for_address(prev).file, new_file)
-                && !listed(prev)
-                && !added.iter().any(|a| a == prev)
-            {
-                added.push(prev.to_string());
+                .as_deref()
+                .map_or(&[][..], |r| &r.prev);
+            for prev in page.redirects.as_deref().map_or(&[][..], |r| &r.prev) {
+                if !prev_after.contains(prev)
+                    && !same_file(&route_for_address(prev).file, new_file)
+                    && !listed(prev)
+                    && !added.iter().any(|a| **a == **prev)
+                {
+                    added.push(prev.to_string());
+                }
             }
         }
         let mut good = Vec::new();
@@ -2036,12 +2131,52 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                 }),
             }
         }
-        let final_route = match good.is_empty() {
+        // A `generate` file's pages keep their addresses through the patterns added to its `generate.prev_address`.
+        let mut prev_list: Option<Vec<String>> = None;
+        if side == Top::Content && page.generator.is_some() {
+            let rel_after = m.dest.strip_prefix("content").unwrap_or(&m.dest);
+            match frozen_patterns(site, page, &placed, rel_after) {
+                Ok(None) => {}
+                Ok(Some(frozen)) => {
+                    let text = fs::read_to_string(&page.source).unwrap_or_default();
+                    match fmedit::set_generate_prev_address(&text, &frozen.list) {
+                        Ok(edits) => {
+                            out.edits
+                                .extend(edits.into_iter().map(|(range, text)| Edit {
+                                    file: m.dest.clone(),
+                                    source: m.source.clone(),
+                                    range,
+                                    text,
+                                }));
+                            if !frozen.added.is_empty() {
+                                out.prev_patterns.push((m.dest.clone(), frozen.added));
+                            }
+                            if !frozen.replaced.is_empty() {
+                                out.replaced_patterns
+                                    .push((m.dest.clone(), frozen.replaced));
+                            }
+                            prev_list = Some(frozen.list);
+                        }
+                        Err(reason) => problems.push(MoveProblem::PrevPatterns {
+                            file: m.source.clone(),
+                            patterns: frozen.added,
+                            replaced: frozen.replaced,
+                            reason,
+                        }),
+                    }
+                }
+                Err(problem) => problems.push(problem),
+            }
+        }
+        let final_route = match good.is_empty() && prev_list.is_none() {
             true => placed,
-            false => match route_at(site, page, root, &m.dest, side, dirs.as_ref(), &good) {
-                Ok(r) => r,
-                Err(_) => placed,
-            },
+            false => {
+                let prev = prev_list.as_deref();
+                match route_at(site, page, root, &m.dest, side, dirs.as_ref(), &good, prev) {
+                    Ok(r) => r,
+                    Err(_) => placed,
+                }
+            }
         };
         let rel_after = m.dest.strip_prefix(top_name(side)).unwrap_or(&m.dest);
         let dir_after = rel_after.parent().unwrap_or(Path::new(""));
@@ -2193,20 +2328,49 @@ pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
                 | MoveProblem::SidecarOntoScript { .. }
         )
     });
+    let mut derived_urls = Vec::new();
     if !refused {
-        let (errors, unredirected) =
-            moved_site_errors(site, &moved, &routed, &drafted, &out.renames);
+        let after = (side == Top::Content).then_some(CollectionsAfter {
+            defs: &defs_after,
+            config: &collections.config,
+        });
+        let (errors, derived) =
+            moved_site_errors(site, &moved, &routed, &drafted, &out.renames, after);
+        derived_urls = derived.urls;
         problems.extend(
             errors
                 .into_iter()
                 .chain(def_errors.into_iter().filter(|_| collections_placed))
                 .map(MoveProblem::WouldCollide),
         );
-        problems.extend(unredirected);
+        // A file whose patterns `mv` couldn't work out is reported already, with why.
+        let named: Vec<PathBuf> = problems
+            .iter()
+            .filter_map(|p| match p {
+                MoveProblem::Unredirected { file, .. } | MoveProblem::PrevPatterns { file, .. } => {
+                    Some(file.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        problems.extend(derived.problems.into_iter().filter(|p| match p {
+            MoveProblem::Unredirected { file, .. } | MoveProblem::LostPage { file, .. } => {
+                !named.contains(file)
+            }
+            _ => true,
+        }));
+        out.notes.extend(derived.notes);
     }
     problems.extend(script_references(site, &moved, &out.renames));
     problems.extend(css_references(site, &out.renames));
-    let (notes, found) = mentions(site, &moved, &newly_drafted, &out.edits, &problems);
+    let (notes, found) = mentions(
+        site,
+        &moved,
+        &derived_urls,
+        &newly_drafted,
+        &out.edits,
+        &problems,
+    );
     out.notes.extend(notes);
     problems.extend(found);
     // Each edited file as planned; one reached through a symbolic link would be replaced by a plain file.
@@ -2509,19 +2673,21 @@ fn source_path_at(text: &str) -> &str {
 }
 
 /// Mentions of what moves where `mv` doesn't rewrite them, found by a plain search of the site's text files: a
-/// note for a page that keeps its previous address as an alias, a problem for anything else. What `edits` rewrite and
+/// note for a page that keeps its previous address as an alias, or a generated or numbered page whose address moves
+/// from the first of a pair of `derived` to the second, and a problem for anything else. What `edits` rewrite and
 /// places already reported in `problems` are left out.
 fn mentions(
     site: &Site,
     moved: &[Moved],
+    derived: &[(String, String, bool)],
     newly_drafted: &HashSet<PathBuf>,
     edits: &[Edit],
     problems: &[MoveProblem],
 ) -> (Vec<Note>, Vec<MoveProblem>) {
     let root = site.root.as_path();
     let bases = base_paths(site);
-    // (needle, its new form, whether it's a note).
-    let mut needles: Vec<(String, String, bool)> = Vec::new();
+    // (needle, its new form, whether it's a note, whether a redirect keeps it working).
+    let mut needles: Vec<(String, String, bool, bool)> = Vec::new();
     for m in moved.iter().filter(|m| m.prev_url != m.url) {
         // A page that becomes a draft has no redirect written, so a mention of it breaks.
         let aliased = !newly_drafted.contains(&m.source)
@@ -2536,10 +2702,23 @@ fn mentions(
                 format!("{base}{}", &m.prev_url[1..]),
                 format!("{base}{}", &m.url[1..]),
                 aliased,
+                true,
             ));
         }
         if aliased {
-            needles.push((slashed(&m.source), slashed(&m.dest), true));
+            needles.push((slashed(&m.source), slashed(&m.dest), true, true));
+        }
+    }
+    // A generated or numbered page has no source of its own to name, and any redirect from its previous address
+    // comes from the file that makes it; one with none is still only a note, as the move is allowed.
+    for (prev, url, redirected) in derived {
+        for base in &bases {
+            needles.push((
+                format!("{base}{}", prev.trim_start_matches('/')),
+                format!("{base}{}", url.trim_start_matches('/')),
+                true,
+                *redirected,
+            ));
         }
     }
     needles.sort();
@@ -2615,7 +2794,7 @@ fn mentions(
         };
         let spans = spans_of.get(file.as_path()).map_or(&[][..], Vec::as_slice);
         let mut seen: HashSet<(usize, &str)> = HashSet::new();
-        for (needle, new, note) in &needles {
+        for (needle, new, note, redirected) in &needles {
             for (at, _) in text.match_indices(needle.as_str()) {
                 let end = at + needle.len();
                 let before_ok = !text[..at].chars().next_back().is_some_and(path_char);
@@ -2639,7 +2818,12 @@ fn mentions(
                     true => notes.push(Note {
                         file: file.clone(),
                         line,
-                        text: format!("mentions `{needle}`, which moves to `{new}`"),
+                        text: match redirected {
+                            true => format!("mentions `{needle}`, which moves to `{new}`"),
+                            false => format!(
+                                "mentions `{needle}`, which moves to `{new}` with no redirect, so the link breaks"
+                            ),
+                        },
                     }),
                     false => found.push(MoveProblem::StaticReference {
                         file: file.clone(),
@@ -2816,20 +3000,234 @@ fn source_linkers(site: &Site) -> Vec<(PathBuf, PathBuf)> {
     out
 }
 
-/// The errors the build's collision and redirect checks would give after the move that it doesn't give now.
+/// What a `generate` file's place gives the tokens of its pages' address patterns: its name without a date prefix,
+/// its folder relative to `content/`, and its title and date when they stand for every item's.
+struct Place<'a> {
+    filename: &'a str,
+    title: Option<&'a str>,
+    date: Option<Option<&'a str>>,
+    dir: &'a Path,
+}
+
+impl Place<'_> {
+    /// What the patterns read for the generated page `d` at this place.
+    fn facts<'a>(&'a self, d: &'a Page) -> Facts<'a> {
+        Facts {
+            slug: &d.slug,
+            filename: self.filename,
+            title: self.title.unwrap_or(&d.front_matter.title),
+            date: self.date.unwrap_or(d.front_matter.date.as_deref()),
+            rel_dir: self.dir,
+            categories: None,
+            number: None,
+        }
+    }
+}
+
+/// What a moved `generate` file's `generate.prev_address` becomes: the whole list, the patterns appended to it, and
+/// each pattern written again in its frozen form, as (as it was, as it becomes).
+struct FrozenPatterns {
+    list: Vec<String>,
+    added: Vec<String>,
+    replaced: Vec<(String, String)>,
+}
+
+/// The `generate.prev_address` that keeps every address the pages of the `generate` file `page` have now, its own
+/// and each redirect its patterns give, once it is `placed` at `rel_after` (relative to `content/`): `None` when every
+/// one stays as it is. A pattern whose redirects the move would change is written again in its frozen form, and the
+/// address pattern's frozen form is added when a page's address would change with no redirect from it; each frozen
+/// form is checked by expanding it for every item at the new place.
+fn frozen_patterns(
+    site: &Site,
+    page: &Page,
+    placed: &Routed,
+    rel_after: &Path,
+) -> Result<Option<FrozenPatterns>, MoveProblem> {
+    let Some(spec) = placed.generator.as_deref() else {
+        return Ok(None);
+    };
+    // A pattern that doesn't parse is reported at load.
+    let Ok(address) = Pattern::parse(&spec.address) else {
+        return Ok(None);
+    };
+    let written: Vec<String> = spec
+        .prev_address
+        .iter()
+        .flatten()
+        .map(|p| p.to_string())
+        .collect();
+    let parsed: Vec<Option<Pattern>> = written.iter().map(|w| Pattern::parse(w).ok()).collect();
+    // Without `generate.title` or `generate.date`, the file's own title or date is every item's.
+    let (title_fixed, date_fixed) = (spec.title.is_none(), spec.date.is_none());
+    let (dir_before, dir_after) = (
+        page.rel.parent().unwrap_or(Path::new("")),
+        rel_after.parent().unwrap_or(Path::new("")),
+    );
+    let place_before = Place {
+        filename: &page.slug,
+        title: title_fixed.then_some(page.front_matter.title.as_str()),
+        date: date_fixed.then_some(page.front_matter.date.as_deref()),
+        dir: dir_before,
+    };
+    let place_after = Place {
+        filename: &placed.placed.slug,
+        title: title_fixed.then_some(placed.front_matter.title.as_str()),
+        date: date_fixed.then_some(placed.front_matter.date.as_deref()),
+        dir: dir_after,
+    };
+    let file_of = |pattern: &Pattern, facts: &Facts| -> Option<(PathBuf, String)> {
+        let route = route_for_address(&pattern.expand(facts).ok()?);
+        check_file_names(&route.file).ok()?;
+        Some((route.file, route.url))
+    };
+    // Each item's page that is made at the new place too; one that isn't is an expansion error of its own.
+    let made: Vec<&Page> = site
+        .pages
+        .iter()
+        .filter(|p| p.source == page.source && p.instance.is_some())
+        .filter(|d| file_of(&address, &place_after.facts(d)).is_some())
+        .collect();
+    let Some(first) = made.first() else {
+        return Ok(None);
+    };
+    // Whether `file` is the page's at the new place, or redirects to it under `patterns`.
+    let covered = |d: &Page, file: &Path, patterns: &[Option<Pattern>]| {
+        let facts = place_after.facts(d);
+        std::iter::once(&address)
+            .chain(patterns.iter().flatten())
+            .any(|p| file_of(p, &facts).is_some_and(|(f, _)| f == file))
+    };
+    // Each address a page has now that should still reach it, as (file, URL): its own, and each redirect.
+    let now = |d: &Page| -> Vec<(PathBuf, String)> {
+        let facts = place_before.facts(d);
+        std::iter::once((d.route.file.clone(), d.route.url.clone()))
+            .chain(
+                parsed
+                    .iter()
+                    .flatten()
+                    .filter_map(|p| file_of(p, &facts))
+                    .filter(|(f, _)| *f != d.route.file),
+            )
+            .collect()
+    };
+    let freeze = |p: &Pattern| p.frozen(&place_before.facts(first), title_fixed, date_fixed);
+    let mut list = written.clone();
+    let mut list_parsed = parsed.clone();
+    let mut added: Vec<String> = Vec::new();
+    let mut replaced: Vec<(String, String)> = Vec::new();
+    // Why a frozen form can't stand for its pattern, for the problem if a page still loses an address.
+    let mut why: Option<String> = None;
+    let mut take = |frozen: Result<String, String>,
+                    at: Option<usize>,
+                    list: &mut Vec<String>,
+                    parsed: &mut Vec<Option<Pattern>>| {
+        let frozen = match frozen {
+            Ok(f) => f,
+            Err(e) => {
+                why.get_or_insert(e);
+                return;
+            }
+        };
+        let read = match Pattern::parse(&frozen) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                why.get_or_insert(format!(
+                    "its previous address pattern would be `{frozen}`, which doesn't read as written: {e}"
+                ));
+                None
+            }
+        };
+        // A frozen form already in the list redirects every page the pattern did, from the same addresses, so the
+        // pattern can stay: what it makes at the new place is checked with every other address after the move.
+        if list.contains(&frozen) {
+            return;
+        }
+        match at {
+            Some(i) => {
+                let prev = std::mem::replace(&mut list[i], frozen.clone());
+                parsed[i] = read;
+                replaced.push((prev, frozen));
+            }
+            None => {
+                list.push(frozen.clone());
+                parsed.push(read);
+                added.push(frozen);
+            }
+        }
+    };
+    for (i, pattern) in parsed.iter().enumerate() {
+        let Some(pattern) = pattern else {
+            continue;
+        };
+        let lost = made.iter().any(|d| {
+            file_of(pattern, &place_before.facts(d))
+                .is_some_and(|(f, _)| f != d.route.file && !covered(d, &f, &list_parsed))
+        });
+        if lost {
+            take(freeze(pattern), Some(i), &mut list, &mut list_parsed);
+        }
+    }
+    if made
+        .iter()
+        .any(|d| !covered(d, &d.route.file, &list_parsed))
+    {
+        take(freeze(&address), None, &mut list, &mut list_parsed);
+    }
+    for d in &made {
+        for (file, prev) in now(d) {
+            if !covered(d, &file, &list_parsed) {
+                let url =
+                    file_of(&address, &place_after.facts(d)).map_or_else(String::new, |(_, u)| u);
+                let why = why.unwrap_or_else(|| {
+                    "no previous address pattern `mv` can add gives it again".to_string()
+                });
+                return Err(MoveProblem::Unredirected {
+                    file: page
+                        .source
+                        .strip_prefix(&site.root)
+                        .unwrap_or(&page.source)
+                        .to_path_buf(),
+                    prev,
+                    url,
+                    reason: format!("{why}; {MOVE_BY_HAND}"),
+                });
+            }
+        }
+    }
+    Ok((list != written).then_some(FrozenPatterns {
+        list,
+        added,
+        replaced,
+    }))
+}
+
+/// The collections after a move under `content/`: their definitions, and the config that sets them up.
+struct CollectionsAfter<'a> {
+    defs: &'a crate::collections::Defs,
+    config: &'a config::Config,
+}
+
+/// What checking the site as it would be after the move finds that the site doesn't have now: the errors of the
+/// build's collision and redirect checks and of making the pages of `generate` and `paginate` files, a problem for
+/// each file whose pages would lose an address, and a note for each paginated file whose numbered pages move with no
+/// redirect, and the previous and new address of each generated or numbered page whose address the move changes.
 fn moved_site_errors(
     site: &Site,
     moved: &[Moved],
     routed: &HashMap<PathBuf, (Routed, bool)>,
     drafted: &HashMap<PathBuf, bool>,
     renames: &[(PathBuf, PathBuf)],
-) -> (Vec<Error>, Vec<MoveProblem>) {
+    collections: Option<CollectionsAfter>,
+) -> (Vec<Error>, Derived) {
     let root = site.root.as_path();
     let Ok(mut after) = Site::load(root) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Derived::default());
     };
-    // The pages made from a file are made again from its own page once that is placed, as the next load makes them.
-    let made_now = after.pages.iter().any(Page::is_derived);
+    // The pages made from a file are made again from its own page once that is placed, as the next load makes them,
+    // whenever the site has a file that makes pages before or after the move, even one that makes none now, such as a
+    // `generate` file over an empty collection or a list that fills one page.
+    let makes_pages = |p: &Page| p.generator.is_some() || p.paginate.is_some();
+    let mut made_now = after.pages.iter().any(makes_pages);
     after.pages.retain(|p| !p.is_derived());
     for page in &mut after.pages {
         let rel = page
@@ -2848,20 +3246,37 @@ fn moved_site_errors(
         };
         page.source = root.join(&m.dest);
         page.rel = m.dest.components().skip(1).collect();
+        page.front_matter = r.front_matter.clone();
+        page.front_matter_sources = Arc::new(r.sources.clone());
+        page.generator = r.generator.clone();
+        page.paginate = r.paginate.clone();
+        page.slug = r.placed.slug.clone();
+        page.dated = r.placed.dated;
         page.route = r.placed.route.clone();
         page.redirects = r.placed.redirects.clone();
+        made_now |= makes_pages(page);
     }
+    // Every page's collections at its new place, and the collections they make, which a `generate` or `paginate`
+    // file over a collection takes its items from; nothing else reads them here.
+    if made_now && let Some(c) = &collections {
+        for page in &mut after.pages {
+            page.memberships = Default::default();
+        }
+        c.defs.assign(&mut after.pages, c.config, &|_| false);
+        after.collections = Arc::new(c.defs.clone());
+        after.config = c.config.clone();
+    }
+    let mut made_errors = Vec::new();
     if made_now {
         let pages = std::mem::take(&mut after.pages);
-        after.pages = crate::generate::expand_all(
+        after.pages = crate::generate::expand_all_marked(
             pages,
             &after.data,
             &after.collections,
             &after.config,
-            &mut Vec::new(),
+            &mut made_errors,
         );
     }
-    let unredirected = unredirected(site, &after, renames);
     for m in moved {
         let under = |p: &Path| p.components().skip(1).collect::<PathBuf>();
         let (prev, new) = (under(&m.source), under(&m.dest));
@@ -2913,28 +3328,86 @@ fn moved_site_errors(
         })
         .collect();
     renamed_paths.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+    let as_after = |e: &Error| {
+        let mut text = e.to_string();
+        for (f, d) in &renamed_paths {
+            text = text.replace(f.as_str(), d);
+        }
+        text
+    };
     let before: HashSet<String> = errors(site)
         .iter()
-        .map(|e| {
-            let mut text = e.to_string();
-            for (f, d) in &renamed_paths {
-                text = text.replace(f.as_str(), d);
-            }
-            text
-        })
+        .chain(
+            site.load_errors
+                .iter()
+                .filter(|e| made_pages_error(site, e)),
+        )
+        .map(as_after)
         .collect();
-    let errors = errors(&after)
+    let mut new_errors: Vec<MarkedError> = Vec::new();
+    for (e, unmade) in made_errors
         .into_iter()
-        .filter(|e| !before.contains(&e.to_string()))
-        .collect();
-    (errors, unredirected)
+        .chain(errors(&after).into_iter().map(|e| (e, None)))
+    {
+        if !before.contains(&e.to_string())
+            && !new_errors
+                .iter()
+                .any(|(n, _)| n.to_string() == e.to_string())
+        {
+            new_errors.push((e, unmade));
+        }
+    }
+    let derived = derived_after(site, &after, renames, &new_errors);
+    (new_errors.into_iter().map(|(e, _)| e).collect(), derived)
 }
 
-/// An `Unredirected` for each moved file of `site` that makes pages whose addresses in `after`, the site after
-/// `renames`, aren't their addresses now, with no redirect from those: a `generate` file's pages, and the numbered
-/// pages of a `paginate` file with its own `paginate.address`. `mv` adds aliases to a file's own page, and neither
-/// kind of page takes redirects from them.
-fn unredirected(site: &Site, after: &Site, renames: &[(PathBuf, PathBuf)]) -> Vec<MoveProblem> {
+/// Whether `page`, made from one item of a `generate` file's source before the move, was made from `item`, as the
+/// moved site names it.
+fn is_item(page: &Page, item: &UnmadeItem, root: &Path, renames: &[(PathBuf, PathBuf)]) -> bool {
+    let Some(instance) = page.instance.as_deref() else {
+        return false;
+    };
+    match (item, &instance.item) {
+        (UnmadeItem::Member(after), InstanceItem::Member(member)) => {
+            let member = member.strip_prefix(root).unwrap_or(member);
+            *after == root.join(renamed(renames, member))
+        }
+        (UnmadeItem::Key(key), InstanceItem::Data(_)) => instance
+            .key
+            .read_lock::<rhai::ImmutableString>()
+            .is_some_and(|k| k.as_str() == &**key),
+        (UnmadeItem::Index(i), InstanceItem::Data(_)) => instance
+            .key
+            .as_int()
+            .is_ok_and(|k| usize::try_from(k).is_ok_and(|k| k == *i)),
+        _ => false,
+    }
+}
+
+/// What `derived_after` finds.
+#[derive(Default)]
+struct Derived {
+    problems: Vec<MoveProblem>,
+    notes: Vec<Note>,
+    /// The previous and new address of each generated or numbered page whose address changes, and whether a
+    /// redirect goes from the previous one to the new.
+    urls: Vec<(String, String, bool)>,
+}
+
+/// A problem for each file of `site` whose pages, in `after`, the site after `renames`, lose an address they have
+/// now, their own or one that redirects to them, with no redirect from it: a `generate` file's pages, moved or not,
+/// such as a page that a renamed collection member gives another slug, and a numbered page under the default
+/// pagination address. A `generate` file's page that `after` doesn't make is a problem too, unless `errors`, the new
+/// errors, say why. A numbered page under a file's own `paginate.address` takes no redirects, as the build gives it
+/// none, so its file gets a note listing each such page's previous and new address instead; one that `after` doesn't
+/// have is one the list no longer fills, as removing an item would leave it, and gets a note only when it has
+/// redirects, which go with it. It also gives the previous and new address of each page whose address changes.
+fn derived_after(
+    site: &Site,
+    after: &Site,
+    renames: &[(PathBuf, PathBuf)],
+    errors: &[MarkedError],
+) -> Derived {
     let root = site.root.as_path();
     let made_after: HashMap<PageKeyRef<'_>, &Page> = after
         .pages
@@ -2942,40 +3415,176 @@ fn unredirected(site: &Site, after: &Site, renames: &[(PathBuf, PathBuf)]) -> Ve
         .filter(|p| p.is_derived())
         .map(|p| (p.key(), p))
         .collect();
+    // A collection member's page, by its file and its member's file, which a move of the member can rename.
+    let member_of = |p: &Page| match p.instance.as_deref().map(|i| &i.item) {
+        Some(InstanceItem::Member(member)) => Some(member.clone()),
+        _ => None,
+    };
+    let by_member: HashMap<(&Path, PathBuf), &Page> = after
+        .pages
+        .iter()
+        .filter_map(|p| Some(((p.source.as_path(), member_of(p)?), p)))
+        .collect();
+    // The files a page whose address changes with no redirect is reported for already, as a file's pages are next
+    // to each other.
+    let mut reported: HashSet<&Path> = HashSet::new();
+    // Each paginated file's numbered pages that move with no redirect, as (file after the move, [(previous, new)]).
+    let mut unnumbered: Vec<(PathBuf, Vec<(String, String)>)> = Vec::new();
+    // A note for each numbered page that is no longer made whose redirects go with it.
+    let mut gone: Vec<Note> = Vec::new();
+    let mut urls: Vec<(String, String, bool)> = Vec::new();
     let mut out: Vec<MoveProblem> = Vec::new();
-    // A file's pages are next to each other, so a file already reported is the last one.
-    let mut reported: Option<&Path> = None;
     for page in site.pages.iter().filter(|p| p.is_derived()) {
-        if reported == Some(page.source.as_path()) {
-            continue;
-        }
         let file = page.source.strip_prefix(root).unwrap_or(&page.source);
-        let dest = root.join(renamed(renames, file));
-        if dest == page.source {
+        let file_after = renamed(renames, file);
+        let dest = root.join(&file_after);
+        let found = made_after
+            .get(&PageKeyRef {
+                source: &dest,
+                instance: page.key().instance,
+            })
+            .or_else(|| {
+                let member = member_of(page)?;
+                let member = member.strip_prefix(root).unwrap_or(&member);
+                by_member.get(&(dest.as_path(), root.join(renamed(renames, member))))
+            });
+        let Some(now) = found else {
+            let redirects: Vec<&str> = page
+                .redirects
+                .as_deref()
+                .into_iter()
+                .flat_map(|r| r.aliases.iter().chain(&r.prev))
+                .map(|a| &**a)
+                .collect();
+            if let Some(pager) = page.pager.as_ref().filter(|_| page.instance.is_none()) {
+                // A numbered page the list no longer fills isn't a problem, as removing an item would leave it, but
+                // the redirects to it go with it.
+                if !redirects.is_empty() {
+                    let redirects: Vec<String> =
+                        redirects.iter().map(|a| format!("`{a}`")).collect();
+                    gone.push(Note {
+                        file: file_after.clone(),
+                        line: 1,
+                        text: format!(
+                            "page {} (`{}`) is no longer made, so its redirects go away: {}",
+                            pager.number,
+                            page.route.url,
+                            redirects.join(", ")
+                        ),
+                    });
+                }
+                continue;
+            }
+            // An error on one page explains only that page, and one on an item that made no page only that item's
+            // page; one on neither means the file made none.
+            let instance = page.key().instance;
+            let explained = errors.iter().any(|(e, unmade)| {
+                e.path == dest
+                    && match (e.instance.as_deref(), unmade) {
+                        (Some(i), _) => Some(i.borrowed()) == instance,
+                        (None, Some(item)) => is_item(page, item, root, renames),
+                        (None, None) => true,
+                    }
+            });
+            if page.instance.is_some() && !explained {
+                // Each page lost is named, in one problem for its file.
+                let listed = out.iter_mut().find_map(|p| match p {
+                    MoveProblem::LostPage { file: f, prev } if f == file => Some(prev),
+                    _ => None,
+                });
+                match listed {
+                    Some(prev) => prev.push(page.route.url.clone()),
+                    None => out.push(MoveProblem::LostPage {
+                        file: file.to_path_buf(),
+                        prev: vec![page.route.url.clone()],
+                    }),
+                }
+            }
+            continue;
+        };
+        if reported.contains(page.source.as_path()) {
             continue;
         }
-        let key = PageKeyRef {
-            source: &dest,
-            instance: page.key().instance,
+        let reaches = |address: &str| {
+            let file = route_for_address(address).file;
+            same_file(&file, &now.route.file)
+                || now.redirects.as_deref().is_some_and(|r| {
+                    r.aliases
+                        .iter()
+                        .chain(&r.prev)
+                        .any(|a| same_file(&route_for_address(a).file, &file))
+                })
         };
-        let Some(moved) = made_after.get(&key) else {
+        let kept_own = same_file(&page.route.file, &now.route.file) || reaches(&page.route.url);
+        let own_numbering = page
+            .pager
+            .as_ref()
+            .is_some_and(|p| p.set.spec.address.is_some());
+        if page.route.url != now.route.url {
+            // A numbered page under its file's own `paginate.address` gets no redirect from the build.
+            let redirected = kept_own || !own_numbering;
+            urls.push((page.route.url.clone(), now.route.url.clone(), redirected));
+        }
+        let lost = std::iter::once(&page.route.url)
+            .filter(|_| !kept_own)
+            .cloned()
+            .chain(
+                page.redirects
+                    .as_deref()
+                    .into_iter()
+                    .flat_map(|r| r.aliases.iter().chain(&r.prev))
+                    .filter(|a| !reaches(a))
+                    .map(|a| a.to_string()),
+            )
+            .next();
+        let Some(prev) = lost else {
             continue;
         };
-        let prev = page.route.url.as_str();
-        let kept = moved.route.url == prev
-            || moved.redirects.as_deref().is_some_and(|r| {
-                r.aliases.iter().any(|a| &**a == prev) || r.prev.as_deref() == Some(prev)
-            });
-        if !kept {
-            reported = Some(&page.source);
-            out.push(MoveProblem::Unredirected {
-                file: file.to_path_buf(),
-                prev: prev.to_string(),
-                url: moved.route.url.clone(),
-            });
+        if own_numbering && prev == page.route.url {
+            match unnumbered.iter_mut().find(|(f, _)| *f == file_after) {
+                Some((_, pages)) => pages.push((prev, now.route.url.clone())),
+                None => unnumbered.push((file_after, vec![(prev, now.route.url.clone())])),
+            }
+            continue;
         }
+        let reason = match dest == page.source {
+            true => format!(
+                "`mv` adds previous address patterns only to a file it moves; {MOVE_BY_HAND}"
+            ),
+            false => format!("`mv` can't add a redirect for it; {MOVE_BY_HAND}"),
+        };
+        reported.insert(&page.source);
+        out.push(MoveProblem::Unredirected {
+            file: file.to_path_buf(),
+            prev,
+            url: now.route.url.clone(),
+            reason,
+        });
     }
-    out
+    let notes = unnumbered
+        .into_iter()
+        .map(|(file, pages)| {
+            let pages: Vec<String> = pages
+                .iter()
+                .map(|(prev, url)| format!("`{prev}` to `{url}`"))
+                .collect();
+            Note {
+                file,
+                line: 1,
+                text: format!(
+                    "has its own `paginate.address`, so only page 1 gets a redirect; pages 2 onwards move with \
+                     none: {}",
+                    pages.join(", ")
+                ),
+            }
+        })
+        .chain(gone)
+        .collect();
+    Derived {
+        problems: out,
+        notes,
+        urls,
+    }
 }
 
 /// Where `path` (relative to the root) is after `renames`, each of which carries what's under it.
@@ -3420,6 +4029,52 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+
+    /// The fix for patterns `mv` can't write reads as a list of steps, whatever their number.
+    #[test]
+    fn prev_patterns_fix_lists_each_step() {
+        let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let r = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect::<Vec<_>>()
+        };
+        for (added, replaced, want) in [
+            (s(&["e"]), r(&[]), "add it to `generate.prev_address`"),
+            (
+                s(&["e", "f"]),
+                r(&[]),
+                "add them to `generate.prev_address`",
+            ),
+            (
+                s(&[]),
+                r(&[("a", "b")]),
+                "in `generate.prev_address`, replace `a` with `b`",
+            ),
+            (
+                s(&["e"]),
+                r(&[("a", "b")]),
+                "in `generate.prev_address`, replace `a` with `b` and add `e`",
+            ),
+            (
+                s(&[]),
+                r(&[("a", "b"), ("c", "d")]),
+                "in `generate.prev_address`, replace `a` with `b` and replace `c` with `d`",
+            ),
+            (
+                s(&["e", "f"]),
+                r(&[("a", "b"), ("c", "d")]),
+                "in `generate.prev_address`, replace `a` with `b`, replace `c` with `d`, and add `e` and `f`",
+            ),
+            (
+                s(&["e", "f", "g"]),
+                r(&[("a", "b")]),
+                "in `generate.prev_address`, replace `a` with `b` and add `e`, `f`, and `g`",
+            ),
+        ] {
+            assert_eq!(prev_patterns_fix(&added, &replaced), want);
+        }
+    }
 
     fn site_of(files: &[(&str, &str)]) -> TempDir {
         let tmp = TempDir::new().unwrap();

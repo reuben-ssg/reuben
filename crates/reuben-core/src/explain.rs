@@ -18,7 +18,7 @@ use crate::page::{self, SiteScopes};
 use crate::script::collection::Collection;
 use crate::script::modules::watch_failed_modules;
 use crate::script::{IMPORTS_VAR, MODULES_VAR, SIDECAR_FNS_VAR, helpers, with_link_context};
-use crate::site::{Page, Site, shared_dirs};
+use crate::site::{InstanceId, Page, Site, shared_dirs};
 
 /// Where a name's value was set. A `line` is `None` when the file has no single line for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +58,16 @@ pub enum Source {
         name: String,
     },
     Helper,
+    /// A generated page's item, or a field of it that set a `page` name. `from` is as written (`data.team`,
+    /// `collections.blog`, `item.name`); `file` is the data file the item comes from, or the member's own source.
+    Item {
+        from: String,
+        file: PathBuf,
+    },
+    /// A paginated file's page's `pager`, which splits `from`, as written.
+    Pager {
+        from: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,10 +81,45 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct Explanation {
     pub page: PathBuf,
+    /// The explained page's address; empty for a `generate` file that makes no pages, which is explained itself.
     pub url: String,
+    /// What a `generate` or `paginate` file makes, when it was named by its path; `None` for a page named by its URL
+    /// and for any other file.
+    pub made: Option<Made>,
     pub entries: Vec<Entry>,
     /// Errors in the page, its sidecar and folder scripts, its `_dir.toml` files, the includes and the data.
     pub errors: Vec<Error>,
+}
+
+/// The pages a `generate` or `paginate` file makes. The first is the one explained, when there is one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub kind: MadeKind,
+    /// The list the pages come from, as written: `data.team` or `collections.blog`.
+    pub from: String,
+    /// How many items a `generate` file's list has, drafts included, which is more than its pages when an item
+    /// makes none; `None` for a paginated file.
+    pub items: Option<usize>,
+    /// In the order the build lists them, drafts included: a `generate` file's in slug order, a paginated file's by
+    /// number.
+    pub pages: Vec<MadePage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MadeKind {
+    /// One page per item.
+    Generate,
+    /// The file's list split over numbered pages.
+    Paginate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MadePage {
+    /// The item's slug for a `generate` file, the page's number for a paginated one.
+    pub label: String,
+    pub url: String,
+    /// Written only by `reuben build --drafts`.
+    pub draft: bool,
 }
 
 const VALUE_WIDTH: usize = 60;
@@ -84,12 +129,31 @@ const COMPUTED: [&str; 6] = ["url", "path", "slug", "collection", "collections",
 
 impl Site {
     /// `page` is a source path (`content/blog/x.md`), a path under `content/` (`blog/x.md`) or a URL (`/blog/x/`).
+    ///
+    /// A `generate` file named by its path is explained as the first of its pages a build without drafts writes, or
+    /// as its first page when only drafts make them, and as itself when it makes none; a paginated file as its page 1.
+    /// Either way [`Explanation::made`] lists the file's pages. A page is explained in the build that writes it: a
+    /// draft as `reuben build --drafts` would, any other page as a build without drafts.
     pub fn explain(&self, page: &str) -> Result<Explanation, Vec<Error>> {
-        let Some(found) = self.find_page(page) else {
+        let Some(file) = self.find_page(page) else {
             return Err(self.not_found(page));
         };
+        let query = page.trim();
+        let by_path = !query.strip_prefix("./").unwrap_or(query).starts_with('/');
+        let made = by_path.then(|| self.made_by(file)).flatten();
+        let found = match &file.generator {
+            Some(_) => {
+                let mut made = self
+                    .pages
+                    .iter()
+                    .filter(|p| p.source == file.source && p.instance.is_some());
+                let first = made.clone().next();
+                made.find(|p| !p.draft_excluded).or(first).unwrap_or(file)
+            }
+            None => file,
+        };
         let mut texts = Texts::default();
-        let mut errors = self.errors_for(found);
+        let mut errors = self.errors_for(found, by_path);
         let mut entries = Vec::new();
 
         match page::page_map(found, &self.config, &self.pre_block(found).toc) {
@@ -99,12 +163,20 @@ impl Site {
         self.site_entries(&mut texts, &mut entries);
         self.data_entries(&mut entries);
 
-        let visible: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
+        // The pages of the build that writes this one, as `render_into` takes them.
+        let drafts = found.draft_excluded;
+        let built: Vec<&Page> = self
+            .pages
+            .iter()
+            .filter(|p| p.generator.is_none() && (drafts || !p.draft_excluded))
+            .collect();
         let (collections, _, items) = collections::build_reusing(
-            &visible,
+            &built,
             &self.collections,
             &self.config,
-            // Every collection is listed, so each is built in full, with the summaries and tocs a render can read.
+            // Every collection is listed, so each is built in full, with the summaries and tocs a render can read. A
+            // render that builds only the items a generator or paginated file reads builds this page's `item` and
+            // `pager` the same, and no script can read the collections it leaves out.
             &if self.items_read.any() {
                 collections::ItemsRead::All
             } else {
@@ -126,19 +198,23 @@ impl Site {
             });
         }
 
+        self.item_entries(found, &collections, &items, drafts, &mut entries);
         self.script_rows(found, &mut entries);
 
         // A page that binds a broken module or runs a broken folder script would only fail on its account, as
-        // `render_page` skips it.
-        if !self.binds_failed_module(found) && !self.runs_failed_script(found) {
-            let index = Arc::new(self.page_index(found.draft_excluded));
+        // `render_page` skips it. A generator is a pattern for pages, which the build never renders.
+        if found.generator.is_none()
+            && !self.binds_failed_module(found)
+            && !self.runs_failed_script(found)
+        {
+            let index = Arc::new(self.page_index(drafts));
             let scopes = SiteScopes {
                 site: &self.site_map,
                 data: crate::script::PageData::new(&self.data.value),
                 collections: &collections,
                 pages: &index,
                 items: &items,
-                drafts: found.draft_excluded,
+                drafts,
             };
             let assets = self.asset_map(true);
             // As `render_page` does, scripts that ran into a data race run again with the page's own copies.
@@ -146,7 +222,7 @@ impl Site {
                 || {
                     watch_failed_modules(|| {
                         with_link_context(self.link_context(found, &index, &assets), || {
-                            page::build_scope(found, &self.engine, &self.config, &scopes)
+                            page::build_scope_counted(found, &self.engine, &self.config, &scopes)
                         })
                     })
                 },
@@ -156,8 +232,8 @@ impl Site {
                 // A sidecar that imports a broken module fails on the module's account, as the render does.
                 Err(_) if reached_failed => {}
                 // A sidecar that fails fails the render too, with the same error, so only a good one goes on.
-                Ok(scope) => {
-                    self.script_entries(found, &scope, &mut texts, &mut entries);
+                Ok((scope, pushed)) => {
+                    self.script_entries(found, &scope, pushed, &mut texts, &mut entries);
                     let layouts = Layouts::new(
                         &self.root,
                         self.config.theme.as_deref(),
@@ -186,6 +262,7 @@ impl Site {
         Ok(Explanation {
             page: found.source.clone(),
             url: found.route.url.clone(),
+            made,
             entries,
             errors,
         })
@@ -252,9 +329,75 @@ impl Site {
         errors
     }
 
+    /// What a `generate` or `paginate` file makes; `None` for any other page.
+    fn made_by(&self, file: &Page) -> Option<Made> {
+        let (kind, from, items) = match (&file.generator, &file.paginate) {
+            (Some(spec), _) => (
+                MadeKind::Generate,
+                spec.from.to_string(),
+                Some(self.item_count(&spec.from)),
+            ),
+            (None, Some(spec)) => (MadeKind::Paginate, spec.from.to_string(), None),
+            (None, None) => return None,
+        };
+        let pages = self
+            .pages
+            .iter()
+            .filter(|p| p.source == file.source)
+            .filter_map(|p| {
+                let label = match kind {
+                    MadeKind::Generate => p.instance.as_ref()?.slug.to_string(),
+                    MadeKind::Paginate => p.pager.as_ref()?.number.to_string(),
+                };
+                Some(MadePage {
+                    label,
+                    url: p.route.url.clone(),
+                    draft: p.draft_excluded,
+                })
+            })
+            .collect();
+        Some(Made {
+            kind,
+            from,
+            items,
+            pages,
+        })
+    }
+
+    /// How many items a `generate` file's list has, drafts included, as the load expanded it: a list that can't be
+    /// read has none.
+    fn item_count(&self, from: &crate::frontmatter::Source) -> usize {
+        use crate::frontmatter::Source;
+        match from {
+            Source::Data(keys) => {
+                let mut count = 0;
+                let _ = crate::generate::with_list(keys, &self.data, |items| count = items.len());
+                count
+            }
+            // The load expands each file from the pages as loaded, so the pages other files make are no members.
+            Source::Collection(name) => {
+                crate::generate::collection(name, &self.pages, &self.collections).map_or(
+                    0,
+                    |members| {
+                        members
+                            .iter()
+                            .filter(|p| {
+                                p.instance.is_none()
+                                    && p.pager.as_ref().is_none_or(|pager| pager.number.get() == 1)
+                            })
+                            .count()
+                    },
+                )
+            }
+        }
+    }
+
     /// The load errors that belong to this page: its own files, the `_dir.toml` files above it, the modules it binds,
-    /// the shared modules and includes, and the data. Errors in other pages and static files don't.
-    fn errors_for(&self, page: &Page) -> Vec<Error> {
+    /// the shared modules and includes, and the data. Errors in other pages and static files don't, nor do those on
+    /// another page built from the same file. An error on an item or number that names no built page, such as an item
+    /// left out for a missing field, belongs to the file, so it is shown when the file is explained by its path. An
+    /// error with no item or number is the file's own, as page 1's are, so it is shown on every page of the file.
+    fn errors_for(&self, page: &Page, file_explained: bool) -> Vec<Error> {
         let content = self.root.join("content");
         let rel_dir = page.rel.parent().unwrap_or(Path::new(""));
         let dir_files: Vec<PathBuf> = if page.from_static {
@@ -277,8 +420,21 @@ impl Site {
             .map(|b| registry.shown(&b.key))
             .collect();
         let data = self.root.join("data");
+        let own = page.key().instance;
+        let for_this_page = |e: &Error| {
+            let Some(instance) = e.instance.as_deref().map(InstanceId::borrowed) else {
+                return true;
+            };
+            Some(instance) == own
+                || (file_explained
+                    && !self
+                        .pages
+                        .iter()
+                        .any(|p| p.source == e.path && p.key().instance == Some(instance)))
+        };
         self.load_errors
             .iter()
+            .filter(|e| for_this_page(e))
             .filter(|e| {
                 e.path == page.source
                     || page.sidecar.as_ref() == Some(&e.path)
@@ -296,9 +452,18 @@ impl Site {
     /// The front matter names, then the computed ones, as the page's own scope has them. Collections give each page
     /// a `summary` too, but the page's scope only has one its front matter sets.
     fn page_entries(&self, page: &Page, map: &Map, texts: &mut Texts, out: &mut Vec<Entry>) {
+        // A generated page's `generate.title` and `generate.date` set its title and date from the item, over any
+        // front matter.
+        let spec = self.generator_of(page);
+        let from_item: Vec<(&str, &str)> = spec
+            .map(|spec| [("title", &spec.title), ("date", &spec.date)])
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, field)| Some((key, field.as_deref()?)))
+            .collect();
         for (key, file) in page.front_matter_sources.iter() {
             let path: Vec<&str> = key.split('.').collect();
-            if COMPUTED.contains(&key.as_str()) {
+            if COMPUTED.contains(&key.as_str()) || from_item.iter().any(|(k, _)| k == key) {
                 continue;
             }
             let Some(value) = lookup(map, &path) else {
@@ -317,6 +482,29 @@ impl Site {
                 Source::DirDefaults { file, line }
             };
             out.push(entry(format!("page.{key}"), &value, source));
+        }
+        if let Some((_, file)) = self.item_origin(page) {
+            // A member's field may come from a `_dir.toml` above it rather than its own front matter.
+            let member = match page.instance.as_deref().map(|i| &i.item) {
+                Some(crate::site::InstanceItem::Member(source)) => self
+                    .pages
+                    .iter()
+                    .find(|p| p.source == *source && p.instance.is_none()),
+                _ => None,
+            };
+            for (key, field) in from_item {
+                if let Some(value) = lookup(map, &[key]) {
+                    let file = member
+                        .and_then(|m| m.front_matter_sources.get(field))
+                        .unwrap_or(&file)
+                        .clone();
+                    let source = Source::Item {
+                        from: format!("item.{field}"),
+                        file,
+                    };
+                    out.push(entry(format!("page.{key}"), &value, source));
+                }
+            }
         }
         // `draft` is computed only when no front matter sets it: a page can be drafted by its folder.
         let draft = (!page.front_matter_sources.contains_key("draft")).then_some("draft");
@@ -382,6 +570,87 @@ impl Site {
         }
     }
 
+    /// The `generate` table of the file a generated page was made from.
+    fn generator_of(&self, page: &Page) -> Option<&crate::frontmatter::GenerateSpec> {
+        page.instance.as_ref()?;
+        self.pages
+            .iter()
+            .find(|p| p.source == page.source && p.generator.is_some())
+            .and_then(|p| p.generator.as_deref())
+    }
+
+    /// Where a generated page's item comes from: its list as written, and the data file that list is read from, or
+    /// the member's own source.
+    fn item_origin(&self, page: &Page) -> Option<(String, PathBuf)> {
+        let instance = page.instance.as_ref()?;
+        let spec = self.generator_of(page)?;
+        let file = match (&instance.item, &spec.from) {
+            (crate::site::InstanceItem::Member(source), _) => source.clone(),
+            (_, crate::frontmatter::Source::Data(keys)) => {
+                let list = keys.join(".");
+                // A map's entries can come from a folder of files, one each, and an array's items all come from one.
+                let own = instance
+                    .key
+                    .clone()
+                    .into_immutable_string()
+                    .ok()
+                    .map(|key| format!("{list}.{key}"));
+                own.iter()
+                    .chain([&list])
+                    .find_map(|path| self.data_file(path))
+                    .unwrap_or_else(|| self.root.join("data"))
+            }
+            (_, crate::frontmatter::Source::Collection(_)) => self.root.join("content"),
+        };
+        Some((spec.from.to_string(), file))
+    }
+
+    /// The data file that sets the value at the dotted `path` under `data`, or a value in it or around it. The files
+    /// record the values they set by path, and no two files set values at one path.
+    fn data_file(&self, path: &str) -> Option<PathBuf> {
+        let nests = |outer: &str, inner: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        self.data
+            .sources
+            .iter()
+            .find(|(key, _)| nests(path, key) || nests(key, path))
+            .map(|(_, file)| file.clone())
+    }
+
+    /// A generated page's `item` and `item_key`, and a paginated file's page's `pager`, as the render that writes the
+    /// page sees them.
+    fn item_entries(
+        &self,
+        page: &Page,
+        collections: &Map,
+        items: &collections::Built,
+        drafts: bool,
+        out: &mut Vec<Entry>,
+    ) {
+        if let (Some(instance), Some((from, file))) = (&page.instance, self.item_origin(page)) {
+            let item = match &instance.item {
+                crate::site::InstanceItem::Data(value) => value.clone(),
+                crate::site::InstanceItem::Member(source) => items
+                    .item(source)
+                    .map_or(Dynamic::UNIT, |map| map.clone().into()),
+            };
+            let source = Source::Item { from, file };
+            out.push(entry("item".into(), &item, source.clone()));
+            out.push(entry("item_key".into(), &instance.key, source));
+        }
+        if let (Some(pager), Some(value)) =
+            (&page.pager, page::pager_value(page, collections, drafts))
+        {
+            let source = Source::Pager {
+                from: pager.set.spec.from.to_string(),
+            };
+            out.push(entry("pager".into(), &value.into(), source));
+        }
+    }
+
     /// The `_dir.toml` above `page` whose `scripts` names `script`; only one on a page's path can.
     fn named_by(&self, page: &Page, script: &Path) -> PathBuf {
         let mut naming: Vec<&PathBuf> = self
@@ -416,12 +685,14 @@ impl Site {
         }
     }
 
-    /// The variables and functions the page's folder scripts and sidecar leave in `scope`. A variable is credited to the last script that declares it, and a function to the
-    /// last that defines it, which is the one blocks and layouts call.
+    /// The variables and functions the page's folder scripts and sidecar leave in `scope`. A variable is credited to
+    /// the last script that declares it, and a function to the last that defines it, which is the one blocks and
+    /// layouts call.
     fn script_entries(
         &self,
         page: &Page,
         scope: &rhai::Scope<'static>,
+        pushed: usize,
         texts: &mut Texts,
         out: &mut Vec<Entry>,
     ) {
@@ -445,12 +716,10 @@ impl Site {
                 line,
             },
         };
-        // The scope starts with `page`, `site`, `data`, `collections`, a generated page's `item` and `item_key`, a
-        // paginated file's page's `pager`, and maybe the module set. A name declared twice keeps its last value.
-        let constants =
-            4 + 2 * usize::from(page.instance.is_some()) + usize::from(page.pager.is_some());
+        // The scope starts with the `pushed` names Reuben sets, which are listed by where they come from. A name
+        // declared twice keeps its last value.
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
-        let set = scope.iter().skip(constants).filter(|(name, ..)| {
+        let set = scope.iter().skip(pushed).filter(|(name, ..)| {
             *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR
         });
         for (name, _, value) in set {
@@ -458,6 +727,10 @@ impl Site {
             variables.push((name, value));
         }
         for (name, value) in variables {
+            // A script that declares `item`, `item_key` or `pager` again hides Reuben's from blocks and layouts.
+            out.retain(|e| {
+                e.name != name || !matches!(e.source, Source::Item { .. } | Source::Pager { .. })
+            });
             let found = chain.iter().rev().find_map(|(file, named_by)| {
                 let line = texts.get(file).and_then(|t| locate::let_line(t, name))?;
                 Some(source(file, named_by, Some(line)))

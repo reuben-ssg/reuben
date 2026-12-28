@@ -1410,7 +1410,7 @@ fn the_missing_field_check_reads_nothing_into_the_item() {
 }
 
 #[test]
-fn explain_does_not_take_the_item_for_a_script_variable() {
+fn explain_shows_the_item_apart_from_the_script_variables() {
     let tmp = team_site(
         "",
         "{{ greeting }}",
@@ -1424,8 +1424,18 @@ fn explain_does_not_take_the_item_for_a_script_variable() {
     assert!(explained.errors.is_empty(), "{:#?}", explained.errors);
     let names: Vec<&str> = explained.entries.iter().map(|e| e.name.as_str()).collect();
     assert!(names.contains(&"greeting"), "{names:?}");
-    assert!(!names.contains(&"item"), "{names:?}");
-    assert!(!names.contains(&"item_key"), "{names:?}");
+    for name in ["item", "item_key"] {
+        let rows: Vec<_> = explained
+            .entries
+            .iter()
+            .filter(|e| e.name == name)
+            .collect();
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert!(
+            matches!(rows[0].source, reuben_core::explain::Source::Item { .. }),
+            "{rows:?}"
+        );
+    }
 }
 
 #[test]
@@ -1445,4 +1455,269 @@ fn a_folder_of_drafts_has_a_collection_only_in_a_build_with_drafts() {
     assert!(read(&tmp, "team/alice/index.html").contains("[]"));
     build_with(&tmp, true).unwrap_or_else(|f| panic!("{:#?}", f.errors));
     assert!(read(&tmp, "team/alice/index.html").contains("[team]"));
+}
+
+// ----- redirects from `generate.prev_address` -----
+
+#[test]
+fn generate_prev_address_redirects_each_page_from_its_previous_address() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/:slug/", "  prev_address: /crew/:slug/\n"),
+        ),
+    ]);
+    built(&tmp);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/crew/alice/ /team/alice/ 301\n/crew/bob/ /team/bob/ 301\n"
+    );
+    assert!(read(&tmp, "crew/bob/index.html").contains("url=/team/bob/"));
+
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator(
+                "/team/:slug/",
+                "  prev_address: [/crew/:slug/, /staff/:slug.html]\n",
+            ),
+        ),
+    ]);
+    built(&tmp);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/crew/alice/ /team/alice/ 301\n/crew/bob/ /team/bob/ 301\n\
+         /staff/alice.html /team/alice/ 301\n/staff/bob.html /team/bob/ 301\n"
+    );
+}
+
+#[test]
+fn a_generate_prev_address_equal_to_the_address_gives_no_redirect() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/:slug/", "  prev_address: /team/:slug/\n"),
+        ),
+    ]);
+    let report = built(&tmp);
+    assert!(!dist(&tmp).join("_redirects").exists());
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    let site = Site::load(tmp.path()).unwrap();
+    let generated: Vec<_> = site.pages.iter().filter(|p| p.instance.is_some()).collect();
+    assert_eq!(generated.len(), 2);
+    for page in generated {
+        let prev = page.redirects.as_deref().map(|r| &*r.prev);
+        assert!(prev.is_none_or(<[_]>::is_empty), "{prev:?}");
+    }
+
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator(
+                "/team/:slug/",
+                "  prev_address: [/team/:slug/, /crew/:slug/]\n",
+            ),
+        ),
+    ]);
+    built(&tmp);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/crew/alice/ /team/alice/ 301\n/crew/bob/ /team/bob/ 301\n"
+    );
+}
+
+#[test]
+fn a_generate_prev_address_that_cant_expand_warns_naming_the_item() {
+    // Every item of an undated file lacks a date, so each is named; the other pattern still redirects them.
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator(
+                "/team/:slug/",
+                "  prev_address: [/:year/:slug/, /crew/:slug/]\n",
+            ),
+        ),
+    ]);
+    let report = built(&tmp);
+    let why = "gets no redirect from `generate.prev_address` `/:year/:slug/`: the pattern uses a date token but \
+               the page has no `date`; fix the pattern or the item if the page had that address";
+    assert_eq!(
+        report.warnings,
+        [
+            format!("content/team/member.md (item \"alice\") {why}"),
+            format!("content/team/member.md (item \"bob\") {why}"),
+        ]
+    );
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/crew/alice/ /team/alice/ 301\n/crew/bob/ /team/bob/ 301\n"
+    );
+
+    // One item's title has no `:title` value, and the other item still redirects.
+    let tmp = site_of(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\n\n[bob]\nname = \"日本\"\n",
+        ),
+        (
+            "content/team/member.md",
+            &generator(
+                "/team/:slug/",
+                "  title: name\n  prev_address: /crew/:title/\n",
+            ),
+        ),
+    ]);
+    let report = built(&tmp);
+    assert_eq!(
+        report.warnings,
+        [
+            "content/team/member.md (item \"bob\") gets no redirect from `generate.prev_address` `/crew/:title/`: \
+             the title \"日本\" slugifies to nothing, so `:title` has no value; fix the pattern or the item if the \
+             page had that address"
+        ]
+    );
+    assert_eq!(read(&tmp, "_redirects"), "/crew/alice/ /team/alice/ 301\n");
+}
+
+#[test]
+fn a_generate_prev_address_must_read_the_item_and_not_categories_or_number() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &fm(
+                "aliases: [/people/]\ngenerate:\n  from: data.team\n  address: /team/\n  prev_address: \
+                 [/crew/, /c/:categories/:slug/, /n/:number/:slug/, /ok/:slug/]",
+                "m",
+            ),
+        ),
+        (
+            "content/team/untyped.md",
+            &generator("/u/:slug/", "  prev_address: /fixed/\n  paginate: 3\n"),
+        ),
+        (
+            "content/team/one.md",
+            &generator("/o/:slug/", "  prev_address: /:section/:filename/\n"),
+        ),
+    ]);
+    let errors = generate_errors(&tmp, &build(&tmp).unwrap_err());
+    let file = "content/team/member.md";
+    assert_has(&errors, file, "`aliases`");
+    assert_has(&errors, file, "`generate.address` `/team/`");
+    assert_has(
+        &errors,
+        file,
+        "`generate.prev_address` `/crew/` has none of `:slug`, `:title`, `:year`, `:month` or `:day`",
+    );
+    assert_has(
+        &errors,
+        file,
+        "`generate.prev_address` `/c/:categories/:slug/` uses `:categories`",
+    );
+    assert!(
+        errors.contains(&format!(
+            "{file}: `generate.prev_address`: address `/n/:number/:slug/` uses `:number`, which only \
+             `paginate.address` can hold"
+        )),
+        "{errors:#?}"
+    );
+    assert_has(&errors, "content/team/untyped.md", "`paginate`");
+    assert_has(
+        &errors,
+        "content/team/untyped.md",
+        "`generate.prev_address` `/fixed/` has none of",
+    );
+    assert_has(
+        &errors,
+        "content/team/one.md",
+        "`generate.prev_address` `/:section/:filename/` has none of",
+    );
+    assert_eq!(errors.len(), 8, "{errors:#?}");
+}
+
+#[test]
+fn two_items_whose_previous_addresses_meet_are_the_redirect_clash() {
+    let tmp = site_of(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Same\"\n\n[bob]\nname = \"Same\"\n",
+        ),
+        (
+            "content/team/member.md",
+            &generator(
+                "/team/:slug/",
+                "  title: name\n  prev_address: /crew/:title/\n",
+            ),
+        ),
+    ]);
+    let errors = build(&tmp).unwrap_err().errors;
+    let [
+        Error {
+            instance,
+            kind: ErrorKind::RedirectConflict { from, others },
+            ..
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectConflict, got {errors:#?}");
+    };
+    assert_eq!(from, "/crew/same/");
+    assert_eq!(Item::from(instance).to_string(), " (item \"alice\")");
+    assert_eq!(others.len(), 1, "{others:?}");
+    assert_eq!(
+        others[0].instance.as_ref().map(|i| i.borrowed()),
+        Some(InstanceRef::Item("bob"))
+    );
+}
+
+#[test]
+fn an_items_previous_address_that_is_another_pages_is_the_redirect_error() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/:slug/", "  prev_address: /crew/:slug/\n"),
+        ),
+        ("content/crew/alice.md", &fm("", "alice")),
+    ]);
+    let failure = build(&tmp).unwrap_err();
+    let root = tmp.path().to_string_lossy();
+    let errors: Vec<String> = failure
+        .errors
+        .iter()
+        .map(|e| shown(&tmp, e).replace(&*root, ""))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "content/team/member.md (item \"alice\"): redirects from `/crew/alice/`, but /content/crew/alice.md \
+             builds to that file or to a folder clashing with it"
+        ]
+    );
+}
+
+#[test]
+fn a_generated_pages_previous_address_in_another_case_warns_naming_its_item() {
+    let tmp = site_of(&[
+        TEAM,
+        (
+            "content/team/member.md",
+            &generator("/team/:slug/", "  prev_address: /Team/:slug/\n"),
+        ),
+    ]);
+    let report = built(&tmp);
+    let warning = |slug: &str| {
+        format!(
+            "content/team/member.md (item \"{slug}\") gets no redirect from `/Team/{slug}/`, which differs from its \
+             address `/team/{slug}/` only by case, so on macOS and Windows it is the page's own file: a host that \
+             tells the two apart serves nothing there; remove it, or give the page an address of its own"
+        )
+    };
+    assert_eq!(report.warnings, [warning("alice"), warning("bob")]);
+    assert!(!dist(&tmp).join("_redirects").exists());
 }

@@ -32,6 +32,9 @@ struct ArrayAt {
     path: Vec<String>,
     items: Vec<Range<usize>>,
     commas: Vec<Option<Range<usize>>>,
+    /// Where its `[` and its `]` are.
+    open: usize,
+    close: usize,
 }
 
 enum Frame {
@@ -62,6 +65,8 @@ struct Walk<'s> {
     keys: Vec<KeyAt>,
     scalars: Vec<ScalarAt>,
     arrays: Vec<ArrayAt>,
+    /// Each inline table: its path, and its bytes from `{` to `}`.
+    inline_tables: Vec<(Vec<String>, Range<usize>)>,
 }
 
 impl<'s> Walk<'s> {
@@ -80,6 +85,7 @@ impl<'s> Walk<'s> {
             keys: Vec::new(),
             scalars: Vec::new(),
             arrays: Vec::new(),
+            inline_tables: Vec::new(),
         };
         let mut errors: Vec<toml_parser::ParseError> = Vec::new();
         toml_parser::parser::parse_document(&tokens, &mut walk, &mut errors);
@@ -167,7 +173,8 @@ impl EventReceiver for Walk<'_> {
     }
 
     fn inline_table_close(&mut self, span: Span, _: &mut dyn ErrorSink) {
-        if let Some(Frame::Table { open, .. }) = self.stack.pop() {
+        if let Some(Frame::Table { path, open, .. }) = self.stack.pop() {
+            self.inline_tables.push((path, open..span.end()));
             self.item(open..span.end());
         }
     }
@@ -197,6 +204,8 @@ impl EventReceiver for Walk<'_> {
                 path,
                 items,
                 commas,
+                open,
+                close: span.start(),
             });
             self.item(open..span.end());
         }
@@ -444,6 +453,135 @@ pub(crate) fn rename_table(text: &str, path: &[&str], new: &str) -> Result<Vec<T
         .collect();
     if out.is_empty() {
         return Err(format!("`{shown}` isn't written here"));
+    }
+    verified(text, &out, &expected)?;
+    Ok(out)
+}
+
+/// Sets `key` of the table at `table` to the list of strings `new`, in place: the key as one string or a list
+/// whose items are `new`'s first ones, written again where they differ, or missing, which a list of none stands for.
+/// Items are added after the last one, a string becomes a list, and a missing key is written beside the table's
+/// first key, in a `[table]`, as a dotted key or in an inline table, in the form that key is written in.
+pub(crate) fn set_list(
+    text: &str,
+    table: &[&str],
+    key: &str,
+    new: &[String],
+) -> Result<Vec<TextEdit>, String> {
+    let walk = Walk::of(text)?;
+    let mut expected = parse(text)?;
+    let mut path: Vec<String> = table.iter().map(|s| s.to_string()).collect();
+    let shown_table = crate::config::dotted(table);
+    let Some(toml::Value::Table(at)) = value_at_mut(&mut expected, table) else {
+        return Err(format!("`{shown_table}` isn't a table"));
+    };
+    let shown = format!("{shown_table}.{key}");
+    let current: Vec<String> = match at.get(key) {
+        None => Vec::new(),
+        Some(toml::Value::String(s)) => vec![s.clone()],
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| format!("`{shown}` holds something other than text"))?,
+        Some(_) => return Err(format!("`{shown}` isn't text or a list")),
+    };
+    if current == new {
+        return Ok(Vec::new());
+    }
+    if current.len() > new.len() {
+        return Err(format!("`{shown}` can only gain items here"));
+    }
+    at.insert(
+        key.to_string(),
+        toml::Value::Array(new.iter().cloned().map(toml::Value::String).collect()),
+    );
+    let joined = |items: &[String]| {
+        items
+            .iter()
+            .map(|s| basic(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out: Vec<TextEdit> = Vec::new();
+    path.push(key.to_string());
+    let string = walk
+        .scalars
+        .iter()
+        .find(|s| s.path == path && s.index.is_none() && s.string.is_some());
+    if let Some(string) = string {
+        let span = string.span.clone();
+        match new[0] == current[0] {
+            true => {
+                out.push((span.start..span.start, "[".into()));
+                out.push((span.end..span.end, format!(", {}]", joined(&new[1..]))));
+            }
+            false => out.push((span, format!("[{}]", joined(new)))),
+        }
+    } else if let Some(array) = walk.arrays.iter().find(|a| a.path == path) {
+        for (i, (prev, item)) in current.iter().zip(new).enumerate() {
+            if prev == item {
+                continue;
+            }
+            let found = walk
+                .scalars
+                .iter()
+                .find(|s| s.path == path && s.index == Some(i) && s.string.is_some())
+                .ok_or_else(|| format!("item {} of `{shown}` isn't written here", i + 1))?;
+            out.push((found.span.clone(), quoted(item, found.encoding)));
+        }
+        let added = &new[current.len()..];
+        if !added.is_empty() {
+            match array.items.last() {
+                Some(last) => out.push((last.end..last.end, format!(", {}", joined(added)))),
+                None => {
+                    let at = array.open + 1;
+                    debug_assert!(at <= array.close);
+                    out.push((at..at, joined(added)));
+                }
+            }
+        }
+    } else if !current.is_empty() {
+        return Err(format!("`{shown}` isn't written here"));
+    } else if let Some((_, span)) = walk
+        .inline_tables
+        .iter()
+        .find(|(p, _)| p.iter().map(String::as_str).eq(table.iter().copied()))
+    {
+        // Just inside its `}`, after the last key's value.
+        let inside = text[span.start + 1..span.end - 1].trim_end();
+        let at = span.start + 1 + inside.len();
+        let sep = if inside.trim().is_empty() { " " } else { ", " };
+        out.push((
+            at..at,
+            format!("{sep}{} = [{}]", key_text(key, None), joined(new)),
+        ));
+    } else {
+        // Beside the first key set in the table, in the same form: indented alike, or after the same dotted prefix.
+        let first = walk
+            .keys
+            .iter()
+            .filter(|k| {
+                k.path.len() == table.len() + 1
+                    && k.path
+                        .iter()
+                        .map(String::as_str)
+                        .take(table.len())
+                        .eq(table.iter().copied())
+            })
+            .min_by_key(|k| k.span.start)
+            .ok_or_else(|| format!("`{shown_table}` isn't written here"))?;
+        let line_start = text[..first.span.start].rfind('\n').map_or(0, |i| i + 1);
+        let prefix = &text[line_start..first.span.start];
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        out.push((
+            line_start..line_start,
+            format!(
+                "{prefix}{} = [{}]{newline}",
+                key_text(key, None),
+                joined(new)
+            ),
+        ));
     }
     verified(text, &out, &expected)?;
     Ok(out)

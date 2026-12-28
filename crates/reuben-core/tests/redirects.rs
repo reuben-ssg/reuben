@@ -52,6 +52,10 @@ fn aliases(r: &PageRedirects) -> Vec<&str> {
     r.aliases.iter().map(|a| &**a).collect()
 }
 
+fn prevs(r: &PageRedirects) -> Vec<&str> {
+    r.prev.iter().map(|a| &**a).collect()
+}
+
 fn address_errors(errors: &[Error]) -> Vec<&Error> {
     errors
         .iter()
@@ -68,8 +72,8 @@ fn aliases_are_read_from_front_matter() {
     let site = load(&tmp);
     let r = redirects(&site, "blog/hello.md").expect("redirects");
     assert_eq!(aliases(r), ["/2019/hello.html", "/posts/hello/"]);
-    assert_eq!(r.prev, None);
-    assert_eq!(r.prev_unknown, None);
+    assert!(r.prev.is_empty());
+    assert!(r.prev_unknown.is_empty());
     let page = find(&site, "blog/hello.md");
     assert!(!page.front_matter.extra.contains_key("aliases"));
 }
@@ -86,9 +90,9 @@ fn prev_address_gives_each_page_its_previous_address() {
     ]);
     let site = load(&tmp);
     let r = redirects(&site, "blog/2024-05-01-hello.md").expect("redirects");
-    assert_eq!(r.prev.as_deref(), Some("/2024/05/01/hello.html"));
+    assert_eq!(prevs(r), ["/2024/05/01/hello.html"]);
     assert!(r.aliases.is_empty());
-    assert_eq!(r.prev_unknown, None);
+    assert!(r.prev_unknown.is_empty());
     assert!(
         !find(&site, "blog/2024-05-01-hello.md")
             .front_matter
@@ -113,7 +117,7 @@ fn prev_address_equal_to_the_address_is_dropped() {
     ]);
     let site = load(&tmp);
     let r = redirects(&site, "blog/hello.md").expect("redirects");
-    assert_eq!(r.prev.as_deref(), Some("/Blog/hello/"));
+    assert_eq!(prevs(r), ["/Blog/hello/"]);
 }
 
 #[test]
@@ -125,8 +129,10 @@ fn prev_address_without_a_date_is_noted_not_an_error() {
     let tmp = site_of(&[dir_toml, ("content/blog/x.md", &page("x"))]);
     let site = load(&tmp);
     let r = redirects(&site, "blog/x.md").expect("redirects");
-    assert_eq!(r.prev, None);
-    let why = r.prev_unknown.as_deref().expect("prev_unknown");
+    assert!(r.prev.is_empty());
+    let [why] = &*r.prev_unknown else {
+        panic!("one prev_unknown in {r:?}");
+    };
     assert!(why.contains("date"), "{why}");
     let file = Path::new("content")
         .join("blog")
@@ -143,8 +149,8 @@ fn prev_address_without_a_date_is_noted_not_an_error() {
     let site = load(&tmp);
     let r = redirects(&site, "blog/x.md").expect("redirects");
     assert_eq!(aliases(r), ["/x-before/"]);
-    assert_eq!(r.prev, None);
-    assert_eq!(r.prev_unknown, None);
+    assert!(r.prev.is_empty());
+    assert!(r.prev_unknown.is_empty());
 }
 
 #[test]
@@ -163,9 +169,9 @@ fn prev_address_follows_address_rules() {
         assert_eq!(redirects(&site, rel), None, "{rel}");
     }
     let r = redirects(&site, "a.md").expect("a.md");
-    assert_eq!(r.prev.as_deref(), Some("/before/a/"));
+    assert_eq!(prevs(r), ["/before/a/"]);
     let r = redirects(&site, "blog/index.md").expect("blog/index.md");
-    assert_eq!(r.prev.as_deref(), Some("/writing/"));
+    assert_eq!(prevs(r), ["/writing/"]);
 
     let tmp = site_of(&[
         (
@@ -287,7 +293,7 @@ fn folder_files_can_set_prev_address_but_not_aliases() {
     build(&tmp).unwrap();
     let site = load(&tmp);
     let r = redirects(&site, "c/2024-05-01-x.md").expect("redirects");
-    assert_eq!(r.prev.as_deref(), Some("/c/2024/x/"));
+    assert_eq!(prevs(r), ["/c/2024/x/"]);
 }
 
 fn only_kinds<'a>(errors: &'a [Error], on: &str) -> Vec<&'a ErrorKind> {
@@ -1271,6 +1277,37 @@ fn an_alias_of_a_generated_pages_address_is_the_clash_error_naming_its_item() {
     );
 }
 
+#[test]
+fn a_generated_page_has_one_previous_address_per_pattern() {
+    let tmp = site_of(&[
+        ("data/team.toml", "[alice]\n\n[bob]\n"),
+        (
+            "content/team/member.md",
+            &fm(
+                "generate:\n  from: data.team\n  address: /team/:slug/\n  \
+                 prev_address: [/crew/:slug/, /team/:slug/, /:year/:slug/, /staff/:slug.html]",
+                "m",
+            ),
+        ),
+    ]);
+    let site = load(&tmp);
+    let generated: Vec<&Page> = site.pages.iter().filter(|p| p.instance.is_some()).collect();
+    assert_eq!(generated.len(), 2);
+    for (page, slug) in generated.iter().zip(["alice", "bob"]) {
+        let r = page.redirects.as_deref().expect("redirects");
+        assert!(r.aliases.is_empty());
+        let (crew, staff) = (format!("/crew/{slug}/"), format!("/staff/{slug}.html"));
+        assert_eq!(prevs(r), [crew.as_str(), staff.as_str()]);
+        let [why] = &*r.prev_unknown else {
+            panic!("one prev_unknown in {r:?}");
+        };
+        assert!(why.contains("`/:year/:slug/`"), "{why}");
+        assert!(why.contains("date"), "{why}");
+    }
+    // The file itself makes no page, so it has nothing to redirect to.
+    assert_eq!(redirects(&site, "team/member.md"), None);
+}
+
 // ----- a paginated file's redirects -----
 
 /// A list of `count` pages over `data.nums`, one item a page, with `front` as extra front matter lines.
@@ -1436,6 +1473,22 @@ fn a_paginate_address_of_its_own_redirects_page_1_only_and_warns() {
         let tmp = site_with(&numbered(count, front), &[]);
         assert!(build_report(&tmp).warnings.is_empty(), "{front}");
     }
+}
+
+#[test]
+fn a_paginated_files_alias_in_another_case_warns_for_page_1_alone() {
+    // The alias is page 1's own file only in case, so it numbers for no page and is named once.
+    let tmp = site_with(&numbered(3, "aliases: [\"/BLOG/\"]"), &[]);
+    let report = build_report(&tmp);
+    assert_eq!(
+        report.warnings,
+        [
+            "content/blog/index.md gets no redirect from `/BLOG/`, which differs from its address `/blog/` only by \
+             case, so on macOS and Windows it is the page's own file: a host that tells the two apart serves nothing \
+             there; remove it, or give the page an address of its own"
+        ]
+    );
+    assert!(!tmp.path().join("dist/_redirects").exists());
 }
 
 #[test]

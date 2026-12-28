@@ -160,3 +160,113 @@ fn explain_prints_a_folder_script_row() {
     .unwrap();
     assert!(out.lines().any(|l| run.eval(l)), "{out}");
 }
+
+const MEMBER: &str = "---\ntitle: T\ngenerate:\n  from: data.team\n  address: /team/:slug/\n  title: name\n---\nmember\n";
+
+#[test]
+fn explain_lists_the_pages_a_generate_file_makes_before_the_names() {
+    let tmp = site(&[
+        (
+            "data/team.toml",
+            "[alice]\nname = \"Alice\"\n\n[bob]\nname = \"Bob\"\n",
+        ),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "team/member.md", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.starts_with(
+            "content/team/member.md makes 2 pages from data.team:\n\
+             \x20 alice  /team/alice/\n\
+             \x20 bob    /team/bob/\n\
+             \n\
+             content/team/member.md (/team/alice/)\n\
+             \n"
+        ),
+        "{out}"
+    );
+    let title = predicates::str::is_match(r#"^page\.title\s+"Alice"\s+"#).unwrap();
+    assert!(out.lines().any(|l| title.eval(l)), "{out}");
+}
+
+#[test]
+fn explain_says_a_generate_file_with_no_items_makes_no_pages() {
+    let tmp = site(&[
+        ("data/team.toml", "# nobody yet\n"),
+        ("content/team/member.md", MEMBER),
+    ]);
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "team/member.md", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.starts_with(
+            "content/team/member.md makes no pages from data.team\n\
+             \n\
+             content/team/member.md\n\
+             \n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn explain_lists_the_numbered_pages_of_a_paginated_file() {
+    let tmp = site(&[
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 1\n---\nlist\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndate: 2026-01-01\n---\nA\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndate: 2026-01-02\n---\nB\n",
+        ),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ndate: 2026-01-03\n---\nC\n",
+        ),
+    ]);
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "content/blog/index.md", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.starts_with(
+            "content/blog/index.md makes 3 pages from collections.blog:\n\
+             \x20 page 1  /blog/\n\
+             \x20 page 2  /blog/page/2/\n\
+             \x20 page 3  /blog/page/3/\n\
+             \n\
+             content/blog/index.md (/blog/)\n\
+             \n"
+        ),
+        "{out}"
+    );
+
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "/blog/page/2/", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.starts_with("content/blog/index.md (/blog/page/2/)\n\n"),
+        "{out}"
+    );
+}
