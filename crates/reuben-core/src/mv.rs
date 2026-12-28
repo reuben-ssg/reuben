@@ -3274,6 +3274,7 @@ fn moved_site_errors(
             &after.data,
             &after.collections,
             &after.config,
+            &after.taxonomies,
             &mut made_errors,
         );
     }

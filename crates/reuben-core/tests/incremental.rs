@@ -2913,3 +2913,68 @@ fn a_render_again_after_a_data_race_rebuilds_as_a_clean_build_does() {
     h.edit("data/team.toml", "\"b\"", "\"b\", \"c\"");
     h.rebuild();
 }
+
+// ----- taxonomies -----
+
+/// Posts tagged in their front matter, one a draft, a page per tag at `/tags/:slug/` titled by its term's name, and
+/// an index of tags split two to a page.
+fn tagged_site() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("reuben.toml", "title = \"T\"\n[taxonomies.tags]\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [Rust, Web]\n---\nA.\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ntags: [rust, C]\n---\nB.\n",
+        ),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ndraft: true\ntags: [Rust, Go]\n---\nC.\n",
+        ),
+        ("content/blog/d.md", "---\ntitle: D\n---\nD.\n"),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nTerm.\n",
+        ),
+        (
+            "content/tags/index.md",
+            "---\ntitle: Tags\npaginate: {from: taxonomies.tags, size: 2}\n---\n{{ pager.total }} tags on {{ pager.count }} pages\n",
+        ),
+        (
+            "layouts/tag.html",
+            "<h1>{{ page.title }}</h1>{{ item_key }}",
+        ),
+    ]
+}
+
+#[test]
+fn editing_a_pages_tags_rebuilds_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&tagged_site(), drafts);
+        // A term no page carried before gets a page, and the index a page more.
+        h.edit("content/blog/b.md", "tags: [rust", "tags: [zig, rust");
+        h.rebuild();
+        assert!(h.built("tags/zig/index.html").is_some());
+        // `b.md` was the last page to carry `C`, whose page goes.
+        h.edit("content/blog/b.md", ", C]", "]");
+        h.rebuild();
+        assert!(h.built("tags/c/index.html").is_none());
+        // A published page joins the draft in carrying `go`, which is then built either way.
+        h.edit("content/blog/d.md", "title: D", "title: D\ntags: [go]");
+        h.rebuild();
+        assert!(h.built("tags/go/index.html").is_some());
+        // The name follows the spelling most pages write: `RUST`, `rust` and the draft's `Rust` tie, and `RUST` is
+        // first in code point order.
+        h.edit("content/blog/a.md", "[Rust", "[RUST");
+        h.rebuild();
+        let rust = h.built("tags/rust/index.html").unwrap();
+        assert!(rust.contains("<h1>RUST</h1>"), "{rust}");
+        // A page with no tags left, and an edit that leaves the terms as they were.
+        h.edit("content/blog/d.md", "tags: [go]", "tags: []");
+        h.rebuild();
+        h.edit("content/blog/a.md", "A.", "A, edited.");
+        h.rebuild();
+    }
+}

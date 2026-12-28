@@ -827,3 +827,265 @@ fn a_multi_byte_entry_may_make_a_slug_of_200_bytes_but_not_201() {
         )]
     );
 }
+
+/// `tagged()` with a page per tag at `/tags/:slug/` titled by the term's name, and an index at `/tags/`. Without
+/// drafts the tags are `cpp` (b.md), `guide` (guide/one.md), `rust` (a.md, b.md) and `web` (a.md: the root pages carry
+/// none); with them `go` (the draft c.md alone) too.
+fn term_pages() -> TempDir {
+    let tmp = tagged();
+    for (path, text) in TERM_FILES {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+const TERM_FILES: [(&str, &str); 3] = [
+    (
+        "content/tags/term.md",
+        "---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nterm\n",
+    ),
+    ("content/tags/index.md", "---\ntitle: Tags\n---\ntags\n"),
+    (
+        "layouts/tag.html",
+        "<h1>{{ page.title }}</h1><p>{{ item_key }}</p>",
+    ),
+];
+
+fn built_with(tmp: &TempDir, drafts: bool) -> BuildReport {
+    let _ = std::fs::remove_dir_all(tmp.path().join("dist"));
+    build_with(tmp, drafts, None).unwrap_or_else(|f| panic!("{:#?}", f.errors))
+}
+
+/// The output file at `rel` under `dist/`, if the build wrote one.
+fn output(tmp: &TempDir, rel: &str) -> Option<String> {
+    std::fs::read_to_string(tmp.path().join("dist").join(rel)).ok()
+}
+
+/// The term pages a build wrote under `dist/tags/`, by folder name, in order.
+fn term_dirs(tmp: &TempDir) -> Vec<String> {
+    let mut dirs: Vec<String> = std::fs::read_dir(tmp.path().join("dist/tags"))
+        .unwrap()
+        .filter_map(|e| {
+            let e = e.unwrap();
+            e.path()
+                .join("index.html")
+                .exists()
+                .then(|| e.file_name().to_string_lossy().into_owned())
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+#[test]
+fn a_generate_file_over_a_taxonomy_makes_a_page_per_term_in_the_build() {
+    let tmp = term_pages();
+    // home, about, blog/a, blog/b, guide/one, the tags index and four term pages; the draft c.md and `go` are out.
+    let report = built_with(&tmp, false);
+    assert_eq!(term_dirs(&tmp), ["cpp", "guide", "rust", "web"]);
+    assert!(output(&tmp, "tags/index.html").is_some());
+    let rust = output(&tmp, "tags/rust/index.html").unwrap();
+    assert!(rust.contains("<h1>Rust</h1><p>rust</p>"), "{rust}");
+    let cpp = output(&tmp, "tags/cpp/index.html").unwrap();
+    assert!(cpp.contains("<h1>C++</h1><p>cpp</p>"), "{cpp}");
+    let guide = output(&tmp, "tags/guide/index.html").unwrap();
+    assert!(guide.contains("<h1>guide</h1>"), "{guide}");
+    assert_eq!(report.pages_written, 10);
+    // With drafts, c.md and the term only it carries, `go`, named as c.md writes it.
+    let report = built_with(&tmp, true);
+    assert_eq!(term_dirs(&tmp), ["cpp", "go", "guide", "rust", "web"]);
+    let go = output(&tmp, "tags/go/index.html").unwrap();
+    assert!(go.contains("<h1>Go</h1><p>go</p>"), "{go}");
+    assert_eq!(report.pages_written, 12);
+}
+
+#[test]
+fn a_term_page_without_generate_title_has_the_files_title() {
+    let tmp = term_pages();
+    tmp.child("content/tags/term.md")
+        .write_str("---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/}\n---\nterm\n")
+        .unwrap();
+    built_with(&tmp, false);
+    for slug in ["cpp", "guide", "rust", "web"] {
+        let page = output(&tmp, &format!("tags/{slug}/index.html")).unwrap();
+        assert!(
+            page.contains(&format!("<h1>Tag</h1><p>{slug}</p>")),
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn a_term_pages_title_and_address_count_drafts_so_both_builds_agree() {
+    // Two drafts write `Go`, the one published page `go`: the term is named `Go` in either build.
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [go, \"C++\"]\n---\na\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndraft: true\ntags: [Go]\n---\nb\n",
+        ),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ndraft: true\ntags: [Go]\n---\nc\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: \"/tags/:title/\", title: name}\n---\nterm\n",
+        ),
+        TERM_FILES[2],
+    ]);
+    for drafts in [false, true] {
+        built_with(&tmp, drafts);
+        // `C++` has no `slugs` entry here, so `:title` slugifies it to `c`.
+        assert_eq!(term_dirs(&tmp), ["c", "go"], "drafts {drafts}");
+        let go = output(&tmp, "tags/go/index.html").unwrap();
+        assert!(go.contains("<h1>Go</h1><p>go</p>"), "drafts {drafts}: {go}");
+        let c = output(&tmp, "tags/c/index.html").unwrap();
+        assert!(c.contains("<h1>C++</h1><p>c</p>"), "drafts {drafts}: {c}");
+    }
+}
+
+#[test]
+fn every_problem_with_a_taxonomy_source_is_reported_beside_the_others() {
+    let generator =
+        |table: &str| format!("---\ntitle: T\nlayout: tag\ngenerate: {{{table}}}\n---\nt\n");
+    let tmp = term_pages();
+    for (path, text) in [
+        (
+            "content/bad.md",
+            "---\nlayout: x\n---\nno title\n".to_string(),
+        ),
+        (
+            "content/a/nope.md",
+            generator("from: taxonomies.nope, address: /n/:slug/"),
+        ),
+        (
+            "content/b/slug.md",
+            generator("from: taxonomies.tags, address: /s/:slug/, slug: name"),
+        ),
+        (
+            "content/c/count.md",
+            generator("from: taxonomies.tags, address: /c/:slug/, title: count, date: pages"),
+        ),
+        (
+            "content/d/url.md",
+            generator("from: taxonomies.tags, address: /u/:slug/, title: url"),
+        ),
+        (
+            "content/e/date.md",
+            generator("from: taxonomies.categories, address: /e/:slug/, date: date"),
+        ),
+        (
+            "content/topics/term.md",
+            generator("from: taxonomies.tags, address: /topics/:slug/"),
+        ),
+    ] {
+        tmp.child(path).write_str(&text).unwrap();
+    }
+    let errors = errors(&tmp);
+    let want = [
+        "content/a/nope.md: `from`: there is no taxonomy `nope`; the taxonomies are `categories` and `tags`",
+        "content/b/slug.md: `generate.slug` can't be set over `taxonomies.tags`: each term's page has the term's slug, by which the term finds its page",
+        "content/bad.md: front matter: `title` is required",
+        "content/c/count.md: `generate.date` names `pages`, which a term has only once its page renders; it can name `name` or `slug`",
+        "content/c/count.md: `generate.title` names `count`, which a term has only once its page renders; it can name `name` or `slug`",
+        "content/d/url.md: `generate.title` names `url`, which a term has only once its page renders; it can name `name` or `slug`",
+        "content/e/date.md (item \"sour-things\"): the item has no field `date`, which `generate.date` names",
+        "content/tags/term.md: content/topics/term.md also makes a page for each `taxonomies.tags` term, but a term has one page; keep one of the files",
+        "content/topics/term.md: content/tags/term.md also makes a page for each `taxonomies.tags` term, but a term has one page; keep one of the files",
+    ];
+    assert_eq!(errors, want);
+}
+
+#[test]
+fn a_taxonomy_source_on_a_site_with_none_says_so() {
+    let tmp = site_of(&[
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/}\n---\nterm\n",
+        ),
+        (
+            "content/tags/all.md",
+            "---\ntitle: All\npaginate: {from: taxonomies.tags, size: 2}\n---\nall\n",
+        ),
+    ]);
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/tags/all.md: `from`: there is no taxonomy `tags`; this site declares none",
+            "content/tags/term.md: `from`: there is no taxonomy `tags`; this site declares none",
+        ]
+    );
+    tmp.child("reuben.toml")
+        .write_str("[taxonomies.categories]\n")
+        .unwrap();
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/tags/all.md: `from`: there is no taxonomy `tags`; the one taxonomy is `categories`",
+            "content/tags/term.md: `from`: there is no taxonomy `tags`; the one taxonomy is `categories`",
+        ]
+    );
+}
+
+#[test]
+fn a_paginated_index_of_terms_counts_the_terms_in_the_build() {
+    let tmp = term_pages();
+    tmp.child("content/tags/all.md")
+        .write_str("---\ntitle: All\npaginate: {from: taxonomies.tags, size: 2}\n---\nall\n")
+        .unwrap();
+    // Four terms without drafts fill two pages; `go` makes five, and a third page.
+    built_with(&tmp, false);
+    assert!(output(&tmp, "tags/all/index.html").is_some());
+    assert!(output(&tmp, "tags/all/page/2/index.html").is_some());
+    assert!(output(&tmp, "tags/all/page/3/index.html").is_none());
+    built_with(&tmp, true);
+    assert!(output(&tmp, "tags/all/page/3/index.html").is_some());
+    assert!(output(&tmp, "tags/all/page/4/index.html").is_none());
+}
+
+#[test]
+fn the_tags_folder_is_a_collection_of_its_index_alone() {
+    let tmp = term_pages();
+    tmp.child("content/tags/index.md")
+        .write_str("---\ntitle: Tags\n---\nn={{ collections.tags.pages.len() }} first={{ collections.tags.pages[0].path }}\n")
+        .unwrap();
+    built_with(&tmp, true);
+    let index = output(&tmp, "tags/index.html").unwrap();
+    assert!(index.contains("n=1 first=tags/index.md"), "{index}");
+}
+
+#[test]
+fn term_pages_follow_trailing_slash() {
+    let tmp = term_pages();
+    tmp.child("reuben.toml")
+        .write_str("title = \"T\"\ntrailing_slash = false\n[taxonomies.tags]\n[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n[taxonomies.categories]\n")
+        .unwrap();
+    tmp.child("content/tags/term.md")
+        .write_str("---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug, title: name}\n---\nterm\n")
+        .unwrap();
+    built_with(&tmp, false);
+    let rust = output(&tmp, "tags/rust.html").unwrap();
+    assert!(rust.contains("<h1>Rust</h1>"), "{rust}");
+    let site = Site::load(tmp.path()).unwrap();
+    let urls: Vec<&str> = site
+        .pages
+        .iter()
+        .filter(|p| p.instance.is_some())
+        .map(|p| p.route.url.as_str())
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "/tags/cpp",
+            "/tags/go",
+            "/tags/guide",
+            "/tags/rust",
+            "/tags/web"
+        ]
+    );
+}

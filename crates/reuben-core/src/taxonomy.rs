@@ -147,6 +147,8 @@ pub(crate) struct Term {
     pub spellings: Vec<Spelling>,
     /// The pages that carry the term, in page order.
     pub carriers: Vec<Carrier>,
+    /// The URL of the term's page, from the `generate` file over the taxonomy; `""` when no file makes one.
+    pub url: String,
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +195,87 @@ impl Taxonomies {
             .iter()
             .filter(move |w| if drafts { w.drafts } else { w.plain })
             .map(|w| w.text.as_str())
+    }
+
+    /// The terms of the taxonomy `name`, drafts' included, or why there is no such taxonomy, a message on `from`.
+    pub(crate) fn terms(&self, name: &str) -> Result<&[Term], String> {
+        if let Some(taxonomy) = self.list.get(name) {
+            return Ok(&taxonomy.terms);
+        }
+        let known: Vec<String> = self.list.keys().map(|k| format!("`{k}`")).collect();
+        Err(match known.as_slice() {
+            [] => format!("`from`: there is no taxonomy `{name}`; this site declares none"),
+            [one] => format!("`from`: there is no taxonomy `{name}`; the one taxonomy is {one}"),
+            [rest @ .., last] => format!(
+                "`from`: there is no taxonomy `{name}`; the taxonomies are {} and {last}",
+                rest.join(", ")
+            ),
+        })
+    }
+
+    /// Gives each term the URL of its page from the `generate` file over its taxonomy, among `pages`, the pages as
+    /// expanded. Two files over one taxonomy are an error on each, naming the others, as a term would have two pages.
+    pub(crate) fn link(&mut self, root: &Path, pages: &[Page]) -> Vec<Error> {
+        let mut errors = Vec::new();
+        if self.list.is_empty() {
+            return errors;
+        }
+        let mut files: BTreeMap<&str, Vec<&Path>> = BTreeMap::new();
+        for page in pages {
+            if let Some(spec) = page.generator.as_deref()
+                && let crate::frontmatter::Source::Taxonomy(name) = &spec.from
+                && self.list.contains_key(&**name)
+            {
+                files.entry(name).or_default().push(&page.source);
+            }
+        }
+        let shown = |path: &Path| {
+            let path = path.strip_prefix(root).unwrap_or(path);
+            path.to_string_lossy().replace('\\', "/")
+        };
+        for (name, files) in &mut files {
+            files.sort();
+            if files.len() > 1 {
+                for file in files.iter() {
+                    let others: Vec<String> = files
+                        .iter()
+                        .filter(|f| *f != file)
+                        .map(|f| shown(f))
+                        .collect();
+                    let (last, rest) = others.split_last().expect("two files or more");
+                    let (others, verb) = match rest {
+                        [] => (last.clone(), "makes"),
+                        rest => (format!("{} and {last}", rest.join(", ")), "make"),
+                    };
+                    errors.push(Error::new(
+                        file,
+                        ErrorKind::Generate(format!(
+                            "{others} also {verb} a page for each `taxonomies.{name}` term, but a term has one page; \
+                             keep one of the files"
+                        )),
+                    ));
+                }
+            }
+            // Both files still make their pages, so each one's own errors are reported; the first by path gives the
+            // URLs, so links to term pages keep resolving and add no errors of their own to a build that fails anyway.
+            let first = files[0];
+            let terms = &mut self
+                .list
+                .get_mut(*name)
+                .expect("only declared taxonomies")
+                .terms;
+            for page in pages.iter().filter(|p| p.source == first) {
+                let Some(crate::site::InstanceItem::Term { slug, .. }) =
+                    page.instance.as_deref().map(|i| &i.item)
+                else {
+                    continue;
+                };
+                if let Ok(i) = terms.binary_search_by(|t| t.slug.as_str().cmp(slug)) {
+                    terms[i].url = page.route.url.clone();
+                }
+            }
+        }
+        errors
     }
 
     /// Points each page index at the same page in `pages`, the pages as loaded with the pages their files make
@@ -447,6 +530,7 @@ impl Gathered {
             name: name.text.clone(),
             carriers: self.carriers,
             spellings,
+            url: String::new(),
         }
     }
 }
@@ -867,6 +951,69 @@ mod tests {
             ),
         ]));
         assert_eq!(terms(&site, "tags", false)[0].2, ["b/x.md"]);
+    }
+
+    /// Each term of `taxonomy` with its `url`, as (slug, url).
+    fn urls(site: &Site, taxonomy: &str) -> Vec<(String, String)> {
+        site.taxonomies.list[taxonomy]
+            .terms
+            .iter()
+            .map(|t| (t.slug.clone(), t.url.clone()))
+            .collect()
+    }
+
+    fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    const TERM_FILE: (&str, &str) = (
+        "content/tags/term.md",
+        "---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nterm\n",
+    );
+
+    #[test]
+    fn a_terms_url_is_its_page_from_the_generate_file_over_its_taxonomy() {
+        let tmp = tagged();
+        tmp.child(TERM_FILE.0).write_str(TERM_FILE.1).unwrap();
+        let site = load(&tmp);
+        // A draft-only term has its page's URL too; a build without drafts doesn't list the term.
+        assert_eq!(
+            urls(&site, "tags"),
+            pairs(&[
+                ("cpp", "/tags/cpp/"),
+                ("go", "/tags/go/"),
+                ("guide", "/tags/guide/"),
+                ("rust", "/tags/rust/"),
+                ("web", "/tags/web/"),
+            ])
+        );
+        // No file makes `categories` pages.
+        assert_eq!(urls(&site, "categories"), pairs(&[("sour-things", "")]));
+    }
+
+    #[test]
+    fn a_paginated_index_of_terms_gives_them_no_url() {
+        let tmp = tagged();
+        tmp.child("content/tags/all.md")
+            .write_str("---\ntitle: All\npaginate: {from: taxonomies.tags, size: 2}\n---\nall\n")
+            .unwrap();
+        let site = load(&tmp);
+        assert!(urls(&site, "tags").iter().all(|(_, url)| url.is_empty()));
+    }
+
+    #[test]
+    fn with_two_generate_files_over_a_taxonomy_the_first_by_path_gives_the_urls() {
+        let tmp = tagged();
+        tmp.child(TERM_FILE.0).write_str(TERM_FILE.1).unwrap();
+        tmp.child("content/a/term.md")
+            .write_str("---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: /a/:slug/}\n---\nterm\n")
+            .unwrap();
+        let site = Site::load(tmp.path()).unwrap();
+        assert_eq!(site.load_errors.len(), 2, "{:#?}", site.load_errors);
+        assert_eq!(urls(&site, "tags")[0], ("cpp".into(), "/a/cpp/".into()));
     }
 
     #[test]

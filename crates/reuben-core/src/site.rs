@@ -156,6 +156,8 @@ pub enum InstanceItem {
     Data(rhai::Dynamic),
     /// A collection's member, by source: its item is built with the collections at render, and taken from there.
     Member(PathBuf),
+    /// A term of a declared taxonomy, by the taxonomy's name and the term's slug.
+    Term { taxonomy: Box<str>, slug: Box<str> },
 }
 
 /// Which built page something belongs to: its source file and, for one of several pages built from that file, what
@@ -1119,9 +1121,11 @@ impl Site {
                 &site_data,
                 &collection_defs,
                 &config,
+                &taxonomies,
                 &mut errors,
             );
             taxonomies.reindex(&pages);
+            errors.extend(taxonomies.link(root, &pages));
         }
 
         let site = Site {
@@ -4495,6 +4499,23 @@ fn check_generator(
             None
         }
     };
+    // Read from the table as written, so a table that doesn't type has these checked too.
+    let text = |key: &str| table.get(key).and_then(serde_json::Value::as_str);
+    let from = text("from").and_then(|f| frontmatter::Source::try_from(f.to_string()).ok());
+    if let Some(frontmatter::Source::Taxonomy(name)) = &from {
+        if table.get("slug").is_some() {
+            errors.push(fail(format!(
+                "`generate.slug` can't be set over `taxonomies.{name}`: each term's page has the term's slug, by which the term finds its page"
+            )));
+        }
+        for key in ["title", "date"] {
+            if let Some(field @ ("count" | "url" | "pages")) = text(key) {
+                errors.push(fail(format!(
+                    "`generate.{key}` names `{field}`, which a term has only once its page renders; it can name `name` or `slug`"
+                )));
+            }
+        }
+    }
     // A table that doesn't type still has its patterns checked, so each of its problems is reported in one run.
     let address = spec
         .as_ref()

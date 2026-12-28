@@ -942,6 +942,13 @@ impl Incremental {
                                 page::pager_hash(page, &empty, drafts),
                                 reads.pager_total,
                             ))
+                        // The terms a load gathers can change with any page, so a list of them is compared every time.
+                        || (matches!(pager, Some(Source::Taxonomy(_)))
+                            && PagerHash::changed(
+                                node.pager,
+                                page::pager_hash(page, &empty, drafts),
+                                reads.pager_total,
+                            ))
                         || (page.instance.is_some()
                             && changes::hash_changed(
                                 node.item_hash,

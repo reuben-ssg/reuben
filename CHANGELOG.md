@@ -15,6 +15,13 @@ A term's slug is its `slugs` entry when it has one, else the entry slugified as 
 Two spellings with one slug, such as `Rust` and `rust`, are one term, named by the spelling the most pages use, drafts included, ties going to the first in code point order, so a term's name and slug are the same with and without `--drafts`.
 A build warns once for each term its pages write more than one way, listing each spelling with its pages in that build, drafts marked, so a merge that only drafts cause warns only with `--drafts`; a name only a draft writes is said to come from one.
 With `[taxonomies.categories]` declared, `:categories` gives the page's category slugs as the taxonomy makes them, `slugs` included, numbers counted and each slug once, in the page's order, and none for a page with a bad entry, so declaring it can move a page's address; without it, `:categories` is unchanged.
+`generate.from` and `paginate.from` take `taxonomies.<name>`, the terms of a declared taxonomy in slug order, so `content/tags/term.md` with `generate: { from: taxonomies.tags, address: /tags/:slug/, title: name }` builds one page per tag, and a page with `paginate: { from: taxonomies.tags, size: 50 }` splits an index of tags, counting the terms in the build.
+A term page's slug and `item_key` are its term's slug, and `generate.title: name` gives it the term's name as its title, so its address and title are the same with and without `--drafts`.
+`generate.slug` is an error on a taxonomy source, and `generate.title` or `generate.date` naming `count`, `url` or `pages` is an error naming `name` and `slug`, the fields a term has before its page renders.
+A term whose pages are all drafts makes a draft page, built only with `--drafts`.
+A term's `url` is the address of its page from the `generate` file over its taxonomy, or `""` when there is none; a `paginate` file over a taxonomy gives no `url`.
+A second `generate` file over the same taxonomy is an error on each file naming the other.
+`from: taxonomies.<name>` for an undeclared taxonomy is an error listing the declared ones.
 
 ### Changed scripting
 
@@ -38,6 +45,7 @@ A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a b
 `config::Config` gains `taxonomies`, a map of `config::TaxonomyConfig` by name, so struct literals no longer compile (breaking).
 `error::ErrorKind` gains a `Taxonomy` variant (breaking for exhaustive matches).
 `frontmatter::parse`, `parse_all`, `from_value` and `from_value_all` no longer put a `terms` field in `FrontMatter::extra` (breaking).
+`frontmatter::Source` gains `Taxonomy`, and `site::InstanceItem` gains `Term`, so exhaustive matches no longer compile (breaking).
 
 ## 0.8.1 (2026-12-28)
 

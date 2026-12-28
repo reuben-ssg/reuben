@@ -374,6 +374,7 @@ impl Site {
                 let _ = crate::generate::with_list(keys, &self.data, |items| count = items.len());
                 count
             }
+            Source::Taxonomy(name) => self.taxonomies.terms(name).map_or(0, <[_]>::len),
             // The load expands each file from the pages as loaded, so the pages other files make are no members.
             Source::Collection(name) => {
                 crate::generate::collection(name, &self.pages, &self.collections).map_or(
@@ -600,7 +601,11 @@ impl Site {
                     .find_map(|path| self.data_file(path))
                     .unwrap_or_else(|| self.root.join("data"))
             }
-            (_, crate::frontmatter::Source::Collection(_)) => self.root.join("content"),
+            // A term comes from the pages under `content/` that carry it.
+            (
+                _,
+                crate::frontmatter::Source::Collection(_) | crate::frontmatter::Source::Taxonomy(_),
+            ) => self.root.join("content"),
         };
         Some((spec.from.to_string(), file))
     }
@@ -636,6 +641,7 @@ impl Site {
                 crate::site::InstanceItem::Member(source) => items
                     .item(source)
                     .map_or(Dynamic::UNIT, |map| map.clone().into()),
+                crate::site::InstanceItem::Term { .. } => Dynamic::UNIT,
             };
             let source = Source::Item { from, file };
             out.push(entry("item".into(), &item, source.clone()));

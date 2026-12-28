@@ -19,6 +19,7 @@ use crate::site::{
     Instance, InstanceId, InstanceItem, Page, PageRedirects, PagerRef, check_file_names,
     page_redirects,
 };
+use crate::taxonomy::{Taxonomies, Term};
 
 /// `pages` with the pages each `generate` file among them makes right after it, in slug order, and the numbered
 /// pages of each `paginate` file right after its own page, in number order, which gets its pager; every problem with
@@ -29,13 +30,18 @@ pub(crate) fn expand_all(
     data: &SiteData,
     defs: &Defs,
     config: &Config,
+    taxonomies: &Taxonomies,
     errors: &mut Vec<Error>,
 ) -> Vec<Page> {
     let mut marked = Vec::new();
-    let pages = expand_all_marked(pages, data, defs, config, &mut marked);
+    let pages = expand_all_marked(pages, data, defs, config, taxonomies, &mut marked);
     errors.extend(marked.into_iter().map(|(e, _)| e));
     pages
 }
+
+/// The first page of each load that expands its `generate` and `paginate` files, for tests that count them.
+#[cfg(test)]
+pub(crate) static EXPANDED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// An item of a `generate` file's source, by where it is in the source rather than by its slug.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,16 +64,22 @@ pub(crate) fn expand_all_marked(
     data: &SiteData,
     defs: &Defs,
     config: &Config,
+    taxonomies: &Taxonomies,
     errors: &mut Vec<MarkedError>,
 ) -> Vec<Page> {
     use rayon::prelude::*;
+    #[cfg(test)]
+    EXPANDED
+        .lock()
+        .unwrap()
+        .extend(pages.first().map(|p| p.source.clone()));
     let made: Vec<Expanded> = pages
         .par_iter()
         .enumerate()
         .filter(|(_, p)| p.generator.is_some() || p.paginate.is_some())
         .map(|(at, page)| {
             if let Some((pager, pages, errors)) =
-                crate::paginate::expand(page, data, &pages, defs, config)
+                crate::paginate::expand(page, data, &pages, defs, config, taxonomies)
             {
                 return Expanded {
                     at,
@@ -76,7 +88,7 @@ pub(crate) fn expand_all_marked(
                     errors: errors.into_iter().map(|e| (e, None)).collect(),
                 };
             }
-            let (pages, errors) = expand(page, data, &pages, defs, config);
+            let (pages, errors) = expand(page, data, &pages, defs, config, taxonomies);
             Expanded {
                 at,
                 pager: None,
@@ -119,13 +131,15 @@ struct Expanded {
 
 /// The pages `generator` makes, one per item of its source, and every problem with the source or an item, marked. `pages`
 /// are the site's loaded pages, which a collection source takes its members from, drafts included: a draft member's
-/// page is a draft too, so the render decides whether it is built, as for any page.
+/// page is a draft too, so the render decides whether it is built, as for any page. A term whose pages are all drafts
+/// makes a draft page in the same way.
 pub(crate) fn expand(
     generator: &Page,
     data: &SiteData,
     pages: &[Page],
     defs: &Defs,
     config: &Config,
+    taxonomies: &Taxonomies,
 ) -> (Vec<Page>, Vec<MarkedError>) {
     let Some(spec) = generator.generator.as_deref() else {
         return (Vec::new(), Vec::new());
@@ -168,6 +182,10 @@ pub(crate) fn expand(
             let items: Vec<Item> = members.into_iter().map(Item::Member).collect();
             expansion.add_all(&items);
         }),
+        Source::Taxonomy(name) => taxonomies.terms(name).map(|terms| {
+            let items: Vec<Item> = terms.iter().map(|t| Item::Term(name, t)).collect();
+            expansion.add_all(&items);
+        }),
     };
     if let Err(message) = found {
         expansion.errors.push((expansion.fail(None, message), None));
@@ -187,6 +205,8 @@ pub(crate) enum Item<'a> {
     Indexed(usize, &'a Dynamic),
     /// A collection's member.
     Member(&'a Page),
+    /// A term, with its taxonomy's name.
+    Term(&'a str, &'a Term),
 }
 
 impl Item<'_> {
@@ -196,6 +216,7 @@ impl Item<'_> {
             Item::Entry(key, _) => format!("\"{key}\""),
             Item::Indexed(i, _) => format!("[{i}]"),
             Item::Member(page) => format!("`{}`", page.rel.to_string_lossy().replace('\\', "/")),
+            Item::Term(_, term) => format!("\"{}\"", term.slug),
         }
     }
 }
@@ -261,6 +282,12 @@ impl Expansion<'_> {
                 .as_ref()
                 .and_then(|m| m.get(name))
                 .map_or(Field::Missing, |v| Field::Value(v.clone())),
+            // `url`, `count` and `pages` are known only at render, and the load refuses a table that names them.
+            Item::Term(_, term) => match name {
+                "name" => Field::Value(term.name.as_str().into()),
+                "slug" => Field::Value(term.slug.as_str().into()),
+                _ => Field::Missing,
+            },
             Item::Entry(_, value) | Item::Indexed(_, value) => {
                 match value.is_map().then(|| value.read_lock::<Map>()).flatten() {
                     Some(map) => map
@@ -291,6 +318,7 @@ impl Expansion<'_> {
             None => match item {
                 Item::Entry(key, _) => Ok(key.to_string()),
                 Item::Member(page) => Ok(page.slug.clone()),
+                Item::Term(_, term) => Ok(term.slug.clone()),
                 Item::Indexed(_, value) => text(value).ok_or_else(|| {
                     format!(
                         "it is {}, which can't be its own slug; set `generate.slug` to the item field that holds each slug",
@@ -379,6 +407,7 @@ impl Expansion<'_> {
                     Item::Entry(key, _) => UnmadeItem::Key((*key).into()),
                     Item::Indexed(i, _) => UnmadeItem::Index(*i),
                     Item::Member(page) => UnmadeItem::Member(page.source.clone()),
+                    Item::Term(_, term) => UnmadeItem::Key(term.slug.as_str().into()),
                 };
                 for message in std::iter::once(message).chain(problems) {
                     let e = self.fail(None, unnamed(message));
@@ -445,6 +474,14 @@ impl Expansion<'_> {
                 InstanceItem::Member(page.source.clone()),
                 Dynamic::from(page.rel.to_string_lossy().replace('\\', "/")),
                 page.draft_excluded,
+            ),
+            Item::Term(taxonomy, term) => (
+                InstanceItem::Term {
+                    taxonomy: (*taxonomy).into(),
+                    slug: term.slug.as_str().into(),
+                },
+                Dynamic::from(term.slug.clone()),
+                term.carriers.iter().all(|c| c.draft),
             ),
         };
         let mut front_matter = generator.front_matter.clone();
@@ -663,5 +700,43 @@ fn kind(value: &Dynamic) -> &'static str {
         "empty"
     } else {
         "a value of another kind"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_fs::prelude::*;
+
+    fn expansions(dir: &std::path::Path) -> usize {
+        EXPANDED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with(dir))
+            .count()
+    }
+
+    #[test]
+    fn a_site_with_no_generate_or_paginate_file_expands_nothing() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        tmp.child("content/blog/a.md")
+            .write_str("---\ntitle: A\ntags: [x]\n---\na\n")
+            .unwrap();
+        crate::site::Site::load(tmp.path()).unwrap();
+        assert_eq!(expansions(tmp.path()), 0);
+        // Nor does declaring a taxonomy make anything to expand.
+        tmp.child("reuben.toml")
+            .write_str("[taxonomies.tags]\n")
+            .unwrap();
+        crate::site::Site::load(tmp.path()).unwrap();
+        assert_eq!(expansions(tmp.path()), 0);
+        tmp.child("content/tags/term.md")
+            .write_str(
+                "---\ntitle: T\ngenerate: {from: taxonomies.tags, address: /tags/:slug/}\n---\nt\n",
+            )
+            .unwrap();
+        crate::site::Site::load(tmp.path()).unwrap();
+        assert_eq!(expansions(tmp.path()), 1);
     }
 }

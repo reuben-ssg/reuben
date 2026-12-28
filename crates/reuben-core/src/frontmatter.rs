@@ -155,10 +155,12 @@ pub enum Source {
     Data(Box<[Box<str>]>),
     /// A collection, by its public name.
     Collection(Box<str>),
+    /// A declared taxonomy's terms, by the taxonomy's name.
+    Taxonomy(Box<str>),
 }
 
 impl std::fmt::Display for Source {
-    /// As written: `data.shop.products` or `collections.blog`.
+    /// As written: `data.shop.products`, `collections.blog` or `taxonomies.tags`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Data(keys) => {
@@ -166,6 +168,7 @@ impl std::fmt::Display for Source {
                 keys.iter().try_for_each(|k| write!(f, ".{k}"))
             }
             Self::Collection(name) => write!(f, "collections.{name}"),
+            Self::Taxonomy(name) => write!(f, "taxonomies.{name}"),
         }
     }
 }
@@ -187,11 +190,12 @@ impl TryFrom<String> for Source {
                 Some(Self::Data(keys.iter().map(|k| Box::from(*k)).collect()))
             }
             ("collections", [one]) if name(one) => Some(Self::Collection(Box::from(*one))),
+            ("taxonomies", [one]) if name(one) => Some(Self::Taxonomy(Box::from(*one))),
             _ => None,
         };
         source.ok_or_else(|| {
             format!(
-                "`from` names a list as `data.<key>[.<key>…]` or `collections.<name>`, each key and name made of letters, digits, `_` and `-`, not `{written}`"
+                "`from` names a list as `data.<key>[.<key>…]`, `collections.<name>` or `taxonomies.<name>`, each key and name made of letters, digits, `_` and `-`, not `{written}`"
             )
         })
     }
@@ -682,6 +686,29 @@ mod raw_tests {
                 "`paginate`: unknown field `per`, expected one of `from`, `size`, `address`",
             ],
         );
+    }
+
+    #[test]
+    fn a_source_may_be_a_taxonomy() {
+        let read =
+            read_generate(&json!({"from": "taxonomies.tags", "address": "/t/:slug/"})).unwrap();
+        assert_eq!(read.from, Source::Taxonomy("tags".into()));
+        assert_eq!(read.from.to_string(), "taxonomies.tags");
+        for from in [
+            "taxonomies",
+            "taxonomies.",
+            "taxonomies.a.b",
+            "taxonomy.tags",
+        ] {
+            let e = read_generate(&json!({"from": from, "address": "/t/:slug/"})).unwrap_err();
+            assert_eq!(
+                e,
+                [format!(
+                    "`generate`: `from` names a list as `data.<key>[.<key>…]`, `collections.<name>` or `taxonomies.<name>`, each key and name made of letters, digits, `_` and `-`, not `{from}`"
+                )],
+                "{from}"
+            );
+        }
     }
 
     #[test]

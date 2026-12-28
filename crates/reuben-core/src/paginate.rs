@@ -18,6 +18,7 @@ use crate::generate::{Item, collection, with_list};
 use crate::route::{Route, route_for_address};
 use crate::script::collection::Collection;
 use crate::site::{InstanceId, Page, PageRedirects, PagerRef, check_file_names, same_file};
+use crate::taxonomy::Taxonomies;
 
 /// What every page of one paginated file shares: its list and how it splits, in a build with drafts and one without.
 #[derive(Debug)]
@@ -183,6 +184,7 @@ impl PagerRef {
                     &mut range.filter(|&i| Some(i) != skip).map(|i| &list[i]),
                 )
             }
+            Source::Taxonomy(_) => f(0, &mut std::iter::empty()),
         }
     }
 }
@@ -255,6 +257,7 @@ pub(crate) fn expand(
     pages: &[Page],
     defs: &Defs,
     config: &Config,
+    taxonomies: &Taxonomies,
 ) -> Option<(PagerRef, Vec<Page>, Vec<Error>)> {
     let spec = page.paginate.as_ref()?;
     let mut errors = Vec::new();
@@ -274,7 +277,7 @@ pub(crate) fn expand(
                     .into_iter()
                     .filter_map(|item| match item {
                         Item::Entry(_, value) | Item::Indexed(_, value) => Some(value.clone()),
-                        Item::Member(_) => None,
+                        Item::Member(_) | Item::Term(..) => None,
                     })
                     .collect();
             });
@@ -291,6 +294,20 @@ pub(crate) fn expand(
                     (published + usize::from(!member.draft_excluded), all + 1)
                 });
                 (Box::default(), published, all)
+            }
+            Err(message) => {
+                errors.push(fail(None, message));
+                (Box::default(), 0, 0)
+            }
+        },
+        // A build without drafts lists only the terms some page in it carries.
+        Source::Taxonomy(name) => match taxonomies.terms(name) {
+            Ok(terms) => {
+                let published = terms
+                    .iter()
+                    .filter(|t| t.carriers.iter().any(|c| !c.draft))
+                    .count();
+                (Box::default(), published, terms.len())
             }
             Err(message) => {
                 errors.push(fail(None, message));

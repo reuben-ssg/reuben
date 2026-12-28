@@ -128,7 +128,7 @@ pub(crate) fn pager_hash(page: &Page, collections: &Map, drafts: bool) -> Option
     // Only a collection source looks for the file's own item by its path.
     let path = match &pager.set.spec.from {
         Source::Collection(_) => content_path(page),
-        Source::Data(_) => String::new(),
+        Source::Data(_) | Source::Taxonomy(_) => String::new(),
     };
     Some(PagerHash::of_pager(pager, &path, collections, drafts))
 }
@@ -298,6 +298,7 @@ fn scope_with_toc(
                 .items
                 .item(source)
                 .map_or(Dynamic::UNIT, |map| map.clone().into()),
+            InstanceItem::Term { .. } => Dynamic::UNIT,
         };
         scope.push_constant("item", constant(item));
         scope.push_constant("item_key", constant(instance.key.clone()));
