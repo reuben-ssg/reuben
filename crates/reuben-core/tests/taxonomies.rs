@@ -172,8 +172,9 @@ fn every_bad_key_in_a_dir_toml_is_reported_in_one_run() {
         ),
         ("content/guide/a.md", "---\ntitle: A\n---\nbody\n"),
     ]);
-    let errors = errors(&tmp);
-    let errors = on(&errors, "content/guide/_dir.toml");
+    let all = errors(&tmp);
+    assert_eq!(all.len(), 9, "{all:#?}");
+    let errors = on(&all, "content/guide/_dir.toml");
     assert_eq!(errors.len(), 9, "{errors:#?}");
     for words in [
         "`draft`",
@@ -191,4 +192,28 @@ fn every_bad_key_in_a_dir_toml_is_reported_in_one_run() {
             "{words}: {errors:#?}"
         );
     }
+}
+
+#[test]
+fn a_dir_tomls_bad_address_and_prev_address_each_name_their_key() {
+    let tmp = site_of(&[
+        (
+            "content/guide/_dir.toml",
+            "address = \"nope/\"\nprev_address = \"nope/\"\n",
+        ),
+        ("content/guide/a.md", "---\ntitle: A\n---\nbody\n"),
+    ]);
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    let errors = on(&errors, "content/guide/_dir.toml");
+    assert!(
+        errors.iter().any(|e| e.starts_with("address `nope/`")),
+        "{errors:#?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.starts_with("`prev_address`: address `nope/`")),
+        "{errors:#?}"
+    );
 }

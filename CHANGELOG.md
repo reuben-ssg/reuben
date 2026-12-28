@@ -18,7 +18,7 @@ A missing `title` is reported beside them, where a field of the wrong type hid i
 A page's `a11y` front matter table now reports every error in it in one run, as `a11y: { disable: image-alt, unknown: true }` reports both that `disable` must be a list and that `unknown` is an unknown key, where only the first was reported.
 A page's bad `generate` or `paginate` table and a bad `address`, `slug`, `aliases` or `prev_address` are now reported beside a bad `a11y` table or `modules` entry in the same page, where only the `a11y` or `modules` error was reported.
 `scripts` in a page's front matter is now reported beside the page's other errors, such as a missing `title`, where it hid them.
-A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a bad `address`, `prev_address` and `scripts` reports all four, where only the first was reported.
+A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a bad `address`, `prev_address` and `scripts` reports all four, where only the first was reported, and an error in its `prev_address` pattern names `prev_address`.
 
 ### Library API
 

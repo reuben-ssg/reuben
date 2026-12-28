@@ -156,8 +156,11 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Vec<Error>> {
         match value.get(key) {
             None => {}
             Some(Value::String(s)) => {
-                if let Err(problem) = crate::address::Pattern::parse(s) {
-                    fail(ErrorKind::Address(problem));
+                // `address` is named by the pattern's own error; `prev_address` is named here.
+                match (crate::address::Pattern::parse(s), key) {
+                    (Ok(_), _) => {}
+                    (Err(problem), "address") => fail(ErrorKind::Address(problem)),
+                    (Err(problem), _) => fail(ErrorKind::Address(format!("`{key}`: {problem}"))),
                 }
             }
             Some(_) => fail(ErrorKind::Address(format!("`{key}` must be a string"))),

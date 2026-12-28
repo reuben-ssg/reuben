@@ -697,7 +697,7 @@ fn taxonomy_checks(
                     &at,
                     format!(
                         "each page's terms are trimmed, so one with spaces around it never matches; use `{}`",
-                        as_written(trimmed)
+                        dotted(&[trimmed])
                     ),
                 );
             }
@@ -746,10 +746,22 @@ fn slug_value(slug: &str) -> Result<(), String> {
 fn as_written(text: &str) -> String {
     text.chars()
         .map(|c| match c.is_control() {
-            true => c.escape_default().to_string(),
+            true => toml_escape(c),
             false => c.to_string(),
         })
         .collect()
+}
+
+/// A control character as a TOML basic string writes it.
+fn toml_escape(c: char) -> String {
+    match c {
+        '\t' => "\\t".to_string(),
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\u{8}' => "\\b".to_string(),
+        '\u{c}' => "\\f".to_string(),
+        c => format!("\\u{:04X}", u32::from(c)),
+    }
 }
 
 /// `parts` as a dotted TOML key, each part quoted when it isn't a bare key.
@@ -763,7 +775,21 @@ pub(crate) fn dotted(parts: &[&str]) -> String {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
             match bare {
                 true => (*part).to_string(),
-                false => format!("{part:?}"),
+                false => {
+                    let mut quoted = String::from('"');
+                    for c in part.chars() {
+                        match c {
+                            '"' | '\\' => {
+                                quoted.push('\\');
+                                quoted.push(c);
+                            }
+                            c if c.is_control() => quoted.push_str(&toml_escape(c)),
+                            c => quoted.push(c),
+                        }
+                    }
+                    quoted.push('"');
+                    quoted
+                }
             }
         })
         .collect::<Vec<_>>()
@@ -2011,9 +2037,31 @@ mod tests {
             );
         };
         has("`taxonomies.tags.slugs.\"\"`: a term can't be empty");
-        has("never matches; use `日本`");
+        has("never matches; use `\"日本\"`");
         has(
             "`taxonomies.tags.slugs.\" Go \"`: each page's terms are trimmed, so one with spaces around it never matches; use `Go`",
         );
+    }
+
+    #[test]
+    fn a_taxonomy_slugs_suggestion_is_a_toml_key_as_written() {
+        let errors = config_errors(&[(
+            "reuben.toml",
+            "[taxonomies.tags.slugs]\n\" C++ \" = \"cpp\"\n\" a\\u0001b \" = \"ab\"\n\"X\" = \"a\\u0001b\"\n",
+        )]);
+        assert_eq!(errors.len(), 3, "{errors:#?}");
+        let has = |words: &str| {
+            assert!(
+                errors.iter().any(|e| e.contains(words)),
+                "{words:?}: {errors:#?}"
+            );
+        };
+        has(
+            "`taxonomies.tags.slugs.\" C++ \"`: each page's terms are trimmed, so one with spaces around it never matches; use `\"C++\"`",
+        );
+        has(
+            "`taxonomies.tags.slugs.\" a\\u0001b \"`: each page's terms are trimmed, so one with spaces around it never matches; use `\"a\\u0001b\"`",
+        );
+        has("`taxonomies.tags.slugs.X`: `a\\u0001b` isn't slugified; use `a-b`");
     }
 }
