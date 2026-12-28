@@ -366,9 +366,9 @@ fn adding_a_key_to_data_on_a_page_is_an_error() {
             assert!(refuses_a_write(message), "{file}: {message}");
         }
         let (_, a) = &errors[0];
-        assert!(a.contains("`let copy = data; copy.key = 1;`"), "{a}");
+        assert!(a.contains("`let copy = data; copy.extra = 1;`"), "{a}");
         let (_, d) = &errors[3];
-        assert!(d.starts_with("Cannot modify `this`"), "{d}");
+        assert!(d.starts_with("Cannot modify a read-only value"), "{d}");
     }
 }
 
@@ -447,7 +447,7 @@ fn adding_a_key_to_a_page_constant_is_an_error() {
                 "{file}: {message}"
             );
             assert!(
-                message.contains(&format!("`let copy = {name}; copy.key = 1;`")),
+                message.contains(&format!("`let copy = {name}; copy.extra = 1;`")),
                 "{file}: {message}"
             );
         }
@@ -606,7 +606,7 @@ fn functions_from_outside_a_page_reach_no_other_page_through_data() {
             let (file, message) = &errors[0];
             assert_eq!(file, "p03.md", "{call} {jobs:?}: {errors:#?}");
             assert!(
-                message.starts_with("Cannot modify `this`") && message.contains("copy"),
+                message.starts_with("Cannot modify a read-only value") && message.contains("copy"),
                 "{call} {jobs:?}: {message}"
             );
         }
@@ -807,7 +807,7 @@ fn a_module_method_called_on_data_cannot_write_into_it() {
             let (found, message) = &errors[0];
             assert_eq!(found, failing, "{text}: {errors:#?}");
             assert!(
-                message.starts_with("Cannot modify `this`") && message.contains("copy"),
+                message.starts_with("Cannot modify a read-only value") && message.contains("copy"),
                 "{text}: {message}"
             );
         }
@@ -1085,5 +1085,126 @@ fn reading_another_constant_inside_a_method_called_on_it_renders() {
     ] {
         let html = html_of(&pages, file);
         assert!(html.contains(&want), "{file}: {want} in {html}");
+    }
+}
+
+/// A write into a value Rhai names no constant for, a script's own constant or `this` in a function called on part
+/// of `data`, says the value is read-only without guessing which, and to copy it first.
+#[test]
+fn a_write_into_an_unnamed_read_only_value_says_to_copy_it() {
+    let tmp = team_site(&[
+        ("data/crew.toml", "[[people]]\nname = \"Ada\"\n"),
+        (
+            "content/a.md",
+            &page("{{ const X = #{ a: 1 }; X.b = 2; \"\" }}\n"),
+        ),
+        (
+            "content/b.md",
+            &page("{{ fn mark() { this.seen = 4; this } data.crew.people.map(mark); \"\" }}\n"),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let errors = errors_of(&tmp, jobs);
+        assert_eq!(errors.len(), 2, "{errors:#?}");
+        let neutral = "it's a constant or part of one, such as `data`, or `this` in a function called on one; copy it first and change the copy";
+        for (file, message) in &errors {
+            assert!(
+                message.starts_with("Cannot modify a read-only value") && message.contains(neutral),
+                "{file}: {message}"
+            );
+        }
+        assert!(
+            errors[0].1.contains("`let copy = X; copy.b = 2;`"),
+            "{errors:#?}"
+        );
+        assert!(
+            errors[1].1.contains("`let team = data.team; team.f()`"),
+            "{errors:#?}"
+        );
+    }
+}
+
+/// A write into part of a constant says to copy that part, as the code names it.
+#[test]
+fn a_write_into_part_of_a_constant_says_to_copy_that_part() {
+    let tmp = team_site(&[
+        ("content/a.md", &page("{{ data.extra = 1; \"\" }}\n")),
+        ("content/b.md", &page("{{ data.team.extra = 2; \"\" }}\n")),
+        (
+            "content/c.md",
+            &page("{% let n = 1; %}\n\n{{ data[\"team\"].tags[0] += n; \"\" }}\n"),
+        ),
+        ("content/d.md", &page("{{ page.title[0] = 'X'; \"\" }}\n")),
+        ("content/e.rhai", "let a = 1;\ndata.team.lead = \"Lin\";\n"),
+        ("content/e.md", &page("E\n")),
+    ]);
+    for jobs in [Some(1), None] {
+        let errors = errors_of(&tmp, jobs);
+        let want = [
+            ("a.md", "data", "`let copy = data; copy.extra = 1;`"),
+            ("b.md", "data", "`let team = data.team; team.extra = 2;`"),
+            (
+                "c.md",
+                "data",
+                "`let tags = data[\"team\"].tags; tags[0] += n;`",
+            ),
+            ("d.md", "page", "`let title = page.title; title[0] = 'X';`"),
+            (
+                "e.rhai",
+                "data",
+                "`let team = data.team; team.lead = \"Lin\";`",
+            ),
+        ];
+        assert_eq!(errors.len(), want.len(), "{errors:#?}");
+        for ((file, message), (want_file, name, hint)) in errors.iter().zip(want) {
+            assert_eq!(file, want_file, "{errors:#?}");
+            assert!(
+                message.starts_with(&format!("Cannot modify constant {name}"))
+                    && message.contains(&format!(
+                        "copy the part it changes first and change the copy, as in {hint}"
+                    )),
+                "{file}: {message}"
+            );
+        }
+    }
+}
+
+/// A method that changes the value it's called on, called on a constant or part of one, says to copy it first.
+#[test]
+fn a_changing_method_called_on_a_constant_says_to_copy_it() {
+    let tmp = team_site(&[
+        (
+            "content/a.md",
+            &page("{{ data.team.tags.push(\"c\"); \"\" }}\n"),
+        ),
+        (
+            "content/b.md",
+            &page("## H\n\n{{ page.toc.sort(); \"\" }}\n"),
+        ),
+        (
+            "content/c.md",
+            &page("{{ const T = [2, 1]; T.sort(); \"\" }}\n"),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let errors = errors_of(&tmp, jobs);
+        let want = [
+            (
+                "a.md",
+                "push",
+                "`let tags = data.team.tags; tags.push(\"c\");`",
+            ),
+            ("b.md", "sort", "`let toc = page.toc; toc.sort();`"),
+            ("c.md", "sort", "`let copy = T; copy.sort();`"),
+        ];
+        assert_eq!(errors.len(), want.len(), "{errors:#?}");
+        for ((file, message), (want_file, method, hint)) in errors.iter().zip(want) {
+            assert_eq!(file, want_file, "{errors:#?}");
+            assert!(
+                message.starts_with(&format!("Non-pure method '{method}' cannot be called on constant"))
+                    && message.contains(&format!("; the value is read-only, so copy it first and call the method on the copy, as in {hint}")),
+                "{file}: {message}"
+            );
+        }
     }
 }

@@ -618,7 +618,7 @@ impl ScriptEngine {
                 Err(e) => {
                     FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
                     let hint = self.missing_hint(&e, &source, scope, Some(page));
-                    let mut err = runtime_error(*e, map_pos);
+                    let mut err = runtime_error(*e, map_pos, Some(&source));
                     if let Some(hint) = hint {
                         err.message = hint;
                     }
@@ -649,18 +649,19 @@ impl ScriptEngine {
         scope: &mut rhai::Scope<'static>,
         path: &Path,
     ) -> Result<rhai::Dynamic, ScriptError> {
-        let (ast, flagged) = self.compile_file(path)?;
+        let (ast, src) = self.compile_file(path)?;
+        let flagged = retry::can_race(&src, &ast);
         modules::failing_on_failed_modules(|| {
             retry::guarded(flagged, scope, |scope| {
                 self.engine
                     .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                    .map_err(|e| runtime_error(*e, file_span))
+                    .map_err(|e| runtime_error(*e, file_span, Some(&src)))
             })
         })
     }
 
-    /// The file's syntax tree, with whether it can run into a data race.
-    fn compile_file(&self, path: &Path) -> Result<(rhai::AST, bool), ScriptError> {
+    /// The file's syntax tree, with its source.
+    fn compile_file(&self, path: &Path) -> Result<(rhai::AST, String), ScriptError> {
         let path_str = path.display().to_string();
         set_position(&path_str, Span { line: 1, column: 1 }, 0);
         let plain = |message: String, pos: rhai::Position| ScriptError {
@@ -676,8 +677,7 @@ impl ScriptEngine {
             .compile(&src)
             .map_err(|e| plain(parse_message(&e), e.position()))?;
         ast.set_source(path_str);
-        let flagged = retry::can_race(&src, &ast);
-        Ok((ast, flagged))
+        Ok((ast, src))
     }
 }
 

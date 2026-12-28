@@ -125,7 +125,7 @@ impl ScriptEngine {
             });
             run.map_err(|e| {
                 let hint = self.missing_hint(&e, &source, scope, (!folder_script).then_some(page));
-                let mut err = runtime_error(*e, map_pos);
+                let mut err = runtime_error(*e, map_pos, Some(&source));
                 if let Some(hint) = hint {
                     err.message = hint;
                 }
@@ -213,7 +213,7 @@ impl ScriptEngine {
         };
         let module = modules::failing_on_failed_modules(|| {
             rhai::Module::eval_ast_as_new(consts, stub, &self.engine)
-                .map_err(|e| runtime_error(*e, |_| None))
+                .map_err(|e| runtime_error(*e, |_| None, None))
         })?;
         let mut fns = rhai::AST::new_from_module(module);
         // A sidecar function never replaces a built-in helper: Rhai prefers a script function to a native one of the

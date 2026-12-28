@@ -932,7 +932,7 @@ impl Include<'_> {
         at: impl Fn(Position) -> Option<Span>,
     ) -> Failure {
         let hint = self.import_hint(&err, code);
-        let mut failure = failure_of(err, at);
+        let mut failure = failure_of(err, code, at);
         if let (Some(hint), [part]) = (hint, failure.parts.as_mut_slice()) {
             part.message = hint;
         }
@@ -1142,14 +1142,14 @@ fn unmark_lines(html: Html, file: &str) -> Html {
 
 /// `err`, raised by an include's code, as a failure: an include it called that failed is a cause, not a problem of
 /// its own.
-fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Failure {
+fn failure_of(err: EvalAltResult, code: &str, at: impl Fn(Position) -> Option<Span>) -> Failure {
     if let Some(entry) = failed_include(&err) {
         return Failure {
             parts: Vec::new(),
             causes: vec![entry],
         };
     }
-    let err = runtime_error(err, at);
+    let err = runtime_error(err, at, Some(code));
     Failure::own(Part {
         span: err.location,
         message: err.message,
