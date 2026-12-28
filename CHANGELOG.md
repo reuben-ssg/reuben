@@ -96,6 +96,7 @@ Calling a method that changes the value it's called on, as in `data.tags.push(x)
 ### Performance
 
 Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+A build that reports many accessibility or link warnings holds less memory at its end, since each warning takes less room and a plain build keeps it once rather than twice.
 
 ### Fixed
 
