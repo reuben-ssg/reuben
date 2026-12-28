@@ -4,7 +4,7 @@
 //! The first thread to need a file or a render does the work; others wait for its result.
 //! A render that fails is one error for the build, however many pages called it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,7 +18,7 @@ use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
-use super::shared_data::{PerThread, writes_through};
+use super::shared_data::PerThread;
 use super::{
     Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, own_imports,
     parse_message, runtime_error, set_position, to_output,
@@ -77,28 +77,11 @@ enum Parsed {
         doc: Document,
         /// Each block compiled, in block order.
         asts: Vec<Result<BlockAst, Part>>,
-        /// Whether a block can write into `site` or `data`, so a render needs its own copies.
-        writes: bool,
     },
     Script {
         ast: AST,
         code: String,
-        writes: bool,
     },
-}
-
-impl Parsed {
-    fn writes(&self) -> bool {
-        match self {
-            Parsed::Markdown { writes, .. } | Parsed::Script { writes, .. } => *writes,
-        }
-    }
-}
-
-/// Whether `ast` can write into the `site` or `data` a render's scope holds, when the site's modules define the
-/// typed `methods`.
-fn writes_into_scope(ast: &AST, methods: &HashSet<String>) -> bool {
-    writes_through(ast, &["site", "data"], methods)
 }
 
 /// A block of a Markdown include, compiled after the imports the blocks before it made.
@@ -295,7 +278,7 @@ pub(crate) struct IncludeRegistry {
     site_root: Arc<Path>,
     /// What a render outside a page uses; a page render's link context supplies its own.
     markdown: RwLock<MarkdownConfig>,
-    /// `site` and `data`, which a render's scope takes a reference-count copy of unless it can write into them.
+    /// `site` and `data`, which a render's scope takes a reference-count copy of.
     site: RwLock<Arc<SiteScope>>,
     files: Mutex<HashMap<PathBuf, FileCell>>,
     state: Mutex<State>,
@@ -675,10 +658,7 @@ impl IncludeRegistry {
             .map_err(Failure::own)?;
         let _saved = SavedPosition::save();
         let _in_include = InInclude::enter();
-        let mut scope = self.scope(
-            IncludeArgs::new(args, &entry.named, self.site_root.clone()),
-            parsed.writes(),
-        );
+        let mut scope = self.scope(IncludeArgs::new(args, &entry.named, self.site_root.clone()));
         let include = Include {
             engine,
             modules: &self.modules,
@@ -690,9 +670,8 @@ impl IncludeRegistry {
                 extracted,
                 doc,
                 asts,
-                ..
             } => include.markdown(extracted, doc, asts, &mut scope, &config),
-            Parsed::Script { ast, code, .. } => include.script(ast, code, &mut scope, &config),
+            Parsed::Script { ast, code } => include.script(ast, code, &mut scope, &config),
         }
     }
 
@@ -737,12 +716,7 @@ impl IncludeRegistry {
             .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
         {
             let ast = compile(&source, &file_span)?;
-            let writes = writes_into_scope(&ast, &self.modules.methods());
-            return Ok(Parsed::Script {
-                ast,
-                code: source,
-                writes,
-            });
+            return Ok(Parsed::Script { ast, code: source });
         }
         if crate::frontmatter::has_front_matter(&source) {
             return Err((
@@ -770,28 +744,19 @@ impl IncludeRegistry {
             });
             asts.push(compiled);
         }
-        let writes = asts
-            .iter()
-            .flatten()
-            .any(|block| writes_into_scope(&block.ast, &self.modules.methods()));
         Ok(Parsed::Markdown {
             extracted,
             doc,
             asts,
-            writes,
         })
     }
 
-    /// A fresh scope holding only `include`, `site` and `data`, its own copies of the two when the include `writes`.
-    /// The shared ones are per include depth, since a block running a nested include holds its own locked.
-    fn scope(&self, args: IncludeArgs, writes: bool) -> Scope<'static> {
+    /// A fresh scope holding only `include`, `site` and `data`, read-only values shared per thread and include
+    /// depth, since a block running a nested include holds its own locked.
+    fn scope(&self, args: IncludeArgs) -> Scope<'static> {
         let scopes = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let (site, data) = if writes {
-            (scopes.site.copy(), scopes.data.copy())
-        } else {
-            let depth = super::INCLUDE_DEPTH.with(std::cell::Cell::get);
-            (scopes.site.get(depth), scopes.data.get(depth))
-        };
+        let depth = super::INCLUDE_DEPTH.with(std::cell::Cell::get);
+        let (site, data) = (scopes.site.get(depth), scopes.data.get(depth));
         let mut scope = Scope::with_capacity(3);
         scope.push_constant("include", args);
         scope.push_constant("site", site);
@@ -941,9 +906,6 @@ impl Include<'_> {
     ) -> Failure {
         let hint = self.import_hint(&err, code);
         let mut failure = failure_of(err, at);
-        for part in &mut failure.parts {
-            self.modules.place_frames(&mut part.stack);
-        }
         if let (Some(hint), [part]) = (hint, failure.parts.as_mut_slice()) {
             part.message = hint;
         }

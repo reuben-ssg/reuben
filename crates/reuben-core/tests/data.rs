@@ -300,9 +300,81 @@ fn nested_data_reads_through() {
     );
 }
 
-/// Rhai lets code add a key to a constant map, so a page's code can add to `data`, but no other page sees what it added.
+/// Each error a render fails with, as the file it's in and its message, sorted.
+fn errors_of(tmp: &TempDir, jobs: Option<usize>) -> Vec<(String, String)> {
+    let errors = render_all(tmp, jobs).unwrap_err();
+    let mut found: Vec<_> = errors
+        .iter()
+        .map(|e| {
+            let ErrorKind::Script(s) = &e.kind else {
+                panic!("{errors:?}")
+            };
+            let file = e.path.file_name().unwrap().to_string_lossy().into_owned();
+            (file, s.message.clone())
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Whether `message` is the error for a write into a constant, with the hint to copy it first.
+fn refuses_a_write(message: &str) -> bool {
+    message.starts_with("Cannot modify") && message.contains("copy")
+}
+
+/// Adding a key to `data` is an error, from a page's block, its sidecar, or a function a block runs with `this` bound
+/// into `data`, so no page can add to what another reads.
 #[test]
-fn keys_a_page_adds_to_data_stay_on_that_page() {
+fn adding_a_key_to_data_on_a_page_is_an_error() {
+    let tmp = team_site(&[
+        (
+            "data/crew.toml",
+            "[[people]]\nname = \"Ada\"\n\n[[people]]\nname = \"Lin\"\n",
+        ),
+        ("content/a.md", &page("{{ data.extra = 1; \"\" }}\n")),
+        ("content/b.md", &page("{{ data.team.extra = 2; \"\" }}\n")),
+        (
+            "content/c.md",
+            &page("{{ data.crew.people[0].seen = 3; \"\" }}\n"),
+        ),
+        (
+            "content/d.md",
+            &page("{{ fn mark() { this.seen = 4; this } data.crew.people.map(mark); \"\" }}\n"),
+        ),
+        (
+            "content/e.md",
+            &page("{{ data.crew.people.map(|| { this.seen = 5; this }); \"\" }}\n"),
+        ),
+        ("content/f.rhai", "data.crew.people[1].seen = 6;\n"),
+        ("content/f.md", &page("F\n")),
+        ("content/g.rhai", "fn tag() { this.seen = 7; }\n"),
+        (
+            "content/g.md",
+            &page("{{ data.crew.people.map(Fn(\"tag\")); \"\" }}\n"),
+        ),
+        ("content/h.md", &page("{{ `${data.extra}` }}\n")),
+    ]);
+    for jobs in [Some(1), None] {
+        let errors = errors_of(&tmp, jobs);
+        let files: Vec<_> = errors.iter().map(|(file, _)| file.as_str()).collect();
+        assert_eq!(
+            files,
+            ["a.md", "b.md", "c.md", "d.md", "e.md", "f.rhai", "g.md"],
+            "{errors:#?}"
+        );
+        for (file, message) in &errors {
+            assert!(refuses_a_write(message), "{file}: {message}");
+        }
+        let (_, a) = &errors[0];
+        assert!(a.contains("`let copy = data; copy.key = 1;`"), "{a}");
+        let (_, d) = &errors[3];
+        assert!(d.starts_with("Cannot modify `this`"), "{d}");
+    }
+}
+
+/// What a page adds to a copy of `data`, through `this` too, stays on that page.
+#[test]
+fn keys_a_page_adds_to_a_copy_of_data_stay_on_that_page() {
     let reads = "{{ `${data.extra}-${data.team.extra}-${data.crew.people[0].seen}-${data.crew.people[1].seen}` }}\n";
     let tmp = team_site(&[
         (
@@ -312,21 +384,20 @@ fn keys_a_page_adds_to_data_stay_on_that_page() {
         (
             "content/a.md",
             &page(&format!(
-                "{}{}{}{reads}",
-                "{{ data.extra = 1; data.team.extra = 2; data.crew.people[0].seen = 3; \"\" }}\n\n",
-                "{{ fn mark() { this.seen = 4; this } data.crew.people.map(mark); \"\" }}\n\n",
-                "{{ data.crew.people.map(|| { this.seen = 5; this }); \"\" }}\n\n",
+                "{}{}{reads}",
+                "{{ fn mark() { this.seen = 4; this } let d = data; d.extra = 1; d.team.extra = 2; ",
+                "d.crew.people[0].seen = 3; d.crew.people.map(mark); `${d.extra}-${d.team.extra}-${d.crew.people[0].seen}-${d.crew.people[1].seen}` }}\n\n",
             )),
         ),
         ("content/b.md", &page(reads)),
         (
             "content/c.rhai",
-            "data.crew.people[1].seen = 6;\nfn tag() { this.seen = 7; }\n",
+            "let side = data;\nside.crew.people[1].seen = 6;\nfn tag() { this.seen = 7; }\n",
         ),
         (
             "content/c.md",
             &page(&format!(
-                "{{{{ data.crew.people.map(Fn(\"tag\")); \"\" }}}}\n\n{reads}"
+                "{{{{ side.crew.people.map(Fn(\"tag\")); `${{side.crew.people[0].seen}}-${{side.crew.people[1].seen}}` }}}}\n\n{reads}"
             )),
         ),
         ("content/g.md", &page(reads)),
@@ -334,36 +405,121 @@ fn keys_a_page_adds_to_data_stay_on_that_page() {
     for jobs in [Some(1), None] {
         let pages = render_all(&tmp, jobs).unwrap();
         for (file, want) in [
-            ("a/index.html", "<p>1-2-5-5</p>"),
-            ("c/index.html", "<p>--7-7</p>"),
+            ("a/index.html", "<p>1-2-4-4</p>"),
+            ("c/index.html", "<p>7-7</p>"),
         ] {
             let html = html_of(&pages, file);
             assert!(html.contains(want), "{file}: {html}");
         }
-        for file in ["b/index.html", "g/index.html"] {
+        for file in [
+            "a/index.html",
+            "b/index.html",
+            "c/index.html",
+            "g/index.html",
+        ] {
             let html = html_of(&pages, file);
             assert!(html.contains("<p>---</p>"), "{file}: {html}");
         }
     }
 }
 
+/// `page`, `site`, `collections` and a generated page's `item` are constants too, which a copy can add to.
 #[test]
-fn keys_a_layout_adds_to_data_stay_on_its_page() {
-    let layout = concat!(
-        "<p>[{{ `${data.extra}` }}|{{ data.extra = page.title; data.team.extra = page.title; \"\" }}",
-        "{{ `${data.extra} ${data.team.extra}` }}]</p>{{ page.content }}",
-    );
+fn adding_a_key_to_a_page_constant_is_an_error() {
+    let generated = "---\ntitle: G\ngenerate:\n  from: data.crew.people\n  address: /crew/:slug/\n  slug: id\n---\n";
     let tmp = team_site(&[
-        ("layouts/default.html", layout),
-        ("content/a.md", &page("A\n")),
-        ("content/b.md", &page("B\n")),
-        ("content/c.md", &page("C\n")),
+        ("data/crew.toml", "[[people]]\nid = \"ada\"\n"),
+        ("content/a.md", &page("{{ page.extra = 1; \"\" }}\n")),
+        ("content/b.md", &page("{{ site.extra = 1; \"\" }}\n")),
+        ("content/c.md", &page("{{ collections.extra = 1; \"\" }}\n")),
+        (
+            "content/d.md",
+            &format!("{generated}{{{{ item.extra = 1; \"\" }}}}\n"),
+        ),
     ]);
     for jobs in [Some(1), None] {
+        let errors = errors_of(&tmp, jobs);
+        let found: Vec<_> = errors.iter().map(|(file, _)| file.as_str()).collect();
+        assert_eq!(found, ["a.md", "b.md", "c.md", "d.md"], "{errors:#?}");
+        for ((file, message), name) in errors.iter().zip(["page", "site", "collections", "item"]) {
+            assert!(
+                message.starts_with(&format!("Cannot modify constant {name};")),
+                "{file}: {message}"
+            );
+            assert!(
+                message.contains(&format!("`let copy = {name}; copy.key = 1;`")),
+                "{file}: {message}"
+            );
+        }
+    }
+    let copies = |name: &str| format!("{{{{ let c = {name}; c.extra = \"{name}\"; c.extra }}}}");
+    for (file, text) in [
+        ("content/a.md", page(&format!("{}\n", copies("page")))),
+        ("content/b.md", page(&format!("{}\n", copies("site")))),
+        (
+            "content/c.md",
+            page(&format!("{}\n", copies("collections"))),
+        ),
+        ("content/d.md", format!("{generated}{}\n", copies("item"))),
+    ] {
+        tmp.child(file).write_str(&text).unwrap();
+    }
+    let pages = render_all(&tmp, None).unwrap();
+    for (file, want) in [
+        ("a/index.html", "page"),
+        ("b/index.html", "site"),
+        ("c/index.html", "collections"),
+        ("crew/ada/index.html", "item"),
+    ] {
+        let html = html_of(&pages, file);
+        assert!(html.contains(&format!("<p>{want}</p>")), "{file}: {html}");
+    }
+}
+
+/// A layout runs for every page, so its error lists them all, and what it adds to a copy stays on each page.
+#[test]
+fn adding_a_key_to_data_in_a_layout_is_an_error() {
+    let titled = |t: &str| format!("---\ntitle: {t}\n---\n{t}\n");
+    let tmp = team_site(&[
+        (
+            "layouts/default.html",
+            "<p>{{ data.extra = page.title; \"\" }}</p>{{ page.content }}",
+        ),
+        ("content/a.md", &titled("A")),
+        ("content/b.md", &titled("B")),
+        ("content/c.md", &titled("C")),
+    ]);
+    for jobs in [Some(1), None] {
+        let errors = render_all(&tmp, jobs).unwrap_err();
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        let ErrorKind::Script(e) = &errors[0].kind else {
+            panic!("{errors:?}")
+        };
+        assert!(
+            errors[0].path.ends_with("layouts/default.html"),
+            "{errors:?}"
+        );
+        assert_eq!(e.pages.len(), 3, "{e:?}");
+        assert!(refuses_a_write(&e.message), "{}", e.message);
+    }
+    tmp.child("layouts/default.html")
+        .write_str(concat!(
+            "<p>[{{ `${data.extra}` }}|{{ let d = data; d.extra = page.title; d.team.extra = page.title; ",
+            "`${d.extra} ${d.team.extra}` }}]</p>{{ page.content }}",
+        ))
+        .unwrap();
+    for jobs in [Some(1), None] {
         let pages = render_all(&tmp, jobs).unwrap();
-        for file in ["a/index.html", "b/index.html", "c/index.html"] {
+        for (file, title) in [
+            ("a/index.html", "A"),
+            ("b/index.html", "B"),
+            ("c/index.html", "C"),
+        ] {
             let html = html_of(&pages, file);
-            assert!(html.contains("<p>[|Page Page]</p>"), "{file}: {html}");
+            assert!(
+                html.contains(&format!("<p>[|{title} {title}]</p>")),
+                "{file}: {html}"
+            );
         }
     }
 }
@@ -399,29 +555,8 @@ fn with_files<'a>(
     all
 }
 
-/// A page's output by path, or its errors as `path: message`, sorted.
-fn outcome(tmp: &TempDir, jobs: Option<usize>) -> Result<Vec<(String, String)>, Vec<String>> {
-    match render_all(tmp, jobs) {
-        Ok(mut pages) => {
-            pages.sort();
-            Ok(pages)
-        }
-        Err(errors) => {
-            let mut errors: Vec<_> = errors
-                .iter()
-                .map(|e| match &e.kind {
-                    ErrorKind::Script(s) => format!("{}: {}", e.path.display(), s.message),
-                    kind => format!("{}: {kind:?}", e.path.display()),
-                })
-                .collect();
-            errors.sort();
-            Err(errors)
-        }
-    }
-}
-
 /// A function value that isn't in a page's code, from a data script or a module, called with `this` bound into
-/// `data`: each page sees `data` as it was, whatever the threads, or every page fails the same way.
+/// `data`, can't write into it, whatever the threads, so no other page sees what it would write.
 #[test]
 fn functions_from_outside_a_page_reach_no_other_page_through_data() {
     let crew = "[[people]]\nname = \"Ada\"\n\n[[people]]\nname = \"Lin\"\n";
@@ -465,44 +600,54 @@ fn functions_from_outside_a_page_reach_no_other_page_through_data() {
             ("modules/m.rhai", "")
         };
         tmp.child(other).write_str(text).unwrap();
-        let one = outcome(&tmp, Some(1));
-        for jobs in [Some(3), None] {
-            assert_eq!(one, outcome(&tmp, jobs), "{call} {jobs:?}");
-        }
-        if let Ok(pages) = one {
-            for (path, html) in pages.iter().filter(|(path, _)| path != "p03/index.html") {
-                assert!(html.contains("<p>0-</p>"), "{call} {path}: {html}");
-            }
+        for jobs in [Some(1), Some(3), None] {
+            let errors = errors_of(&tmp, jobs);
+            assert_eq!(errors.len(), 1, "{call} {jobs:?}: {errors:#?}");
+            let (file, message) = &errors[0];
+            assert_eq!(file, "p03.md", "{call} {jobs:?}: {errors:#?}");
+            assert!(
+                message.starts_with("Cannot modify `this`") && message.contains("copy"),
+                "{call} {jobs:?}: {message}"
+            );
         }
     }
 }
 
-/// A `data` holding a function value is copied for every page, which still can't assign into it, and keeps what it
-/// adds to itself.
+/// A `data` holding a function value can't be added to or assigned into either, and its function still runs.
 #[test]
 fn data_holding_a_function_stays_constant_and_on_each_page() {
-    let reads = "{{ `${data.extra}${data.team.extra}` }}\n";
+    let reads = "{{ `${data.extra}${data.team.extra}` }} {{ data.f.f.call() }}\n";
     let mut pages = pages_running(6, reads);
     pages[2].1 = page(&format!(
-        "{{{{ data.extra = 1; data.team.extra = 2; \"\" }}}}\n\n{reads}"
+        "{{{{ let d = data; d.extra = 1; d.team.extra = 2; `${{d.extra}}${{d.team.extra}}` }}}}\n\n{reads}"
     ));
     let tmp = team_site(&with_files(&pages, &[("data/f.rhai", "#{ f: || 1 }")]));
     for (path, html) in same_on_any_threads(&tmp) {
-        let want = if path == "p02/index.html" {
-            "<p>12</p>"
-        } else {
-            "<p></p>"
-        };
-        assert!(html.contains(want), "{path}: {html}");
+        assert!(html.contains("<p> 1</p>"), "{path}: {html}");
+        assert_eq!(
+            html.contains("<p>12</p>"),
+            path == "p02/index.html",
+            "{path}: {html}"
+        );
     }
-    tmp.child("content/p00.md")
-        .write_str(&page("{{ data.team.lead = \"X\"; \"\" }}\n"))
-        .unwrap();
-    let errors = render_all(&tmp, None).unwrap_err();
-    let ErrorKind::Script(e) = &errors[0].kind else {
-        panic!("{errors:?}")
-    };
-    assert!(e.message.contains("constant"), "{}", e.message);
+    for (file, body) in [
+        (
+            "content/p02.md",
+            "{{ data.extra = 1; data.team.extra = 2; \"\" }}\n",
+        ),
+        ("content/p00.md", "{{ data.team.lead = \"X\"; \"\" }}\n"),
+    ] {
+        tmp.child(file).write_str(&page(body)).unwrap();
+    }
+    let errors = errors_of(&tmp, None);
+    let files: Vec<_> = errors.iter().map(|(file, _)| file.as_str()).collect();
+    assert_eq!(files, ["p00.md", "p02.md"], "{errors:#?}");
+    for (file, message) in &errors {
+        assert!(
+            message.starts_with("Cannot modify constant data;"),
+            "{file}: {message}"
+        );
+    }
 }
 
 /// An include whose block calls one with a closure runs that include while it holds the shared `data` it called the
@@ -531,9 +676,10 @@ fn an_include_an_include_runs_from_a_method_on_data_reads_data() {
     assert_eq!(html.matches("bGrace").count(), 2, "{html}");
 }
 
-/// An include renders with the site's `data` too, and what one adds to it reaches no other include.
+/// An include renders with the site's `data` and `site` too, which it can't add to, and what it adds to a copy reaches
+/// no other include.
 #[test]
-fn keys_an_include_adds_to_data_stay_in_that_include() {
+fn adding_a_key_to_data_in_an_include_is_an_error() {
     let reads = "{{ include(\"reads.md\") }}\n";
     let mut pages = pages_running(6, reads);
     pages[2].1 =
@@ -543,7 +689,7 @@ fn keys_an_include_adds_to_data_stay_in_that_include() {
         &[
             (
                 "includes/adds.md",
-                "{{ data.extra = 1; data.team.extra = 2; `${data.extra}${data.team.extra}` }}\n",
+                "{{ let d = data; d.extra = 1; d.team.extra = 2; let s = site; s.extra = 3; `${d.extra}${d.team.extra}${s.extra}` }}\n",
             ),
             (
                 "includes/reads.md",
@@ -553,51 +699,74 @@ fn keys_an_include_adds_to_data_stay_in_that_include() {
     ));
     for (path, html) in same_on_any_threads(&tmp) {
         assert!(html.contains("[]"), "{path}: {html}");
-        if path == "p02/index.html" {
-            assert!(html.contains("12"), "{path}: {html}");
-        }
+        assert_eq!(
+            html.contains("123"),
+            path == "p02/index.html",
+            "{path}: {html}"
+        );
+    }
+    for (adds, name) in [
+        ("{{ data.extra = 1; \"\" }}\n", "data"),
+        ("{{ data.team.extra = 2; \"\" }}\n", "data"),
+        ("{{ site.extra = 3; \"\" }}\n", "site"),
+    ] {
+        tmp.child("includes/adds.md").write_str(adds).unwrap();
+        let errors = errors_of(&tmp, None);
+        assert_eq!(errors.len(), 1, "{adds}: {errors:#?}");
+        let (file, message) = &errors[0];
+        assert_eq!(file, "adds.md", "{adds}: {errors:#?}");
+        assert!(
+            message.starts_with(&format!("Cannot modify constant {name};")),
+            "{adds}: {message}"
+        );
+        assert!(
+            message.contains("(called from `content/p02.md`)"),
+            "{adds}: {message}"
+        );
     }
 }
 
 /// A typed method a module defines, such as `fn map.poke()`, can be called on a value in `data` without the module's
-/// name, with `this` bound into `data`, and so can a function value naming it. What it writes stays with the page
-/// block, sidecar, layout or include that called it, whatever the threads.
+/// name, with `this` bound into `data`, and so can a function value naming it. Whether a page block, sidecar, layout
+/// or include calls it, it can't write there, and on a copy what it writes stays with its caller, whatever the threads.
 #[test]
-fn a_module_method_called_on_data_writes_into_its_caller_only() {
-    // An include's output is kept for the arguments it was given, so each page passes its own.
+fn a_module_method_called_on_data_cannot_write_into_it() {
     let reads = "{{ `${data.team.seen}` }}\n\n{{ include(\"reads.md\", #{ t: page.title }) }}\n";
     // A page's bound modules are imported into a script that names one with `m::`.
     let poke = "m::id(0); data.team.poke()";
     let writer = |body: &str| format!("---\ntitle: Poke\n---\n{body}");
+    let layout = format!(
+        "{{{{ if page.title == \"Poke\" {{ {poke} }} \"\" }}}}{{{{ content }}}}<i>{{{{ `${{data.team.seen}}` }}}}</i>"
+    );
     let cases = [
         (
-            "block",
+            "p03.md",
             "content/p03.md",
             writer(&format!("{{{{ {poke}; \"\" }}}}\n\n{reads}")),
         ),
         (
-            "block",
+            "p03.md",
             "content/p03.md",
             writer(&format!(
                 "{{{{ m::id(0); data.team.call(Fn(\"poke\")); \"\" }}}}\n\n{reads}"
             )),
         ),
         (
-            "block",
+            "p03.md",
             "content/p03.md",
             writer(&format!(
                 "{{{{ import \"m\" as m; let f = Fn(\"poke\"); data.list.list.map(f); \"\" }}}}\n\n{reads}"
             )),
         ),
-        ("sidecar", "content/p03.rhai", format!("{poke};\n")),
-        ("layout", "content/p03.md", writer(reads)),
+        ("p03.rhai", "content/p03.rhai", format!("{poke};\n")),
+        ("default.html", "layouts/default.html", layout.clone()),
         (
-            "include",
+            "poke.md",
             "content/p03.md",
             writer(&format!("{{{{ include(\"poke.md\") }}}}\n\n{reads}")),
         ),
     ];
-    for (caller, file, text) in &cases {
+    let site_with = |file: &str, text: &str| {
         let mut pages: Vec<_> = (0..8)
             .map(|i| {
                 (
@@ -606,9 +775,6 @@ fn a_module_method_called_on_data_writes_into_its_caller_only() {
                 )
             })
             .collect();
-        let layout = format!(
-            "{{{{ if page.title == \"Poke\" {{ {poke} }} \"\" }}}}{{{{ content }}}}<i>{{{{ `${{data.team.seen}}` }}}}</i>"
-        );
         let mut files = vec![
             (
                 "modules/m.rhai",
@@ -625,30 +791,37 @@ fn a_module_method_called_on_data_writes_into_its_caller_only() {
                 "{{ import \"m\" as m; data.team.poke(); \"\" }}\n",
             ),
         ];
-        if *caller == "layout" {
-            files.push(("layouts/default.html", &layout));
-        }
-        if file.ends_with(".md") {
-            pages[3].1 = text.clone();
+        if file == "content/p03.md" {
+            pages[3].1 = text.to_string();
         } else {
             pages[3].1 = writer(reads);
             files.push((file, text));
         }
-        let tmp = team_site(&with_files(&pages, &files));
-        for (path, html) in same_on_any_threads(&tmp) {
-            let mine = path == "p03/index.html";
-            assert!(html.contains("[]"), "{caller} {text} {path}: {html}");
-            let page_sees =
-                mine && matches!(*caller, "block" | "sidecar") && !text.contains("data.list");
-            assert_eq!(
-                html.contains("<p>1</p>"),
-                page_sees,
-                "{caller} {text} {path}: {html}"
+        team_site(&with_files(&pages, &files))
+    };
+    for (failing, file, text) in &cases {
+        let tmp = site_with(file, text);
+        for jobs in [Some(1), None] {
+            let errors = errors_of(&tmp, jobs);
+            assert_eq!(errors.len(), 1, "{text}: {errors:#?}");
+            let (found, message) = &errors[0];
+            assert_eq!(found, failing, "{text}: {errors:#?}");
+            assert!(
+                message.starts_with("Cannot modify `this`") && message.contains("copy"),
+                "{text}: {message}"
             );
-            if *caller == "layout" {
-                let want = if mine { "<i>1</i>" } else { "<i></i>" };
-                assert!(html.contains(want), "{caller} {path}: {html}");
-            }
         }
+    }
+    let copies = writer(&format!(
+        "{{{{ m::id(0); let team = data.team; team.poke(); `${{team.seen}}` }}}}\n\n{reads}"
+    ));
+    let tmp = site_with("content/p03.md", &copies);
+    for (path, html) in same_on_any_threads(&tmp) {
+        assert!(html.contains("[]"), "{path}: {html}");
+        assert_eq!(
+            html.contains("<p>1</p>"),
+            path == "p03/index.html",
+            "{path}: {html}"
+        );
     }
 }

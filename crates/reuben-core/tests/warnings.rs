@@ -233,13 +233,13 @@ fn getters_on_data_values_do_not_warn() {
 }
 
 #[test]
-fn assigning_a_new_key_still_works() {
+fn assigning_a_new_key_to_a_copy_still_works() {
     let tmp = site(&[(
         "content/index.md",
         &page(
             "Home",
             "",
-            "{{ let m = #{}; m.x = 1; m.x }} and {{ page.extra = 2; page.extra }}",
+            "{{ let m = #{}; m.x = 1; m.x }} and {{ let p = page; p.extra = 2; p.extra }}",
         ),
     )]);
     let s = Site::load_with(tmp.path(), &lint()).unwrap();

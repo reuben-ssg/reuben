@@ -70,6 +70,25 @@ pub(super) fn file_span(pos: rhai::Position) -> Option<Span> {
     })
 }
 
+/// The message for a write into a constant, such as `data`, `page` or `site`, which Rhai refuses even for adding a
+/// key; Rhai's wording doesn't say how to get a value that can change, and names no constant for `this`.
+fn constant_message(name: &str, pos: rhai::Position) -> String {
+    let at = if pos.is_none() {
+        String::new()
+    } else {
+        format!(" ({pos})")
+    };
+    if name.is_empty() {
+        format!(
+            "Cannot modify `this`{at}: the function was called on a read-only value, such as part of `data`; copy the value first and call the function on the copy, as in `let copy = data.team; copy.f()`"
+        )
+    } else {
+        format!(
+            "Cannot modify constant {name}{at}; it's read-only, so copy it first and change the copy, as in `let copy = {name}; copy.key = 1;`"
+        )
+    }
+}
+
 /// Splits a runtime error into the failing call site, the innermost message and the module call chain.
 /// `map_pos` maps the outermost position (the caller's own source); frame positions are within module files.
 pub(super) fn runtime_error(
@@ -101,6 +120,7 @@ pub(super) fn runtime_error(
         rhai::EvalAltResult::ErrorStackOverflow(_) => {
             "call depth limit (32) exceeded; a function probably calls itself, directly or through others".to_string()
         }
+        rhai::EvalAltResult::ErrorAssignmentToConstant(name, pos) => constant_message(&name, pos),
         other => other.to_string(),
     };
     ScriptError {

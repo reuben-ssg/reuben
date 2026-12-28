@@ -827,7 +827,7 @@ fn a_private_function_stays_in_its_script() {
     assert!(html.contains("2 hidden hidden"), "{html}");
 }
 
-/// Rhai remembers a function it looked up twice in one run, so a second call of `open` once left `secret` in reach of
+/// Rhai 1.27 shared the lookups a function made with its caller, so a second call of `open` left `secret` in reach of
 /// `blog.rhai`, and a single call left it there whenever two lookups shared a slot of that memory.
 #[test]
 fn a_private_function_stays_in_its_script_however_often_it_runs() {
@@ -892,6 +892,23 @@ fn a_folder_function_calls_its_own_script_after_a_later_one_shadows_a_name() {
     ]);
     let html = built(&tmp, "blog/a");
     assert!(html.contains("blogblog site"), "{html}");
+}
+
+#[test]
+fn a_closure_a_folder_function_returns_runs_in_a_block() {
+    let tmp = site(&[
+        ("content/_dir.toml", "scripts = [\"site.rhai\"]\n"),
+        (
+            "content/site.rhai",
+            "private fn secret() { 1 }\nfn adder(n) { |x| x + n + secret() }\n",
+        ),
+        (
+            "content/a.md",
+            "---\ntitle: A\n---\n{{ let f = adder(2); f.call(3) }} {{ is_def_fn(\"secret\", 0) }}\n",
+        ),
+    ]);
+    let html = built(&tmp, "a");
+    assert!(html.contains("6 false"), "{html}");
 }
 
 #[test]
