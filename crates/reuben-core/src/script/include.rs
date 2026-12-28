@@ -18,6 +18,7 @@ use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
+use super::receivers;
 use super::shared_data::{PerThread, writes_through};
 use super::{
     Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, own_imports,
@@ -94,6 +95,10 @@ impl Parsed {
         }
     }
 }
+
+/// The read-only variables of a render's scope, as [`IncludeRegistry::scope`] makes it. Its blocks are rewritten for
+/// them once, when parsed, as [`receivers`] says.
+const SCOPE_ROOTS: &[&str] = &["include", "site", "data"];
 
 /// Whether `ast` can write into the `site` or `data` a render's scope holds, when the site's modules define the
 /// typed `methods`.
@@ -739,7 +744,7 @@ impl IncludeRegistry {
             let ast = compile(&source, &file_span)?;
             let writes = writes_into_scope(&ast, self.modules.methods(engine));
             return Ok(Parsed::Script {
-                ast,
+                ast: receivers::for_roots(&ast, SCOPE_ROOTS).unwrap_or(ast),
                 code: source,
                 writes,
             });
@@ -766,6 +771,7 @@ impl IncludeRegistry {
             let code = format!("{carried}{}", block.source);
             let compiled = compile(&code, &|pos| in_file(block.span, prefix, pos)).map(|ast| {
                 carried.push_str(&own_imports(&ast, prefix, &self.modules, Path::new(file)));
+                let ast = receivers::for_roots(&ast, SCOPE_ROOTS).unwrap_or(ast);
                 BlockAst { ast, prefix, code }
             });
             asts.push(compiled);

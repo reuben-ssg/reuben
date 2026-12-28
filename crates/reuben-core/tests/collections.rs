@@ -861,6 +861,40 @@ fn where_filters_a_collection() {
     assert!(!read("blog/b/index.html").contains("writing"));
 }
 
+/// A `where` closure reading `page` runs inside a method called on part of `page`, which Rhai would otherwise hold
+/// locked while the closure reads it.
+#[test]
+fn where_can_read_page_inside_a_method_called_on_page() {
+    let tmp = TempDir::new().unwrap();
+    let tagged =
+        |title: &str, tags: &str| format!("---\ntitle: {title}\npick: a\ntags: [{tags}]\n---\nx\n");
+    for (path, text) in [
+        (
+            "reuben.toml",
+            "[collections.picked]\nfolders = [\"blog\"]\nwhere = \"page.tags.some(|t| t == page.pick)\"\n"
+                .to_string(),
+        ),
+        ("content/blog/a.md", tagged("A", "a, b")),
+        ("content/blog/b.md", tagged("B", "b")),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n[{{ collections.picked.map(|p| p.title) }}]\n".to_string(),
+        ),
+    ] {
+        tmp.child(path).write_str(&text).unwrap();
+    }
+    let site = Site::load(tmp.path()).unwrap();
+    assert!(site.load_errors.is_empty(), "{:#?}", site.load_errors);
+    site.build(&BuildOptions {
+        drafts: false,
+        out: tmp.path().join("dist"),
+        jobs: None,
+    })
+    .unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let home = fs::read_to_string(tmp.path().join("dist/index.html")).unwrap();
+    assert!(home.contains("[A]"), "{home}");
+}
+
 #[test]
 fn where_and_exclude_combine() {
     let files = [

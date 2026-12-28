@@ -652,3 +652,98 @@ fn a_module_method_called_on_data_writes_into_its_caller_only() {
         }
     }
 }
+
+/// The data the closure tests read: `data.team` is `{ lead = "G", tags = ["a"], sub = { x = 1 } }`.
+const TEAM: &str = "lead = \"G\"\ntags = [\"a\"]\n\n[sub]\nx = 1\n";
+
+/// Code calling a method on part of `data` with a closure that reads `data` again, and its output: an array's is its
+/// items'.
+const CLOSURES_READING_DATA: [(&str, &str); 3] = [
+    ("data.team.tags.map(|t| data.team.lead + t)", "Ga"),
+    ("data.team.tags.filter(|t| t != data.team.lead).len()", "1"),
+    ("data.team.sub.keys().map(|k| data.team.sub[k])", "1"),
+];
+
+/// Rhai holds `data` locked while a method runs on part of it, and a closure reading `data` again shares the same
+/// value, so the call runs on a copy of what it's called on. Each page gives what it would with `data` copied, on
+/// one thread and on several.
+#[test]
+fn a_closure_reading_data_runs_inside_a_method_called_on_data() {
+    for (code, want) in CLOSURES_READING_DATA {
+        let pages = pages_running(8, &format!("[{{{{ {code} }}}}]\n"));
+        let tmp = team_site(&with_files(&pages, &[("data/team.toml", TEAM)]));
+        for (path, html) in same_on_any_threads(&tmp) {
+            assert!(html.contains(&format!("[{want}]")), "{code} {path}: {html}");
+        }
+    }
+}
+
+/// So does the same code in a sidecar, a folder script, a layout and an include.
+#[test]
+fn a_closure_reading_data_runs_inside_a_method_on_data_wherever_the_code_is() {
+    for (code, want) in CLOSURES_READING_DATA {
+        let reads = "{{ include(\"reads.md\") }}\n\n({{ from_sidecar }}) ({{ from_folder }})\n";
+        let mut pages = pages_running(6, reads);
+        let sidecars: Vec<(String, String)> = (0..6)
+            .map(|i| {
+                (
+                    format!("content/p{i:02}.rhai"),
+                    format!("let from_sidecar = {code};\n"),
+                )
+            })
+            .collect();
+        pages.extend(sidecars);
+        let folder = format!("let from_folder = {code};\n");
+        let include = format!("<{{{{ {code} }}}}>\n");
+        let layout =
+            format!("<html><body>{{{{ content }}}}<i>{{{{ {code} }}}}</i></body></html>\n");
+        let tmp = team_site(&with_files(
+            &pages,
+            &[
+                ("data/team.toml", TEAM),
+                ("content/_dir.toml", "scripts = [\"all.rhai\"]\n"),
+                ("content/all.rhai", &folder),
+                ("includes/reads.md", &include),
+                ("layouts/default.html", &layout),
+            ],
+        ));
+        for (path, html) in same_on_any_threads(&tmp) {
+            for wrapped in [
+                format!("&lt;{want}&gt;"),
+                format!("({want}) ({want})"),
+                format!("<i>{want}</i>"),
+            ] {
+                assert!(html.contains(&wrapped), "{code} {path} {wrapped}: {html}");
+            }
+        }
+    }
+}
+
+/// The page's own `page`, and a generated page's `item`, are read-only too, and a closure reading one runs inside a
+/// method called on it.
+#[test]
+fn a_closure_reading_page_or_item_runs_inside_a_method_called_on_it() {
+    let tmp = team_site(&[
+        (
+            "data/crew.toml",
+            "[ada]\nname = \"Ada\"\ntags = [\"x\"]\n\n[lin]\nname = \"Lin\"\ntags = [\"y\"]\n",
+        ),
+        (
+            "content/a.md",
+            &page("[{{ page.title.to_chars().filter(|c| page.title.contains(c)).len() }}]\n"),
+        ),
+        (
+            "content/crew.md",
+            "---\ntitle: Crew\ngenerate:\n  from: data.crew\n  address: /crew/:slug/\n---\n[{{ item.tags.map(|t| item.name + t) }}]\n",
+        ),
+    ]);
+    let pages = same_on_any_threads(&tmp);
+    for (file, want) in [
+        ("a/index.html", "[4]"),
+        ("crew/ada/index.html", "[Adax]"),
+        ("crew/lin/index.html", "[Liny]"),
+    ] {
+        let html = html_of(&pages, file);
+        assert!(html.contains(want), "{file}: {html}");
+    }
+}

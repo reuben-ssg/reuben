@@ -118,9 +118,11 @@ impl ScriptEngine {
             None => std::borrow::Cow::Borrowed(&ast),
         };
         shared_data::own_data_before(scope, &run, self.modules.methods(&self.engine));
+        let rewritten = receivers::for_scope(&run, scope);
         let before = scope.len();
         modules::failing_on_failed_modules(|| {
-            self.engine.run_ast_with_scope(scope, &run).map_err(|e| {
+            let run = rewritten.as_ref().unwrap_or(&run);
+            self.engine.run_ast_with_scope(scope, run).map_err(|e| {
                 let hint = self.missing_hint(&e, &source, scope, (!folder_script).then_some(page));
                 let mut err = runtime_error(*e, map_pos);
                 if let Some(hint) = hint {

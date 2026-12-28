@@ -41,6 +41,11 @@ When the site's modules define a typed method, a method on `data` given anything
 
 Includes no longer share one `site` and `data` across the whole build: what one adds to them, which Rhai allows on a constant, stays in that include instead of reaching includes rendered after it.
 An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
+A closure that reads `data` again, passed to a method called on part of it, as in `data.team.tags.map(|t| data.team.lead + t)` or `data.team.sub.keys().map(|k| data.team.sub[k])`, no longer fails with "Data race detected", in a page block, sidecar, folder script, layout or include.
+Rhai held `data` for the whole call while the closure read it again; the call now runs on a copy of what it's called on, `data.team.tags` here, as `let tags = data.team.tags;` did.
+The same goes for `page`, `site`, a generated page's `item`, an include's `include`, a constant of the page's own, and `page` in a collection's `where`.
+A call whose arguments can't reach the variable it starts from, such as `data.posts.filter(|p| p.tag == item.tag)`, runs as written and copies nothing.
+A closure that makes such a call inside another closure, as in `data.a.map(|x| data.b.map(|y| data.c))`, still fails.
 
 ### Library API
 

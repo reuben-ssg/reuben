@@ -164,6 +164,8 @@ impl Filter {
         let ast = engine
             .compile_expression_with_scope(&scope, src)
             .map_err(|rhai::ParseError(kind, pos)| where_message(kind, pos))?;
+        // Each page's scope holds `page` as a constant.
+        let ast = crate::script::receivers::for_roots(&ast, &["page"]).unwrap_or(ast);
         Ok(Filter {
             src: src.to_string(),
             ast: Arc::new(ast),

@@ -11,6 +11,7 @@ mod include_args;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
+pub(crate) mod receivers;
 pub(crate) mod shared_data;
 mod sidecar;
 
@@ -589,12 +590,14 @@ impl ScriptEngine {
             ast = fns_ast.merge(&ast);
         }
         shared_data::own_data_before(scope, &ast, self.modules.methods(&self.engine));
+        let rewritten = receivers::for_scope(&ast, scope);
+        let run = rewritten.as_ref().unwrap_or(&ast);
         let result = modules::failing_on_failed_modules(|| {
             let result = match block.kind {
-                BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
+                BlockKind::Setup => self.engine.run_ast_with_scope(scope, run).map(|()| None),
                 BlockKind::Output => self
                     .engine
-                    .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                    .eval_ast_with_scope::<rhai::Dynamic>(scope, run)
                     .map(Some),
             };
             match result {
