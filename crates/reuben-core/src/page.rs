@@ -292,7 +292,7 @@ fn scope_with_toc(
         scope.push_constant("item_key", constant(instance.key.clone()));
     }
     if let Some(value) = pager_value(page, scopes.collections, scopes.drafts) {
-        scope.push_constant("pager", value);
+        scope.push_constant("pager", constant(value.into()));
     }
     crate::script::push_modules(&mut scope, &page.modules);
 
