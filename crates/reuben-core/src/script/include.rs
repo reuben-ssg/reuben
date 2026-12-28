@@ -77,10 +77,13 @@ enum Parsed {
         doc: Document,
         /// Each block compiled, in block order.
         asts: Vec<Result<BlockAst, Part>>,
+        /// Whether a block can run into a data race, so the include renders with copies from the start.
+        can_race: bool,
     },
     Script {
         ast: AST,
         code: String,
+        can_race: bool,
     },
 }
 
@@ -678,14 +681,16 @@ impl IncludeRegistry {
             named: &entry.named,
             file: &file,
         };
-        match &*parsed {
+        let (Parsed::Markdown { can_race, .. } | Parsed::Script { can_race, .. }) = &*parsed;
+        super::retry::guarded(*can_race, &mut scope, |scope| match &*parsed {
             Parsed::Markdown {
                 extracted,
                 doc,
                 asts,
-            } => include.markdown(extracted, doc, asts, &mut scope, &config),
-            Parsed::Script { ast, code } => include.script(ast, code, &mut scope, &config),
-        }
+                ..
+            } => include.markdown(extracted, doc, asts, scope, &config),
+            Parsed::Script { ast, code, .. } => include.script(ast, code, scope, &config),
+        })
     }
 
     /// `real` read and parsed, which happens once however many threads ask.
@@ -729,7 +734,12 @@ impl IncludeRegistry {
             .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
         {
             let ast = compile(&source, &file_span)?;
-            return Ok(Parsed::Script { ast, code: source });
+            let can_race = super::retry::can_race(&source, &ast);
+            return Ok(Parsed::Script {
+                ast,
+                code: source,
+                can_race,
+            });
         }
         if crate::frontmatter::has_front_matter(&source) {
             return Err((
@@ -748,11 +758,13 @@ impl IncludeRegistry {
         // bound modules go before its blocks.
         let mut carried = String::new();
         let mut asts = Vec::with_capacity(extracted.blocks.len());
+        let mut can_race = false;
         for block in &extracted.blocks {
             let prefix = carried.chars().count();
             let code = format!("{carried}{}", block.source);
             let compiled = compile(&code, &|pos| in_file(block.span, prefix, pos)).map(|ast| {
                 carried.push_str(&own_imports(&ast, prefix, &self.modules, Path::new(file)));
+                can_race |= super::retry::can_race(&block.source, &ast);
                 BlockAst { ast, prefix, code }
             });
             asts.push(compiled);
@@ -761,6 +773,7 @@ impl IncludeRegistry {
             extracted,
             doc,
             asts,
+            can_race,
         })
     }
 

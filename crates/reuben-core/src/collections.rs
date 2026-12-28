@@ -73,6 +73,8 @@ pub struct Def {
 pub(crate) struct Filter {
     src: String,
     ast: Arc<rhai::AST>,
+    /// Whether it can run into a data race, so it runs with copies of `page`.
+    can_race: bool,
     engine: Arc<rhai::Engine>,
     /// The config file that sets it, and the line of `where` in it.
     file: PathBuf,
@@ -122,6 +124,8 @@ pub(crate) fn filter_engine() -> rhai::Engine {
     });
     engine.set_strict_variables(true);
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    // A `where` that can run into a data race reads its own copies of `page`.
+    engine.on_var(|name, _, ctx| Ok(crate::script::retry::resolve(name, &ctx)));
     engine
 }
 
@@ -166,6 +170,7 @@ impl Filter {
             .map_err(|rhai::ParseError(kind, pos)| where_message(kind, pos))?;
         Ok(Filter {
             src: src.to_string(),
+            can_race: crate::script::retry::can_race(src, &ast),
             ast: Arc::new(ast),
             engine: engine.clone(),
             file,
@@ -178,13 +183,13 @@ impl Filter {
         #[cfg(test)]
         WHERE_EVALS.lock().unwrap().push(source.to_path_buf());
         let _ = source;
-        let value: Dynamic =
-            self.engine
-                .eval_ast_with_scope(scope, &self.ast)
-                .map_err(|mut e| {
-                    let pos = e.take_position();
-                    where_message(e, pos)
-                })?;
+        let value: Dynamic = crate::script::retry::guarded(self.can_race, scope, |scope| {
+            self.engine.eval_ast_with_scope(scope, &self.ast)
+        })
+        .map_err(|mut e| {
+            let pos = e.take_position();
+            where_message(e, pos)
+        })?;
         // Without the type, so pages that give different ones are one error.
         value
             .as_bool()

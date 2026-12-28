@@ -198,6 +198,8 @@ pub(crate) fn failed_on_include() -> bool {
 }
 
 pub use include::IncludeStats;
+#[doc(hidden)]
+pub use retry::{RaceCounts, race_counts};
 
 /// Makes `file`, with its code starting at `start` after `prefix` characters of imports, what positions in errors,
 /// `print` and `asset()` misses are reported against.
@@ -590,19 +592,20 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(file_str);
+        let flagged = retry::can_race(&block.source, &ast);
         let merged = sidecar_fns.as_ref().and_then(|fns| fns.ast.as_ref());
         if let Some(fns_ast) = merged {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
         let result = modules::failing_on_failed_modules(|| {
-            let result = match block.kind {
+            let result = retry::guarded(flagged, scope, |scope| match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
                 BlockKind::Output => self
                     .engine
                     .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
                     .map(Some),
-            };
+            });
             match result {
                 Ok(None) => Ok(Output::Nothing),
                 Ok(Some(value)) => to_output(value, escape).map_err(|message| ScriptError {
@@ -645,15 +648,18 @@ impl ScriptEngine {
         scope: &mut rhai::Scope<'static>,
         path: &Path,
     ) -> Result<rhai::Dynamic, ScriptError> {
-        let ast = self.compile_file(path)?;
+        let (ast, flagged) = self.compile_file(path)?;
         modules::failing_on_failed_modules(|| {
-            self.engine
-                .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                .map_err(|e| runtime_error(*e, file_span))
+            retry::guarded(flagged, scope, |scope| {
+                self.engine
+                    .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                    .map_err(|e| runtime_error(*e, file_span))
+            })
         })
     }
 
-    fn compile_file(&self, path: &Path) -> Result<rhai::AST, ScriptError> {
+    /// The file's syntax tree, with whether it can run into a data race.
+    fn compile_file(&self, path: &Path) -> Result<(rhai::AST, bool), ScriptError> {
         let path_str = path.display().to_string();
         set_position(&path_str, Span { line: 1, column: 1 }, 0);
         let plain = |message: String, pos: rhai::Position| ScriptError {
@@ -669,7 +675,8 @@ impl ScriptEngine {
             .compile(&src)
             .map_err(|e| plain(parse_message(&e), e.position()))?;
         ast.set_source(path_str);
-        Ok(ast)
+        let flagged = retry::can_race(&src, &ast);
+        Ok((ast, flagged))
     }
 }
 
