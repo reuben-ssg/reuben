@@ -117,11 +117,14 @@ const SHOWN: usize = 40;
 impl Written {
     /// The code at `pos` in `source`.
     fn at(source: &str, pos: rhai::Position) -> Option<Self> {
-        let line = source.lines().nth(pos.line()?.checked_sub(1)?)?;
-        Some(Self {
-            line: line.chars().collect(),
-            at: pos.position()?.checked_sub(1)?,
-        })
+        let line: Vec<char> = source
+            .lines()
+            .nth(pos.line()?.checked_sub(1)?)?
+            .chars()
+            .collect();
+        let at = pos.position()?.checked_sub(1)?;
+        // A position past the end of the line, which a prefix put before the code can give, has nothing to show.
+        (at < line.len()).then_some(Self { line, at })
     }
 
     /// `let part = <part>; part<last> <rest>`, for an assignment such as `data.team.extra = 1;` starting here, which
@@ -136,14 +139,18 @@ impl Written {
         }
         let end = last.1;
         let rest = rest_of_statement(&self.line, end)?;
-        let op = rest.split_whitespace().next()?;
-        if !op.ends_with('=') || op == "==" {
+        let op = ASSIGNMENTS.iter().find(|op| {
+            rest.strip_prefix(**op)
+                .is_some_and(|value| !value.starts_with('='))
+        })?;
+        let value = rest[op.len()..].trim();
+        if value.is_empty() {
             return None;
         }
         let part = &segments[..segments.len() - 1];
         let name = copy_name(&self.line, part);
         Some(format!(
-            "let {name} = {}; {name}{} {rest};",
+            "let {name} = {}; {name}{} {op} {value};",
             text(&self.line, self.at, last.0),
             text(&self.line, last.0, end),
         ))
@@ -282,9 +289,44 @@ fn opening(line: &[char], close: usize) -> Option<usize> {
     None
 }
 
-/// The rest of the statement from `from`, up to its `;` or the end of the line, when it's short enough to show.
+/// Rhai's assignment operators, each before any it ends with.
+const ASSIGNMENTS: [&str; 12] = [
+    "**=", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "=",
+];
+
+/// The rest of the statement from `from`, when it's short enough to show: up to its `;`, the `}` closing the block
+/// it's in, a comment or the end of the line, past any of them in brackets or a string.
 fn rest_of_statement(line: &[char], from: usize) -> Option<String> {
-    let rest: String = line[from..].iter().take_while(|c| **c != ';').collect();
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut end = line.len();
+    let mut i = from;
+    while i < line.len() {
+        let c = line[i];
+        match (quote, c) {
+            (Some(_), '\\') => i += 1,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') if depth > 0 => depth -= 1,
+            (None, ')' | ']' | '}') => {
+                end = i;
+                break;
+            }
+            (None, ';') if depth == 0 => {
+                end = i;
+                break;
+            }
+            (None, '/') if matches!(line.get(i + 1), Some('/' | '*')) => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let rest: String = line[from..end].iter().collect();
     let rest = rest.trim();
     (!rest.is_empty() && rest.chars().count() <= SHOWN).then(|| rest.to_string())
 }
@@ -333,7 +375,9 @@ pub(super) fn runtime_error(
         ref method @ rhai::EvalAltResult::ErrorNonPureMethodCallOnConstant(..) => {
             non_pure_message(method, written.as_ref().filter(|_| stack.is_empty()))
         }
-        // Only a race the render's own copies can't avoid is reported.
+        // Every race gets the hint, but a page or include that wasn't using copies renders again with them and drops this
+        // error, so the hint is seen for a race the copies can't avoid, or for one in a data script or `where`, which
+        // isn't rendered again.
         race @ rhai::EvalAltResult::ErrorDataRace(..) => format!(
             "{race}; the closure reads a value the method call is using, so copy what it reads into its own variable first, as in `let owner = data.site.owner; data.posts.filter(|p| p.author == owner)`"
         ),
@@ -344,5 +388,20 @@ pub(super) fn runtime_error(
         location,
         stack,
         pages: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_past_the_end_of_its_line_gives_no_hint() {
+        for col in [2, 3, 9] {
+            let written = Written::at("x", rhai::Position::new(1, col));
+            assert!(
+                written.is_none_or(|w| w.copy_first().is_none() && w.copy_receiver().is_none())
+            );
+        }
     }
 }
