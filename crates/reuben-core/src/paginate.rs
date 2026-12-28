@@ -15,6 +15,7 @@ use crate::data::SiteData;
 use crate::error::{Error, ErrorKind};
 use crate::frontmatter::{PaginateSpec, Source};
 use crate::generate::{Item, collection, with_list};
+use crate::page::Lists;
 use crate::route::{Route, route_for_address};
 use crate::script::collection::Collection;
 use crate::site::{InstanceId, Page, PageRedirects, PagerRef, check_file_names, same_file};
@@ -109,13 +110,12 @@ impl Fields<'_> {
 
 impl PagerRef {
     /// What the page sees as `pager` in a build with or without `drafts`. A collection source's items are the
-    /// collection's built items, from `collections`, in its sort order and without the file's own item, whose `path`
-    /// is `path`: a list never lists itself.
-    pub(crate) fn value(&self, path: &str, collections: &Map, drafts: bool) -> Map {
+    /// collection's built items, from `lists`, in its sort order and without the file's own item, whose `path` is
+    /// `path`: a list never lists itself. A taxonomy source's are its terms, from `lists`.
+    pub(crate) fn value(&self, path: &str, lists: Lists<'_>, drafts: bool) -> Map {
         let fields = self.fields(drafts);
-        let items: Array = self.with_items(path, collections, drafts, |_, items| {
-            items.cloned().collect()
-        });
+        let items: Array =
+            self.with_items(path, lists, drafts, |_, items| items.cloned().collect());
         let int = |n: usize| Dynamic::from_int(int(n));
         let url = |n: usize| Dynamic::from(fields.url(n).to_string());
         let mut map = Map::new();
@@ -153,7 +153,7 @@ impl PagerRef {
     pub(crate) fn with_items<R>(
         &self,
         path: &str,
-        collections: &Map,
+        lists: Lists<'_>,
         drafts: bool,
         f: impl FnOnce(usize, &mut dyn Iterator<Item = &Dynamic>) -> R,
     ) -> R {
@@ -169,7 +169,8 @@ impl PagerRef {
             // The built list can be shorter than the count at load, as a member whose item fails to build is left out
             // of it and reported on its own account.
             Source::Collection(name) => {
-                let collection = collections
+                let collection = lists
+                    .collections
                     .get(name.as_ref())
                     .and_then(|c| c.read_lock::<Collection>());
                 let Some(collection) = collection else {
@@ -184,7 +185,19 @@ impl PagerRef {
                     &mut range.filter(|&i| Some(i) != skip).map(|i| &list[i]),
                 )
             }
-            Source::Taxonomy(_) => f(0, &mut std::iter::empty()),
+            // The terms some page in the build carries, as many as the count at load.
+            Source::Taxonomy(name) => {
+                let terms = lists
+                    .taxonomies
+                    .get(name.as_ref())
+                    .and_then(|t| t.read_lock::<Array>());
+                let Some(terms) = terms else {
+                    return f(0, &mut std::iter::empty());
+                };
+                let items = terms.get(start..).unwrap_or_default();
+                let items = &items[..size.min(items.len())];
+                f(items.len(), &mut items.iter())
+            }
         }
     }
 }
@@ -573,7 +586,7 @@ mod tests {
             .iter()
             .filter_map(|p| p.pager.as_ref())
             .map(|pager| {
-                let value = pager.value("index.md", &Map::new(), false);
+                let value = pager.value("index.md", Lists::none(), false);
                 value["urls"].clone().into_array().unwrap()
             })
             .collect();

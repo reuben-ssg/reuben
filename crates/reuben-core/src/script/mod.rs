@@ -20,7 +20,7 @@ use error::{file_span, in_file, parse_message, runtime_error, script_message};
 pub(crate) use imports::{IMPORTS_VAR, MODULES_VAR, push_modules};
 use imports::{carried_imports, carry_imports, imports_for, own_imports};
 pub(crate) use lookup::{Roots, list_rhai_tree};
-pub use shared_data::PageData;
+pub use shared_data::{PageData, PageTaxonomies};
 pub(crate) use sidecar::SIDECAR_FNS_VAR;
 use sidecar::SidecarFns;
 

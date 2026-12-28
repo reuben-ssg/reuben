@@ -167,7 +167,10 @@ mod tests {
         write(root, "content/notes/n.md", "---\ntitle: N\n---\nN\n");
         let a = Site::load(root).unwrap();
         let b = Site::load(root).unwrap();
-        assert_eq!(a.items_read, crate::collections::ItemsRead::All);
+        assert_eq!(
+            a.items_read,
+            crate::collections::ItemsRead::every_collection()
+        );
         let (sa, sb) = (
             Snapshot::of(&a, code_files(&a), false, None, None),
             Snapshot::of(&b, code_files(&b), false, None, None),

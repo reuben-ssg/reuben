@@ -3149,3 +3149,121 @@ fn a_pages_term_names_follow_the_other_pages_as_a_clean_build_does() {
         h.rebuild();
     }
 }
+
+/// [`tagged_site`] with an index of every term that reads `taxonomies`, each term page listing its pages' titles, and
+/// the paginated index showing its terms' counts.
+fn term_lists_site() -> Vec<(&'static str, &'static str)> {
+    let mut files = tagged_site();
+    files.retain(|(path, _)| !matches!(*path, "content/tags/index.md" | "layouts/tag.html"));
+    files.extend([
+        (
+            "content/tags/index.md",
+            "---\ntitle: Tags\n---\n{{ taxonomies.tags.map(|t| `${t.name}:${t.count}:${t.url}:${t.pages.map(|p| p.title)}`) }}\n",
+        ),
+        (
+            "content/tags/all.md",
+            "---\ntitle: All\npaginate: {from: taxonomies.tags, size: 2}\n---\n{{ pager.items.map(|t| `${t.slug}:${t.count}:${t.pages.map(|p| p.title)}`) }}\n",
+        ),
+        (
+            "layouts/tag.html",
+            "<h1>{{ page.title }}</h1>{{ item.pages.map(|p| p.title) }} {{ item.count }}",
+        ),
+    ]);
+    files
+}
+
+#[test]
+fn a_carriers_title_shows_on_its_term_pages_and_the_lists_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_lists_site(), drafts);
+        h.edit("content/blog/a.md", "title: A", "title: Alpha");
+        h.rebuild();
+        let rust = h.built("tags/rust/index.html").unwrap();
+        assert!(rust.contains("Alpha"), "{rust}");
+        assert!(h.built("tags/web/index.html").unwrap().contains("Alpha"));
+        assert!(h.built("tags/index.html").unwrap().contains("Alpha"));
+        // `rust` is on the first page of terms without drafts, and on the second with them.
+        let all = h.built(if drafts {
+            "tags/all/page/2/index.html"
+        } else {
+            "tags/all/index.html"
+        });
+        assert!(all.unwrap().contains("Alpha"));
+        // A page that carries no terms, and an edit to a carrier's body alone.
+        h.edit("content/blog/d.md", "D.", "D, edited.");
+        h.rebuild();
+        h.edit("content/blog/b.md", "B.", "B, edited.");
+        h.rebuild();
+        // The draft's title shows only with drafts.
+        h.edit("content/blog/c.md", "title: C", "title: Gamma");
+        h.rebuild();
+        assert_eq!(
+            h.built("tags/index.html").unwrap().contains("Gamma"),
+            drafts
+        );
+    }
+}
+
+#[test]
+fn a_carrier_turning_draft_or_back_rebuilds_the_lists_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_lists_site(), drafts);
+        h.edit("content/blog/b.md", "title: B", "title: B\ndraft: true");
+        h.rebuild();
+        // Without drafts `b.md` was `C`'s only page, and leaves `rust` to `a.md`.
+        assert_eq!(h.built("tags/c/index.html").is_some(), drafts);
+        let index = h.built("tags/index.html").unwrap();
+        assert_eq!(index.contains("Rust:1:"), !drafts, "{index}");
+        h.edit("content/blog/b.md", "title: B\ndraft: true", "title: B");
+        h.rebuild();
+        h.edit("content/blog/c.md", "draft: true", "draft: false");
+        h.rebuild();
+        assert!(
+            h.built("tags/index.html")
+                .unwrap()
+                .contains("Go:1:/tags/go/")
+        );
+        h.edit("content/blog/c.md", "draft: false", "draft: true");
+        h.rebuild();
+    }
+}
+
+#[test]
+fn a_carrier_added_and_removed_rebuilds_the_lists_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_lists_site(), drafts);
+        h.write(
+            "content/blog/e.md",
+            "---\ntitle: E\ntags: [Web, Zig]\n---\nE.\n",
+        );
+        h.rebuild();
+        assert!(h.built("tags/zig/index.html").unwrap().contains("E 1"));
+        assert!(h.built("tags/web/index.html").unwrap().contains("AE 2"));
+        h.remove("content/blog/e.md");
+        h.rebuild();
+        assert!(h.built("tags/zig/index.html").is_none());
+        let index = h.built("tags/index.html").unwrap();
+        assert!(
+            index.contains("Web:1:/tags/web/:[&quot;A&quot;]"),
+            "{index}"
+        );
+        // A carrier outside every collection, and one that leaves it.
+        h.edit(
+            "reuben.toml",
+            "[taxonomies.tags]\n",
+            "[taxonomies.tags]\n[collections.blog]\nexclude = [\"blog/archived\"]\n",
+        );
+        h.rebuild();
+        h.write(
+            "content/blog/archived/f.md",
+            "---\ntitle: F\ntags: [Web]\n---\nF.\n",
+        );
+        h.rebuild();
+        assert!(h.built("tags/web/index.html").unwrap().contains("AF 2"));
+        h.edit("content/blog/archived/f.md", "title: F", "title: Foxtrot");
+        h.rebuild();
+        assert!(h.built("tags/web/index.html").unwrap().contains("Foxtrot"));
+        h.remove("content/blog/archived/f.md");
+        h.rebuild();
+    }
+}

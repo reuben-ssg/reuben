@@ -268,6 +268,20 @@ pub fn value_hash(v: &Dynamic) -> Option<u64> {
     feed(v, &mut hasher).then(|| hasher.digest())
 }
 
+/// [`value_hash`] of a map, without making it a value first.
+pub(crate) fn map_hash(map: &Map) -> Option<u64> {
+    let mut hasher = Xxh3Default::new();
+    hasher.update(&[7]);
+    hasher.update(&(map.len() as u64).to_le_bytes());
+    for (key, value) in map.iter() {
+        feed_str(key, &mut hasher);
+        if !feed(value, &mut hasher) {
+            return None;
+        }
+    }
+    Some(hasher.digest())
+}
+
 /// Adds `v` to `hasher`; false when `v` holds a type [`same`] doesn't know.
 fn feed(v: &Dynamic, hasher: &mut Xxh3Default) -> bool {
     if v.is_unit() {
@@ -430,8 +444,13 @@ pub(crate) struct PagerHash {
 impl PagerHash {
     /// The hash of what `pager` gives one of a paginated file's pages as `pager` in a build with or without `drafts`,
     /// the same as hashing that value field by field, but from the items where they are rather than a copy of them.
-    /// `path` and `collections` are as [`PagerRef::value`] takes them.
-    pub(crate) fn of_pager(pager: &PagerRef, path: &str, collections: &Map, drafts: bool) -> Self {
+    /// `path` and `lists` are as [`PagerRef::value`] takes them.
+    pub(crate) fn of_pager(
+        pager: &PagerRef,
+        path: &str,
+        lists: crate::page::Lists<'_>,
+        drafts: bool,
+    ) -> Self {
         let fields = pager.fields(drafts);
         let mut hasher = Xxh3Default::new();
         let int = |name: &str, n: usize, hasher: &mut Xxh3Default| {
@@ -447,7 +466,7 @@ impl PagerHash {
         int("count", fields.count, &mut hasher);
         url("first", 1, &mut hasher);
         feed_str("items", &mut hasher);
-        let hashed = pager.with_items(path, collections, drafts, |len, items| {
+        let hashed = pager.with_items(path, lists, drafts, |len, items| {
             hasher.update(&[6]);
             hasher.update(&(len as u64).to_le_bytes());
             for item in items {
@@ -707,9 +726,13 @@ mod tests {
         for page in paged {
             for drafts in [false, true] {
                 for collections in [&collections, &Map::new()] {
-                    let value = page::pager_value(page, collections, drafts).unwrap();
+                    let lists = page::Lists {
+                        collections,
+                        taxonomies: &Map::new(),
+                    };
+                    let value = page::pager_value(page, lists, drafts).unwrap();
                     assert_eq!(
-                        page::pager_hash(page, collections, drafts),
+                        page::pager_hash(page, lists, drafts),
                         Some(PagerHash::of(&value)),
                         "{:?} {drafts}",
                         page.key()

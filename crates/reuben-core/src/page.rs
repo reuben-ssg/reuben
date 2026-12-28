@@ -20,7 +20,7 @@ use crate::incremental::changes::PagerHash;
 use crate::links::{self, AnchorRequest, PageIndex};
 use crate::markdown;
 use crate::math;
-use crate::script::{PageData, ScriptEngine};
+use crate::script::{PageData, PageTaxonomies, ScriptEngine};
 use crate::site::{InstanceItem, Page, PageKind};
 use crate::splice::{self, Output};
 use crate::template::Escape;
@@ -132,23 +132,42 @@ fn content_path(page: &Page) -> String {
         .join("/")
 }
 
-/// What one of a paginated file's pages sees as `pager` in a build with or without `drafts`, where `collections` are
-/// the built collections; `None` for any other page.
-pub(crate) fn pager_value(page: &Page, collections: &Map, drafts: bool) -> Option<Map> {
+/// The lists a paginated file's pages take their items from at render: the built collections, and each read
+/// taxonomy's terms.
+#[derive(Clone, Copy)]
+pub(crate) struct Lists<'a> {
+    pub collections: &'a Map,
+    pub taxonomies: &'a Map,
+}
+
+impl Lists<'_> {
+    /// Neither, for a list whose items are known at load.
+    pub(crate) fn none() -> Lists<'static> {
+        static EMPTY: Map = Map::new();
+        Lists {
+            collections: &EMPTY,
+            taxonomies: &EMPTY,
+        }
+    }
+}
+
+/// What one of a paginated file's pages sees as `pager` in a build with or without `drafts`, from `lists`; `None` for
+/// any other page.
+pub(crate) fn pager_value(page: &Page, lists: Lists<'_>, drafts: bool) -> Option<Map> {
     let pager = page.pager.as_ref()?;
-    Some(pager.value(&content_path(page), collections, drafts))
+    Some(pager.value(&content_path(page), lists, drafts))
 }
 
 /// The hash of what [`pager_value`] gives, worked out from the page's items where they are; `None` for a page that
 /// isn't paginated.
-pub(crate) fn pager_hash(page: &Page, collections: &Map, drafts: bool) -> Option<PagerHash> {
+pub(crate) fn pager_hash(page: &Page, lists: Lists<'_>, drafts: bool) -> Option<PagerHash> {
     let pager = page.pager.as_ref()?;
     // Only a collection source looks for the file's own item by its path.
     let path = match &pager.set.spec.from {
         Source::Collection(_) => content_path(page),
         Source::Data(_) | Source::Taxonomy(_) => String::new(),
     };
-    Some(PagerHash::of_pager(pager, &path, collections, drafts))
+    Some(PagerHash::of_pager(pager, &path, lists, drafts))
 }
 
 /// The page as a collection's `where` sees it: as scripts see it, without `toc` and `collections`, which come from
@@ -257,6 +276,8 @@ pub struct SiteScopes<'a> {
     pub site: &'a Map,
     pub data: PageData<'a>,
     pub collections: &'a Map,
+    /// Each taxonomy whose terms are read, by name, as scripts see it as `taxonomies`.
+    pub taxonomies: PageTaxonomies<'a>,
     pub pages: &'a Arc<PageIndex>,
     /// The collection items built for the render, which a page generated from a collection's member takes its
     /// `item` from.
@@ -295,7 +316,8 @@ fn scope_with_toc(
     scopes: &SiteScopes<'_>,
     toc: &[TocEntry],
 ) -> Result<(Scope<'static>, usize), Vec<Error>> {
-    let mut scope = Scope::new();
+    // Room for the names Reuben pushes, so the scope needn't grow while it pushes them.
+    let mut scope = Scope::with_capacity(8);
     let mut map = page_map(page, config, toc, scopes.drafts).map_err(|e| vec![e])?;
     if let Some(instance) = &page.instance {
         map.insert(
@@ -309,20 +331,16 @@ fn scope_with_toc(
     scope.push_constant("site", constant(scopes.site.clone().into()));
     scopes.data.push(&mut scope);
     scope.push_constant("collections", constant(scopes.collections.clone().into()));
+    scopes.taxonomies.push(&mut scope);
     if let Some(instance) = &page.instance {
-        let item = match &instance.item {
-            InstanceItem::Data(value) => value.clone(),
-            // A member whose item can't be built is reported on its own account.
-            InstanceItem::Member(source) => scopes
-                .items
-                .item(source)
-                .map_or(Dynamic::UNIT, |map| map.clone().into()),
-            InstanceItem::Term { .. } => Dynamic::UNIT,
-        };
-        scope.push_constant("item", constant(item));
+        scope.push_constant("item", constant(item_of(instance, scopes)));
         scope.push_constant("item_key", constant(instance.key.clone()));
     }
-    if let Some(value) = pager_value(page, scopes.collections, scopes.drafts) {
+    let lists = Lists {
+        collections: scopes.collections,
+        taxonomies: scopes.taxonomies.map(),
+    };
+    if let Some(value) = pager_value(page, lists, scopes.drafts) {
         scope.push_constant("pager", constant(value.into()));
     }
     crate::script::push_modules(&mut scope, &page.modules);
@@ -347,6 +365,23 @@ fn scope_with_toc(
             })?;
     }
     Ok((scope, pushed))
+}
+
+/// A generated page's `item`: its data item, its member's collection item, or its term as `taxonomies` lists it,
+/// each a copy of its own.
+fn item_of(instance: &crate::site::Instance, scopes: &SiteScopes<'_>) -> Dynamic {
+    match &instance.item {
+        InstanceItem::Data(value) => value.clone(),
+        // A member whose item can't be built is reported on its own account.
+        InstanceItem::Member(source) => scopes
+            .items
+            .item(source)
+            .map_or(Dynamic::UNIT, |map| map.clone().into()),
+        InstanceItem::Term { taxonomy, slug } => {
+            crate::taxonomy::term_in(scopes.taxonomies.map(), taxonomy, slug)
+                .unwrap_or(Dynamic::UNIT)
+        }
+    }
 }
 
 /// Names a generated or numbered page as the one that ran into `e`, so the same error from each of its source's pages

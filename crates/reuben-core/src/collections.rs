@@ -701,7 +701,7 @@ pub(crate) fn is_member(page: &Page) -> bool {
 /// Which collections' items a render can read, and so builds: each member's item takes a parse of its own for its
 /// summary and toc.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ItemsRead {
+pub(crate) enum CollectionsRead {
     /// No script names `collections`, and no page is made from a collection's members or split over them.
     #[default]
     None,
@@ -712,59 +712,126 @@ pub(crate) enum ItemsRead {
     All,
 }
 
+/// Which items a render can read, and so builds: collection members' items, and the items of the pages that carry
+/// the terms of a taxonomy whose terms are read, which list their pages as collections list theirs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ItemsRead {
+    pub collections: CollectionsRead,
+    /// The taxonomies whose terms' pages are read, by name: every declared one when a script names `taxonomies`,
+    /// else those a `generate` or `paginate` file takes its items from.
+    pub taxonomies: BTreeSet<String>,
+}
+
+/// No collection, for [`ItemsRead::only`].
+static NO_KEYS: BTreeSet<String> = BTreeSet::new();
+
 impl ItemsRead {
-    /// What a load reads: everything when a script names `collections`, else the collections the generators and
-    /// paginated files among `pages` take their members from.
-    pub(crate) fn of_sources(named: bool, pages: &[Page], defs: &Defs) -> Self {
-        if named {
-            return ItemsRead::All;
-        }
-        let names: BTreeSet<&str> = pages
-            .iter()
-            .flat_map(|p| {
+    /// What a load reads: every collection when a script names `collections`, and every taxonomy when one names
+    /// `taxonomies`, else the collections and taxonomies the generators and paginated files among `pages` take their
+    /// items from.
+    pub(crate) fn of_sources(
+        collections_named: bool,
+        taxonomies_named: bool,
+        pages: &[Page],
+        defs: &Defs,
+        config: &Config,
+    ) -> Self {
+        let sources = || {
+            pages.iter().flat_map(|p| {
                 let generated = p.generator.as_deref().map(|g| &g.from);
                 let paginated = p.paginate.as_deref().map(|s| &s.from);
                 generated.into_iter().chain(paginated)
             })
-            .filter_map(|from| match from {
-                crate::frontmatter::Source::Collection(name) => Some(&**name),
-                crate::frontmatter::Source::Data(_) | crate::frontmatter::Source::Taxonomy(_) => {
-                    None
-                }
-            })
-            .collect();
-        // A source takes the first collection of its name, but members of a later one only gain an item.
-        let keys: BTreeSet<String> = defs
-            .iter()
-            .filter(|d| names.contains(d.name.as_str()))
-            .map(|d| d.key.clone())
-            .collect();
-        if keys.is_empty() {
-            ItemsRead::None
+        };
+        let collections = if collections_named {
+            CollectionsRead::All
         } else {
-            ItemsRead::Of(keys)
+            let names: BTreeSet<&str> = sources()
+                .filter_map(|from| match from {
+                    crate::frontmatter::Source::Collection(name) => Some(&**name),
+                    crate::frontmatter::Source::Data(_)
+                    | crate::frontmatter::Source::Taxonomy(_) => None,
+                })
+                .collect();
+            // A source takes the first collection of its name, but members of a later one only gain an item.
+            let keys: BTreeSet<String> = defs
+                .iter()
+                .filter(|d| names.contains(d.name.as_str()))
+                .map(|d| d.key.clone())
+                .collect();
+            if keys.is_empty() {
+                CollectionsRead::None
+            } else {
+                CollectionsRead::Of(keys)
+            }
+        };
+        let taxonomies = if taxonomies_named {
+            config.taxonomies.keys().cloned().collect()
+        } else {
+            sources()
+                .filter_map(|from| match from {
+                    crate::frontmatter::Source::Taxonomy(name) => Some(&**name),
+                    crate::frontmatter::Source::Data(_)
+                    | crate::frontmatter::Source::Collection(_) => None,
+                })
+                .filter(|name| config.taxonomies.contains_key(*name))
+                .map(str::to_string)
+                .collect()
+        };
+        ItemsRead {
+            collections,
+            taxonomies,
+        }
+    }
+
+    /// Every collection's items, with their summaries and tocs, and no taxonomy's.
+    pub(crate) fn every_collection() -> Self {
+        ItemsRead {
+            collections: CollectionsRead::All,
+            taxonomies: BTreeSet::new(),
+        }
+    }
+
+    /// [`ItemsRead::every_collection`], with the taxonomies `self` reads.
+    pub(crate) fn with_every_collection(&self) -> Self {
+        ItemsRead {
+            collections: CollectionsRead::All,
+            taxonomies: self.taxonomies.clone(),
         }
     }
 
     /// Whether any item is read.
     pub(crate) fn any(&self) -> bool {
-        !matches!(self, ItemsRead::None)
+        !matches!(self.collections, CollectionsRead::None) || !self.taxonomies.is_empty()
     }
 
-    /// Whether `page`'s item is read.
+    /// Whether `page`'s item is read: as a member of a collection whose items are read, or as a page that carries
+    /// a term of a taxonomy whose terms are read.
     pub(crate) fn reads(&self, page: &Page) -> bool {
-        match self {
-            ItemsRead::None => false,
-            ItemsRead::Of(keys) => page.memberships.keys.iter().any(|k| keys.contains(k)),
-            ItemsRead::All => is_member(page),
-        }
+        let member = match &self.collections {
+            CollectionsRead::None => false,
+            CollectionsRead::Of(keys) => page.memberships.keys.iter().any(|k| keys.contains(k)),
+            CollectionsRead::All => is_member(page),
+        };
+        member || self.carried(page)
     }
 
-    /// The collections whose items are read, `None` for all of them.
+    /// Whether `page` carries a term of a taxonomy whose terms are read.
+    pub(crate) fn carried(&self, page: &Page) -> bool {
+        !self.taxonomies.is_empty()
+            && page
+                .terms
+                .as_ref()
+                .is_some_and(|t| t.carries_any(&self.taxonomies))
+    }
+
+    /// The collections whose items are built, `None` for all of them. Reading none builds them all without the
+    /// summaries and tocs nothing reads, unless a taxonomy's terms are read, which takes those and only its pages'.
     fn only(&self) -> Option<&BTreeSet<String>> {
-        match self {
-            ItemsRead::Of(keys) => Some(keys),
-            ItemsRead::None | ItemsRead::All => None,
+        match &self.collections {
+            CollectionsRead::Of(keys) => Some(keys),
+            CollectionsRead::None if !self.taxonomies.is_empty() => Some(&NO_KEYS),
+            CollectionsRead::None | CollectionsRead::All => None,
         }
     }
 }
@@ -791,9 +858,9 @@ pub(crate) fn build_with(
     drafts: bool,
 ) -> (Map, Vec<Error>) {
     let read = if pre_block {
-        ItemsRead::All
+        ItemsRead::every_collection()
     } else {
-        ItemsRead::None
+        ItemsRead::default()
     };
     let (out, errors, _) = build_reusing(pages, defs, config, &read, Built::default(), drafts);
     (out, errors)
@@ -864,10 +931,11 @@ fn item_print(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> u
 
 /// [`build_with`], taking from `prev` each item and each collection whose print is unchanged. The collections and
 /// items built come back for the next render; a page whose item can't be made is reported each time. Items carry
-/// their `toc` and `summary` unless `read` is [`ItemsRead::None`], and when it names the collections read, only
-/// theirs are built, the others reported as [`check`] reports them.
-pub(crate) fn build_reusing(
-    pages: &[&Page],
+/// their `toc` and `summary` unless `read` reads none, and when it names the collections read, only theirs are
+/// built, the others reported as [`check`] reports them. The pages that carry a read taxonomy's terms get items too,
+/// for the terms to list.
+pub(crate) fn build_reusing<'p>(
+    pages: &[&'p Page],
     defs: &Defs,
     config: &Config,
     read: &ItemsRead,
@@ -883,8 +951,37 @@ pub(crate) fn build_reusing(
     let mut errors = Vec::new();
     let mut next = Built::default();
     // A page in several collections is one item in each, built once.
-    let mut items: HashMap<&Path, (u128, Option<Map>)> = HashMap::new();
+    let mut items: HashMap<&'p Path, (u128, Option<Map>)> = HashMap::new();
     let mut seen: HashMap<&str, &Def> = HashMap::new();
+    let mut make = |page: &'p Page,
+                    items: &mut HashMap<&'p Path, (u128, Option<Map>)>,
+                    errors: &mut Vec<Error>| {
+        items.entry(page.source.as_path()).or_insert_with(|| {
+            let early = if pre_block {
+                page.pre_block(math)
+            } else {
+                std::borrow::Cow::Borrowed(&unread)
+            };
+            let print = item_print(page, config, &early, drafts);
+            if let Some((kept, map)) = prev.items.remove(&page.source)
+                && kept == print
+            {
+                return (print, Some(map));
+            }
+            #[cfg(test)]
+            ITEMS_BUILT.lock().unwrap().push(page.source.clone());
+            match page_map(page, config, &early.toc, drafts) {
+                Ok(mut map) => {
+                    map.insert("summary".into(), early.summary.clone().into());
+                    (print, Some(map))
+                }
+                Err(e) => {
+                    errors.push(e);
+                    (print, None)
+                }
+            }
+        });
+    };
     errors.extend(where_failures(pages));
     for (def, group) in groups(pages, defs) {
         if only.is_some_and(|keys| !keys.contains(&def.key)) {
@@ -898,31 +995,7 @@ pub(crate) fn build_reusing(
             continue;
         }
         for page in &group {
-            items.entry(page.source.as_path()).or_insert_with(|| {
-                let early = if pre_block {
-                    page.pre_block(math)
-                } else {
-                    std::borrow::Cow::Borrowed(&unread)
-                };
-                let print = item_print(page, config, &early, drafts);
-                if let Some((kept, map)) = prev.items.remove(&page.source)
-                    && kept == print
-                {
-                    return (print, Some(map));
-                }
-                #[cfg(test)]
-                ITEMS_BUILT.lock().unwrap().push(page.source.clone());
-                match page_map(page, config, &early.toc, drafts) {
-                    Ok(mut map) => {
-                        map.insert("summary".into(), early.summary.clone().into());
-                        (print, Some(map))
-                    }
-                    Err(e) => {
-                        errors.push(e);
-                        (print, None)
-                    }
-                }
-            });
+            make(page, &mut items, &mut errors);
         }
         let rows: Vec<(&Path, u128, Option<&Map>)> = group
             .iter()
@@ -964,6 +1037,10 @@ pub(crate) fn build_reusing(
         }
         next.collections
             .insert(def.key.clone(), (print, collection));
+    }
+    // A term lists the pages that carry it as a collection lists its members, whether or not they are in one.
+    for page in pages.iter().filter(|p| read.carried(p)) {
+        make(page, &mut items, &mut errors);
     }
     let mut checked = std::collections::HashSet::new();
     for page in skipped {

@@ -187,11 +187,18 @@ impl Site {
             // render that builds only the items a generator or paginated file reads builds this page's `item` and
             // `pager` the same, and no script can read the collections it leaves out.
             &if self.items_read.any() {
-                collections::ItemsRead::All
+                self.items_read.with_every_collection()
             } else {
-                collections::ItemsRead::None
+                collections::ItemsRead::default()
             },
             collections::Built::default(),
+            drafts,
+        );
+        let taxonomies = self.taxonomies.build(
+            &self.pages,
+            &items,
+            &self.items_read.taxonomies,
+            &self.config,
             drafts,
         );
         for (name, value) in &collections {
@@ -208,7 +215,11 @@ impl Site {
             });
         }
 
-        self.item_entries(found, &collections, &items, drafts, &mut entries);
+        let lists = page::Lists {
+            collections: &collections,
+            taxonomies: &taxonomies,
+        };
+        self.item_entries(found, lists, &items, drafts, &mut entries);
         self.script_rows(found, &mut entries);
 
         // A page that binds a broken module or runs a broken folder script would only fail on its account, as
@@ -222,6 +233,7 @@ impl Site {
                 site: &self.site_map,
                 data: crate::script::PageData::new(&self.data.value),
                 collections: &collections,
+                taxonomies: crate::script::PageTaxonomies::new(&taxonomies),
                 pages: &index,
                 items: &items,
                 drafts,
@@ -640,7 +652,7 @@ impl Site {
     fn item_entries(
         &self,
         page: &Page,
-        collections: &Map,
+        lists: page::Lists<'_>,
         items: &collections::Built,
         drafts: bool,
         out: &mut Vec<Entry>,
@@ -651,15 +663,16 @@ impl Site {
                 crate::site::InstanceItem::Member(source) => items
                     .item(source)
                     .map_or(Dynamic::UNIT, |map| map.clone().into()),
-                crate::site::InstanceItem::Term { .. } => Dynamic::UNIT,
+                crate::site::InstanceItem::Term { taxonomy, slug } => {
+                    crate::taxonomy::term_in(lists.taxonomies, taxonomy, slug)
+                        .unwrap_or(Dynamic::UNIT)
+                }
             };
             let source = Source::Item { from, file };
             out.push(entry("item".into(), &item, source.clone()));
             out.push(entry("item_key".into(), &instance.key, source));
         }
-        if let (Some(pager), Some(value)) =
-            (&page.pager, page::pager_value(page, collections, drafts))
-        {
+        if let (Some(pager), Some(value)) = (&page.pager, page::pager_value(page, lists, drafts)) {
             let source = Source::Pager {
                 from: pager.set.spec.from.to_string(),
             };

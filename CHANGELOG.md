@@ -28,13 +28,21 @@ Every declared taxonomy is a key on every page, `[]` where the page carries none
 Collection items carry `terms` too, so an index lists each post's terms with links.
 A collection's `where` doesn't see `terms`: one that reads `page.terms` is an error saying to read the taxonomy field as written, such as `page.tags`.
 `page.tags` and every other taxonomy field stay as written.
+Blocks, sidecars, folder scripts and layouts see `taxonomies`, a read-only map from each declared taxonomy's name to its terms in slug order, each `#{ name, slug, url, count, pages }`, where `count` is how many pages in the build carry the term and `pages` lists them as `collections.<name>.pages` lists a page, `summary` and `terms` included, in the taxonomy's `sort` order, else by path; `taxonomies` is `#{}` on a site with none.
+A term's `count` and `pages` follow the build's drafts mode, and a term that only drafts carry is in `taxonomies` only with `--drafts`.
+A page in a collection folder that `exclude` or `where` leaves out of every collection still carries its terms, and is listed in their `pages`.
+A term page's `item` and a `paginate` page's `pager.items` over a taxonomy hold these term maps; like `taxonomies`, they are read-only, so a script copies one to change it, as in `let t = taxonomies.tags; t.sort(|a, b| b.count - a.count);`.
+Includes and a collection's `where` don't see `taxonomies`; a page passes an include what it needs.
+A term's `pages` are built only when some script names `taxonomies` or a `generate` or `paginate` file reads a taxonomy, so a site that reads only `page.terms` parses no page twice.
 `serve` renders a page again when its `page.terms` changes without an edit to the page, as when the term file moves or becomes a draft or another page changes a term's name.
+`serve` renders a page that reads `taxonomies`, a term page, and a `paginate` page over a taxonomy again whenever a term's name, slug, URL, count or pages, or one of those pages' items, changed.
 `reuben explain` lists `page.terms` as set by Reuben, and the `missing-field` check knows it.
 
 ### Changed scripting
 
 `terms` is no longer a free-form extra front matter field (breaking): a page or `_dir.toml` that sets `terms` now gets an error naming the field; rename it.
 `page` and every collection item now have a `terms` key on every site, `#{}` on a site with no taxonomies, so `page.keys()` and a page or item printed whole include it.
+Every page's scope now has the constant `taxonomies`, on every site, so a script that assigns to a variable of that name without declaring it gets the read-only error.
 
 ### Changed checks
 
@@ -57,6 +65,7 @@ A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a b
 `frontmatter::Source` gains `Taxonomy`, and `site::InstanceItem` gains `Term`, so exhaustive matches no longer compile (breaking).
 `mv::MoveProblem` gains `LostTermPage`, a `generate` file over a taxonomy that would no longer make the pages at `prev` of the `terms` no page would carry after the move (breaking for exhaustive matches).
 `collections::build` takes `drafts`, the build's drafts mode, which decides the term URLs in each item's `terms` (breaking).
+`page::SiteScopes` gains `taxonomies`, a `script::PageTaxonomies`, so struct literals no longer compile (breaking).
 
 ## 0.8.1 (2026-12-28)
 

@@ -484,8 +484,8 @@ pub struct Site {
     /// `generate` table. Links to the others resolve, so the file's own error isn't repeated on every page that links
     /// to it; a generator has no address of its own to resolve to.
     failed_markdown: Vec<(PathBuf, bool)>,
-    /// Which collections' items a render can read, whose members' summaries and tocs were parsed at load. See
-    /// [`collections_named`].
+    /// Which collections' and taxonomies' items a render can read, whose pages' summaries and tocs were parsed at
+    /// load. See [`scripts_name`].
     pub(crate) items_read: collections::ItemsRead,
     /// The `site` scope variable, built once from the config.
     pub(crate) site_map: rhai::Map,
@@ -580,14 +580,16 @@ pub(crate) struct Rendered {
 /// Gives a render earlier results for pages whose inputs haven't changed.
 pub(crate) trait Reuse: Sync {
     /// The stored result of `page`, if it can stand for a fresh render. `assets` is the map the page would render
-    /// with, `ids_now` whether its ids would be collected now because another file may replace its output, and
-    /// `pager` works out the hash of the `pager` the page would see, if it is one of a paginated file's pages.
+    /// with, `ids_now` whether its ids would be collected now because another file may replace its output,
+    /// `pager` works out the hash of the `pager` the page would see, if it is one of a paginated file's pages, and
+    /// `taxonomies` is the hash of the terms the render built, `None` when they can't be hashed.
     fn reuse(
         &self,
         page: &Page,
         assets: &AssetMap,
         ids_now: bool,
         pager: &dyn Fn() -> Option<PagerHash>,
+        taxonomies: Option<u64>,
     ) -> Option<Rendered>;
 }
 
@@ -603,6 +605,9 @@ pub(crate) struct Done {
     pub staged: Option<u64>,
     /// For one of a paginated file's pages, the hash of the `pager` it saw.
     pub pager: Option<PagerHash>,
+    /// The hash of the terms the render built, every taxonomy's whose terms are read; `None` when they can't be
+    /// hashed.
+    pub taxonomies: Option<u64>,
 }
 
 /// A render that reuses what it can, and collects what it rendered.
@@ -1098,17 +1103,36 @@ impl Site {
         // A generator over a collection gives each page its member's item, and a paginated file over one gives each
         // page its members' items, which are built at render, so their members are parsed too, and only they when no
         // script names `collections`.
+        // A term lists its pages as a collection does, so a script that names `taxonomies` reads their items too; a
+        // site that declares no taxonomy is not scanned for the name.
+        let [collections_named, taxonomies_named] = if config.taxonomies.is_empty() {
+            let [named] = scripts_name(root, &config, &pages, &engine, ["collections"]);
+            [named, false]
+        } else {
+            scripts_name(
+                root,
+                &config,
+                &pages,
+                &engine,
+                ["collections", "taxonomies"],
+            )
+        };
         let items_read = collections::ItemsRead::of_sources(
-            collections_named(root, &config, &pages, &engine),
+            collections_named,
+            taxonomies_named,
             &pages,
             &collection_defs,
+            &config,
         );
+        // Pages have their terms only once the pages `generate` files make have their URLs, so which carry a read
+        // taxonomy's terms comes from the gathering.
+        let carried = taxonomies.carried_at_load(&items_read.taxonomies, pages.len());
         // A reused page keeps the summary it was given, worked out from the same body under the same config, and
         // loses one that this load wouldn't give it.
         if items_read.any() || outcome.reused > 0 {
             let math = config.markdown.math;
-            pages.par_iter_mut().for_each(|p| {
-                if !items_read.reads(p) {
+            pages.par_iter_mut().zip(carried).for_each(|(p, carried)| {
+                if !(items_read.reads(p) || carried) {
                     p.pre_block = None;
                 } else if p.pre_block.is_none() {
                     p.pre_block = Some(Arc::new(page::pre_block(p, math)));
@@ -1450,6 +1474,16 @@ impl Site {
             errors.extend(collections::check(&pages, &self.collections));
             (rhai::Map::new(), collections::Built::default())
         };
+        let taxonomies = self.taxonomies.build(
+            &self.pages,
+            &items,
+            &self.items_read.taxonomies,
+            &self.config,
+            opts.drafts,
+        );
+        // What a rebuild compares to tell whether a page that reads the terms can be reused.
+        let taxonomies_hash =
+            session.and_then(|_| crate::incremental::changes::map_hash(&taxonomies));
 
         let index = session
             .and_then(|s| s.index.clone())
@@ -1463,6 +1497,7 @@ impl Site {
             site: &self.site_map,
             data: crate::script::PageData::new(&self.data.value),
             collections: &collections,
+            taxonomies: crate::script::PageTaxonomies::new(&taxonomies),
             pages: &index,
             items: &items,
             drafts: opts.drafts,
@@ -1516,7 +1551,11 @@ impl Site {
         errors.extend(pool.error.clone());
         // What the `pager` of one of a paginated file's pages holds, which for a list of a collection is known only
         // now, with the collections built. Worked out only for a page that is waiting for it or that renders.
-        let pager_hash = |p: &Page| page::pager_hash(p, &collections, opts.drafts);
+        let lists = page::Lists {
+            collections: &collections,
+            taxonomies: &taxonomies,
+        };
+        let pager_hash = |p: &Page| page::pager_hash(p, lists, opts.drafts);
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
         // as empty. Each result comes with whether it was reused.
         let render_all =
@@ -1534,9 +1573,13 @@ impl Site {
                 let mut results: Vec<Option<(Result<Rendered, Failed>, bool)>> = batch
                     .iter()
                     .map(|p| {
-                        let reused = session
-                            .reuse
-                            .reuse(p, assets, ids_now(p), &|| pager_hash(p))?;
+                        let reused = session.reuse.reuse(
+                            p,
+                            assets,
+                            ids_now(p),
+                            &|| pager_hash(p),
+                            taxonomies_hash,
+                        )?;
                         Some((stage_one(p, reused, None).map(|(done, _)| done), true))
                     })
                     .collect();
@@ -1567,6 +1610,7 @@ impl Site {
                         ids_now: ids_now(page),
                         staged: result.as_ref().ok().and_then(|(_, hash)| *hash),
                         pager,
+                        taxonomies: taxonomies_hash,
                     });
                     results[i] = Some((result.map(|(done, _)| done), false));
                 }
@@ -3051,19 +3095,24 @@ impl Site {
             .iter()
             .filter(|p| !p.draft_excluded && p.generator.is_none())
             .collect();
+        let read = self.items_read.with_every_collection();
         let (collections, _, items) = collections::build_reusing(
             &pages,
             &self.collections,
             &self.config,
-            &collections::ItemsRead::All,
+            &read,
             collections::Built::default(),
             false,
         );
+        let taxonomies =
+            self.taxonomies
+                .build(&self.pages, &items, &read.taxonomies, &self.config, false);
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
             site: &self.site_map,
             data: crate::script::PageData::new(&self.data.value),
             collections: &collections,
+            taxonomies: crate::script::PageTaxonomies::new(&taxonomies),
             pages: &index,
             items: &items,
             drafts: false,
@@ -3159,51 +3208,99 @@ fn built_html(output: &Output, stage: Option<&Path>, page: &Page) -> Option<Resu
     }
 }
 
-/// Whether any script a render may run names `collections`: a Markdown page's body when it has a block opener, a
-/// template page's body, a sidecar, any file in the site's or the theme's `layouts/` (comments and unused layouts
-/// included), a folder script, or a module as it was compiled. A script or layout that can't be read counts as naming
-/// it.
+/// Which of `names`, such as `collections`, any script a render may run names: a Markdown page's body when it has a
+/// block opener, a template page's body, a sidecar, any file in the site's or the theme's `layouts/` (comments and
+/// unused layouts included), a folder script, or a module as it was compiled. A script or layout that can't be read
+/// counts as naming every one.
 ///
-/// When none does, no page can read another's summary or toc, because a script reaches a scope variable only by
-/// naming it: `eval` is disabled, scripts can't list their scope, `markdown()` never runs blocks so no script text
-/// is built at run time, and modules can't see a page's constants, as each is evaluated from an empty scope
-/// (`global::collections` fails there).
-fn collections_named(root: &Path, config: &Config, pages: &[Page], engine: &ScriptEngine) -> bool {
-    const NAME: &str = "collections";
-    let names = |path: &Path| fs::read_to_string(path).map_or(true, |text| text.contains(NAME));
-    let in_dir = |dir: &Path| match fs::read_dir(dir) {
-        Ok(mut entries) => entries.any(|entry| match entry {
-            Ok(entry) => {
-                let path = entry.path();
-                // An ignored layout is never used, so it can't name `collections`.
-                path.is_file() && config.ignore.ignores_at(root, &path).is_none() && names(&path)
-            }
-            Err(_) => true,
-        }),
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
+/// When none names `collections` or `taxonomies`, no page can read another's summary or toc through it, because a
+/// script reaches a scope variable only by naming it: `eval` is disabled, scripts can't list their scope,
+/// `markdown()` never runs blocks so no script text is built at run time, and modules can't see a page's constants,
+/// as each is evaluated from an empty scope (`global::collections` fails there).
+fn scripts_name<const N: usize>(
+    root: &Path,
+    config: &Config,
+    pages: &[Page],
+    engine: &ScriptEngine,
+    names: [&str; N],
+) -> [bool; N] {
+    let mut named = Named {
+        names,
+        found: names.map(|name| engine.modules_mention(name)),
     };
-    let in_page = |page: &Page| {
+    if named.all() {
+        return named.found;
+    }
+    // Each step returns whether every name is found, so the scan stops there.
+    let file = |named: &mut Named<'_, N>, path: &Path| match fs::read_to_string(path) {
+        Ok(text) => named.text(&text),
+        Err(_) => named.unknown(),
+    };
+    let in_page = |named: &mut Named<'_, N>, page: &Page| {
         let blocks = match page.kind {
             PageKind::Markdown => markdown::has_blocks(&page.body),
             PageKind::Template { .. } => true,
         };
-        (blocks && page.body.contains(NAME)) || page.sidecar.as_deref().is_some_and(names)
+        (blocks && named.text(&page.body))
+            || page.sidecar.as_deref().is_some_and(|s| file(named, s))
     };
+    if pages.iter().any(|page| in_page(&mut named, page)) {
+        return named.found;
+    }
     // Pages in one folder share their folder scripts, so each is read once.
-    let in_folder_scripts = || {
-        let scripts: HashSet<&Path> = pages
-            .iter()
-            .flat_map(|p| p.scripts.iter().map(PathBuf::as_path))
-            .collect();
-        scripts.into_iter().any(names)
-    };
-    engine.modules_mention(NAME)
-        || pages.iter().any(in_page)
-        || in_folder_scripts()
-        || [Some(root), config.theme.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|dir| in_dir(&dir.join("layouts")))
+    let scripts: HashSet<&Path> = pages
+        .iter()
+        .flat_map(|p| p.scripts.iter().map(PathBuf::as_path))
+        .collect();
+    if scripts.into_iter().any(|script| file(&mut named, script)) {
+        return named.found;
+    }
+    for dir in [Some(root), config.theme.as_deref()].into_iter().flatten() {
+        let layouts = dir.join("layouts");
+        let all = match fs::read_dir(&layouts) {
+            Ok(mut entries) => entries.any(|entry| match entry {
+                Ok(entry) => {
+                    let path = entry.path();
+                    // An ignored layout is never used, so it can't name anything.
+                    path.is_file()
+                        && config.ignore.ignores_at(root, &path).is_none()
+                        && file(&mut named, &path)
+                }
+                Err(_) => named.unknown(),
+            }),
+            Err(e) => e.kind() != io::ErrorKind::NotFound && named.unknown(),
+        };
+        if all {
+            break;
+        }
+    }
+    named.found
+}
+
+/// Which of the names a scan looks for it has found.
+struct Named<'n, const N: usize> {
+    names: [&'n str; N],
+    found: [bool; N],
+}
+
+impl<const N: usize> Named<'_, N> {
+    /// Notes the names `text` holds; whether every name is now found.
+    fn text(&mut self, text: &str) -> bool {
+        for (found, name) in self.found.iter_mut().zip(self.names) {
+            *found |= text.contains(name);
+        }
+        self.all()
+    }
+
+    /// Code that can't be read may name anything.
+    fn unknown(&mut self) -> bool {
+        self.found = [true; N];
+        true
+    }
+
+    fn all(&self) -> bool {
+        self.found.iter().all(|f| *f)
+    }
 }
 
 /// The `folder` (`modules` or `includes`) of the theme and the site, where each exists, lowest precedence first.
@@ -5175,6 +5272,7 @@ mod tests {
             _: &AssetMap,
             _: bool,
             _: &dyn Fn() -> Option<PagerHash>,
+            _: Option<u64>,
         ) -> Option<Rendered> {
             self.0.get(page.key().view()).cloned()
         }
@@ -5290,7 +5388,7 @@ mod tests {
         let index = site.pages.iter().find(|p| p.rel == Path::new("index.md"));
         let index = index.unwrap();
         let reused = stored
-            .reuse(index, &AssetMap::new(false, "/"), false, &|| None)
+            .reuse(index, &AssetMap::new(false, "/"), false, &|| None, None)
             .unwrap();
         let kept = &stored.0[index.key().view()];
         assert!(Arc::ptr_eq(&reused.html, &kept.html));
@@ -6160,6 +6258,63 @@ mod tests {
         ]);
         render_site(reads.path()).unwrap();
         assert_eq!(items_built(reads.path()), 2);
+    }
+
+    /// A site that declares taxonomies but whose scripts read only `page.terms` builds no items and parses each page
+    /// once; one whose generator reads a taxonomy builds the items of that taxonomy's carriers alone.
+    #[test]
+    fn a_taxonomys_carriers_get_items_only_when_something_reads_its_terms() {
+        let page = |title: &str, tags: &str, marker: &str| {
+            format!(
+                "---\ntitle: {title}\ntags: [{tags}]\ncategories: [x]\n---\n# {title}\n\n{marker} text\n"
+            )
+        };
+        let layout = "{{ page.terms.tags.map(|t| t.url) }}{{ content }}";
+        let quiet_files = [
+            (
+                "reuben.toml",
+                "[taxonomies.tags]\n[taxonomies.categories]\n".to_string(),
+            ),
+            ("layouts/default.html", layout.to_string()),
+            ("content/blog/a.md", page("A", "Rust", "terms-quiet-a")),
+            ("content/docs/b.md", page("B", "Web", "terms-quiet-b")),
+        ];
+        let files: Vec<(&str, &str)> = quiet_files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let quiet = site_dir(&files);
+        let site = Site::load(quiet.path()).unwrap();
+        assert!(site.pages.iter().all(|p| p.pre_block.is_none()));
+        render_site(quiet.path()).unwrap();
+        assert_eq!(items_built(quiet.path()), 0);
+        assert_eq!(parses("terms-quiet-a"), (1, 0));
+        assert_eq!(parses("terms-quiet-b"), (1, 0));
+
+        let term = "---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/}\n---\n{{ item.pages.map(|p| p.summary) }}\n";
+        let read_files = [
+            (
+                "reuben.toml",
+                "[taxonomies.tags]\n[taxonomies.categories]\n".to_string(),
+            ),
+            ("content/blog/a.md", page("A", "Rust", "terms-read-a")),
+            (
+                "content/docs/b.md",
+                "---\ntitle: B\ncategories: [x]\n---\nterms-read-b text\n".to_string(),
+            ),
+            ("content/tags/term.md", term.to_string()),
+        ];
+        let files: Vec<(&str, &str)> = read_files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let read = site_dir(&files);
+        let (output, _) = render_site(read.path()).unwrap();
+        let built: Vec<PathBuf> = collections::ITEMS_BUILT
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.strip_prefix(read.path()).ok().map(Path::to_path_buf))
+            .collect();
+        assert_eq!(built, [Path::new("content").join("blog").join("a.md")]);
+        assert_eq!(parses("terms-read-a"), (2, 0));
+        assert_eq!(parses("terms-read-b"), (1, 0));
+        let rust = html_of(&output, "tags/rust/index.html");
+        assert!(rust.contains("terms-read-a text"), "{rust}");
     }
 
     /// A page made from a member reads only its own collection's items, so with no script naming `collections`, the

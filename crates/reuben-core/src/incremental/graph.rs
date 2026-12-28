@@ -78,6 +78,8 @@ pub struct FieldRead {
 pub struct Reads {
     /// Some code names `collections`, so the page depends on each collection's members and their order.
     pub collections: bool,
+    /// Some code names `taxonomies`, so the page depends on every term and the items of its pages.
+    pub taxonomies: bool,
     /// The item fields it can read. Only matters when `collections` is set.
     pub fields: Fields,
     /// It depends on which fields an item has (`len`, `keys`), not only on their values.
@@ -108,6 +110,7 @@ impl Reads {
     pub fn everything() -> Self {
         Self {
             collections: true,
+            taxonomies: true,
             fields: Fields::Any,
             presence: true,
             data: DataReads::Any,
@@ -121,6 +124,7 @@ impl Reads {
     pub fn nothing() -> Self {
         Self {
             collections: false,
+            taxonomies: false,
             fields: Fields::Names(BTreeSet::new()),
             presence: false,
             data: DataReads::Keys(BTreeSet::new()),

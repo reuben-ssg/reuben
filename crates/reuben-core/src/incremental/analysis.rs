@@ -304,6 +304,7 @@ impl<'a> Analyzer<'a> {
         a.any_field = true;
         a.any_data = true;
         a.collections = true;
+        a.taxonomies = true;
         a.presence = true;
         a.item_key = true;
         a
@@ -330,6 +331,7 @@ struct Analyzer<'a> {
     all_escaped: bool,
     changed: bool,
     collections: bool,
+    taxonomies: bool,
     item_key: bool,
     fields: BTreeSet<String>,
     any_field: bool,
@@ -418,6 +420,7 @@ impl<'a> Analyzer<'a> {
             all_escaped: false,
             changed: false,
             collections: false,
+            taxonomies: false,
             item_key: false,
             fields: BTreeSet::new(),
             any_field: false,
@@ -458,6 +461,7 @@ impl<'a> Analyzer<'a> {
         }
         Reads {
             collections: self.collections,
+            taxonomies: self.taxonomies,
             fields: if self.any_field {
                 Fields::Any
             } else {
@@ -972,6 +976,9 @@ impl<'a> Analyzer<'a> {
                 // Counted under `global::` too, to be safe: missing a read would skip a needed render.
                 if var.1 == "item_key" {
                     self.item_key = true;
+                }
+                if var.1 == "taxonomies" {
+                    self.taxonomies = true;
                 }
                 if !var.2.is_empty() {
                     // A module's constant, set without access to any page, or `global::NAME`, a top-level constant.

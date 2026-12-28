@@ -336,12 +336,13 @@ impl Taxonomies {
             .keys()
             .map(|name| (name.as_str().into(), Dynamic::from_array(Array::new())))
             .collect();
-        let mut carried: BTreeMap<usize, [Map; 2]> = BTreeMap::new();
+        let mut carried: BTreeMap<usize, ([Map; 2], Vec<Box<str>>)> = BTreeMap::new();
         for (name, taxonomy) in &self.list {
             for (page, terms) in &taxonomy.pages {
-                let maps = carried
+                let (maps, names) = carried
                     .entry(*page)
-                    .or_insert_with(|| [none.clone(), none.clone()]);
+                    .or_insert_with(|| ([none.clone(), none.clone()], Vec::new()));
+                names.push(name.as_str().into());
                 for (map, drafts) in maps.iter_mut().zip([false, true]) {
                     let list: Array = terms
                         .iter()
@@ -351,14 +352,97 @@ impl Taxonomies {
                 }
             }
         }
-        let shared = Arc::new(PageTerms::new([none.clone(), none]));
+        let shared = Arc::new(PageTerms::new([none.clone(), none], Box::default()));
         for (i, page) in pages.iter_mut().enumerate() {
             page.terms = Some(match carried.remove(&i) {
-                Some(maps) => Arc::new(PageTerms::new(maps)),
+                Some((maps, names)) => Arc::new(PageTerms::new(maps, names.into())),
                 None => Arc::clone(&shared),
             });
         }
     }
+
+    /// Whether each page of the load, by its index before any `generate` or `paginate` file made pages, carries a
+    /// term of one of the taxonomies in `read`.
+    pub(crate) fn carried_at_load(&self, read: &BTreeSet<String>, pages: usize) -> Vec<bool> {
+        let mut carried = vec![false; pages];
+        for (_, taxonomy) in self.list.iter().filter(|(name, _)| read.contains(*name)) {
+            for (page, _) in &taxonomy.pages {
+                carried[*page] = true;
+            }
+        }
+        carried
+    }
+
+    /// The terms of each taxonomy in `read` as scripts see them in a build with or without `drafts`, by name: each
+    /// term that some page in the build carries, in slug order, as `#{ name, slug, url, count, pages }`, where
+    /// `pages` are the items `items` holds for those pages, among `pages`, the site's, in the taxonomy's `sort`
+    /// order. Empty when no taxonomy is read.
+    pub(crate) fn build(
+        &self,
+        pages: &[Page],
+        items: &crate::collections::Built,
+        read: &BTreeSet<String>,
+        config: &Config,
+        drafts: bool,
+    ) -> Map {
+        let mut out = Map::new();
+        for (name, taxonomy) in self.list.iter().filter(|(name, _)| read.contains(*name)) {
+            let sort = config
+                .taxonomies
+                .get(name)
+                .and_then(|t| t.sort.as_deref())
+                .unwrap_or_default();
+            let terms: Array = taxonomy
+                .terms
+                .iter()
+                .filter_map(|term| {
+                    let carriers: Vec<&Carrier> = term
+                        .carriers
+                        .iter()
+                        .filter(|c| drafts || !c.draft)
+                        .collect();
+                    if carriers.is_empty() {
+                        return None;
+                    }
+                    // A page whose item can't be made is reported on its own account.
+                    let mut listed: Array = carriers
+                        .iter()
+                        .filter_map(|c| items.item(&pages[c.page].source))
+                        .map(|item| Dynamic::from_map(item.clone()))
+                        .collect();
+                    crate::script::collection::sort_array(&mut listed, sort);
+                    let mut map = Map::new();
+                    map.insert("name".into(), term.name.as_str().into());
+                    map.insert("slug".into(), term.slug.as_str().into());
+                    map.insert("url".into(), term.url(drafts).into());
+                    map.insert(
+                        "count".into(),
+                        Dynamic::from_int(crate::paginate::int(carriers.len())),
+                    );
+                    map.insert("pages".into(), listed.into());
+                    Some(Dynamic::from_map(map))
+                })
+                .collect();
+            out.insert(name.as_str().into(), terms.into());
+        }
+        out
+    }
+}
+
+/// The term of `taxonomy` whose slug is `slug` in `built`, the terms [`Taxonomies::build`] made, as a term page's
+/// `item`.
+pub(crate) fn term_in(built: &Map, taxonomy: &str, slug: &str) -> Option<Dynamic> {
+    let terms = built.get(taxonomy)?.read_lock::<Array>()?;
+    let slug_of = |term: &Dynamic| {
+        term.read_lock::<Map>()
+            .and_then(|m| m.get("slug")?.clone().into_immutable_string().ok())
+            .unwrap_or_default()
+    };
+    // Terms are in slug order, by bytes.
+    let at = terms
+        .binary_search_by(|term| slug_of(term).as_bytes().cmp(slug.as_bytes()))
+        .ok()?;
+    Some(terms[at].clone())
 }
 
 /// A page's `page.terms` in a build without drafts and in one with them, which differ only in the URLs of term pages
@@ -367,15 +451,26 @@ impl Taxonomies {
 pub(crate) struct PageTerms {
     values: [Dynamic; 2],
     hashes: [u64; 2],
+    /// The taxonomies the page carries terms of, by name.
+    carries: Box<[Box<str>]>,
 }
 
 impl PageTerms {
-    fn new(maps: [Map; 2]) -> Self {
+    fn new(maps: [Map; 2], carries: Box<[Box<str>]>) -> Self {
         let values = maps.map(Dynamic::from_map);
         // Maps, lists and text, which always hash.
         let hashes =
             [0, 1].map(|i| crate::incremental::changes::value_hash(&values[i]).unwrap_or_default());
-        Self { values, hashes }
+        Self {
+            values,
+            hashes,
+            carries,
+        }
+    }
+
+    /// Whether the page carries a term of one of the taxonomies `names`.
+    pub(crate) fn carries_any(&self, names: &BTreeSet<String>) -> bool {
+        self.carries.iter().any(|name| names.contains(&**name))
     }
 
     /// The value in a build with or without `drafts`.

@@ -1,4 +1,5 @@
-//! The site's `data` as one shared, read-only value that every page's scope holds, instead of a copy per page.
+//! The site's `data`, and every taxonomy's terms, as one shared, read-only value that every page's scope holds,
+//! instead of a copy per page.
 //!
 //! Copying `data` into each page's scope costs time and memory in proportion to the pages times the size of `data`,
 //! which a site generating a page per item of a data file makes quadratic. A shared value is cloned by reference.
@@ -51,6 +52,11 @@ impl<M: Borrow<Map>> PerThread<M> {
     pub(crate) fn for_render(&self, level: usize) -> Dynamic {
         super::retry::constant(self.get(level))
     }
+
+    /// The map itself, for Reuben to read.
+    pub(crate) fn map(&self) -> &Map {
+        self.map.borrow()
+    }
 }
 
 /// The site's `data` for the pages of one render.
@@ -66,6 +72,26 @@ impl<'a> PageData<'a> {
     /// copies.
     pub(crate) fn push(&self, scope: &mut Scope<'static>) {
         scope.push_constant("data", self.0.for_render(0));
+    }
+}
+
+/// Every declared taxonomy's terms, as `taxonomies`, for the pages of one render.
+pub struct PageTaxonomies<'a>(PerThread<&'a Map>);
+
+impl<'a> PageTaxonomies<'a> {
+    /// `map` is each read taxonomy's terms by name, which each thread copies once, the first time it pushes it.
+    pub fn new(map: &'a Map) -> Self {
+        Self(PerThread::new(map))
+    }
+
+    /// Pushes `taxonomies` onto a page's `scope`, as [`PageData::push`] pushes `data`.
+    pub(crate) fn push(&self, scope: &mut Scope<'static>) {
+        scope.push_constant("taxonomies", self.0.for_render(0));
+    }
+
+    /// The terms themselves, by taxonomy, which a term page's `item` and a paginated page's `pager.items` come from.
+    pub(crate) fn map(&self) -> &Map {
+        self.0.map()
     }
 }
 

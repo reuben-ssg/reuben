@@ -61,6 +61,9 @@ struct PageNode {
     /// The hash of the `page.terms` the page rendered with, which other pages and the term files decide; `None` on a
     /// site with no taxonomies.
     terms: Option<u64>,
+    /// The hash of the terms the render built, which `taxonomies`, a term page's `item` and a paginated page's
+    /// `pager.items` over a taxonomy come from; `None` when they couldn't be hashed.
+    taxonomies: Option<u64>,
 }
 
 /// What a rebuild did.
@@ -665,6 +668,7 @@ impl Incremental {
                 item_hash: None,
                 pager: None,
                 terms: None,
+                taxonomies: None,
             };
             let key = page.key();
             let same = nodes
@@ -929,7 +933,6 @@ impl Incremental {
         // that, unless something else renders it anyway. Any change to an item, to membership or to which fields
         // items have may move the list, as may a draft that left or joined the build, which makes its item come or go.
         let collections_changed = items.membership || items.presence || !items.fields.is_empty();
-        let empty = rhai::Map::new();
         // A page with no node is a candidate, so every page left has one.
         let renders: Vec<(bool, bool)> = pool.install(|| {
             site.pages
@@ -946,14 +949,7 @@ impl Incremental {
                             && !data.is_empty()
                             && PagerHash::changed(
                                 node.pager,
-                                page::pager_hash(page, &empty, drafts),
-                                reads.pager_total,
-                            ))
-                        // The terms a load gathers can change with any page, so a list of them is compared every time.
-                        || (matches!(pager, Some(Source::Taxonomy(_)))
-                            && PagerHash::changed(
-                                node.pager,
-                                page::pager_hash(page, &empty, drafts),
+                                page::pager_hash(page, page::Lists::none(), drafts),
                                 reads.pager_total,
                             ))
                         || (page.instance.is_some()
@@ -968,9 +964,11 @@ impl Incremental {
                             && (items.membership
                                 || reads.fields.touches(items.fields.iter())
                                 || (reads.presence && items.presence)));
+                    // The terms a load gathers, and the items of their pages, can change with any page, so a list of
+                    // them is compared with the terms the render builds, every time.
                     let pending = !render
-                        && collections_changed
-                        && matches!(pager, Some(Source::Collection(_)));
+                        && ((collections_changed && matches!(pager, Some(Source::Collection(_))))
+                            || matches!(pager, Some(Source::Taxonomy(_))));
                     (render, pending)
                 })
                 .collect()
@@ -1075,6 +1073,7 @@ impl Incremental {
                         item_hash,
                         pager: d.pager,
                         terms: terms_hash(page, drafts),
+                        taxonomies: d.taxonomies,
                     };
                     (d.key, node, result, written)
                 })
@@ -1096,6 +1095,20 @@ fn staged_html(staged: &HashMap<PageKey, (PathBuf, u64)>) -> HashMap<&PageKey, O
             (key, html)
         })
         .collect()
+}
+
+/// Whether `page` can read the terms a render builds: through `taxonomies`, as a term page through its `item`, or as
+/// one of a paginated file's pages over a taxonomy through `pager.items`.
+fn reads_terms(page: &Page, reads: &Reads) -> bool {
+    reads.taxonomies
+        || page
+            .instance
+            .as_deref()
+            .is_some_and(|i| matches!(i.item, crate::site::InstanceItem::Term { .. }))
+        || page
+            .pager
+            .as_ref()
+            .is_some_and(|p| matches!(p.set.spec.from, Source::Taxonomy(_)))
 }
 
 /// The hash of `page.terms` on `page` in a build with or without `drafts`; `None` on a site with no taxonomies.
@@ -1394,6 +1407,7 @@ impl Reuse for Reuser<'_> {
         assets: &AssetMap,
         ids_now: bool,
         pager: &dyn Fn() -> Option<PagerHash>,
+        taxonomies: Option<u64>,
     ) -> Option<Rendered> {
         let key = page.key();
         if self.plan.all
@@ -1408,6 +1422,12 @@ impl Reuse for Reuser<'_> {
         }
         if self.plan.pager_pending.contains(key.view())
             && PagerHash::changed(node.pager, pager(), node.reads.pager_total)
+        {
+            return None;
+        }
+        // Any term, its URL, its count or one of its pages' items may have changed with any page; terms that can't be
+        // hashed count as changed.
+        if reads_terms(page, &node.reads) && (taxonomies.is_none() || node.taxonomies != taxonomies)
         {
             return None;
         }

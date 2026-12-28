@@ -1467,3 +1467,383 @@ fn a_collections_where_that_reads_terms_is_an_error_naming_the_field_as_written(
         "{errors:#?}"
     );
 }
+
+/// [`term_pages`] with the tags index listing every term with its count, and each term page listing its pages'
+/// titles and its count.
+fn listing() -> TempDir {
+    let tmp = term_pages();
+    tmp.child("content/tags/index.md")
+        .write_str(&format!("---\ntitle: Tags\n---\n{LIST}\n"))
+        .unwrap();
+    tmp.child("layouts/tag.html")
+        .write_str("<h1>{{ page.title }}</h1><p>{{ item_key }}</p>pages={{ item.pages.map(|p| p.title) }} count={{ item.count }}\n")
+        .unwrap();
+    tmp
+}
+
+const LIST: &str = "{% let list = \"\"; for t in taxonomies.tags { list += `- [${t.name}](${t.url}) (${t.count})` + \"\\n\"; } %}\n{{ markdown(list) }}";
+
+/// The `<li>` items of the tags index, as text.
+fn listed(tmp: &TempDir) -> Vec<String> {
+    let html = output(tmp, "tags/index.html").unwrap();
+    html.split("<li>")
+        .skip(1)
+        .map(|li| li.split("</li>").next().unwrap().to_string())
+        .collect()
+}
+
+/// What the term page at `/tags/<slug>/` wrote after `pages=`.
+fn term_line(tmp: &TempDir, slug: &str) -> String {
+    let html =
+        output(tmp, &format!("tags/{slug}/index.html")).unwrap_or_else(|| panic!("no {slug}"));
+    let at = html.find("pages=").unwrap_or_else(|| panic!("{html}"));
+    html[at..].lines().next().unwrap().to_string()
+}
+
+#[test]
+fn scripts_see_every_term_with_its_count_in_slug_order() {
+    let tmp = listing();
+    built_with(&tmp, false);
+    assert_eq!(
+        listed(&tmp),
+        [
+            "<a href=\"/tags/cpp/\">C++</a> (1)",
+            "<a href=\"/tags/guide/\">guide</a> (1)",
+            "<a href=\"/tags/rust/\">Rust</a> (2)",
+            "<a href=\"/tags/web/\">Web</a> (1)",
+        ]
+    );
+    // The draft `c.md` adds `go`, which only it carries, and counts toward `rust`.
+    built_with(&tmp, true);
+    assert_eq!(
+        listed(&tmp),
+        [
+            "<a href=\"/tags/cpp/\">C++</a> (1)",
+            "<a href=\"/tags/go/\">Go</a> (1)",
+            "<a href=\"/tags/guide/\">guide</a> (1)",
+            "<a href=\"/tags/rust/\">Rust</a> (3)",
+            "<a href=\"/tags/web/\">Web</a> (1)",
+        ]
+    );
+}
+
+#[test]
+fn a_term_pages_item_lists_its_pages_in_the_taxonomys_sort() {
+    let tmp = listing();
+    built_with(&tmp, false);
+    assert_eq!(term_line(&tmp, "rust"), "pages=AB count=2");
+    assert_eq!(term_line(&tmp, "guide"), "pages=One count=1");
+    built_with(&tmp, true);
+    assert_eq!(term_line(&tmp, "rust"), "pages=ABC count=3");
+    assert_eq!(term_line(&tmp, "go"), "pages=C count=1");
+    let config = std::fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
+    tmp.child("reuben.toml")
+        .write_str(&config.replace(
+            "[taxonomies.tags]\n",
+            "[taxonomies.tags]\nsort = \"-date\"\n",
+        ))
+        .unwrap();
+    built_with(&tmp, false);
+    assert_eq!(term_line(&tmp, "rust"), "pages=BA count=2");
+    built_with(&tmp, true);
+    assert_eq!(term_line(&tmp, "rust"), "pages=CBA count=3");
+    // Pages with the same date, or none, go by path.
+    for page in ["a", "b"] {
+        let path = tmp.path().join(format!("content/blog/{page}.md"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("date: 2026-01-01", "date: 2026-02-01")).unwrap();
+    }
+    built_with(&tmp, false);
+    assert_eq!(term_line(&tmp, "rust"), "pages=AB count=2");
+}
+
+#[test]
+fn a_terms_pages_are_items_with_summaries_and_terms_even_outside_every_collection() {
+    let tmp = listing();
+    let config = std::fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
+    tmp.child("reuben.toml")
+        .write_str(&format!("{config}[collections.blog]\nexclude = [\"blog/archived\"]\nwhere = \"page.title != \\\"Hidden\\\"\"\n"))
+        .unwrap();
+    tmp.child("content/blog/archived/x.md")
+        .write_str("---\ntitle: X\ntags: [Web]\n---\nThe archived page.\n")
+        .unwrap();
+    tmp.child("content/blog/hidden.md")
+        .write_str("---\ntitle: Hidden\ndescription: Not listed.\ntags: [Web, Rust]\n---\nhidden\n")
+        .unwrap();
+    tmp.child("layouts/tag.html")
+        .write_str("pages={{ item.pages.map(|p| `${p.title}|${p.summary}|${p.collections.len()}|${p.terms.tags.map(|t| t.slug)};`) }} count={{ item.count }}\n")
+        .unwrap();
+    built_with(&tmp, false);
+    assert_eq!(
+        term_line(&tmp, "web"),
+        "pages=A|a|1|[&quot;rust&quot;, &quot;web&quot;];X|The archived page.|0|[&quot;web&quot;];Hidden|Not listed.|0|[&quot;web&quot;, &quot;rust&quot;]; count=3",
+    );
+    assert!(listed(&tmp).contains(&"<a href=\"/tags/web/\">Web</a> (3)".to_string()));
+}
+
+#[test]
+fn a_paginated_index_of_terms_has_the_term_maps_as_its_items() {
+    let tmp = listing();
+    tmp.child("content/tags/all.md")
+        .write_str("---\ntitle: All\npaginate: {from: taxonomies.tags, size: 2}\n---\nitems={{ pager.items.map(|t| `${t.slug}:${t.count}:${t.url}:${t.pages.len()};`) }}\n")
+        .unwrap();
+    built_with(&tmp, false);
+    let items = |rel: &str| {
+        let html = output(&tmp, rel).unwrap();
+        let at = html.find("items=").unwrap();
+        html[at..].lines().next().unwrap().to_string()
+    };
+    assert_eq!(
+        items("tags/all/index.html"),
+        "items=cpp:1:/tags/cpp/:1;guide:1:/tags/guide/:1;</p>"
+    );
+    assert_eq!(
+        items("tags/all/page/2/index.html"),
+        "items=rust:2:/tags/rust/:2;web:1:/tags/web/:1;</p>"
+    );
+    built_with(&tmp, true);
+    assert_eq!(
+        items("tags/all/page/2/index.html"),
+        "items=guide:1:/tags/guide/:1;rust:3:/tags/rust/:3;</p>"
+    );
+    assert_eq!(
+        items("tags/all/page/3/index.html"),
+        "items=web:1:/tags/web/:1;</p>"
+    );
+}
+
+#[test]
+fn a_draft_only_term_and_draft_pages_are_in_the_lists_only_with_drafts() {
+    let tmp = listing();
+    tmp.child("content/index.md")
+        .write_str("---\ntitle: Home\n---\nterms={{ taxonomies.tags.map(|t| `${t.slug}:${t.count}:${t.url}:${t.pages.map(|p| p.title)};`) }}\n")
+        .unwrap();
+    built_with(&tmp, false);
+    let home = output(&tmp, "index.html").unwrap();
+    assert!(
+        home.contains("terms=cpp:1:/tags/cpp/:[&quot;B&quot;];guide:1:/tags/guide/:[&quot;One&quot;];rust:2:/tags/rust/:[&quot;A&quot;, &quot;B&quot;];web:1:/tags/web/:[&quot;A&quot;];</p>"),
+        "{home}"
+    );
+    built_with(&tmp, true);
+    let home = output(&tmp, "index.html").unwrap();
+    assert!(
+        home.contains(";go:1:/tags/go/:[&quot;C&quot;];")
+            && home.contains(";rust:3:/tags/rust/:[&quot;A&quot;, &quot;B&quot;, &quot;C&quot;];"),
+        "{home}"
+    );
+}
+
+#[test]
+fn without_a_term_file_every_terms_url_is_empty_in_taxonomies() {
+    let tmp = tagged();
+    tmp.child("content/index.md")
+        .write_str("---\ntitle: Home\n---\nurls={{ taxonomies.tags.map(|t| `${t.slug}=${t.url};`) }} {{ taxonomies.categories.map(|t| t.name) }}\n")
+        .unwrap();
+    built_with(&tmp, false);
+    let home = output(&tmp, "index.html").unwrap();
+    assert!(
+        home.contains("urls=cpp=;guide=;rust=;web=; Sour Things"),
+        "{home}"
+    );
+}
+
+#[test]
+fn a_site_with_no_taxonomies_gives_scripts_an_empty_taxonomies() {
+    let tmp = site_of(&[
+        ("reuben.toml", "title = \"T\"\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\ntags: [Rust]\n---\nnone={{ taxonomies == #{} }}\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [Rust]\n---\nnone={{ taxonomies.len() }}\n",
+        ),
+    ]);
+    built_with(&tmp, false);
+    assert!(output(&tmp, "index.html").unwrap().contains("none=true"));
+    assert!(
+        output(&tmp, "blog/a/index.html")
+            .unwrap()
+            .contains("none=0")
+    );
+}
+
+#[test]
+fn taxonomies_its_terms_and_a_term_pages_item_are_read_only_with_the_copy_first_hint() {
+    let tmp = listing();
+    tmp.child("content/blog/a.md")
+        .write_str("---\ntitle: A\ntags: [Rust]\n---\n{{ taxonomies.tags.push(1); \"\" }}\n")
+        .unwrap();
+    tmp.child("content/blog/b.md")
+        .write_str("---\ntitle: B\ntags: [Rust]\n---\n{{ taxonomies.extra = 1; \"\" }}\n")
+        .unwrap();
+    tmp.child("content/guide/one.md")
+        .write_str("---\ntitle: One\n---\n{{ taxonomies.tags[0].name = \"x\"; \"\" }}\n")
+        .unwrap();
+    tmp.child("layouts/tag.html")
+        .write_str("{{ item.pages.push(1); item.count }}\n")
+        .unwrap();
+    tmp.child("content/tags/all.md")
+        .write_str("---\ntitle: All\npaginate: {from: taxonomies.tags, size: 9}\n---\n{{ pager.items[0].count = 9; \"\" }}\n")
+        .unwrap();
+    let failure = build_with(&tmp, false, None).expect_err("the build should fail");
+    let mut messages: Vec<(String, String)> = failure
+        .errors
+        .iter()
+        .map(|e| {
+            let reuben_core::ErrorKind::Script(s) = &e.kind else {
+                panic!("{e:?}")
+            };
+            (shown(&tmp, e), s.message.clone())
+        })
+        .collect();
+    messages.sort();
+    let on = |path: &str| {
+        messages
+            .iter()
+            .filter(|(at, _)| at.starts_with(path))
+            .map(|(_, m)| m.as_str())
+            .collect::<Vec<_>>()
+    };
+    let push = on("content/blog/a.md");
+    assert!(
+        push.len() == 1
+            && push[0].starts_with("Non-pure method 'push' cannot be called on constant")
+            && push[0].contains("so copy it first and call the method on the copy, as in `let tags = taxonomies.tags; tags.push(1);`"),
+        "{messages:#?}"
+    );
+    for path in [
+        "content/blog/b.md",
+        "content/guide/one.md",
+        "content/tags/all.md",
+    ] {
+        let write = on(path);
+        assert!(
+            write.len() == 1
+                && write[0].starts_with("Cannot modify constant")
+                && write[0].contains("copy"),
+            "{path}: {messages:#?}"
+        );
+    }
+    // The layout's error is one, listing every term page.
+    let item = on("layouts/tag.html");
+    assert!(
+        item.len() == 1
+            && item[0].starts_with("Non-pure method 'push' cannot be called on constant")
+            && item[0].contains("copy it first"),
+        "{messages:#?}"
+    );
+}
+
+#[test]
+fn a_copy_of_taxonomies_or_an_item_changes_on_that_page_alone() {
+    let tmp = listing();
+    let change = "{{ let t = taxonomies.tags; t.sort(|a, b| b.count - a.count); t[0].name = \"X\"; t.push(1); let all = taxonomies; all.tags.clear(); `changed=${t[0].slug}:${t.len()}` }}";
+    for page in ["content/blog/a.md", "content/guide/one.md"] {
+        let text = std::fs::read_to_string(tmp.path().join(page)).unwrap();
+        tmp.child(page)
+            .write_str(&format!("{text}{change}\n"))
+            .unwrap();
+    }
+    tmp.child("layouts/tag.html")
+        .write_str("{{ let i = item; i.pages.clear(); i.count = 0; let p = item.pages; p.push(1); \"\" }}pages={{ item.pages.map(|p| p.title) }} count={{ item.count }}\n")
+        .unwrap();
+    tmp.child("content/tags/all.md")
+        .write_str("---\ntitle: All\npaginate: {from: taxonomies.tags, size: 9}\n---\n{{ let items = pager.items; items[0].count = 9; items.clear(); \"\" }}items={{ pager.items.map(|t| t.count) }}\n")
+        .unwrap();
+    for jobs in [Some(1), Some(8)] {
+        let _ = std::fs::remove_dir_all(tmp.path().join("dist"));
+        build_with(&tmp, false, jobs).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+        for page in ["blog/a/index.html", "guide/one/index.html"] {
+            let html = output(&tmp, page).unwrap();
+            assert!(html.contains("changed=rust:5"), "{jobs:?} {page}: {html}");
+        }
+        assert_eq!(
+            listed(&tmp),
+            [
+                "<a href=\"/tags/cpp/\">C++</a> (1)",
+                "<a href=\"/tags/guide/\">guide</a> (1)",
+                "<a href=\"/tags/rust/\">Rust</a> (2)",
+                "<a href=\"/tags/web/\">Web</a> (1)",
+            ],
+            "{jobs:?}"
+        );
+        assert_eq!(term_line(&tmp, "rust"), "pages=AB count=2", "{jobs:?}");
+        assert_eq!(term_line(&tmp, "web"), "pages=A count=1", "{jobs:?}");
+        let all = output(&tmp, "tags/all/index.html").unwrap();
+        assert!(all.contains("items=1121"), "{jobs:?}: {all}");
+    }
+}
+
+#[test]
+fn a_closure_reading_taxonomies_inside_a_method_on_it_renders_on_many_threads() {
+    let mut files: Vec<(String, String)> = vec![(
+        "reuben.toml".into(),
+        "title = \"T\"\n[taxonomies.tags]\n".into(),
+    )];
+    for i in 0..200 {
+        files.push((
+            format!("content/blog/p{i:03}.md"),
+            format!(
+                "---\ntitle: P{i}\ntags: [t{}, u{}]\n---\nlens={{{{ taxonomies.tags.map(|t| taxonomies.tags.len()) }}}}\n",
+                i % 3,
+                i % 2
+            ),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let tmp = site_of(&files);
+    build_with(&tmp, false, Some(8)).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    for i in [0, 99, 199] {
+        let html = output(&tmp, &format!("blog/p{i:03}/index.html")).unwrap();
+        assert!(html.contains("lens=55555"), "{html}");
+    }
+}
+
+#[test]
+fn an_include_sees_taxonomies_only_when_passed_and_a_where_never() {
+    let tmp = listing();
+    tmp.child("includes/peek.rhai")
+        .write_str("include.t.tags.len()\n")
+        .unwrap();
+    tmp.child("content/index.md")
+        .write_str(
+            "---\ntitle: Home\n---\npassed={{ include(\"peek.rhai\", #{ t: taxonomies }) }}\n",
+        )
+        .unwrap();
+    built_with(&tmp, false);
+    let home = output(&tmp, "index.html").unwrap();
+    assert!(home.contains("passed=<p>4</p>"), "{home}");
+
+    tmp.child("includes/blind.rhai")
+        .write_str("taxonomies.tags.len()\n")
+        .unwrap();
+    tmp.child("content/about.md")
+        .write_str("---\ntitle: About\n---\n{{ include(\"blind.rhai\") }}\n")
+        .unwrap();
+    let found = errors(&tmp);
+    assert!(
+        found.len() == 1
+            && found[0].starts_with("includes/blind.rhai: ")
+            && found[0].contains("Variable not found: taxonomies"),
+        "{found:#?}"
+    );
+    tmp.child("content/about.md")
+        .write_str("---\ntitle: About\n---\nabout\n")
+        .unwrap();
+    let config = std::fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
+    tmp.child("reuben.toml")
+        .write_str(&format!(
+            "{config}[collections.rusty]\nfolders = [\"blog\"]\nwhere = \"taxonomies.tags.len() > 0\"\n"
+        ))
+        .unwrap();
+    let found = errors(&tmp);
+    assert!(
+        found.len() == 1 && found[0].contains("Undefined variable: taxonomies"),
+        "{found:#?}"
+    );
+}
