@@ -710,7 +710,7 @@ fn a_merge_warning_lists_only_the_builds_pages() {
         warnings(&tmp, false),
         [format!(
             "tags term \"rust\" is written 2 ways: \"Rust\" (content/blog/a.md) and \"rust\" (content/blog/b.md); \
-             they are one term, named \"RUST\" as a draft left out of this build writes it{end}"
+             they are one term, named \"RUST\", the spelling of a draft this build leaves out{end}"
         )]
     );
     assert_eq!(

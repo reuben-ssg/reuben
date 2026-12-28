@@ -472,7 +472,7 @@ fn merge_warning(
     // The name is chosen counting drafts, so a build without them may not write it.
     let from = match spellings.iter().any(|s| s.text == term.name) {
         true => "",
-        false => " as a draft left out of this build writes it",
+        false => ", the spelling of a draft this build leaves out",
     };
     let written: Vec<String> = spellings
         .iter()
