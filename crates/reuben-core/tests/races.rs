@@ -12,6 +12,21 @@ use reuben_core::site::{RenderOptions, Site};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+/// Turns the race hook off when dropped, so it's on only for the test holding it, even one that panics.
+struct RaceHook;
+
+impl Drop for RaceHook {
+    fn drop(&mut self) {
+        set_race_hook(false);
+    }
+}
+
+/// Turns the race hook on until what it returns is dropped; take it after `ONE_AT_A_TIME`, so it's dropped first.
+fn race_hook() -> RaceHook {
+    set_race_hook(true);
+    RaceHook
+}
+
 fn page(body: &str) -> String {
     format!("---\ntitle: Page\n---\n{body}")
 }
@@ -305,7 +320,7 @@ fn errors(tmp: &TempDir, jobs: Option<usize>) -> Vec<String> {
 #[test]
 fn a_failed_module_an_include_reached_before_a_race_is_reported() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    set_race_hook(true);
+    let _hook = race_hook();
     let reaches = "{{ import \"./m\" as m; m::f() }}\n";
     for (index, include) in [
         (
@@ -435,7 +450,7 @@ fn a_constant_declared_after_the_switch_to_copies_renders_without_running_again(
 #[test]
 fn a_render_that_runs_into_the_race_renders_again_with_copies() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    set_race_hook(true);
+    let _hook = race_hook();
     let tmp = site(&[
         (
             "content/index.md",
@@ -477,7 +492,7 @@ fn a_render_that_runs_into_the_race_renders_again_with_copies() {
 #[test]
 fn a_page_given_up_on_keeps_only_the_asset_misses_of_an_include_it_rendered() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    set_race_hook(true);
+    let _hook = race_hook();
     let tmp = site(&[
         ("includes/miss.md", "{{ asset(\"gone.css\") }}\n"),
         (
@@ -520,7 +535,7 @@ fn a_page_given_up_on_keeps_only_the_asset_misses_of_an_include_it_rendered() {
 #[test]
 fn a_page_given_up_on_leaves_nothing_behind() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    set_race_hook(true);
+    let _hook = race_hook();
     let tmp = site(&[
         ("includes/bad.md", "{{ missing_fn() }}\n"),
         (
@@ -531,6 +546,8 @@ fn a_page_given_up_on_leaves_nothing_behind() {
         ),
     ]);
     for jobs in [Some(1), None] {
+        // `render()` panics on any error, so its returning proves the render again dropped the given-up render's asset
+        // miss and failed include.
         let (pages, added) = render(&tmp, jobs);
         let html = html_of(&pages, "index.html");
         assert!(html.contains("<p>Done</p>"), "{jobs:?}: {html}");
