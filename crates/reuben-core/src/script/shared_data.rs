@@ -20,7 +20,8 @@ pub(crate) fn shared(map: Map) -> Dynamic {
 /// A map handed to many scopes, each holding a clone of one shared value per thread and nesting level instead of a
 /// copy. Rhai locks a shared value for every read of a key, a write lock when code calls a method on part of it, and
 /// gives up with "Data race detected" when it stays locked for long: by another thread, or by a method call on it
-/// that runs code reading it again, such as an include an include's block makes.
+/// that runs code reading it again, such as an include an include's block makes, or a closure reading it, which
+/// [`super::retry`] renders again with copies.
 pub(crate) struct PerThread<M> {
     map: M,
     values: Mutex<Vec<((ThreadId, usize), Dynamic)>>,
@@ -45,6 +46,15 @@ impl<M: Borrow<Map>> PerThread<M> {
         values.push((key, value.clone()));
         value
     }
+
+    /// The shared value for `level`, or the render's own copy when it renders again after a data race.
+    pub(crate) fn for_render(&self, level: usize) -> Dynamic {
+        if super::retry::copies() {
+            super::retry::constant(Dynamic::from_map(self.map.borrow().clone()))
+        } else {
+            self.get(level)
+        }
+    }
 }
 
 /// The site's `data` for the pages of one render.
@@ -56,9 +66,10 @@ impl<'a> PageData<'a> {
         Self(PerThread::new(map))
     }
 
-    /// Pushes `data` onto a page's `scope`.
+    /// Pushes `data` onto a page's `scope`: the thread's shared value, or the page's own copy when it renders again
+    /// after a data race.
     pub(crate) fn push(&self, scope: &mut Scope<'static>) {
-        scope.push_constant("data", self.0.get(0));
+        scope.push_constant("data", self.0.for_render(0));
     }
 }
 

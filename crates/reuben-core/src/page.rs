@@ -273,10 +273,12 @@ fn scope_with_toc(
             instance.collection(scopes.drafts).into(),
         );
     }
-    scope.push_constant("page", map);
-    scope.push_constant("site", scopes.site.clone());
+    // A page that renders again after a data race holds its own copies, which `retry` reads without a race.
+    let constant = |value: Dynamic| crate::script::retry::constant(value);
+    scope.push_constant("page", constant(map.into()));
+    scope.push_constant("site", constant(scopes.site.clone().into()));
     scopes.data.push(&mut scope);
-    scope.push_constant("collections", scopes.collections.clone());
+    scope.push_constant("collections", constant(scopes.collections.clone().into()));
     if let Some(instance) = &page.instance {
         let item = match &instance.item {
             InstanceItem::Data(value) => value.clone(),
@@ -286,8 +288,8 @@ fn scope_with_toc(
                 .item(source)
                 .map_or(Dynamic::UNIT, |map| map.clone().into()),
         };
-        scope.push_constant("item", item);
-        scope.push_constant("item_key", instance.key.clone());
+        scope.push_constant("item", constant(item));
+        scope.push_constant("item_key", constant(instance.key.clone()));
     }
     if let Some(value) = pager_value(page, scopes.collections, scopes.drafts) {
         scope.push_constant("pager", value);
@@ -430,7 +432,7 @@ pub fn render_body(
     if let Some(mut page_map) = scope.get_value::<Map>("page") {
         page_map.insert("toc".into(), headings::toc_array(&toc).into());
         let _ = scope.remove::<Map>("page");
-        scope.push_constant("page", page_map);
+        scope.push_constant("page", crate::script::retry::constant(page_map.into()));
     }
     Ok(RenderedBody {
         doc,

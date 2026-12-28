@@ -68,6 +68,7 @@ The error, such as "Cannot modify constant data", now says to copy the value fir
 ### Performance
 
 Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+A page or include whose code reads a value again inside a method called on part of it, as in `data.posts.filter(|p| p.author == data.site.owner)`, renders twice, the second time with copies of its own.
 
 ### Fixed
 
