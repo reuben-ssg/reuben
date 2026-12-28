@@ -4097,7 +4097,7 @@ pub(crate) fn route_page(
         generate.map(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
     let paginate =
         paginate.and_then(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
-    let mut front_matter = match frontmatter::from_value(merged.value) {
+    let mut front_matter = match frontmatter::from_value_all(merged.value) {
         Ok(front_matter) => front_matter,
         Err(errors) => {
             return Err(RouteFailure::FrontMatter(
@@ -4929,7 +4929,7 @@ mod tests {
             },
             from_static: true,
             source: PathBuf::from("/s/static/side.css"),
-            front_matter: frontmatter::from_value(
+            front_matter: frontmatter::from_value_all(
                 serde_json::json!({"title": "T"})
                     .as_object()
                     .unwrap()

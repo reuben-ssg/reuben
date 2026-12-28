@@ -10,7 +10,7 @@ A page's `a11y` front matter table now reports every error in it in one run, as 
 
 ### Library API
 
-`frontmatter::from_value` and `frontmatter::parse` return every problem as a `Vec<FrontMatterError>`, each `FrontMatterError::Invalid` holding one field's error (breaking).
+`frontmatter::from_value_all` and `frontmatter::parse_all` return every problem with the front matter; `from_value` and `parse` still return the first.
 
 ## 0.8.0 (2026-12-28)
 

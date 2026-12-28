@@ -320,11 +320,18 @@ pub struct RawParsed<'a> {
     pub body_line: usize,
 }
 
+/// Reads and types a file's front matter, returning its first problem: a field of the wrong type before a missing
+/// title. With several bad fields the first follows the field order of [`from_value_all`], where 0.8.0 followed the
+/// order of the keys in the file. [`parse_all`] returns every problem.
+pub fn parse(src: &str) -> Result<Parsed<'_>, FrontMatterError> {
+    parse_all(src).map_err(first_problem)
+}
+
 /// Reads and types a file's front matter, returning every problem with it.
-pub fn parse(src: &str) -> Result<Parsed<'_>, Vec<FrontMatterError>> {
+pub fn parse_all(src: &str) -> Result<Parsed<'_>, Vec<FrontMatterError>> {
     let raw = parse_raw(src).map_err(|e| vec![e])?;
     Ok(Parsed {
-        front_matter: from_value(raw.value)?,
+        front_matter: from_value_all(raw.value)?,
         body: raw.body,
         body_line: raw.body_line,
     })
@@ -412,9 +419,27 @@ fn to_map(text: &str, format: Format) -> Result<Map<String, Value>, FrontMatterE
     }
 }
 
+/// Types a merged map, returning its first problem: a field of the wrong type before a missing title. With several bad
+/// fields the first follows the field order of [`from_value_all`], where 0.8.0 followed the order of the keys in the
+/// file. [`from_value_all`] returns every problem.
+pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, FrontMatterError> {
+    from_value_all(value).map_err(first_problem)
+}
+
+/// The problem [`from_value`] and [`parse`] return: the first field of the wrong type, else the only other problem.
+fn first_problem(mut errors: Vec<FrontMatterError>) -> FrontMatterError {
+    let at = errors
+        .iter()
+        .position(|e| matches!(e, FrontMatterError::Invalid(_)))
+        .unwrap_or(0);
+    errors.swap_remove(at)
+}
+
 /// Types a merged map, returning every field of the wrong type and a missing title, each as its own error. The title
-/// check lives here so a title supplied only by a folder's `_dir.toml` counts.
-pub fn from_value(value: Map<String, Value>) -> Result<FrontMatter, Vec<FrontMatterError>> {
+/// check lives here so a title supplied only by a folder's `_dir.toml` counts. Fields are typed, and their errors
+/// listed, in the order `title`, `draft`, `description`, `date`, `layout`, `weight`, `slug`, `address`, with a
+/// missing title in the place of `title`. A key that isn't one of these is kept in `extra` and is never an error.
+pub fn from_value_all(value: Map<String, Value>) -> Result<FrontMatter, Vec<FrontMatterError>> {
     let raw: RawFrontMatter = serde_json::from_value(Value::Object(value))
         .map_err(|e| vec![FrontMatterError::Invalid(e.to_string())])?;
     let mut errors = Vec::new();
@@ -488,32 +513,32 @@ mod tests {
     #[test]
     fn later_thematic_break_is_not_front_matter() {
         assert!(matches!(
-            parse("Intro\n\n---\ntitle: x\n---\n").unwrap_err()[..],
-            [FrontMatterError::Missing]
+            parse("Intro\n\n---\ntitle: x\n---\n"),
+            Err(FrontMatterError::Missing)
         ));
     }
 
     #[test]
     fn unterminated() {
         assert!(matches!(
-            parse("---\ntitle: Hi\n").unwrap_err()[..],
-            [FrontMatterError::Unterminated { delimiter: "---" }]
+            parse("---\ntitle: Hi\n"),
+            Err(FrontMatterError::Unterminated { delimiter: "---" })
         ));
     }
 
     #[test]
     fn missing_title() {
         assert!(matches!(
-            parse("---\ndraft: true\n---\n").unwrap_err()[..],
-            [FrontMatterError::MissingTitle]
+            parse("---\ndraft: true\n---\n"),
+            Err(FrontMatterError::MissingTitle)
         ));
     }
 
     #[test]
     fn bad_yaml_is_an_error_not_a_panic() {
         assert!(matches!(
-            parse("---\ntitle: [\n---\n").unwrap_err()[..],
-            [FrontMatterError::Yaml(_)]
+            parse("---\ntitle: [\n---\n"),
+            Err(FrontMatterError::Yaml(_))
         ));
     }
 }
@@ -543,8 +568,8 @@ mod raw_tests {
     fn from_value_requires_a_title() {
         let map = |v: Value| v.as_object().unwrap().clone();
         assert!(matches!(
-            from_value(map(json!({"draft": true}))).unwrap_err()[..],
-            [FrontMatterError::MissingTitle]
+            from_value(map(json!({"draft": true}))),
+            Err(FrontMatterError::MissingTitle)
         ));
         let fm = from_value(map(json!({"title": "Hi"}))).unwrap();
         assert_eq!(fm.title, "Hi");
@@ -652,10 +677,7 @@ mod raw_tests {
     #[test]
     fn from_value_rejects_wrong_types() {
         let map = json!({"title": 5}).as_object().unwrap().clone();
-        assert!(matches!(
-            from_value(map).unwrap_err()[..],
-            [FrontMatterError::Invalid(_)]
-        ));
+        assert!(matches!(from_value(map), Err(FrontMatterError::Invalid(_))));
     }
 }
 
@@ -666,8 +688,105 @@ mod review_fixes {
     #[test]
     fn blank_title_is_missing() {
         assert!(matches!(
-            parse("---\ntitle: \"  \"\n---\n").unwrap_err()[..],
+            parse("---\ntitle: \"  \"\n---\n"),
+            Err(FrontMatterError::MissingTitle)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod all_problems {
+    use super::*;
+    use serde_json::json;
+
+    fn map(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    fn shown(errors: Vec<FrontMatterError>) -> Vec<String> {
+        errors.iter().map(ToString::to_string).collect()
+    }
+
+    const BAD_DRAFT: &str =
+        "invalid front matter: invalid type: string \"maybe\", expected a boolean";
+    const BAD_WEIGHT: &str = "invalid front matter: invalid type: string \"heavy\", expected i64";
+
+    #[test]
+    fn parse_all_returns_each_problem() {
+        assert!(matches!(
+            parse_all("Intro\n\n---\ntitle: x\n---\n").unwrap_err()[..],
+            [FrontMatterError::Missing]
+        ));
+        assert!(matches!(
+            parse_all("---\ntitle: Hi\n").unwrap_err()[..],
+            [FrontMatterError::Unterminated { delimiter: "---" }]
+        ));
+        assert!(matches!(
+            parse_all("---\ntitle: [\n---\n").unwrap_err()[..],
+            [FrontMatterError::Yaml(_)]
+        ));
+        assert!(matches!(
+            parse_all("---\ndraft: true\n---\n").unwrap_err()[..],
             [FrontMatterError::MissingTitle]
+        ));
+        assert!(matches!(
+            parse_all("---\ntitle: \"  \"\n---\n").unwrap_err()[..],
+            [FrontMatterError::MissingTitle]
+        ));
+        assert_eq!(
+            shown(parse_all("+++\nweight = \"heavy\"\ndraft = \"maybe\"\n+++\n").unwrap_err()),
+            ["`title` is required", BAD_DRAFT, BAD_WEIGHT],
+        );
+        assert_eq!(
+            parse_all("---\ntitle: Hi\n---\n")
+                .unwrap()
+                .front_matter
+                .title,
+            "Hi"
+        );
+    }
+
+    #[test]
+    fn from_value_all_lists_problems_in_field_order() {
+        // `tags` isn't a typed field, so it lands in `extra` and adds no error beside the bad ones.
+        let errors = from_value_all(map(
+            json!({"weight": "heavy", "tags": "x", "draft": "maybe"}),
+        ))
+        .unwrap_err();
+        assert!(matches!(
+            errors[..],
+            [
+                FrontMatterError::MissingTitle,
+                FrontMatterError::Invalid(_),
+                FrontMatterError::Invalid(_),
+            ]
+        ));
+        assert_eq!(
+            shown(errors),
+            ["`title` is required", BAD_DRAFT, BAD_WEIGHT]
+        );
+        assert!(matches!(
+            from_value_all(map(json!({"title": 5}))).unwrap_err()[..],
+            [FrontMatterError::Invalid(_)]
+        ));
+        let fm = from_value_all(map(json!({"title": "Hi", "draft": true, "tags": "x"}))).unwrap();
+        assert!(fm.draft);
+        assert_eq!(*fm.extra, map(json!({"tags": "x"})));
+    }
+
+    #[test]
+    fn the_wrappers_return_a_bad_field_before_a_missing_title() {
+        let bad = || map(json!({"weight": "heavy", "draft": "maybe"}));
+        assert_eq!(from_value(bad()).unwrap_err().to_string(), BAD_DRAFT);
+        assert_eq!(
+            parse("---\nweight: heavy\ndraft: maybe\n---\n")
+                .unwrap_err()
+                .to_string(),
+            BAD_DRAFT,
+        );
+        assert!(matches!(
+            from_value(map(json!({"title": " ", "weight": "heavy"}))),
+            Err(FrontMatterError::Invalid(_))
         ));
     }
 }

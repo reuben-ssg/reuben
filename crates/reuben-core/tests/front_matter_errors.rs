@@ -173,16 +173,38 @@ fn a_single_error_reads_as_before() {
             "---\ntitle: B\na11y:\n  unknown: true\n---\nB\n",
         ),
         ("content/c.md", "---\ntitle: C\na11y: true\n---\nC\n"),
+        (
+            "content/d.md",
+            "+++\ntitle = \"D\"\ndraft = \"maybe\"\n+++\nD\n",
+        ),
     ]);
     assert_eq!(
         errors(&tmp),
         sorted([
             on("content/a.md", BAD_WEIGHT),
             on("content/b.md", UNKNOWN_KEY),
+            on("content/d.md", BAD_DRAFT),
             on(
                 "content/c.md",
                 "config: `a11y` front matter: invalid type: boolean `true`, expected struct PageA11y"
             ),
         ])
+    );
+}
+
+#[test]
+fn a_broken_dir_toml_hides_its_pages_front_matter_errors() {
+    // Without the folder's defaults a page's title, and any field it would supply, can't be judged, so only the
+    // broken `_dir.toml` is reported, even for a field the page sets wrong itself.
+    let tmp = site_of(&[
+        ("content/blog/_dir.toml", "weight = \n"),
+        ("content/blog/post.md", "---\ndraft: maybe\n---\nPost\n"),
+        ("content/ok.md", "---\ntitle: Ok\n---\nFine\n"),
+    ]);
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("content/blog/_dir.toml: config: TOML parse error"),
+        "{errors:?}"
     );
 }
