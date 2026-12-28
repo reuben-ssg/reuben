@@ -4057,6 +4057,14 @@ pub(crate) fn route_page(
     let paginate = own
         .get("paginate")
         .map(|table| check_paginate(kind, path, rel, has_generate, table));
+    // Whether the `paginate` table of a page that may have one leaves pages 2 onwards to follow page 1, read from the
+    // table as written so a table that doesn't type still has it checked.
+    let follows_page_one = matches!(kind, PageKind::Markdown)
+        && rel != Path::new("404.md")
+        && own
+            .get("paginate")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|table| table.get("address").is_none_or(serde_json::Value::is_null));
     // The tables' problems, which are reported whatever else fails.
     let mut table_errors = Vec::new();
     let generate =
@@ -4091,8 +4099,8 @@ pub(crate) fn route_page(
                 errors.append(&mut table_errors);
                 RouteFailure::Place(errors)
             })?;
-            if let Some(spec) = &paginate {
-                check_paged_url(path, spec, &placed.route, &mut table_errors);
+            if follows_page_one {
+                check_paged_url(path, &placed.route, &mut table_errors);
             }
             (placed, None)
         }
@@ -4412,7 +4420,7 @@ fn check_generator(
     let spec = match frontmatter::read_generate(table) {
         Ok(spec) => Some(spec),
         Err(e) => {
-            errors.push(fail(e));
+            errors.extend(e.into_iter().map(fail));
             None
         }
     };
@@ -4490,7 +4498,7 @@ fn check_paginate(
     let spec = match frontmatter::read_paginate(table) {
         Ok(spec) => Some(spec),
         Err(e) => {
-            errors.push(fail(e));
+            errors.extend(e.into_iter().map(fail));
             None
         }
     };
@@ -4514,10 +4522,10 @@ fn check_paginate(
     spec.filter(|_| errors.is_empty()).ok_or(errors)
 }
 
-/// Pages 2 onwards follow page 1's URL unless `paginate.address` places them, which a URL ending in `.html` can't
-/// be followed by.
-fn check_paged_url(path: &Path, spec: &PaginateSpec, page_one: &Route, errors: &mut Vec<Error>) {
-    if spec.address.is_none() && page_one.url.ends_with(".html") {
+/// Pages 2 onwards, which no `paginate.address` places, follow page 1's URL, which a URL ending in `.html` can't be
+/// followed by.
+fn check_paged_url(path: &Path, page_one: &Route, errors: &mut Vec<Error>) {
+    if page_one.url.ends_with(".html") {
         errors.push(Error::new(
             path,
             ErrorKind::Paginate(format!(
