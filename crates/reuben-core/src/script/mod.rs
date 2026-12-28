@@ -599,6 +599,7 @@ impl ScriptEngine {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
+        let before = scope.len();
         let result = modules::failing_on_failed_modules(|| {
             let result = retry::guarded_in_page(&names, scope, |scope| match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
@@ -630,6 +631,8 @@ impl ScriptEngine {
                 }
             }
         });
+        // A render with copies gives what the block declared copies too, so a later block's closure can read one.
+        retry::copy_constants(scope, before);
         // A block that failed still carries its imports, so one failure doesn't cascade into the later blocks.
         let own = own_imports(&ast, prefix, &self.modules, file);
         if !own.is_empty() {

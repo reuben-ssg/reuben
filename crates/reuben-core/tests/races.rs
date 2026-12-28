@@ -357,3 +357,58 @@ fn a_race_copies_cannot_avoid_says_to_copy_what_the_closure_reads() {
         }
     }
 }
+
+/// A constant a piece of a page declares after the page switched to copies is a copy too, so a closure reading it
+/// inside a method called on it in a later piece renders without running again: after a racing block, after a racing
+/// folder script, with the layout as the later piece, and in an include whose first block declares it.
+#[test]
+fn a_constant_declared_after_the_switch_to_copies_renders_without_running_again() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let declares = "{% const team = data.team; %}\n";
+    let reads = "{{ team.tags.map(|t| team.lead + t) }}\n";
+    let tmp = site(&[
+        (
+            "content/block.md",
+            &page(&format!("{{{{ {RACE} }}}}\n\n{declares}\n{reads}")),
+        ),
+        ("content/folder/_dir.toml", "scripts = [\"f.rhai\"]\n"),
+        ("content/folder/f.rhai", &format!("let r = {RACE};\n")),
+        (
+            "content/folder/index.md",
+            &page(&format!("{{{{ r }}}}\n\n{declares}\n{reads}")),
+        ),
+        (
+            "layouts/reads.html",
+            &format!("<p>{}</p>{{{{ content }}}}", reads.trim_end()),
+        ),
+        (
+            "content/layout.md",
+            &format!("---\ntitle: L\nlayout: reads\n---\n{{{{ {RACE} }}}}\n\n{declares}"),
+        ),
+        ("includes/two.md", &format!("{declares}\n{reads}")),
+        ("content/include.md", &page("{{ include(\"two.md\") }}\n")),
+    ]);
+    for jobs in [Some(1), None] {
+        let (pages, added) = render(&tmp, jobs);
+        for (file, want) in [
+            (
+                "block/index.html",
+                "<p>GraceaGraceb</p>\n<p>GraceaGraceb</p>",
+            ),
+            (
+                "folder/index.html",
+                "<p>GraceaGraceb</p>\n<p>GraceaGraceb</p>",
+            ),
+            (
+                "layout/index.html",
+                "<p>GraceaGraceb</p><p>GraceaGraceb</p>",
+            ),
+            ("include/index.html", "<p>GraceaGraceb</p>"),
+        ] {
+            let html = html_of(&pages, file);
+            assert!(html.contains(want), "{jobs:?} {file}: {want} in {html}");
+        }
+        assert_eq!(added.retries, 0, "{jobs:?}");
+        assert_eq!(added.copied, 4, "{jobs:?}: {added:?}");
+    }
+}

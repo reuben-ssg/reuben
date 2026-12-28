@@ -18,6 +18,7 @@
 //! from just before the first of its folder scripts, sidecar, blocks and layout's blocks runs whose names, with those
 //! of the ones that ran before it, can race, when its scope's constants become copies, with no render given up and no
 //! wait for the race.
+//! A constant a block, sidecar or folder script declares once the render uses copies becomes a copy too.
 //! A closure made in one of them can be passed to a method called in a later one, but not in one that already ran,
 //! so a page needs copies only from the first one that meets the names before it.
 //! A render that used copies and still runs into the race isn't rendered again.
@@ -294,7 +295,9 @@ pub(crate) fn guarded<'s, R>(
 }
 
 /// Makes each constant of `scope` from entry `from` on a copy of the render's own, when it renders with copies: those
-/// pushed before it switched to copies, and those a script declared, such as a sidecar's.
+/// pushed before it switched to copies, and those a script declared, such as a sidecar's or a block's.
+/// Rhai declares a constant as a plain value, and a closure capturing it later makes that one shared value in the
+/// scope, which a method called on it locks, so one left as it is races though the render uses copies.
 /// Names a script can't spell, such as the bound modules', are left as they are.
 pub(crate) fn copy_constants(scope: &mut Scope<'_>, from: usize) {
     if !copies() {
