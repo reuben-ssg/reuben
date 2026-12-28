@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.1 (2026-12-28)
+## Unreleased
 
 ### Added
 
@@ -13,20 +13,28 @@ A taxonomy name that isn't letters, digits, `_` and `-`, that is a field Reuben 
 
 ### Fixed
 
-A page's front matter now reports every field of the wrong type in one run, as `draft: maybe` beside `weight: heavy` reports both, where only the first was reported.
-A missing `title` is reported beside them, where a field of the wrong type hid it.
-A page's `a11y` front matter table now reports every error in it in one run, as `a11y: { disable: image-alt, unknown: true }` reports both that `disable` must be a list and that `unknown` is an unknown key, where only the first was reported.
 A page's bad `generate` or `paginate` table and a bad `address`, `slug`, `aliases` or `prev_address` are now reported beside a bad `a11y` table or `modules` entry in the same page, where only the `a11y` or `modules` error was reported.
 `scripts` in a page's front matter is now reported beside the page's other errors, such as a missing `title`, where it hid them.
 A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a bad `address`, `prev_address` and `scripts` reports all four, where only the first was reported, and an error in its `prev_address` pattern names `prev_address`.
 
 ### Library API
 
-`frontmatter::from_value_all` and `frontmatter::parse_all` return every problem with the front matter; `from_value` and `parse` still return the first.
-With several bad fields, the first is now the first in the order `title`, `draft`, `description`, `date`, `layout`, `weight`, `slug`, `address`, where it was the first in the file.
 `config::Config` gains `taxonomies`, a map of `config::TaxonomyConfig` by name, so struct literals no longer compile (breaking).
 `error::ErrorKind` gains a `Taxonomy` variant (breaking for exhaustive matches).
 `frontmatter::parse`, `parse_all`, `from_value` and `from_value_all` no longer put a `terms` field in `FrontMatter::extra` (breaking).
+
+## 0.8.1 (2026-12-28)
+
+### Fixed
+
+A page's front matter now reports every field of the wrong type in one run, as `draft: maybe` beside `weight: heavy` reports both, where only the first was reported.
+A missing `title` is reported beside them, where a field of the wrong type hid it.
+A page's `a11y` front matter table now reports every error in it in one run, as `a11y: { disable: image-alt, unknown: true }` reports both that `disable` must be a list and that `unknown` is an unknown key, where only the first was reported.
+
+### Library API
+
+`frontmatter::from_value_all` and `frontmatter::parse_all` return every problem with the front matter; `from_value` and `parse` still return the first.
+With several bad fields, the first is now the first in the order `title`, `draft`, `description`, `date`, `layout`, `weight`, `slug`, `address`, where it was the first in the file.
 
 ## 0.8.0 (2026-12-28)
 
