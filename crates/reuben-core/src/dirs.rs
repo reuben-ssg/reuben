@@ -110,73 +110,61 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Vec<Error>> {
     let Value::Object(value) = toml_to_json(toml::Value::Table(table)) else {
         unreachable!("a TOML table converts to a JSON object");
     };
+    // Each key is checked on its own, so every problem in the file is reported in one run.
+    let mut errors = Vec::new();
+    let mut fail = |kind: ErrorKind| errors.push(Error::new(path, kind));
     let drafted = match value.get("draft") {
         None => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => {
-            return Err(vec![Error::new(
-                path,
-                ErrorKind::Config("`draft` must be true or false".to_string()),
-            )]);
+            fail(ErrorKind::Config(
+                "`draft` must be true or false".to_string(),
+            ));
+            false
         }
     };
     if value.contains_key("slug") {
-        return Err(vec![Error::new(
-            path,
-            ErrorKind::Address(
-                "`slug` names one page, so it can't be set in `_dir.toml`".to_string(),
-            ),
-        )]);
+        fail(ErrorKind::Address(
+            "`slug` names one page, so it can't be set in `_dir.toml`".to_string(),
+        ));
     }
     if value.contains_key("aliases") {
-        return Err(vec![Error::new(
-            path,
-            ErrorKind::Address(
-                "`aliases` redirect to one page, so they can't be set in `_dir.toml`".to_string(),
-            ),
-        )]);
+        fail(ErrorKind::Address(
+            "`aliases` redirect to one page, so they can't be set in `_dir.toml`".to_string(),
+        ));
     }
     if value.contains_key("generate") {
-        return Err(vec![Error::new(
-            path,
-            ErrorKind::Generate(
-                "`generate` makes its file a pattern for pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
-                    .to_string(),
-            ),
-        )]);
+        fail(ErrorKind::Generate(
+            "`generate` makes its file a pattern for pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
+                .to_string(),
+        ));
     }
     if value.contains_key("paginate") {
-        return Err(vec![Error::new(
-            path,
-            ErrorKind::Paginate(
-                "`paginate` splits one page's list across numbered pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
-                    .to_string(),
-            ),
-        )]);
+        fail(ErrorKind::Paginate(
+            "`paginate` splits one page's list across numbered pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
+                .to_string(),
+        ));
     }
-    // Reported beside the checks below, which don't depend on it.
-    let mut errors = Vec::new();
     if value.contains_key("terms") {
-        errors.push(Error::new(
-            path,
-            ErrorKind::Taxonomy(
-                "`terms` is each page's terms, which Reuben gives as `page.terms`, so it can't be set in `_dir.toml`; rename a field of your own that uses the name"
-                    .to_string(),
-            ),
+        fail(ErrorKind::Taxonomy(
+            "`terms` is each page's terms, which Reuben gives as `page.terms`, so it can't be set in `_dir.toml`; rename a field of your own that uses the name"
+                .to_string(),
         ));
     }
     // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
-    let pattern = ["address", "prev_address"]
-        .into_iter()
-        .find_map(|key| match value.get(key) {
-            None => None,
-            Some(Value::String(s)) => crate::address::Pattern::parse(s).err(),
-            Some(_) => Some(format!("`{key}` must be a string")),
-        });
-    if let Some(problem) = pattern {
-        errors.push(Error::new(path, ErrorKind::Address(problem)));
-    } else if let Err(problem) = check_scripts(value.get(SCRIPTS_KEY)) {
-        errors.push(Error::new(path, ErrorKind::Config(problem)));
+    for key in ["address", "prev_address"] {
+        match value.get(key) {
+            None => {}
+            Some(Value::String(s)) => {
+                if let Err(problem) = crate::address::Pattern::parse(s) {
+                    fail(ErrorKind::Address(problem));
+                }
+            }
+            Some(_) => fail(ErrorKind::Address(format!("`{key}` must be a string"))),
+        }
+    }
+    if let Err(problem) = check_scripts(value.get(SCRIPTS_KEY)) {
+        fail(ErrorKind::Config(problem));
     }
     if !errors.is_empty() {
         return Err(errors);

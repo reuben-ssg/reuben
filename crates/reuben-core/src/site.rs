@@ -3937,7 +3937,7 @@ fn load_page_from(
         .get("generate")
         .is_some_and(serde_json::Value::is_object);
     // Reported with the page's other problems, which still go through.
-    let own_scripts = raw.value.remove(dirs::SCRIPTS_KEY).map(|_| {
+    let own_scripts = raw.value.contains_key(dirs::SCRIPTS_KEY).then(|| {
         Error::new(
             path,
             ErrorKind::Config(

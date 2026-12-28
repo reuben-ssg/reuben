@@ -162,3 +162,33 @@ fn a_dir_tomls_terms_is_reported_beside_a_bad_address() {
         "{errors:#?}"
     );
 }
+
+#[test]
+fn every_bad_key_in_a_dir_toml_is_reported_in_one_run() {
+    let tmp = site_of(&[
+        (
+            "content/guide/_dir.toml",
+            "draft = 3\nslug = \"x\"\naliases = [\"/a/\"]\nterms = 1\naddress = 3\nprev_address = 3\nscripts = 1\n[generate]\nfrom = \"data.x\"\n[paginate]\nfrom = \"data.x\"\n",
+        ),
+        ("content/guide/a.md", "---\ntitle: A\n---\nbody\n"),
+    ]);
+    let errors = errors(&tmp);
+    let errors = on(&errors, "content/guide/_dir.toml");
+    assert_eq!(errors.len(), 9, "{errors:#?}");
+    for words in [
+        "`draft`",
+        "`slug`",
+        "`aliases`",
+        "`generate`",
+        "`paginate`",
+        "`terms`",
+        "`address` must be a string",
+        "`prev_address` must be a string",
+        "`scripts`",
+    ] {
+        assert!(
+            errors.iter().any(|e| e.contains(words)),
+            "{words}: {errors:#?}"
+        );
+    }
+}

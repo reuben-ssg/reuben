@@ -696,7 +696,8 @@ fn taxonomy_checks(
                 push(
                     &at,
                     format!(
-                        "each page's terms are trimmed, so one with spaces around it never matches; use `{trimmed:?}`"
+                        "each page's terms are trimmed, so one with spaces around it never matches; use `{}`",
+                        as_written(trimmed)
                     ),
                 );
             }
@@ -715,20 +716,13 @@ fn slug_value(slug: &str) -> Result<(), String> {
     if slug.is_empty() {
         return Err("a slug can't be empty".to_string());
     }
-    // As written, with only control characters escaped, so the value reads as the file has it.
-    let shown: String = slug
-        .chars()
-        .map(|c| match c.is_control() {
-            true => c.escape_default().to_string(),
-            false => c.to_string(),
-        })
-        .collect();
     if let Some(c) = slug
         .chars()
         .find(|c| matches!(c, '/' | '?' | '#' | '\\' | '\0'))
     {
         return Err(format!(
-            "`{shown}` isn't a valid slug, as a slug can't contain `{}`",
+            "`{}` isn't a valid slug, as a slug can't contain `{}`",
+            as_written(slug),
             c.escape_default()
         ));
     }
@@ -737,11 +731,25 @@ fn slug_value(slug: &str) -> Result<(), String> {
         Ok(())
     } else if slugified.is_empty() {
         Err(format!(
-            "`{shown}` isn't slugified, and slugifies to nothing; use ASCII letters, digits and `-`"
+            "`{}` isn't slugified, and slugifies to nothing; use ASCII letters, digits and `-`",
+            as_written(slug)
         ))
     } else {
-        Err(format!("`{shown}` isn't slugified; use `{slugified}`"))
+        Err(format!(
+            "`{}` isn't slugified; use `{slugified}`",
+            as_written(slug)
+        ))
     }
+}
+
+/// `text` as the file has it, with only control characters escaped, so a tab or newline in it shows.
+fn as_written(text: &str) -> String {
+    text.chars()
+        .map(|c| match c.is_control() {
+            true => c.escape_default().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
 }
 
 /// `parts` as a dotted TOML key, each part quoted when it isn't a bare key.
@@ -1993,9 +2001,9 @@ mod tests {
     fn a_taxonomy_slugs_term_that_no_page_can_write_is_an_error() {
         let errors = config_errors(&[(
             "reuben.toml",
-            "[taxonomies.tags.slugs]\n\"\" = \"empty\"\n\" Go \" = \"go\"\n\"Rust\" = \"rust\"\n",
+            "[taxonomies.tags.slugs]\n\"\" = \"empty\"\n\" Go \" = \"go\"\n\" 日本\\t\" = \"ja\"\n\"Rust\" = \"rust\"\n",
         )]);
-        assert_eq!(errors.len(), 2, "{errors:#?}");
+        assert_eq!(errors.len(), 3, "{errors:#?}");
         let has = |words: &str| {
             assert!(
                 errors.iter().any(|e| e.contains(words)),
@@ -2003,8 +2011,9 @@ mod tests {
             );
         };
         has("`taxonomies.tags.slugs.\"\"`: a term can't be empty");
+        has("never matches; use `日本`");
         has(
-            "`taxonomies.tags.slugs.\" Go \"`: each page's terms are trimmed, so one with spaces around it never matches; use `\"Go\"`",
+            "`taxonomies.tags.slugs.\" Go \"`: each page's terms are trimmed, so one with spaces around it never matches; use `Go`",
         );
     }
 }

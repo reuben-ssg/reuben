@@ -5,7 +5,7 @@
 ### Added
 
 A `[taxonomies.<name>]` table in `reuben.toml` makes the front matter field `<name>` a taxonomy, such as `[taxonomies.tags]` and `[taxonomies.categories]`, with an optional `sort`, the page field that orders each term's pages as a collection's `sort` does, and an optional `slugs` table from a term as written to its slug, such as `"C++" = "cpp"`.
-A taxonomy name that isn't letters, digits, `_` and `-`, that is a field Reuben reads, such as `title` or `terms`, an unknown key in the entry, and a `slugs` value that isn't a valid, already slugified slug are each a config error naming the file and the key, all reported in one run.
+A taxonomy name that isn't letters, digits, `_` and `-`, that is a field Reuben reads, such as `title` or `terms`, an unknown key in the entry, a `slugs` term that is empty or has spaces around it, and a `slugs` value that isn't a valid, already slugified slug are each a config error naming the file and the key, all reported in one run.
 
 ### Changed scripting
 
@@ -18,6 +18,7 @@ A missing `title` is reported beside them, where a field of the wrong type hid i
 A page's `a11y` front matter table now reports every error in it in one run, as `a11y: { disable: image-alt, unknown: true }` reports both that `disable` must be a list and that `unknown` is an unknown key, where only the first was reported.
 A page's bad `generate` or `paginate` table and a bad `address`, `slug`, `aliases` or `prev_address` are now reported beside a bad `a11y` table or `modules` entry in the same page, where only the `a11y` or `modules` error was reported.
 `scripts` in a page's front matter is now reported beside the page's other errors, such as a missing `title`, where it hid them.
+A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a bad `address`, `prev_address` and `scripts` reports all four, where only the first was reported.
 
 ### Library API
 
