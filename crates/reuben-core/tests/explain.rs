@@ -164,6 +164,7 @@ fn only_names_in_the_page_scope_are_computed() {
             ("page.collection", "\"blog\""),
             ("page.collections", "[\"blog\"]"),
             ("page.toc", "[]"),
+            ("page.terms", "#{}"),
         ]
     );
 
@@ -1674,5 +1675,31 @@ fn a_page_paginated_over_data_shows_its_pager() {
         Source::Pager {
             from: "data.links.list".into()
         }
+    );
+}
+
+#[test]
+fn a_pages_terms_are_computed() {
+    let tmp = site(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        (
+            "content/blog/post.md",
+            "---\ntitle: Hello\ntags: [X]\n---\nBody.\n",
+        ),
+    ]);
+    let ex = explain(&tmp, "blog/post.md");
+    let terms = entry(&ex, "page.terms");
+    assert_eq!(
+        (terms.value.as_str(), &terms.source),
+        (
+            "#{\"tags\": [#{\"name\": \"X\", \"slug\": \"x\", \"url\": \"\"}]}",
+            &Source::Computed
+        )
+    );
+    // The field itself is the page's own, as written.
+    let tags = entry(&ex, "page.tags");
+    assert!(
+        matches!(tags.source, Source::FrontMatter { .. }),
+        "{tags:?}"
     );
 }

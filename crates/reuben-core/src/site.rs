@@ -111,6 +111,9 @@ pub struct Page {
     /// Where the page falls among the numbered pages of its file, when the file has a `paginate` table, even if its
     /// list fills one page; `None` otherwise.
     pub(crate) pager: Option<PagerRef>,
+    /// What `page.terms` gives in each drafts mode, set after the pages are expanded, the same value on every page
+    /// that carries no terms; `None` on a site that declares no taxonomy, where `page.terms` is `#{}`.
+    pub(crate) terms: Option<Arc<crate::taxonomy::PageTerms>>,
 }
 
 /// A page's place among the numbered pages its file is split into.
@@ -1127,6 +1130,11 @@ impl Site {
             taxonomies.reindex(&pages);
             errors.extend(taxonomies.link(root, &pages));
         }
+        // Every page, the ones just made included, has every declared taxonomy in `page.terms`; a site with none
+        // gives each page `#{}` without keeping anything per page.
+        if !config.taxonomies.is_empty() {
+            taxonomies.give_terms(&mut pages);
+        }
 
         let site = Site {
             data: site_data,
@@ -1433,6 +1441,7 @@ impl Site {
                 &self.config,
                 &self.items_read,
                 prev,
+                opts.drafts,
             );
             errors.append(&mut collection_errors);
             (collections, built)
@@ -3047,6 +3056,7 @@ impl Site {
             &self.config,
             &collections::ItemsRead::All,
             collections::Built::default(),
+            false,
         );
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
@@ -4056,6 +4066,7 @@ fn load_page_from(
         generator,
         paginate,
         pager: None,
+        terms: None,
     })
 }
 
@@ -5022,6 +5033,7 @@ mod tests {
             generator: None,
             paginate: None,
             pager: None,
+            terms: None,
         }
     }
 

@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use rhai::{Array, Dynamic, Map};
 use serde_json::Value;
 
 use crate::address::slugify;
@@ -134,6 +136,9 @@ pub(crate) struct Taxonomies {
 pub(crate) struct Taxonomy {
     /// In slug order.
     pub terms: Vec<Term>,
+    /// Each page that carries terms, in page order, with its terms as indices into `terms`, in the order its field
+    /// lists them, each once.
+    pages: Vec<(usize, Box<[usize]>)>,
 }
 
 /// One slug within one taxonomy, from every page that lists it, drafts included, so its name is the same with and
@@ -186,16 +191,21 @@ pub(crate) static GATHERED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::n
 impl Term {
     /// The URL of the term's page in a build with or without `drafts`: `""` when that build leaves the page out, or
     /// no file makes one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only tests read a term's URL yet")
-    )]
     pub(crate) fn url(&self, drafts: bool) -> &str {
         if self.page_draft && !drafts {
             ""
         } else {
             &self.url
         }
+    }
+
+    /// The term as a page's `page.terms` lists it in a build with or without `drafts`.
+    fn value(&self, drafts: bool) -> Dynamic {
+        let mut map = Map::new();
+        map.insert("name".into(), self.name.as_str().into());
+        map.insert("slug".into(), self.slug.as_str().into());
+        map.insert("url".into(), self.url(drafts).into());
+        map.into()
     }
 
     /// Whether some page carries the term in a build with or without `drafts`.
@@ -313,6 +323,69 @@ impl Taxonomies {
                 *page = own[*page];
             }
         }
+        for (page, _) in self.list.values_mut().flat_map(|t| &mut t.pages) {
+            *page = own[*page];
+        }
+    }
+
+    /// Gives every page in `pages`, the pages as expanded, its `page.terms`: each declared taxonomy with the terms the
+    /// page carries in it, `[]` where it carries none. Pages that carry nothing share one value.
+    pub(crate) fn give_terms(&self, pages: &mut [Page]) {
+        let none: Map = self
+            .list
+            .keys()
+            .map(|name| (name.as_str().into(), Dynamic::from_array(Array::new())))
+            .collect();
+        let mut carried: BTreeMap<usize, [Map; 2]> = BTreeMap::new();
+        for (name, taxonomy) in &self.list {
+            for (page, terms) in &taxonomy.pages {
+                let maps = carried
+                    .entry(*page)
+                    .or_insert_with(|| [none.clone(), none.clone()]);
+                for (map, drafts) in maps.iter_mut().zip([false, true]) {
+                    let list: Array = terms
+                        .iter()
+                        .map(|&t| taxonomy.terms[t].value(drafts))
+                        .collect();
+                    map.insert(name.as_str().into(), list.into());
+                }
+            }
+        }
+        let shared = Arc::new(PageTerms::new([none.clone(), none]));
+        for (i, page) in pages.iter_mut().enumerate() {
+            page.terms = Some(match carried.remove(&i) {
+                Some(maps) => Arc::new(PageTerms::new(maps)),
+                None => Arc::clone(&shared),
+            });
+        }
+    }
+}
+
+/// A page's `page.terms` in a build without drafts and in one with them, which differ only in the URLs of term pages
+/// that only a build with drafts has, each with its hash, for the incremental build to tell when it changed.
+#[derive(Debug)]
+pub(crate) struct PageTerms {
+    values: [Dynamic; 2],
+    hashes: [u64; 2],
+}
+
+impl PageTerms {
+    fn new(maps: [Map; 2]) -> Self {
+        let values = maps.map(Dynamic::from_map);
+        // Maps, lists and text, which always hash.
+        let hashes =
+            [0, 1].map(|i| crate::incremental::changes::value_hash(&values[i]).unwrap_or_default());
+        Self { values, hashes }
+    }
+
+    /// The value in a build with or without `drafts`.
+    pub(crate) fn value(&self, drafts: bool) -> &Dynamic {
+        &self.values[usize::from(drafts)]
+    }
+
+    /// The hash of [`PageTerms::value`].
+    pub(crate) fn hash(&self, drafts: bool) -> u64 {
+        self.hashes[usize::from(drafts)]
     }
 }
 
@@ -421,6 +494,7 @@ pub(crate) fn gather(
     for (name, taxonomy) in &config.taxonomies {
         let mut terms: BTreeMap<String, Gathered> = BTreeMap::new();
         let mut mapped: BTreeSet<&str> = BTreeSet::new();
+        let mut carriers: Vec<(usize, Vec<String>)> = Vec::new();
         for (i, page) in pages.iter().enumerate() {
             let Some(value) = page.front_matter.extra.get(name) else {
                 continue;
@@ -471,6 +545,9 @@ pub(crate) fn gather(
                     term.carriers.push(Carrier { page: i, draft });
                 }
             }
+            if !counted.is_empty() {
+                carriers.push((i, counted.into_iter().map(str::to_string).collect()));
+            }
         }
         for field in failed.iter().filter(|f| f.name == *name) {
             check_field(
@@ -513,7 +590,16 @@ pub(crate) fn gather(
                 );
             }
         }
-        list.insert(name.clone(), Taxonomy { terms });
+        let index = |slug: &str| {
+            terms
+                .binary_search_by(|t| t.slug.as_str().cmp(slug))
+                .expect("every carried slug is a term")
+        };
+        let pages = carriers
+            .into_iter()
+            .map(|(page, slugs)| (page, slugs.iter().map(|s| index(s)).collect()))
+            .collect();
+        list.insert(name.clone(), Taxonomy { terms, pages });
     }
     let taxonomies = Taxonomies {
         list,

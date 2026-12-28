@@ -740,10 +740,11 @@ impl ItemsRead {
 pub(crate) static ITEMS_BUILT: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Builds every collection from the pages that are in the build. Callers exclude drafts first.
-/// A collection that can't be built is reported and left out; the others are still returned.
-pub fn build(pages: &[&Page], defs: &Defs, config: &Config) -> (Map, Vec<Error>) {
-    build_with(pages, defs, config, true)
+/// Builds every collection from the pages that are in a build with or without `drafts`. Callers exclude drafts
+/// first in a build without them. A collection that can't be built is reported and left out; the others are still
+/// returned.
+pub fn build(pages: &[&Page], defs: &Defs, config: &Config, drafts: bool) -> (Map, Vec<Error>) {
+    build_with(pages, defs, config, true, drafts)
 }
 
 /// [`build`], with each item's `toc` and `summary` left empty unless `pre_block` is set, for a render where no script
@@ -753,13 +754,14 @@ pub(crate) fn build_with(
     defs: &Defs,
     config: &Config,
     pre_block: bool,
+    drafts: bool,
 ) -> (Map, Vec<Error>) {
     let read = if pre_block {
         ItemsRead::All
     } else {
         ItemsRead::None
     };
-    let (out, errors, _) = build_reusing(pages, defs, config, &read, Built::default());
+    let (out, errors, _) = build_reusing(pages, defs, config, &read, Built::default(), drafts);
     (out, errors)
 }
 
@@ -806,11 +808,13 @@ fn print_of(args: std::fmt::Arguments<'_>) -> u128 {
     hasher.digest128()
 }
 
-/// The print of everything [`page_map`] reads to make `page`'s item, and the item's `summary`.
-fn item_print(page: &Page, config: &Config, early: &PreBlock) -> u128 {
+/// The print of everything [`page_map`] reads to make `page`'s item in a build with or without `drafts`, and the
+/// item's `summary`.
+fn item_print(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> u128 {
     print_of(format_args!(
         "{:?}",
         (
+            page.terms.as_ref().map(|t| t.hash(drafts)),
             &page.rel,
             &page.front_matter,
             page.draft_excluded,
@@ -834,6 +838,7 @@ pub(crate) fn build_reusing(
     config: &Config,
     read: &ItemsRead,
     mut prev: Built,
+    drafts: bool,
 ) -> (Map, Vec<Error>, Built) {
     let pre_block = read.any();
     let only = read.only();
@@ -865,7 +870,7 @@ pub(crate) fn build_reusing(
                 } else {
                     std::borrow::Cow::Borrowed(&unread)
                 };
-                let print = item_print(page, config, &early);
+                let print = item_print(page, config, &early, drafts);
                 if let Some((kept, map)) = prev.items.remove(&page.source)
                     && kept == print
                 {
@@ -873,7 +878,7 @@ pub(crate) fn build_reusing(
                 }
                 #[cfg(test)]
                 ITEMS_BUILT.lock().unwrap().push(page.source.clone());
-                match page_map(page, config, &early.toc) {
+                match page_map(page, config, &early.toc, drafts) {
                     Ok(mut map) => {
                         map.insert("summary".into(), early.summary.clone().into());
                         (print, Some(map))
@@ -1156,6 +1161,7 @@ mod tests {
             generator: None,
             paginate: None,
             pager: None,
+            terms: None,
         }
     }
 
@@ -1224,7 +1230,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         defs.assign(&mut pages, &config, &|_| false);
         let pages: Vec<&Page> = pages.iter().collect();
-        let (_, built) = build_with(&pages, &defs, &config, false);
+        let (_, built) = build_with(&pages, &defs, &config, false, false);
         let checked = check(&pages, &defs);
         let messages =
             |errors: &[Error]| errors.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -1241,10 +1247,10 @@ mod tests {
     #[test]
     fn page_knows_its_collection() {
         let p = page("posts/a.md", None, "x");
-        let map = crate::page::page_map(&p, &config(), &[]).unwrap();
+        let map = crate::page::page_map(&p, &config(), &[], false).unwrap();
         assert_eq!(map["collection"].clone().into_string().unwrap(), "blog");
         let p = page("index.md", None, "x");
-        let map = crate::page::page_map(&p, &config(), &[]).unwrap();
+        let map = crate::page::page_map(&p, &config(), &[], false).unwrap();
         assert_eq!(map["collection"].clone().into_string().unwrap(), "");
     }
 

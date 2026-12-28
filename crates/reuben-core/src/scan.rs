@@ -1070,7 +1070,7 @@ mod tests {
         let s = Site::load(tmp.path()).unwrap();
         let page = &s.pages[0];
         assert!(page.front_matter.extra.is_empty());
-        let map = crate::page::page_map(page, &s.config, &[]).unwrap();
+        let map = crate::page::page_map(page, &s.config, &[], false).unwrap();
         for key in map.keys() {
             assert!(COMPUTED_FIELDS.contains(&key.as_str()), "{key}");
         }

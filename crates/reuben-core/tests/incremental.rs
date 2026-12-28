@@ -3054,3 +3054,98 @@ fn a_term_page_that_goes_leaves_the_sitemap() {
     assert!(!sitemap.contains("/tags/c/"), "{sitemap}");
     assert!(sitemap.contains("/tags/rust/"), "{sitemap}");
 }
+
+/// [`tagged_site`] with every page showing its terms' names and URLs, and a blog index listing each post's.
+fn terms_shown_site() -> Vec<(&'static str, &'static str)> {
+    let mut files = tagged_site();
+    files.extend([
+        (
+            "layouts/default.html",
+            "terms={{ page.terms.tags.map(|t| t.name + \"=\" + t.url + \",\") }}\n{{ content }}",
+        ),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\n---\n{{ collections.blog.pages.map(|p| p.title + \":\" + p.terms.tags.map(|t| t.url + \",\").reduce(|s, x| s + x, \"\") + \";\") }}\n",
+        ),
+    ]);
+    files
+}
+
+#[test]
+fn a_pages_terms_follow_the_term_file_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&terms_shown_site(), drafts);
+        assert!(
+            h.built("blog/a/index.html")
+                .unwrap()
+                .contains("terms=Rust=/tags/rust/,Web=/tags/web/,")
+        );
+        // Every URL moves with the term file's address; the posts and the index list the new ones.
+        h.edit("content/tags/term.md", "/tags/:slug/", "/topics/:slug/");
+        h.rebuild();
+        assert!(
+            h.built("blog/a/index.html")
+                .unwrap()
+                .contains("terms=Rust=/topics/rust/,Web=/topics/web/,")
+        );
+        // A draft term file has its pages, and so its URLs, only with drafts.
+        h.edit(
+            "content/tags/term.md",
+            "title: Tag",
+            "title: Tag\ndraft: true",
+        );
+        h.rebuild();
+        let a = h.built("blog/a/index.html").unwrap();
+        assert_eq!(a.contains("Rust=/topics/rust/"), drafts, "{a}");
+        h.edit(
+            "content/tags/term.md",
+            "title: Tag\ndraft: true",
+            "title: Tag",
+        );
+        h.rebuild();
+        // Without the term file there are no term pages, and every URL is empty.
+        let term = std::fs::read_to_string(h.path("content/tags/term.md")).unwrap();
+        h.remove("content/tags/term.md");
+        h.rebuild();
+        assert!(
+            h.built("blog/a/index.html")
+                .unwrap()
+                .contains("terms=Rust=,Web=,")
+        );
+        h.write("content/topics/term.md", &term);
+        h.rebuild();
+        assert!(
+            h.built("blog/b/index.html")
+                .unwrap()
+                .contains("terms=Rust=/topics/rust/,C=/topics/c/,")
+        );
+    }
+}
+
+#[test]
+fn a_pages_term_names_follow_the_other_pages_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&terms_shown_site(), drafts);
+        // `Rust` on `a.md` and the draft `c.md` outnumbers `rust` on `b.md`; then `rust` outnumbers it, drafts
+        // counted in either build, and `a.md` shows the new name without being edited.
+        h.edit("content/blog/c.md", "tags: [Rust", "tags: [rust");
+        h.rebuild();
+        assert!(
+            h.built("blog/a/index.html")
+                .unwrap()
+                .contains("terms=rust=/tags/rust/,")
+        );
+        h.edit("content/blog/c.md", "tags: [rust", "tags: [Rust");
+        h.rebuild();
+        // A post gaining a term's only page gives the term a page, and its URL on every page that carries it.
+        h.edit("content/blog/d.md", "title: D", "title: D\ntags: [Go]");
+        h.rebuild();
+        assert!(
+            h.built("blog/d/index.html")
+                .unwrap()
+                .contains("terms=Go=/tags/go/,")
+        );
+        h.edit("content/blog/d.md", "title: D\ntags: [Go]", "title: D");
+        h.rebuild();
+    }
+}

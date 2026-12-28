@@ -358,7 +358,7 @@ pub(crate) fn item_hashes(
         return None;
     }
     let pre = site.pre_block(page);
-    let mut map = page::page_map(page, &site.config, &pre.toc).ok()?;
+    let mut map = page::page_map(page, &site.config, &pre.toc, drafts).ok()?;
     map.insert("summary".into(), pre.summary.clone().into());
     Some(
         map.iter()

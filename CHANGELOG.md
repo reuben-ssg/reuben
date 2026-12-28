@@ -23,6 +23,12 @@ A term's `url` is the address of its page from the `generate` file over its taxo
 A second `generate` file over the same taxonomy is an error on each file naming the other.
 `from: taxonomies.<name>` for an undeclared taxonomy is an error listing the declared ones.
 `reuben mv` checks the terms each page carries at its new place: a move that leaves a term with no page names its term page and says to keep a page that carries the term or to redirect the address, and a taxonomy field a page inherits at its new place is checked.
+Every page has `page.terms`, a map from each declared taxonomy's name to the page's terms in it, each `#{ name, slug, url }` with the term's `url` in that build, in the order the page's field lists them, so a layout links to a tag page with `t.url`.
+Every declared taxonomy is a key on every page, `[]` where the page carries none of its terms, root pages, generated pages, term pages and pages 2 onwards included, so a layout every page shares can read `page.terms.tags`; on a site with no taxonomies `page.terms` is `#{}`.
+Collection items carry `terms` too, so an index lists each post's terms with links; a collection's `where` doesn't see `terms`, and sees a taxonomy field such as `page.tags` as written.
+`page.tags` and every other taxonomy field stay as written.
+`serve` renders a page again when its `page.terms` changes without an edit to the page, as when the term file moves or becomes a draft or another page changes a term's name.
+`reuben explain` lists `page.terms` as set by Reuben, and the `missing-field` check knows it.
 
 ### Changed scripting
 
@@ -48,6 +54,7 @@ A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a b
 `frontmatter::parse`, `parse_all`, `from_value` and `from_value_all` no longer put a `terms` field in `FrontMatter::extra` (breaking).
 `frontmatter::Source` gains `Taxonomy`, and `site::InstanceItem` gains `Term`, so exhaustive matches no longer compile (breaking).
 `mv::MoveProblem` gains `LostTermPage`, a `generate` file over a taxonomy that would no longer make the pages at `prev` of the `terms` no page would carry after the move (breaking for exhaustive matches).
+`collections::build` takes `drafts`, the build's drafts mode, which decides the term URLs in each item's `terms` (breaking).
 
 ## 0.8.1 (2026-12-28)
 

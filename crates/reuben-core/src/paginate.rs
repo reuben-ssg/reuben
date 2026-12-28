@@ -481,6 +481,7 @@ fn numbered(
             set: Arc::clone(set),
             number,
         }),
+        terms: None,
     }
 }
 

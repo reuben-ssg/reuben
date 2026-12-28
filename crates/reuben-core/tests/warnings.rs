@@ -971,3 +971,20 @@ fn serve_keeps_every_page_finding_after_a_rebuild_of_many_pages() {
     let again = session.rebuild(&BTreeSet::from([root.join("content/p1.md")]));
     assert_eq!(of_rule(again.result, Rule::ImgAlt).len(), PAGES);
 }
+
+#[test]
+fn a_pages_terms_in_every_declared_taxonomy_are_known() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags]\n[taxonomies.categories]\n",
+        ),
+        (
+            "layouts/default.html",
+            "<html><body>{{ page.terms.categories.len() }}{{ page.terms.tags }}{{ content }}</body></html>\n",
+        ),
+        ("content/blog/a.md", &page("A", "tags: [x]\n", "A")),
+        ("content/blog/b.md", &page("B", "", "B")),
+    ]);
+    assert_eq!(missing(&tmp), vec![]);
+}

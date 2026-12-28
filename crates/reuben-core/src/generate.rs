@@ -519,6 +519,7 @@ impl Expansion<'_> {
             generator: None,
             paginate: None,
             pager: None,
+            terms: None,
         });
     }
 }

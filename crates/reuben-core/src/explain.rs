@@ -125,7 +125,15 @@ pub struct MadePage {
 const VALUE_WIDTH: usize = 60;
 
 /// `page.*` names Reuben always sets itself, over any front matter of the same name.
-const COMPUTED: [&str; 6] = ["url", "path", "slug", "collection", "collections", "toc"];
+const COMPUTED: [&str; 7] = [
+    "url",
+    "path",
+    "slug",
+    "collection",
+    "collections",
+    "toc",
+    "terms",
+];
 
 impl Site {
     /// `page` is a source path (`content/blog/x.md`), a path under `content/` (`blog/x.md`) or a URL (`/blog/x/`).
@@ -156,7 +164,9 @@ impl Site {
         let mut errors = self.errors_for(found, by_path);
         let mut entries = Vec::new();
 
-        match page::page_map(found, &self.config, &self.pre_block(found).toc) {
+        // The page as the build that writes it sees it: with drafts, when it is one.
+        let drafts = found.draft_excluded;
+        match page::page_map(found, &self.config, &self.pre_block(found).toc, drafts) {
             Ok(map) => self.page_entries(found, &map, &mut texts, &mut entries),
             Err(e) => errors.push(e),
         }
@@ -164,7 +174,6 @@ impl Site {
         self.data_entries(&mut entries);
 
         // The pages of the build that writes this one, as `render_into` takes them.
-        let drafts = found.draft_excluded;
         let built: Vec<&Page> = self
             .pages
             .iter()
@@ -183,6 +192,7 @@ impl Site {
                 collections::ItemsRead::None
             },
             collections::Built::default(),
+            drafts,
         );
         for (name, value) in &collections {
             let count = value

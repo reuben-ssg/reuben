@@ -58,6 +58,9 @@ struct PageNode {
     /// For one of a paginated file's pages, the hash of the `pager` it rendered with, which holds its items. `None`
     /// for any other page.
     pager: Option<PagerHash>,
+    /// The hash of the `page.terms` the page rendered with, which other pages and the term files decide; `None` on a
+    /// site with no taxonomies.
+    terms: Option<u64>,
 }
 
 /// What a rebuild did.
@@ -661,6 +664,7 @@ impl Incremental {
                 ids_now: false,
                 item_hash: None,
                 pager: None,
+                terms: None,
             };
             let key = page.key();
             let same = nodes
@@ -842,11 +846,14 @@ impl Incremental {
                     if page.generator.is_some() {
                         return (node, false, false);
                     }
+                    // A page's terms come from its own files, but their names and URLs from other pages, so a page
+                    // whose `page.terms` changed is one whose item may differ.
                     let own_changed = match node {
                         Some(node) => {
                             !own_files_are(site, page, &node.own)
                                 || node.draft_excluded != page.draft_excluded
                                 || node.own.iter().any(|f| changed(f))
+                                || node.terms != terms_hash(page, drafts)
                         }
                         None => true,
                     };
@@ -1067,6 +1074,7 @@ impl Incremental {
                         ids_now: d.ids_now,
                         item_hash,
                         pager: d.pager,
+                        terms: terms_hash(page, drafts),
                     };
                     (d.key, node, result, written)
                 })
@@ -1088,6 +1096,11 @@ fn staged_html(staged: &HashMap<PageKey, (PathBuf, u64)>) -> HashMap<&PageKey, O
             (key, html)
         })
         .collect()
+}
+
+/// The hash of `page.terms` on `page` in a build with or without `drafts`; `None` on a site with no taxonomies.
+fn terms_hash(page: &Page, drafts: bool) -> Option<u64> {
+    page.terms.as_ref().map(|t| t.hash(drafts))
 }
 
 /// A page's own files: its source, its sidecar if any, and the `_dir.toml` of every folder above it, which may or may

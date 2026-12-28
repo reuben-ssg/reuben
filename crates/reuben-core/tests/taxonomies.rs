@@ -1171,3 +1171,182 @@ fn term_pages_come_in_slug_order_not_name_order() {
         .collect();
     assert_eq!(made, ["cpp", "go", "guide", "rust", "web"]);
 }
+
+/// Each taxonomy a page's `page.terms` has, as `<name>=` and its terms, each `name|slug|url,`, then `;`.
+const SHOW_TERMS: &str = "terms={{ page.terms.keys().map(|k| k + \"=\" + page.terms[k].map(|t| t.name + \"|\" + t.slug + \"|\" + t.url + \",\").reduce(|s, x| s + x, \"\") + \";\") }}";
+
+/// [`term_pages`] with every page, term pages included, showing its `page.terms` as [`SHOW_TERMS`] does.
+fn showing_terms() -> TempDir {
+    let tmp = term_pages();
+    tmp.child("layouts/default.html")
+        .write_str(&format!("{SHOW_TERMS}\n{{{{ content }}}}"))
+        .unwrap();
+    tmp.child("layouts/tag.html")
+        .write_str(&format!(
+            "<h1>{{{{ page.title }}}}</h1><p>{{{{ item_key }}}}</p>{SHOW_TERMS}"
+        ))
+        .unwrap();
+    tmp
+}
+
+/// What [`SHOW_TERMS`] wrote on the page at `rel`.
+fn terms_on(tmp: &TempDir, rel: &str) -> String {
+    let html = output(tmp, rel).unwrap_or_else(|| panic!("no {rel}"));
+    let at = html.find("terms=").unwrap_or_else(|| panic!("{html}"));
+    html[at..].lines().next().unwrap().to_string()
+}
+
+const NO_TERMS: &str = "terms=categories=;tags=;";
+
+#[test]
+fn every_page_has_its_terms_with_their_urls_in_the_order_its_field_lists_them() {
+    let tmp = showing_terms();
+    for drafts in [false, true] {
+        built_with(&tmp, drafts);
+        // `rust` once, at its first place, named as most pages write it.
+        assert_eq!(
+            terms_on(&tmp, "blog/a/index.html"),
+            "terms=categories=Sour Things|sour-things|,;tags=Rust|rust|/tags/rust/,Web|web|/tags/web/,;"
+        );
+        assert_eq!(
+            terms_on(&tmp, "blog/b/index.html"),
+            "terms=categories=;tags=Rust|rust|/tags/rust/,C++|cpp|/tags/cpp/,;"
+        );
+        assert_eq!(
+            terms_on(&tmp, "guide/one/index.html"),
+            "terms=categories=;tags=guide|guide|/tags/guide/,;"
+        );
+        // Root pages, the tags index, and the term pages carry none, but have every taxonomy.
+        for rel in [
+            "index.html",
+            "about/index.html",
+            "tags/index.html",
+            "tags/rust/index.html",
+            "tags/cpp/index.html",
+        ] {
+            assert_eq!(terms_on(&tmp, rel), NO_TERMS, "{rel}");
+        }
+    }
+    // A draft lists its terms as any page does, in the one build that has it.
+    assert_eq!(
+        terms_on(&tmp, "blog/c/index.html"),
+        "terms=categories=;tags=Rust|rust|/tags/rust/,Go|go|/tags/go/,;"
+    );
+}
+
+#[test]
+fn every_numbered_page_has_every_taxonomy_and_no_terms() {
+    let tmp = showing_terms();
+    tmp.child("content/blog/all.md")
+        .write_str(
+            "---\ntitle: All\ntags: [Rust]\npaginate: {from: taxonomies.tags, size: 2}\n---\nall\n",
+        )
+        .unwrap();
+    built_with(&tmp, false);
+    // Page 1 carries its file's terms, as it is the file's own page.
+    assert_eq!(
+        terms_on(&tmp, "blog/all/index.html"),
+        "terms=categories=;tags=Rust|rust|/tags/rust/,;"
+    );
+    assert_eq!(terms_on(&tmp, "blog/all/page/2/index.html"), NO_TERMS);
+}
+
+#[test]
+fn a_term_page_a_build_leaves_out_has_no_url_in_that_build() {
+    let tmp = showing_terms();
+    tmp.child("content/tags/term.md")
+        .write_str("---\ntitle: Tag\nlayout: tag\ndraft: true\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nterm\n")
+        .unwrap();
+    built_with(&tmp, false);
+    assert_eq!(
+        terms_on(&tmp, "blog/b/index.html"),
+        "terms=categories=;tags=Rust|rust|,C++|cpp|,;"
+    );
+    built_with(&tmp, true);
+    assert_eq!(
+        terms_on(&tmp, "blog/b/index.html"),
+        "terms=categories=;tags=Rust|rust|/tags/rust/,C++|cpp|/tags/cpp/,;"
+    );
+}
+
+#[test]
+fn without_a_term_file_every_url_is_empty_and_the_field_stays_as_written() {
+    let tmp = tagged();
+    tmp.child("layouts/default.html")
+        .write_str(
+            "urls={{ page.terms.tags.map(|t| \"(\" + t.url + \")\") }} tags={{ page.tags.len() }} {{ page.tags[0] }}\n{{ content }}",
+        )
+        .unwrap();
+    built_with(&tmp, false);
+    let a = output(&tmp, "blog/a/index.html").unwrap();
+    assert!(a.contains("urls=()() tags=3 Rust"), "{a}");
+    let one = output(&tmp, "guide/one/index.html").unwrap();
+    assert!(one.contains("urls=() tags=1 guide"), "{one}");
+}
+
+#[test]
+fn a_site_with_no_taxonomies_gives_every_page_an_empty_map() {
+    let tmp = site_of(&[
+        (
+            "content/index.md",
+            "---\ntitle: Home\ntags: [a]\n---\nhome\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ntags: [a]\n---\na\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nb\n"),
+        (
+            "content/blog/all.md",
+            "---\ntitle: All\npaginate: {from: collections.blog, size: 1}\n---\nall\n",
+        ),
+        (
+            "layouts/default.html",
+            "terms={{ type_of(page.terms) }} {{ page.terms.len() }} tags={{ page.tags }}\n{{ content }}",
+        ),
+    ]);
+    built_with(&tmp, false);
+    for rel in [
+        "index.html",
+        "blog/a/index.html",
+        "blog/all/index.html",
+        "blog/all/page/2/index.html",
+    ] {
+        let html = output(&tmp, rel).unwrap_or_else(|| panic!("no {rel}"));
+        assert!(html.contains("terms=map 0"), "{rel}: {html}");
+    }
+    let a = output(&tmp, "blog/a/index.html").unwrap();
+    assert!(a.contains("tags=a"), "{a}");
+}
+
+#[test]
+fn collection_items_carry_their_pages_terms() {
+    let tmp = term_pages();
+    tmp.child("content/blog/index.md")
+        .write_str("---\ntitle: Blog\n---\nlist={{ collections.blog.pages.map(|p| p.path + \":\" + p.terms.tags.map(|t| t.url + \",\").reduce(|s, x| s + x, \"\") + \";\") }}\n")
+        .unwrap();
+    built_with(&tmp, false);
+    let index = output(&tmp, "blog/index.html").unwrap();
+    assert!(
+        index.contains("blog/a.md:/tags/rust/,/tags/web/,;")
+            && index.contains("blog/b.md:/tags/rust/,/tags/cpp/,;")
+            && index.contains("blog/index.md:;"),
+        "{index}"
+    );
+}
+
+#[test]
+fn a_collections_where_sees_the_field_as_written_but_not_terms() {
+    let tmp = term_pages();
+    let config = std::fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
+    tmp.child("reuben.toml")
+        .write_str(&format!(
+            "{config}[collections.tagged]\nfolders = [\"blog\"]\nwhere = \"page.terms == () && page.tags != ()\"\n"
+        ))
+        .unwrap();
+    tmp.child("content/blog/index.md")
+        .write_str(
+            "---\ntitle: Blog\n---\ntagged={{ collections.tagged.pages.map(|p| p.title) }}\n",
+        )
+        .unwrap();
+    built_with(&tmp, false);
+    let index = output(&tmp, "blog/index.html").unwrap();
+    assert!(index.contains("tagged=AB"), "{index}");
+}

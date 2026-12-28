@@ -53,7 +53,7 @@ pub fn site_map(config: &Config) -> Result<Map, Error> {
 
 /// The fields every page's map has whatever its front matter: those [`page_map`] sets, and a collection item's
 /// `summary`.
-pub(crate) const COMPUTED_FIELDS: [&str; 13] = [
+pub(crate) const COMPUTED_FIELDS: [&str; 14] = [
     "collection",
     "collections",
     "date",
@@ -63,14 +63,32 @@ pub(crate) const COMPUTED_FIELDS: [&str; 13] = [
     "path",
     "slug",
     "summary",
+    "terms",
     "title",
     "toc",
     "url",
     "weight",
 ];
 
-/// `toc` is the page's table of contents before blocks run.
-pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result<Map, Error> {
+/// `toc` is the page's table of contents before blocks run, and `drafts` says whether the build has drafts, which
+/// decides the URLs in `terms`.
+pub(crate) fn page_map(
+    page: &Page,
+    config: &Config,
+    toc: &[TocEntry],
+    drafts: bool,
+) -> Result<Map, Error> {
+    let mut map = fields(page, config, toc)?;
+    let terms = match &page.terms {
+        Some(terms) => terms.value(drafts).clone(),
+        None => Map::new().into(),
+    };
+    map.insert("terms".into(), terms);
+    Ok(map)
+}
+
+/// [`page_map`] without `terms`.
+fn fields(page: &Page, config: &Config, toc: &[TocEntry]) -> Result<Map, Error> {
     let fm = &page.front_matter;
     let mut map = extra_map(page)?;
     map.insert("title".into(), fm.title.clone().into());
@@ -134,9 +152,10 @@ pub(crate) fn pager_hash(page: &Page, collections: &Map, drafts: bool) -> Option
 }
 
 /// The page as a collection's `where` sees it: as scripts see it, without `toc` and `collections`, which come from
-/// the body and from the collections `where` decides.
+/// the body and from the collections `where` decides, and without `terms`, whose URLs come from pages made after
+/// collections are decided.
 pub(crate) fn where_map(page: &Page, config: &Config) -> Result<Map, Error> {
-    let mut map = page_map(page, config, &[])?;
+    let mut map = fields(page, config, &[])?;
     map.remove("toc");
     map.remove("collections");
     Ok(map)
@@ -277,7 +296,7 @@ fn scope_with_toc(
     toc: &[TocEntry],
 ) -> Result<(Scope<'static>, usize), Vec<Error>> {
     let mut scope = Scope::new();
-    let mut map = page_map(page, config, toc).map_err(|e| vec![e])?;
+    let mut map = page_map(page, config, toc, scopes.drafts).map_err(|e| vec![e])?;
     if let Some(instance) = &page.instance {
         map.insert(
             "collection".into(),
