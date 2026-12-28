@@ -38,10 +38,12 @@ The error, such as "Cannot modify constant data", now says to copy the value fir
 ### Performance
 
 Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
-A page or include whose code reads a value again inside a method called on part of it, as in `data.posts.filter(|p| p.author == data.site.owner)`, renders twice, the second time with copies of its own.
 
 ### Fixed
 
+A closure in a block, sidecar, folder script, layout, include, data script or collection `where` that reads a value inside a method call on that value, as in `data.posts.filter(|p| p.author == data.site.owner)`, no longer fails with "Data race detected", as it did since at least 0.6.0.
+A page, include or script using one may render with its own copies of the values it reads.
+A closure that reads a local the method call is made on, as in `let d = data; d.posts.filter(|p| d.owner == p.author)`, still fails, and the error now says to copy what the closure reads into its own variable first.
 What an include adds to `site` or `data` no longer reaches the includes rendered after it, since adding a key to them is now an error.
 An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
 A `private` function of a module, sidecar or folder script no longer becomes callable, or visible to `is_def_fn`, from a later script or a block that called the public function using it, and a function of one script no longer runs a later script's function of the same name instead of its own.
