@@ -11,6 +11,8 @@ mod include_args;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
+pub(crate) mod retry;
+pub(crate) mod shared_data;
 mod sidecar;
 
 pub use error::{Frame, ScriptError};
@@ -18,6 +20,7 @@ use error::{file_span, in_file, parse_message, runtime_error, script_message};
 pub(crate) use imports::{IMPORTS_VAR, MODULES_VAR, push_modules};
 use imports::{carried_imports, carry_imports, imports_for, own_imports};
 pub(crate) use lookup::{Roots, list_rhai_tree};
+pub use shared_data::PageData;
 pub(crate) use sidecar::SIDECAR_FNS_VAR;
 use sidecar::SidecarFns;
 
@@ -151,7 +154,8 @@ thread_local! {
     /// How many characters of imports `eval_block` put before the block's first line.
     static CURRENT_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
-    static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Each with whether a render given up on keeps it, as an include's that rendered for the first time.
+    static ASSET_MISSES: std::cell::RefCell<Vec<(RecordedMiss, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The page whose block `eval_block` is running, which an include that fails records as a caller.
     static CURRENT_PAGE: std::cell::RefCell<Option<std::rc::Rc<Path>>> = const { std::cell::RefCell::new(None) };
     /// Whether the last block `eval_block` ran failed only because an include it called failed.
@@ -194,6 +198,11 @@ pub(crate) fn failed_on_include() -> bool {
 }
 
 pub use include::IncludeStats;
+#[cfg(feature = "race-hook")]
+#[doc(hidden)]
+pub use retry::set_race_hook;
+#[doc(hidden)]
+pub use retry::{RaceCounts, race_counts};
 
 /// Makes `file`, with its code starting at `start` after `prefix` characters of imports, what positions in errors,
 /// `print` and `asset()` misses are reported against.
@@ -285,17 +294,21 @@ fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, mis
         }
     };
     ASSET_MISSES.with(|m| {
-        m.borrow_mut().push(RecordedMiss {
+        let recorded = RecordedMiss {
             miss,
             file,
             location,
-        });
+        };
+        m.borrow_mut().push((recorded, false));
     });
 }
 
 /// The `asset()` misses since the last call, in call order. Drains this thread's list.
 pub fn take_asset_misses() -> Vec<RecordedMiss> {
-    ASSET_MISSES.with(|m| std::mem::take(&mut *m.borrow_mut()))
+    ASSET_MISSES.with(|m| {
+        let misses = std::mem::take(&mut *m.borrow_mut());
+        misses.into_iter().map(|(miss, _)| miss).collect()
+    })
 }
 
 /// Runs `f` with `ctx` as this thread's link context, then restores the previous one.
@@ -354,6 +367,11 @@ impl ScriptEngine {
         engine.set_module_resolver(modules.clone());
         let includes = Arc::new(include::IncludeRegistry::new(roots, modules.clone()));
         include::register(&mut engine, includes.clone());
+        #[cfg(feature = "race-hook")]
+        retry::register_race_hook(&mut engine);
+        // Only a render running again after a data race resolves a variable itself.
+        engine.on_var(|name, _, ctx| Ok(retry::resolve(name, &ctx)));
+        // Written as the code runs, so a render that runs again after a data race writes its lines a second time.
         engine.on_print(|text| {
             CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
         });
@@ -580,19 +598,21 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(file_str);
+        let names = retry::RaceNames::of(&block.source, &ast);
         let merged = sidecar_fns.as_ref().and_then(|fns| fns.ast.as_ref());
         if let Some(fns_ast) = merged {
             // The block's own functions win over the sidecar's of the same name and arity.
             ast = fns_ast.merge(&ast);
         }
+        let before = scope.len();
         let result = modules::failing_on_failed_modules(|| {
-            let result = match block.kind {
+            let result = retry::guarded_in_page(&names, scope, |scope| match block.kind {
                 BlockKind::Setup => self.engine.run_ast_with_scope(scope, &ast).map(|()| None),
                 BlockKind::Output => self
                     .engine
                     .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
                     .map(Some),
-            };
+            });
             match result {
                 Ok(None) => Ok(Output::Nothing),
                 Ok(Some(value)) => to_output(value, escape).map_err(|message| ScriptError {
@@ -604,7 +624,7 @@ impl ScriptEngine {
                 Err(e) => {
                     FAILED_ON_INCLUDE.with(|f| f.set(include::is_include_failure(&e)));
                     let hint = self.missing_hint(&e, &source, scope, Some(page));
-                    let mut err = runtime_error(*e, map_pos);
+                    let mut err = runtime_error(*e, map_pos, Some(&source));
                     if let Some(hint) = hint {
                         err.message = hint;
                     }
@@ -616,6 +636,8 @@ impl ScriptEngine {
                 }
             }
         });
+        // A render with copies gives what the block declared copies too, so a later block's closure can read one.
+        retry::copy_constants(scope, before);
         // A block that failed still carries its imports, so one failure doesn't cascade into the later blocks.
         let own = own_imports(&ast, prefix, &self.modules, file);
         if !own.is_empty() {
@@ -635,15 +657,19 @@ impl ScriptEngine {
         scope: &mut rhai::Scope<'static>,
         path: &Path,
     ) -> Result<rhai::Dynamic, ScriptError> {
-        let ast = self.compile_file(path)?;
+        let (ast, src) = self.compile_file(path)?;
+        let flagged = retry::can_race(&src, &ast);
         modules::failing_on_failed_modules(|| {
-            self.engine
-                .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
-                .map_err(|e| runtime_error(*e, file_span))
+            retry::guarded(flagged, scope, |scope| {
+                self.engine
+                    .eval_ast_with_scope::<rhai::Dynamic>(scope, &ast)
+                    .map_err(|e| runtime_error(*e, file_span, Some(&src)))
+            })
         })
     }
 
-    fn compile_file(&self, path: &Path) -> Result<rhai::AST, ScriptError> {
+    /// The file's syntax tree, with its source.
+    fn compile_file(&self, path: &Path) -> Result<(rhai::AST, String), ScriptError> {
         let path_str = path.display().to_string();
         set_position(&path_str, Span { line: 1, column: 1 }, 0);
         let plain = |message: String, pos: rhai::Position| ScriptError {
@@ -659,7 +685,7 @@ impl ScriptEngine {
             .compile(&src)
             .map_err(|e| plain(parse_message(&e), e.position()))?;
         ast.set_source(path_str);
-        Ok(ast)
+        Ok((ast, src))
     }
 }
 

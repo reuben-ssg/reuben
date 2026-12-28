@@ -1944,6 +1944,7 @@ dependencies = [
  "pulldown-latex",
  "rayon",
  "reuben-a11y",
+ "reuben-core",
  "rhai",
  "serde",
  "serde-saphyr",
@@ -1960,9 +1961,9 @@ dependencies = [
 
 [[package]]
 name = "rhai"
-version = "1.27.0"
+version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3925b784c0bee6542637e425ed7511a63257bf11b7ecf51ffd845e2d24d9163"
+checksum = "3aa4688994398e7e4728b71be5b0f419b0e98c44fcf62316968268047cc8156d"
 dependencies = [
  "ahash 0.8.12",
  "bitflags 2.13.2",

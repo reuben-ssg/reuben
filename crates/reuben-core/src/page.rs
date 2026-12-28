@@ -18,8 +18,8 @@ use crate::headings::{self, TocEntry};
 use crate::links::{self, AnchorRequest, PageIndex};
 use crate::markdown;
 use crate::math;
-use crate::script::ScriptEngine;
-use crate::site::{Page, PageKind};
+use crate::script::{PageData, ScriptEngine};
+use crate::site::{InstanceItem, Page, PageKind};
 use crate::splice::{self, Output};
 use crate::template::Escape;
 
@@ -86,10 +86,12 @@ pub(crate) fn page_map(page: &Page, config: &Config, toc: &[TocEntry]) -> Result
         .join("/");
     map.insert("path".into(), path.into());
     map.insert("slug".into(), page.slug.clone().into());
-    map.insert(
-        "collection".into(),
-        collections::public_name(&page.rel, config).into(),
-    );
+    // A draft is in a build only with drafts. A page that isn't one may be in either, so its scope sets the build's.
+    let collection = match &page.instance {
+        Some(instance) => instance.collection(page.draft_excluded).into(),
+        None => collections::public_name(&page.rel, config),
+    };
+    map.insert("collection".into(), collection.into());
     let names: rhai::Array = page
         .memberships
         .names
@@ -119,7 +121,7 @@ pub(crate) fn extra_map(page: &Page) -> Result<Map, Error> {
         )
     };
     let mut map = Map::new();
-    for (key, value) in &page.front_matter.extra {
+    for (key, value) in page.front_matter.extra.iter() {
         map.insert(key.as_str().into(), to_dynamic(value).map_err(fail)?);
     }
     Ok(map)
@@ -204,9 +206,14 @@ fn opt<T: Clone + Send + Sync + 'static>(v: Option<T>) -> Dynamic {
 /// The site-wide scope variables every page and template sees.
 pub struct SiteScopes<'a> {
     pub site: &'a Map,
-    pub data: &'a Map,
+    pub data: PageData<'a>,
     pub collections: &'a Map,
     pub pages: &'a Arc<PageIndex>,
+    /// The collection items built for the render, which a page generated from a collection's member takes its
+    /// `item` from.
+    pub items: &'a collections::Built,
+    /// The render includes drafts.
+    pub drafts: bool,
 }
 
 /// The scope for a page or template: its constants, then the sidecar script's variables.
@@ -229,10 +236,31 @@ fn scope_with_toc(
     toc: &[TocEntry],
 ) -> Result<Scope<'static>, Vec<Error>> {
     let mut scope = Scope::new();
-    scope.push_constant("page", page_map(page, config, toc).map_err(|e| vec![e])?);
-    scope.push_constant("site", scopes.site.clone());
-    scope.push_constant("data", scopes.data.clone());
-    scope.push_constant("collections", scopes.collections.clone());
+    let mut map = page_map(page, config, toc).map_err(|e| vec![e])?;
+    if let Some(instance) = &page.instance {
+        map.insert(
+            "collection".into(),
+            instance.collection(scopes.drafts).into(),
+        );
+    }
+    // A page that renders again after a data race holds its own copies, which `retry` reads without a race.
+    let constant = |value: Dynamic| crate::script::retry::constant(value);
+    scope.push_constant("page", constant(map.into()));
+    scope.push_constant("site", constant(scopes.site.clone().into()));
+    scopes.data.push(&mut scope);
+    scope.push_constant("collections", constant(scopes.collections.clone().into()));
+    if let Some(instance) = &page.instance {
+        let item = match &instance.item {
+            InstanceItem::Data(value) => value.clone(),
+            // A member whose item can't be built is reported on its own account.
+            InstanceItem::Member(source) => scopes
+                .items
+                .item(source)
+                .map_or(Dynamic::UNIT, |map| map.clone().into()),
+        };
+        scope.push_constant("item", constant(item));
+        scope.push_constant("item_key", constant(instance.key.clone()));
+    }
     crate::script::push_modules(&mut scope, &page.modules);
 
     // Folder scripts run outermost first, then the sidecar, each in the scope the ones before it left.
@@ -241,16 +269,27 @@ fn scope_with_toc(
             .run_folder_script(&mut scope, script, &page.source)
             .map_err(|mut e| {
                 // Every page under the folder runs the script, so its errors merge into one listing them.
-                e.pages = vec![page.source.clone()];
-                vec![Error::new(script, ErrorKind::Script(e))]
+                e.pages = vec![page.key().owned()];
+                vec![Error::new(script, ErrorKind::Script(Box::new(e)))]
             })?;
     }
     if let Some(sidecar) = &page.sidecar {
         engine
             .run_file(&mut scope, sidecar, &page.source)
-            .map_err(|e| vec![Error::new(sidecar, ErrorKind::Script(e))])?;
+            .map_err(|mut e| {
+                generated_page_ran(&mut e, page);
+                vec![Error::new(sidecar, ErrorKind::Script(Box::new(e)))]
+            })?;
     }
     Ok(scope)
+}
+
+/// Names a generated page as the one that ran into `e`, so the same error from each of its source's pages merges into
+/// one listing them.
+fn generated_page_ran(e: &mut crate::script::ScriptError, page: &Page) {
+    if page.instance.is_some() {
+        e.pages = vec![page.key().owned()];
+    }
 }
 
 /// What `render_body` produces. `scope` is for the layout, which sees sidecar and setup variables. `outputs` are the
@@ -322,10 +361,11 @@ pub fn render_body(
     for block in &extracted.blocks {
         match engine.eval_block(&mut scope, block, &page.source, &page.source, Escape::Html) {
             Ok(out) => outputs.push(out),
-            Err(e) => {
+            Err(mut e) => {
                 failed = true;
                 if !crate::script::failed_on_include() {
-                    errors.push(Error::new(&page.source, ErrorKind::Script(e)));
+                    generated_page_ran(&mut e, page);
+                    errors.push(Error::new(&page.source, ErrorKind::Script(Box::new(e))));
                 }
                 outputs.push(Output::Nothing);
             }
@@ -359,7 +399,7 @@ pub fn render_body(
     if let Some(mut page_map) = scope.get_value::<Map>("page") {
         page_map.insert("toc".into(), headings::toc_array(&toc).into());
         let _ = scope.remove::<Map>("page");
-        scope.push_constant("page", page_map);
+        scope.push_constant("page", crate::script::retry::constant(page_map.into()));
     }
     Ok(RenderedBody {
         doc,

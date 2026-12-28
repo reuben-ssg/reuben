@@ -741,7 +741,10 @@ fn route_at(
         site.config.trailing_slash,
     ) {
         Ok(routed) => Ok(routed),
-        Err(RouteFailure::FrontMatter(e)) => Err(vec![e]),
+        Err(RouteFailure::FrontMatter(e, mut generate)) => {
+            generate.insert(0, *e);
+            Err(generate)
+        }
         Err(RouteFailure::Place(errors)) => Err(errors),
     }
 }

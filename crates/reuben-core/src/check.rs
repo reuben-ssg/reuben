@@ -12,12 +12,16 @@ use reuben_a11y::{
 
 use crate::doc::{Document, Fill, Node, NodeKind, Origin, Span};
 use crate::html;
+use crate::site::PageKeyRef;
 use crate::splice::{Markup, Output};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Finding {
     /// The page's source file.
     pub path: PathBuf,
+    /// The page's item, when it is one of several pages built from `path`; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<Box<Box<str>>>,
     /// The line in `path` the problem is traced to. `None` for HTML-pass findings, which have `built` instead; a
     /// missing anchor on a plain link has a location and no `built`.
     pub location: Option<Span>,
@@ -30,9 +34,29 @@ pub struct Finding {
     pub built: Option<(PathBuf, usize)>,
 }
 
-/// The order of [`sort`]: by path, then line and column (a finding with no location counts as line 0 and is ordered
-/// by its built line, which stands in for a location), then rule, message and include. Findings that differ only in
-/// whether a location of line 0, column 0 is there compare equal.
+impl Finding {
+    /// The page the finding is on.
+    pub fn page(&self) -> PageKeyRef<'_> {
+        PageKeyRef {
+            source: &self.path,
+            instance: self.item(),
+        }
+    }
+
+    /// [`Finding::instance`] as a string.
+    pub fn item(&self) -> Option<&str> {
+        self.instance.as_deref().map(|item| &**item)
+    }
+}
+
+/// `instance` as [`Finding::instance`] holds it.
+pub fn boxed_instance(instance: Option<&str>) -> Option<Box<Box<str>>> {
+    instance.map(|item| Box::new(item.into()))
+}
+
+/// The order of [`sort`]: by path and item, then line and column (a finding with no location counts as line 0 and is
+/// ordered by its built line, which stands in for a location), then rule, message and include. Findings that differ
+/// only in whether a location of line 0, column 0 is there compare equal.
 pub fn compare(a: &Finding, b: &Finding) -> std::cmp::Ordering {
     let place = |f: &Finding| f.location.map_or((0, 0), |s| (s.line, s.column));
     fn include(f: &Finding) -> Option<(&Path, usize)> {
@@ -40,6 +64,7 @@ pub fn compare(a: &Finding, b: &Finding) -> std::cmp::Ordering {
     }
     a.path
         .cmp(&b.path)
+        .then_with(|| a.instance.cmp(&b.instance))
         .then_with(|| place(a).cmp(&place(b)))
         .then_with(|| a.built.cmp(&b.built))
         .then_with(|| a.rule.cmp(&b.rule))
@@ -134,8 +159,13 @@ pub struct TreeReport {
     pub has_h1: bool,
 }
 
-/// Runs the tree-pass rules over a page's final body tree.
-pub fn tree_pass(source: &Path, rules: &RuleSet, doc: &Document, outputs: &[Output]) -> TreeReport {
+/// Runs the tree-pass rules over the final body tree of `page`.
+pub fn tree_pass(
+    page: PageKeyRef<'_>,
+    rules: &RuleSet,
+    doc: &Document,
+    outputs: &[Output],
+) -> TreeReport {
     let items = tree_items(doc, outputs);
     let has_h1 = items
         .iter()
@@ -158,7 +188,8 @@ pub fn tree_pass(source: &Path, rules: &RuleSet, doc: &Document, outputs: &[Outp
     let findings = check_tree(&items, rules)
         .into_iter()
         .map(|f| Finding {
-            path: source.to_path_buf(),
+            path: page.source.to_path_buf(),
+            instance: boxed_instance(page.instance),
             location: Some(f.at.span),
             rule: f.rule,
             message: f.message,
@@ -181,22 +212,23 @@ pub struct HtmlReport {
     pub ids: HashSet<String>,
 }
 
-/// Runs the HTML-pass rules over a page's finished HTML. `built` is the output file the HTML is written to.
+/// Runs the HTML-pass rules over the finished HTML of `page`. `built` is the output file the HTML is written to.
 pub fn html_pass(
-    source: &Path,
+    page: PageKeyRef<'_>,
     built: &Path,
     html: &str,
     rules: &RuleSet,
     reported_ids: &HashSet<String>,
 ) -> HtmlReport {
     #[cfg(test)]
-    HTML_SCANS.lock().unwrap().push(source.to_path_buf());
+    HTML_SCANS.lock().unwrap().push(page.source.to_path_buf());
     let report = check_page(html, rules, reported_ids);
     let findings = report
         .findings
         .into_iter()
         .map(|f| Finding {
-            path: source.to_path_buf(),
+            path: page.source.to_path_buf(),
+            instance: boxed_instance(page.instance),
             location: None,
             rule: f.rule,
             message: f.message,
@@ -241,11 +273,11 @@ pub fn base_path(base_url: &str) -> String {
     out
 }
 
-/// A `link-target` finding for each of a page's links that no built file answers.
+/// A `link-target` finding for each of the links of `page` that no built file answers.
 /// `page_url` is the page's URL without the base path; `built_exists` says whether an output file exists, and
 /// `redirected` gives the URL of the page an output file redirects to, which a link should name instead.
 pub fn unbuilt_links<'r>(
-    source: &Path,
+    page: PageKeyRef<'_>,
     built: &Path,
     page_url: &str,
     base_path: &str,
@@ -289,7 +321,8 @@ pub fn unbuilt_links<'r>(
                 }
             };
             Some(Finding {
-                path: source.to_path_buf(),
+                path: page.source.to_path_buf(),
+                instance: boxed_instance(page.instance),
                 location: None,
                 rule: Rule::LinkTarget,
                 message,
@@ -789,7 +822,10 @@ mod tests {
         ];
         let built = ["2019/hello.html", "blog/hello/index.html", "index.html"];
         let found = unbuilt_links(
-            Path::new("content/index.md"),
+            PageKeyRef {
+                source: Path::new("content/index.md"),
+                instance: None,
+            },
             Path::new("index.html"),
             "/",
             "/",
@@ -836,6 +872,7 @@ mod tests {
             let findings: Vec<Finding> = (0..len)
                 .map(|_| Finding {
                     path: ["a.md", "b.md", "a/b.md"][next(3)].into(),
+                    instance: None,
                     location: match next(4) {
                         0 => None,
                         1 => Some(Span { line: 0, column: 0 }),
@@ -872,6 +909,7 @@ mod tests {
     fn sort_orders_and_drops_repeats() {
         let finding = |path: &str, line: usize, message: &str| Finding {
             path: path.into(),
+            instance: None,
             location: Some(Span { line, column: 1 }),
             rule: Rule::LinkText,
             message: message.into(),
@@ -904,5 +942,48 @@ mod tests {
                 ("b.md", Some(1))
             ]
         );
+    }
+
+    /// One problem on every page built from a source is a finding on each page, kept next to the others of its page.
+    #[test]
+    fn sort_keeps_findings_that_differ_only_by_instance() {
+        let finding = |instance: Option<&str>, line: usize| Finding {
+            path: "m.md".into(),
+            instance: boxed_instance(instance),
+            location: Some(Span { line, column: 1 }),
+            rule: Rule::LinkText,
+            message: "x".into(),
+            include: None,
+            built: None,
+        };
+        let mut all = vec![
+            finding(Some("b"), 1),
+            finding(Some("a"), 2),
+            finding(None, 3),
+            finding(Some("a"), 1),
+            finding(Some("b"), 1),
+        ];
+        sort(&mut all);
+        let order: Vec<_> = all
+            .iter()
+            .map(|f| (f.item(), f.location.map(|s| s.line)))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (None, Some(3)),
+                (Some("a"), Some(1)),
+                (Some("a"), Some(2)),
+                (Some("b"), Some(1))
+            ]
+        );
+    }
+
+    /// A build keeps a finding for every problem on every page, and `serve` keeps them between rebuilds, so a page
+    /// that isn't one of several pages built from its source pays a pointer for the item, not the item. The other
+    /// fields take 137 bytes, which round up to 144; the pointer makes 145, which round up to 152.
+    #[test]
+    fn a_finding_holds_its_item_behind_one_pointer() {
+        assert_eq!(std::mem::size_of::<Finding>(), 152);
     }
 }

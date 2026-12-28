@@ -240,6 +240,23 @@ impl Pattern {
             .any(|p| matches!(p, Part::Token(Token::Year | Token::Month | Token::Day)))
     }
 
+    /// Whether the pattern reads a value that can differ between the items of a `generate` source: the slug, the
+    /// title or the date.
+    pub(crate) fn reads_item(&self) -> bool {
+        self.parts.iter().any(|p| {
+            matches!(
+                p,
+                Part::Token(Token::Slug | Token::Title | Token::Year | Token::Month | Token::Day)
+            )
+        })
+    }
+
+    pub(crate) fn uses_categories(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Token(Token::Categories)))
+    }
+
     /// Whether the pattern is one exact address, with no `:token`.
     pub(crate) fn is_exact(&self) -> bool {
         self.parts.iter().all(|p| matches!(p, Part::Literal(_)))

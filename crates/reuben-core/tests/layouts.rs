@@ -257,9 +257,16 @@ fn an_unreadable_layout_is_reported_once_for_every_page() {
     );
 }
 
-fn script_pages(error: &reuben_core::error::Error) -> &[std::path::PathBuf] {
+fn script_pages(error: &reuben_core::error::Error) -> Vec<std::path::PathBuf> {
     match &error.kind {
-        ErrorKind::Script(e) => &e.pages,
+        ErrorKind::Script(e) => e
+            .pages
+            .iter()
+            .map(|p| {
+                assert_eq!(p.instance, None, "{p:?}");
+                p.source.clone()
+            })
+            .collect(),
         other => panic!("{other:?}"),
     }
 }
@@ -313,6 +320,6 @@ fn different_messages_at_one_layout_line_stay_separate() {
     ]);
     let errors = build(tmp.path()).unwrap_err();
     assert_eq!(errors.len(), 2, "{errors:?}");
-    assert!(ends_with_all(script_pages(&errors[0]), &["content/a.md"]));
-    assert!(ends_with_all(script_pages(&errors[1]), &["content/b.md"]));
+    assert!(ends_with_all(&script_pages(&errors[0]), &["content/a.md"]));
+    assert!(ends_with_all(&script_pages(&errors[1]), &["content/b.md"]));
 }

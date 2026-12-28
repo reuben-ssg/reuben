@@ -309,6 +309,7 @@ fn two_pages_redirecting_one_address_is_one_error_naming_both() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectConflict { from, others },
         },
     ] = errors.as_slice()
@@ -318,8 +319,8 @@ fn two_pages_redirecting_one_address_is_one_error_naming_both() {
     assert!(path.ends_with("content/a.md"), "{path:?}");
     assert_eq!(from, "/same/");
     assert_eq!(others.len(), 2, "{others:?}");
-    assert!(others[0].ends_with("content/b.md"), "{others:?}");
-    assert!(others[1].ends_with("content/c.md"), "{others:?}");
+    assert!(others[0].source.ends_with("content/b.md"), "{others:?}");
+    assert!(others[1].source.ends_with("content/c.md"), "{others:?}");
 }
 
 #[test]
@@ -354,7 +355,7 @@ fn an_alias_onto_a_real_output_is_an_error_naming_both() {
     let named: Vec<(&str, &Path)> = on_a
         .iter()
         .map(|k| match k {
-            ErrorKind::RedirectOverPage { from, page } => (from.as_str(), page.as_path()),
+            ErrorKind::RedirectOverPage { from, page } => (from.as_str(), page.source.as_path()),
             other => panic!("expected RedirectOverPage, got {other:?}"),
         })
         .collect();
@@ -385,6 +386,7 @@ fn prev_address_onto_another_page_is_one_error_naming_both() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverPage { from, page },
         },
     ] = errors.as_slice()
@@ -393,7 +395,7 @@ fn prev_address_onto_another_page_is_one_error_naming_both() {
     };
     assert!(path.ends_with("content/blog/about.md"), "{path:?}");
     assert_eq!(from, "/about/");
-    assert!(page.ends_with("content/about.md"), "{page:?}");
+    assert!(page.source.ends_with("content/about.md"), "{page:?}");
 }
 
 #[test]
@@ -454,6 +456,7 @@ fn a_redirect_file_that_is_another_redirects_folder_is_one_error_naming_both() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectFolderConflict { from, inside },
         },
     ] = errors.as_slice()
@@ -463,7 +466,7 @@ fn a_redirect_file_that_is_another_redirects_folder_is_one_error_naming_both() {
     assert!(path.ends_with("content/a.md"), "{path:?}");
     assert_eq!(from, "/a.html");
     assert_eq!(inside.len(), 1, "{inside:?}");
-    assert!(inside[0].ends_with("content/b.md"), "{inside:?}");
+    assert!(inside[0].source.ends_with("content/b.md"), "{inside:?}");
     let message = errors[0].to_string();
     assert!(
         message.contains("inside a folder of that name"),
@@ -831,6 +834,7 @@ fn an_alias_of_its_own_other_form_still_clashes() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverPage { from, page },
         },
     ] = errors.as_slice()
@@ -839,7 +843,7 @@ fn an_alias_of_its_own_other_form_still_clashes() {
     };
     assert!(path.ends_with("content/about.md"), "{path:?}");
     assert_eq!(from, "/about");
-    assert!(page.ends_with("content/b.md"), "{page:?}");
+    assert!(page.source.ends_with("content/b.md"), "{page:?}");
 
     // Another page redirects from it.
     let tmp = site_of(&[
@@ -850,6 +854,7 @@ fn an_alias_of_its_own_other_form_still_clashes() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectConflict { from, others },
         },
     ] = errors.as_slice()
@@ -859,7 +864,7 @@ fn an_alias_of_its_own_other_form_still_clashes() {
     assert!(path.ends_with("content/about.md"), "{path:?}");
     assert_eq!(from, "/about");
     assert_eq!(others.len(), 1, "{others:?}");
-    assert!(others[0].ends_with("content/c.md"), "{others:?}");
+    assert!(others[0].source.ends_with("content/c.md"), "{others:?}");
 }
 
 #[test]
@@ -872,6 +877,7 @@ fn spellings_of_one_file_from_two_pages_conflict() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectConflict { others, .. },
         },
     ] = errors.as_slice()
@@ -879,7 +885,7 @@ fn spellings_of_one_file_from_two_pages_conflict() {
         panic!("expected one RedirectConflict, got {errors:?}");
     };
     assert!(path.ends_with("content/a.md"), "{path:?}");
-    assert!(others[0].ends_with("content/b.md"), "{others:?}");
+    assert!(others[0].source.ends_with("content/b.md"), "{others:?}");
 }
 
 #[test]
@@ -895,6 +901,7 @@ fn spellings_of_one_file_over_a_page_are_one_error() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverPage { from, page },
         },
     ] = errors.as_slice()
@@ -903,7 +910,7 @@ fn spellings_of_one_file_over_a_page_are_one_error() {
     };
     assert!(path.ends_with("content/c.md"), "{path:?}");
     assert_eq!(from, "/X");
-    assert!(page.ends_with("content/x.md"), "{page:?}");
+    assert!(page.source.ends_with("content/x.md"), "{page:?}");
 }
 
 #[test]
@@ -920,6 +927,7 @@ fn a_redirect_folder_clash_names_every_page_inside_once() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectFolderConflict { inside, .. },
         },
     ] = errors.as_slice()
@@ -974,7 +982,7 @@ fn over_page(errors: &[Error]) -> Vec<(&str, &Path, &Path)> {
         .iter()
         .map(|e| match &e.kind {
             ErrorKind::RedirectOverPage { from, page } => {
-                (from.as_str(), e.path.as_path(), page.as_path())
+                (from.as_str(), e.path.as_path(), page.source.as_path())
             }
             other => panic!("expected RedirectOverPage, got {other:?}"),
         })
@@ -1041,6 +1049,7 @@ fn a_folder_clash_names_the_page_that_writes_the_file() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectFolderConflict { from, .. },
         },
     ] = folder[..]
@@ -1164,6 +1173,7 @@ fn an_alias_of_another_pages_other_form_is_an_error() {
         let [
             Error {
                 path,
+                instance: None,
                 kind: ErrorKind::RedirectOverOtherForm { from: f, page },
             },
         ] = errors.as_slice()
@@ -1172,7 +1182,7 @@ fn an_alias_of_another_pages_other_form_is_an_error() {
         };
         assert!(path.ends_with("content/c.md"), "{path:?}");
         assert_eq!(f, from);
-        assert!(page.ends_with(owner), "{page:?}");
+        assert!(page.source.ends_with(owner), "{page:?}");
         let message = errors[0].to_string();
         assert!(message.contains("hosts send it there"), "{message}");
     }
@@ -1204,6 +1214,7 @@ fn an_alias_of_a_static_index_files_other_form_is_an_error() {
     let [
         Error {
             path,
+            instance: None,
             kind: ErrorKind::RedirectOverOtherForm { from, page },
         },
     ] = errors.as_slice()
@@ -1212,7 +1223,7 @@ fn an_alias_of_a_static_index_files_other_form_is_an_error() {
     };
     assert!(path.ends_with("content/c.md"), "{path:?}");
     assert_eq!(from, "/docs");
-    assert!(page.ends_with("static/docs/index.html"), "{page:?}");
+    assert!(page.source.ends_with("static/docs/index.html"), "{page:?}");
     // Near-misses: the folder's own address, and a static file that isn't a folder's index.
     let tmp = site_of(&[
         ("static/docs/index.html", "<p>docs</p>"),
@@ -1223,4 +1234,39 @@ fn an_alias_of_a_static_index_files_other_form_is_an_error() {
         ),
     ]);
     build(&tmp).unwrap();
+}
+
+#[test]
+fn an_alias_of_a_generated_pages_address_is_the_clash_error_naming_its_item() {
+    let tmp = site_of(&[
+        ("data/team.toml", "[alice]\n\n[bob]\n"),
+        (
+            "content/team/member.md",
+            &fm("generate:\n  from: data.team\n  address: /team/:slug/", "m"),
+        ),
+        (
+            "content/about.md",
+            &fm("aliases: [/team/bob/, /team/bob]", "a"),
+        ),
+    ]);
+    let errors = build(&tmp).unwrap_err();
+    let shown: Vec<String> = errors
+        .iter()
+        .map(|e| {
+            let path = e.path.strip_prefix(tmp.path()).unwrap().display();
+            let kind = e
+                .kind
+                .to_string()
+                .replace(&*tmp.path().to_string_lossy(), "");
+            format!("{path}: {kind}")
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "content/about.md: redirects from `/team/bob/`, but /content/team/member.md (item \"bob\") builds to that file or to a folder clashing with it",
+            "content/about.md: redirects from `/team/bob`, but /content/team/member.md (item \"bob\") is at its other form, and hosts send it there",
+        ],
+        "{errors:#?}"
+    );
 }

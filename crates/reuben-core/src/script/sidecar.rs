@@ -40,12 +40,12 @@ impl ScriptEngine {
         self.engine.compile(&src).map(|_| ()).map_err(|e| {
             Error::new(
                 path,
-                ErrorKind::Script(ScriptError {
+                ErrorKind::Script(Box::new(ScriptError {
                     message: parse_message(&e),
                     location: in_file(Span { line: 1, column: 1 }, 0, e.position()),
                     stack: Vec::new(),
                     pages: Vec::new(),
-                }),
+                })),
             )
         })
     }
@@ -112,6 +112,7 @@ impl ScriptEngine {
             pages: Vec::new(),
         })?;
         ast.set_source(path_str);
+        let names = retry::RaceNames::of(&src, &ast);
         // The script can call the functions of the ones before it; its own of the same name and arity win.
         let run = match &prev {
             Some(prev) => std::borrow::Cow::Owned(prev.merge(&ast)),
@@ -119,9 +120,12 @@ impl ScriptEngine {
         };
         let before = scope.len();
         modules::failing_on_failed_modules(|| {
-            self.engine.run_ast_with_scope(scope, &run).map_err(|e| {
+            let run = retry::guarded_in_page(&names, scope, |scope| {
+                self.engine.run_ast_with_scope(scope, &run)
+            });
+            run.map_err(|e| {
                 let hint = self.missing_hint(&e, &source, scope, (!folder_script).then_some(page));
-                let mut err = runtime_error(*e, map_pos);
+                let mut err = runtime_error(*e, map_pos, Some(&source));
                 if let Some(hint) = hint {
                     err.message = hint;
                 }
@@ -140,6 +144,8 @@ impl ScriptEngine {
             0
         };
         let own = self.encapsulate(&ast, prev.as_deref(), scope, added, &carried, path)?;
+        // A render with copies gives what the script declared copies too, so a block's closure can read one.
+        retry::copy_constants(scope, before);
         let fns = match (prev, own) {
             (Some(prev), Some(own)) => Some(std::sync::Arc::new(prev.merge(&own))),
             (prev, own) => prev.or(own.map(std::sync::Arc::new)),
@@ -183,7 +189,7 @@ impl ScriptEngine {
         }
         let mut consts = rhai::Scope::new();
         let mut text = carried.to_string();
-        for (name, is_constant, value) in scope.iter_raw().take(added) {
+        for (name, is_constant, value) in scope.iter_raw().skip(scope.len() - added) {
             if is_constant {
                 text.push_str(&format!("const {name} = {name};\n"));
                 consts.push_constant(name.to_string(), value.clone());
@@ -207,7 +213,7 @@ impl ScriptEngine {
         };
         let module = modules::failing_on_failed_modules(|| {
             rhai::Module::eval_ast_as_new(consts, stub, &self.engine)
-                .map_err(|e| runtime_error(*e, |_| None))
+                .map_err(|e| runtime_error(*e, |_| None, None))
         })?;
         let mut fns = rhai::AST::new_from_module(module);
         // A sidecar function never replaces a built-in helper: Rhai prefers a script function to a native one of the

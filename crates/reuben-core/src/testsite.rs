@@ -14,6 +14,9 @@ pub struct Features {
     pub modules: bool,
     /// How many pages, from the first, call one shared include with the same arguments.
     pub include_pages: usize,
+    /// How many items `data/people.toml` lists, each made into a page by the one `generate` file, on top of the plain
+    /// pages; without any, neither file is written.
+    pub generated: usize,
 }
 
 impl Default for Features {
@@ -21,6 +24,7 @@ impl Default for Features {
         Self {
             modules: true,
             include_pages: 0,
+            generated: 0,
         }
     }
 }
@@ -112,12 +116,35 @@ pub fn generate_with(dir: &Path, pages: usize, features: Features) -> io::Result
         .unwrap();
         write(&format!("content/{name}/p{i:05}.md"), &body)?;
     }
+    if features.generated > 0 {
+        let mut people = String::new();
+        for i in 0..features.generated {
+            write!(
+                people,
+                "[p{i:05}]\nname = \"Person {i}\"\nrole = \"Desk {i}\"\n\n"
+            )
+            .unwrap();
+        }
+        write("data/people.toml", &people)?;
+        write(
+            "layouts/person.html",
+            "<!doctype html>\n<html><body><main><h1>{{ item.name }}</h1><p>{{ item.role }}</p>{{ content }}</main></body></html>\n",
+        )?;
+        write(
+            "content/people.md",
+            "---\ntitle: People\nlayout: person.html\ngenerate:\n  from: data.people\n  address: /people/:slug/\n  title: name\n---\nOne of the *team*.\n",
+        )?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::time::{Duration, SystemTime};
+
     use super::*;
+    use crate::incremental::Incremental;
     use crate::output::OutputFile;
     use crate::site::{RenderOptions, Site};
     use assert_fs::TempDir;
@@ -180,6 +207,7 @@ mod tests {
         let features = Features {
             modules: false,
             include_pages: 3,
+            generated: 0,
         };
         generate_with(tmp.path(), 8, features).unwrap();
         assert!(!tmp.path().join("modules").exists());
@@ -197,5 +225,75 @@ mod tests {
         let without = text(&output, "refs/p00003/index.html");
         assert!(!without.contains("Tip:"), "{without}");
         assert_eq!(site.engine.include_stats().renders, 1);
+    }
+
+    #[test]
+    fn generated_items_add_a_page_each() {
+        let tmp = TempDir::new().unwrap();
+        let features = Features {
+            generated: 3,
+            ..Features::default()
+        };
+        generate_with(tmp.path(), 4, features).unwrap();
+        let site = Site::load(tmp.path()).unwrap();
+        let (output, report) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .unwrap();
+        assert_eq!(report.pages_written, 4 + 3);
+        for i in 0..3 {
+            let page = text(&output, &format!("people/p{i:05}/index.html"));
+            assert!(page.contains(&format!("<h1>Person {i}</h1>")), "{page}");
+            assert!(page.contains(&format!("Desk {i}")), "{page}");
+        }
+    }
+
+    #[test]
+    fn no_generated_items_writes_no_generator() {
+        let tmp = TempDir::new().unwrap();
+        generate(tmp.path(), 4).unwrap();
+        for rel in [
+            "data/people.toml",
+            "content/people.md",
+            "layouts/person.html",
+        ] {
+            assert!(!tmp.path().join(rel).exists(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_generated_item_edit_renders_its_page_alone() {
+        let tmp = TempDir::new().unwrap();
+        let features = Features {
+            generated: 3,
+            ..Features::default()
+        };
+        generate_with(tmp.path(), 0, features).unwrap();
+        // Dated back, so no file counts as possibly saved again while the first rebuild read it.
+        let settle = |path: &Path| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            let time = SystemTime::now() - Duration::from_secs(10);
+            file.set_modified(time).unwrap();
+        };
+        for entry in walkdir::WalkDir::new(tmp.path()) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                settle(entry.path());
+            }
+        }
+        let options = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(tmp.path(), Default::default(), options);
+        assert_eq!(session.rebuild(&BTreeSet::new()).stats.rendered, 3);
+        let data = tmp.path().join("data/people.toml");
+        let text = fs::read_to_string(&data).unwrap();
+        fs::write(&data, text.replace("Desk 1", "Desk one")).unwrap();
+        settle(&data);
+        let rebuilt = session.rebuild(&BTreeSet::from([data]));
+        assert_eq!((rebuilt.stats.rendered, rebuilt.stats.reused), (1, 2));
     }
 }

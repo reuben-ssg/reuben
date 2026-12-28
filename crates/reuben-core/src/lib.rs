@@ -16,6 +16,7 @@ pub mod error;
 pub mod explain;
 pub(crate) mod fmedit;
 pub mod frontmatter;
+pub(crate) mod generate;
 pub mod headings;
 pub mod highlight;
 pub mod html;

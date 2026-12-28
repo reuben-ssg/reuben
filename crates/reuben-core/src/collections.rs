@@ -73,6 +73,8 @@ pub struct Def {
 pub(crate) struct Filter {
     src: String,
     ast: Arc<rhai::AST>,
+    /// Whether it can run into a data race, so it runs with copies of `page`.
+    can_race: bool,
     engine: Arc<rhai::Engine>,
     /// The config file that sets it, and the line of `where` in it.
     file: PathBuf,
@@ -122,6 +124,8 @@ pub(crate) fn filter_engine() -> rhai::Engine {
     });
     engine.set_strict_variables(true);
     engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    // A `where` that can run into a data race reads its own copies of `page`.
+    engine.on_var(|name, _, ctx| Ok(crate::script::retry::resolve(name, &ctx)));
     engine
 }
 
@@ -166,6 +170,7 @@ impl Filter {
             .map_err(|rhai::ParseError(kind, pos)| where_message(kind, pos))?;
         Ok(Filter {
             src: src.to_string(),
+            can_race: crate::script::retry::can_race(src, &ast),
             ast: Arc::new(ast),
             engine: engine.clone(),
             file,
@@ -178,13 +183,13 @@ impl Filter {
         #[cfg(test)]
         WHERE_EVALS.lock().unwrap().push(source.to_path_buf());
         let _ = source;
-        let value: Dynamic =
-            self.engine
-                .eval_ast_with_scope(scope, &self.ast)
-                .map_err(|mut e| {
-                    let pos = e.take_position();
-                    where_message(e, pos)
-                })?;
+        let value: Dynamic = crate::script::retry::guarded(self.can_race, scope, |scope| {
+            self.engine.eval_ast_with_scope(scope, &self.ast)
+        })
+        .map_err(|mut e| {
+            let pos = e.take_position();
+            where_message(e, pos)
+        })?;
         // Without the type, so pages that give different ones are one error.
         value
             .as_bool()
@@ -325,7 +330,7 @@ impl Defs {
                         message: format!("`where` of collection `{}`: {message}", def.key),
                         location: filter.location,
                         stack: Vec::new(),
-                        pages: vec![page.source.clone()],
+                        pages: vec![page.key().owned()],
                     },
                 )),
             }
@@ -591,6 +596,32 @@ pub fn public_name(rel: &Path, config: &Config) -> String {
     })
 }
 
+/// [`public_name`] for a page that is in no collection itself, such as one a `generate` file makes: `""` unless the
+/// collection of its top-level folder exists, because the config sets it up or a page is in it. The flag says it
+/// exists only through drafts, so only in a build with drafts.
+pub(crate) fn public_name_if_built(
+    rel: &Path,
+    pages: &[Page],
+    defs: &Defs,
+    config: &Config,
+) -> (String, bool) {
+    let Some(folder) = collection_of(rel) else {
+        return (String::new(), false);
+    };
+    let Some(def) = defs.iter().find(|def| def.key == folder) else {
+        return (String::new(), false);
+    };
+    let mut members = pages
+        .iter()
+        .filter(|p| p.memberships.keys.contains(&def.key));
+    let published = def.configured || members.clone().any(|p| !p.draft_excluded);
+    if published || members.next().is_some() {
+        (public_name(rel, config), !published)
+    } else {
+        (String::new(), false)
+    }
+}
+
 /// The default layout configured for the page's collection.
 pub fn layout_of<'a>(rel: &Path, config: &'a Config) -> Option<&'a str> {
     config
@@ -602,7 +633,9 @@ pub fn layout_of<'a>(rel: &Path, config: &'a Config) -> Option<&'a str> {
 
 /// Markdown pages and `.html` templates under `content/` are collection members; other templates are not.
 fn joins_collection(page: &Page) -> bool {
-    if page.from_static {
+    // A generator is a pattern for pages, not a page, and the pages it makes join nothing, so a collection never
+    // depends on data and a generator over one can't feed back into it.
+    if page.from_static || page.generator.is_some() || page.instance.is_some() {
         return false;
     }
     match page.kind {
@@ -614,6 +647,70 @@ fn joins_collection(page: &Page) -> bool {
 /// Whether `page` is an item of some collection, so other pages may read its summary and toc.
 pub(crate) fn is_member(page: &Page) -> bool {
     !page.memberships.keys.is_empty()
+}
+
+/// Which collections' items a render can read, and so builds: each member's item takes a parse of its own for its
+/// summary and toc.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ItemsRead {
+    /// No script names `collections`, and no page is made from a collection's members.
+    #[default]
+    None,
+    /// No script names `collections`, so only the pages made from a collection's members read items, each its own
+    /// member's: the items of these collections, by key.
+    Of(BTreeSet<String>),
+    /// A script names `collections`, so it can read any item.
+    All,
+}
+
+impl ItemsRead {
+    /// What a load reads: everything when a script names `collections`, else the collections the generators over
+    /// `pages` take their members from.
+    pub(crate) fn of_generators(named: bool, pages: &[Page], defs: &Defs) -> Self {
+        if named {
+            return ItemsRead::All;
+        }
+        let names: BTreeSet<&str> = pages
+            .iter()
+            .filter_map(|p| match &p.generator.as_deref()?.from {
+                crate::frontmatter::Source::Collection(name) => Some(&**name),
+                crate::frontmatter::Source::Data(_) => None,
+            })
+            .collect();
+        // A generator takes the first collection of its name, but members of a later one only gain an item.
+        let keys: BTreeSet<String> = defs
+            .iter()
+            .filter(|d| names.contains(d.name.as_str()))
+            .map(|d| d.key.clone())
+            .collect();
+        if keys.is_empty() {
+            ItemsRead::None
+        } else {
+            ItemsRead::Of(keys)
+        }
+    }
+
+    /// Whether any item is read.
+    pub(crate) fn any(&self) -> bool {
+        !matches!(self, ItemsRead::None)
+    }
+
+    /// Whether `page`'s item is read.
+    pub(crate) fn reads(&self, page: &Page) -> bool {
+        match self {
+            ItemsRead::None => false,
+            ItemsRead::Of(keys) => page.memberships.keys.iter().any(|k| keys.contains(k)),
+            ItemsRead::All => is_member(page),
+        }
+    }
+
+    /// The collections whose items are read, `None` for all of them.
+    fn only(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            ItemsRead::Of(keys) => Some(keys),
+            ItemsRead::None | ItemsRead::All => None,
+        }
+    }
 }
 
 /// The source of every page an item was built for, for tests that count them.
@@ -635,7 +732,12 @@ pub(crate) fn build_with(
     config: &Config,
     pre_block: bool,
 ) -> (Map, Vec<Error>) {
-    let (out, errors, _) = build_reusing(pages, defs, config, pre_block, Built::default());
+    let read = if pre_block {
+        ItemsRead::All
+    } else {
+        ItemsRead::None
+    };
+    let (out, errors, _) = build_reusing(pages, defs, config, &read, Built::default());
     (out, errors)
 }
 
@@ -643,11 +745,18 @@ pub(crate) fn build_with(
 /// inputs are unchanged instead of building it again: on a large site that reads `collections`, building them all
 /// is most of what a one-page rebuild allocates.
 #[derive(Default)]
-pub(crate) struct Built {
+pub struct Built {
     /// Each page's item, by source, with the print of what it was built from.
     items: HashMap<PathBuf, (u128, Map)>,
     /// Each collection, by key, with the print of its definition and its items.
     collections: HashMap<String, (u128, Dynamic)>,
+}
+
+impl Built {
+    /// The item built for the page at `source`, as its collections list it.
+    pub fn item(&self, source: &Path) -> Option<&Map> {
+        self.items.get(source).map(|(_, map)| map)
+    }
 }
 
 impl std::fmt::Debug for Built {
@@ -694,14 +803,19 @@ fn item_print(page: &Page, config: &Config, early: &PreBlock) -> u128 {
 }
 
 /// [`build_with`], taking from `prev` each item and each collection whose print is unchanged. The collections and
-/// items built come back for the next render; a page whose item can't be made is reported each time.
+/// items built come back for the next render; a page whose item can't be made is reported each time. Items carry
+/// their `toc` and `summary` unless `read` is [`ItemsRead::None`], and when it names the collections read, only
+/// theirs are built, the others reported as [`check`] reports them.
 pub(crate) fn build_reusing(
     pages: &[&Page],
     defs: &Defs,
     config: &Config,
-    pre_block: bool,
+    read: &ItemsRead,
     mut prev: Built,
 ) -> (Map, Vec<Error>, Built) {
+    let pre_block = read.any();
+    let only = read.only();
+    let mut skipped: Vec<&Page> = Vec::new();
     let math = config.markdown.math;
     let unread = PreBlock::default();
     let mut out = Map::new();
@@ -712,6 +826,16 @@ pub(crate) fn build_reusing(
     let mut seen: HashMap<&str, &Def> = HashMap::new();
     errors.extend(where_failures(pages));
     for (def, group) in groups(pages, defs) {
+        if only.is_some_and(|keys| !keys.contains(&def.key)) {
+            match seen.get(def.name.as_str()) {
+                Some(prev) => errors.extend(duplicate_name(prev, def)),
+                None => {
+                    seen.insert(def.name.as_str(), def);
+                }
+            }
+            skipped.extend(group);
+            continue;
+        }
         for page in &group {
             items.entry(page.source.as_path()).or_insert_with(|| {
                 let early = if pre_block {
@@ -780,6 +904,12 @@ pub(crate) fn build_reusing(
         next.collections
             .insert(def.key.clone(), (print, collection));
     }
+    let mut checked = std::collections::HashSet::new();
+    for page in skipped {
+        if !items.contains_key(page.source.as_path()) && checked.insert(page.source.as_path()) {
+            errors.extend(extra_map(page).err());
+        }
+    }
     next.items = items
         .into_iter()
         .filter_map(|(source, (print, item))| Some((source.to_path_buf(), (print, item?))))
@@ -816,7 +946,7 @@ pub(crate) fn where_failures<'p>(pages: &'p [&Page]) -> impl Iterator<Item = Err
         page.memberships
             .failed
             .iter()
-            .map(|(file, e)| Error::new(file.clone(), ErrorKind::Script(e.clone())))
+            .map(|(file, e)| Error::new(file.clone(), ErrorKind::Script(Box::new(e.clone()))))
     })
 }
 
@@ -978,7 +1108,7 @@ mod tests {
                 weight: None,
                 slug: None,
                 address: None,
-                extra: serde_json::Map::new(),
+                extra: Default::default(),
             },
             body: body.into(),
             body_line: 1,
@@ -1000,6 +1130,8 @@ mod tests {
             modules: Default::default(),
             own_modules: None,
             rules: reuben_a11y::RuleSet::all(),
+            instance: None,
+            generator: None,
         }
     }
 
@@ -1101,8 +1233,7 @@ mod tests {
 
     fn featured(value: bool) -> Page {
         let mut p = page("blog/a.md", None, "x");
-        p.front_matter
-            .extra
+        Arc::make_mut(&mut p.front_matter.extra)
             .insert("featured".into(), serde_json::Value::Bool(value));
         p
     }

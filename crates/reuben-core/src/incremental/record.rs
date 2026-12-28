@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::links::Target;
+use crate::links::{Generator, Target};
 
 /// What a link to a page under `content/` saw when it was resolved: the page, if any, and the page a missing
 /// target's error suggests instead.
@@ -18,13 +18,20 @@ use crate::links::Target;
 pub struct LinkSeen {
     /// The target's URL and whether it was a draft left out of the build, or `None` when no page has that path.
     pub target: Option<(String, bool)>,
+    /// The file at that path when it makes pages instead of being one.
+    pub generator: Option<Generator>,
     pub suggestion: Option<PathBuf>,
 }
 
 impl LinkSeen {
-    pub(crate) fn new(target: Option<&Target>, suggestion: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        target: Option<&Target>,
+        generator: Option<&Generator>,
+        suggestion: Option<PathBuf>,
+    ) -> Self {
         Self {
             target: target.map(|t| (t.url.clone(), t.excluded_draft)),
+            generator: generator.cloned(),
             suggestion,
         }
     }
@@ -186,6 +193,7 @@ mod tests {
             "a.md".into(),
             LinkSeen {
                 target: Some(("/a/".into(), false)),
+                generator: None,
                 suggestion: None,
             },
         );

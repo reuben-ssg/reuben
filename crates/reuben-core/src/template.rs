@@ -135,7 +135,7 @@ pub fn render(
             Err(e) => {
                 failed = true;
                 if !crate::script::failed_on_include() {
-                    errors.push(Error::new(&page.source, ErrorKind::Script(e)));
+                    errors.push(Error::new(&page.source, ErrorKind::Script(Box::new(e))));
                 }
                 outputs.push(Output::Nothing);
             }

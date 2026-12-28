@@ -64,8 +64,9 @@ struct State {
     /// Modules that failed on their own account, not through another failed module or an import loop, since the
     /// last `seal_load_failures`.
     failed_at_render: HashSet<PathBuf>,
-    /// The error of each module in `failed_at_render` that a script reached since the last `take_render_failures`.
-    render_failures: BTreeMap<PathBuf, Error>,
+    /// The error of each module in `failed_at_render` that a script reached since the last `take_render_failures`,
+    /// with how many times, so a render given up on after a data race can take its reaches back.
+    render_failures: BTreeMap<PathBuf, (Error, usize)>,
     /// Modules that failed after running into an import loop, so a module importing one ran into it too, whichever
     /// thread compiled it and whenever.
     cycled: HashSet<PathBuf>,
@@ -220,12 +221,12 @@ impl Drop for Cleanup<'_> {
         if self.owner && self.cell.get().is_none() {
             let _ = self.cell.set(Err(Error::new(
                 self.registry.shown(self.key),
-                ErrorKind::Script(ScriptError {
+                ErrorKind::Script(Box::new(ScriptError {
                     message: "compiling this module stopped unexpectedly".to_string(),
                     location: None,
                     stack: Vec::new(),
                     pages: Vec::new(),
-                }),
+                })),
             )));
         }
         let mut state = self.registry.lock();
@@ -404,7 +405,18 @@ impl ModuleRegistry {
             state
                 .render_failures
                 .entry(key.to_path_buf())
-                .or_insert_with(|| err.clone());
+                .or_insert_with(|| (err.clone(), 0))
+                .1 += 1;
+            let (registry, key) = (self.clone(), key.to_path_buf());
+            super::retry::on_give_up(move || {
+                let mut state = registry.lock();
+                if let Some((_, reaches)) = state.render_failures.get_mut(&key) {
+                    *reaches -= 1;
+                    if *reaches == 0 {
+                        state.render_failures.remove(&key);
+                    }
+                }
+            });
             return true;
         }
         state.reach_failed.contains(key)
@@ -437,6 +449,7 @@ impl ModuleRegistry {
     pub(crate) fn take_render_failures(&self) -> Vec<Error> {
         std::mem::take(&mut self.lock().render_failures)
             .into_values()
+            .map(|(error, _)| error)
             .collect()
     }
 
@@ -575,12 +588,12 @@ impl ModuleRegistry {
         let fail = |message: String, pos: Position| {
             Error::new(
                 &shown,
-                ErrorKind::Script(ScriptError {
+                ErrorKind::Script(Box::new(ScriptError {
                     message,
                     location: file_span(pos),
                     stack: Vec::new(),
                     pages: Vec::new(),
-                }),
+                })),
             )
         };
         let src = std::fs::read_to_string(key).map_err(|e| Error::new(&shown, e))?;
@@ -613,12 +626,12 @@ impl ModuleRegistry {
             .join(" → ");
         Error::new(
             self.shown(key),
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message: format!("modules import each other in a loop: {chain}"),
                 location: None,
                 stack: Vec::new(),
                 pages: Vec::new(),
-            }),
+            })),
         )
     }
 

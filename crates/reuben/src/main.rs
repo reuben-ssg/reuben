@@ -1249,6 +1249,7 @@ mod tests {
     fn finding(dir: &Path, line: usize, message: &str) -> Finding {
         Finding {
             path: dir.join("p.md"),
+            instance: None,
             location: Some(Span { line, column: 1 }),
             rule: Rule::LinkText,
             message: message.into(),
@@ -1313,12 +1314,12 @@ mod tests {
         let on = |name: &str, line: usize| {
             Error::new(
                 dir.join(name),
-                ErrorKind::Script(ScriptError {
+                ErrorKind::Script(Box::new(ScriptError {
                     message: "bad".into(),
                     location: Some(Span { line, column: 1 }),
                     stack: vec![],
                     pages: vec![],
-                }),
+                })),
             )
         };
         let errors = vec![

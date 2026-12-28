@@ -1,5 +1,91 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+A `generate` table in a Markdown page's front matter makes the file a pattern for pages built from a list: `from` names the list as `data.<key>[.<key>…]` or `collections.<name>`, `address` is the pattern for each page's address, and `slug`, `title`, `date` and `prev_address` (a pattern or a list of them) are optional.
+A file with a `generate` table builds no page of its own, isn't in its folder's collection and isn't counted in "Built N pages".
+It builds one page per item instead: an array's items, a map's entries in key order, or a collection's members, each at `generate.address` with its tokens read from the item.
+An item's slug is the field `generate.slug` names, else a map entry's key, a member's slug, or a string or number item itself; `generate.title` and `generate.date` name the fields for each page's title and date, which otherwise are the file's.
+A generated page is a draft when its file or its collection member is, so `--drafts` decides whether it is built, and it joins no collection.
+Its blocks, sidecar, folder scripts and layout see `item`, the item itself (for a collection, the member as `collections.<name>.pages` lists it, `summary` included), and `item_key`, its map key, its array index from 0, or the member's path under `content/`; an include sees them only when they are passed to it.
+A script error in one of them names the generated pages that ran into it, as `while rendering content/team/member.md (item "bob")`, and the same error on several of them is reported once, listing each.
+Its `page.title`, `page.date`, `page.slug` and `page.url` are its own and `page.path` is its file's; `page.collection` is its folder's collection when that collection exists in the build (the config sets it up, or a page in the build is in it, so a folder of drafts has one only with `--drafts`), else `""`, and `page.collections` is empty.
+A `from` that names nothing or no list, an unknown collection, and each item whose slug, title or date is missing, of the wrong type or not a valid slug or date, whose title is empty, or whose address doesn't expand, is an error naming the file and the item, as `content/team/member.md (item "alice")`; a data file that failed to load gives its generators no pages and no second error.
+An item whose slug another item already has is an error naming that slug, and builds no page.
+An item with no usable slug, or with another item's slug, has its title and date checked too.
+Two items that build to one file, or an item and another page, are the usual collision error, naming each by its file and item, and so is a redirect over a generated page.
+A `generate` table is an error in a `_dir.toml`, on a template, on any `index.md` and on `404.md`, and so are the file's own `address`, `slug`, `aliases` and `prev_address`; an `address` or `prev_address` from a `_dir.toml` doesn't apply to it.
+A `generate.address` that doesn't parse, that has none of `:slug`, `:title`, `:year`, `:month` and `:day`, or that uses `:categories` is an error, and so is a `generate.prev_address` pattern that doesn't parse, an unknown key in the table, and a `from` of any other form.
+Every such error in a site is reported in one run, beside any error in the file's other front matter, such as a missing `title`.
+A `generate.prev_address` pattern is checked, but it writes no redirects yet.
+A plain link to a generated page's address, and to an `#anchor` on it, resolves and is checked like a link to any page, against that page's own ids.
+A source link to a `generate` file, such as `@/team/member.md`, is an error saying the file has no page of its own, with one of its pages' addresses as an example when it makes any.
+Accessibility and link checks run on each generated page, and each finding names its file and item, so a problem every generated page has is reported once for each.
+`sitemap.xml` lists every generated page, with its file's date.
+`serve` renders a generated page again only when its item, its folder's collection, its file and that file's sidecar, folder scripts and `_dir.toml` files, or what its code reads changed, so an edit to one item of a data list or to one collection member's page renders that item's page alone.
+A page that reads `item_key` also renders again when its key changes, as an array item's index does when an item is added or removed before it; an item that can't be compared, such as one holding a function pointer, renders its page on every rebuild.
+
+### Changed scripting
+
+`generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
+Adding a key to `data`, `page`, `site`, `item` or `collections`, or to a map or array element in one, is now an error (breaking), as assigning into them already was, since Rhai 1.28 refuses adding a key to a constant.
+That covers `data.extra = 1`, `page.badge = true` and `data.team.extra = 1` in a block, sidecar, folder script, layout, include or data script, and `this.seen = 1` in a function called on part of one, such as a module's `fn map.poke()` or a closure passed to `data.people.map`, one with no parameters included, as in `data.people.map(|| { this.seen = 1; this })`.
+It covers writing into a character, slice or bit of one too, as in `page.title[0] = 'X'`.
+To keep doing it, copy the value first and change the copy: `let d = data; d.extra = 1;`, or `let team = data.team; team.poke();`.
+The error, such as "Cannot modify constant data", now says to copy the part the code changes first and change the copy, as in `let team = data.team; team.extra = 1;`.
+One for a value Rhai names no constant for, such as `this` in a function called on part of `data` or a script's own constant, says the value is read-only and to copy it first.
+Calling a method that changes the value it's called on, as in `data.tags.push(x)` or `page.toc.sort()`, says to copy the value first too.
+
+### Performance
+
+Each page's scope shares the site's `data` instead of copying it, so a site whose pages are generated from a data file no longer takes time that grows with the square of its page count.
+
+### Fixed
+
+A closure in a block, sidecar, folder script, layout, include, data script or collection `where` that reads a value inside a method call on that value, as in `data.posts.filter(|p| p.author == data.site.owner)` or `page["tags"].filter(|t| t != page.title)`, no longer fails with "Data race detected", as it did since at least 0.6.0.
+Neither does a closure made in one block, script or layout of a page or include and passed to a method in a later one.
+An include using one renders with its own copies of the values it reads from its first line, and a page from just before the first block, script or layout whose code, with that of the ones run before it, can race.
+A constant such a page or include declares with `const` once it uses copies is a copy too, so a closure in a later block or layout can read it inside a method called on it.
+A page or include that runs into a race before it uses copies renders again with them; one that already uses copies isn't rendered again, and the race fails it.
+A data script or `where` isn't rendered again, so one runs with copies from its first line when a closure in it captures the variable a method call's chain in it starts at, as `page` in `page["tags"].filter(..)` above, and a race it runs into otherwise still fails.
+A closure that reads a local the method call is made on, a `let` variable or a `const` declared in the same block or script, as in `let d = data; d.posts.filter(|p| d.owner == p.author)` or `const d = data; d.posts.filter(|p| d.owner == p.author)`, still fails, and the error now says to copy what the closure reads into its own variable first.
+What an include adds to `site` or `data` no longer reaches the includes rendered after it, since adding a key to them is now an error.
+An include that a block of another include runs from a method on `data`, as in `data.tags.map(|t| include("tag.md", #{ t: t }))`, no longer fails with "Data race detected", and neither can includes reading `data` on several threads at once.
+A `private` function of a module, sidecar or folder script no longer becomes callable, or visible to `is_def_fn`, from a later script or a block that called the public function using it, and a function of one script no longer runs a later script's function of the same name instead of its own.
+This happened every time the public function ran twice in one script or block, and in an occasional build when it ran once, so the same site could build differently.
+It did since 0.1.0: in `includes/*.rhai` before 0.4.0, in modules since 0.4.0, and in sidecars since 0.6.0.
+A script that assigns into its own constant map, as in `const X = #{ a: 1 }; X.b = 2`, no longer crashes Reuben; it gets the error for a read-only value.
+`s[1..=1]` on a string gives the character at 1.
+`s[-1] = 'Z'` writes the string's last character.
+A bit field of a negative integer, as in `x[0..4]`, reads that integer's bits.
+
+### Library API
+
+`site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
+`Page::body` is an `Arc<str>` and `Page::front_matter_sources` an `Arc<BTreeMap<String, PathBuf>>` (breaking).
+`Error` and `check::Finding` gain `instance`, the item of the page they are on, shown after the path as ` (item "alice")` through `error::Item`, so struct literals no longer compile.
+`check::Finding::instance` holds the item behind one pointer, which `Finding::item` reads as a `&str` and `check::boxed_instance` makes from one.
+`ErrorKind::Script` holds a `Box<ScriptError>`, and `ScriptError::pages` lists `PageKey`s (breaking).
+`links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey` (breaking).
+`site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
+`site::Instance` holds the item as a `site::InstanceItem`, its `key` and the page's `collection`, which `Instance::collection` gives for a build with or without drafts.
+`page::SiteScopes::data` is a `script::PageData`, made with `PageData::new` from the site's `data` map (breaking).
+`page::SiteScopes` gains `items`, the render's `collections::Built`, which a page generated from a collection's member takes its item from (`collections::Built::default()` is empty), and `drafts`, whether the render includes drafts, so struct literals no longer compile.
+`site::Page` gains `generator`, the file's `generate` table as a `frontmatter::GenerateSpec`, whose `from` is a `frontmatter::Source`; `frontmatter::read_generate` types the table, and `error::ErrorKind` gains a `Generate` variant (breaking for exhaustive matches).
+`site::Page`'s new `instance` and `generator` fields mean its struct literals no longer compile.
+`site::Site::pages` holds each generated page right after its file, in slug order.
+`frontmatter::FrontMatter::extra` is an `Arc<Map<String, Value>>`, shared by the pages made from one file (breaking).
+`ErrorKind::OutputCollision`, `OutputFolderCollision`, `RedirectConflict`, `RedirectFolderConflict`, `RedirectOverPage` and `RedirectOverOtherForm` name the other pages as `PageKey`s, not paths (breaking), `Error::on_page` makes an error on a page by its key, and `PageKeyRef::of_file` is the key of a file's own page.
+`data::SiteData` gains `failed`, the keys of each data file that failed to load, so struct literals no longer compile.
+`frontmatter::Source` implements `Display` as written.
+`check::Finding::page` gives the key of the page a finding is on.
+`testsite::Features` gains `generated`, how many pages the test site makes from one data file, so struct literals no longer compile.
+`check::tree_pass`, `check::html_pass` and `check::unbuilt_links` take the page as a `PageKeyRef` instead of its source path (breaking), and so does `layout::render_layout`.
+`links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, the target page's item (breaking for exhaustive matches and patterns).
+`links::Generator` is such a file as a link sees it.
+
 ## 0.7.1 (2026-12-25)
 
 ### Performance

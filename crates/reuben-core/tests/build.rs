@@ -68,11 +68,12 @@ fn collision(errors: &[Error]) -> Vec<String> {
         [
             Error {
                 path,
+                instance: None,
                 kind: ErrorKind::OutputCollision { others, .. },
             },
         ] => names(
             &std::iter::once(path)
-                .chain(others)
+                .chain(others.iter().map(|k| &k.source))
                 .map(|p| p.as_path())
                 .collect::<Vec<_>>(),
         ),

@@ -24,7 +24,15 @@ libc.workspace = true
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc.workspace = true
 
+[features]
+# Test-only: a binary built with it turns on reuben-core's race hook when `REUBEN_RACE_HOOK=1`.
+# Never on in a release build.
+race-hook = ["reuben-core/race-hook"]
+
 [dev-dependencies]
+# Turns reuben-core's `race-hook` on in the binary `cargo test` builds for `tests/`, as a test build unifies the
+# features of dev-dependencies into every target; `tests/cli.rs` fails if it isn't.
+reuben-core = { workspace = true, features = ["race-hook"] }
 reuben-a11y.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true

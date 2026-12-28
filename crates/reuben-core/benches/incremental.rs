@@ -1,4 +1,5 @@
-//! Serve benchmark: the time one `serve` rebuild takes after a one-page body edit on a 10,000-page site.
+//! Serve benchmark: the time one `serve` rebuild takes on a 10,000-page site after a one-page body edit, and after
+//! an edit to one item on a site whose pages all come from one data file.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -6,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use assert_fs::TempDir;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::measurement::WallTime;
+use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use reuben_core::incremental::{Incremental, Rebuilt};
 use reuben_core::site::{LoadOptions, RenderOptions};
 use reuben_core::testsite::{self, Features};
@@ -38,10 +40,19 @@ fn rebuild_and_recycle(session: &mut Incremental, reported: &BTreeSet<PathBuf>) 
     rebuilt
 }
 
-fn serve_edit(c: &mut Criterion) {
-    let pages = 10_000;
+/// Times the rebuild after an edit to `edited`, a file whose change one page depends on: `edit` gives its text from
+/// the original and a suffix that alternates, so each write differs from the last.
+fn case(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    name: &str,
+    pages: usize,
+    features: Features,
+    edited: &str,
+    edit: impl Fn(&str, char) -> String,
+) {
+    let total_pages = pages + features.generated;
     let tmp = TempDir::new().unwrap();
-    testsite::generate_with(tmp.path(), pages, Features::default()).unwrap();
+    testsite::generate_with(tmp.path(), pages, features).unwrap();
     for entry in walkdir::WalkDir::new(tmp.path()) {
         let entry = entry.unwrap();
         if entry.file_type().is_file() {
@@ -57,25 +68,19 @@ fn serve_edit(c: &mut Criterion) {
         },
     );
     let first = rebuild_and_recycle(&mut session, &BTreeSet::new());
-    assert_eq!(first.stats.rendered, pages);
+    assert_eq!(first.stats.rendered, total_pages);
 
-    let edited = tmp.path().join("content/guides/p00000.md");
+    let edited = tmp.path().join(edited);
     let original = fs::read_to_string(&edited).unwrap();
-    let mut group = c.benchmark_group("serve_edit");
-    group.sample_size(20);
     // Outside the closure, which criterion calls once per warm-up step and sample: reset there, a call could write
     // the text the file already holds, and nothing would render.
     let mut flip = false;
-    group.bench_function("10000_pages", |b| {
+    group.bench_function(name, |b| {
         b.iter_custom(|iters| {
             let mut total = Duration::ZERO;
             for _ in 0..iters {
                 flip = !flip;
-                let text = if flip {
-                    format!("{original}x")
-                } else {
-                    format!("{original}y")
-                };
+                let text = edit(&original, if flip { 'x' } else { 'y' });
                 fs::write(&edited, text).unwrap();
                 settle(&edited);
                 let reported = BTreeSet::from([edited.clone()]);
@@ -83,11 +88,36 @@ fn serve_edit(c: &mut Criterion) {
                 let rebuilt = rebuild_and_recycle(&mut session, &reported);
                 total += start.elapsed();
                 assert_eq!(rebuilt.stats.rendered, 1);
-                assert_eq!(rebuilt.stats.reused, pages - 1);
+                assert_eq!(rebuilt.stats.reused, total_pages - 1);
             }
             total
         });
     });
+}
+
+fn serve_edit(c: &mut Criterion) {
+    let mut group = c.benchmark_group("serve_edit");
+    group.sample_size(20);
+    case(
+        &mut group,
+        "10000_pages",
+        10_000,
+        Features::default(),
+        "content/guides/p00000.md",
+        |original, suffix| format!("{original}{suffix}"),
+    );
+    let generated = Features {
+        generated: 10_000,
+        ..Features::default()
+    };
+    case(
+        &mut group,
+        "10000_pages_generated",
+        0,
+        generated,
+        "data/people.toml",
+        |original, suffix| original.replacen("\"Desk 0\"", &format!("\"Desk 0{suffix}\""), 1),
+    );
     group.finish();
 }
 

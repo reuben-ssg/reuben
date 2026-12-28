@@ -7,12 +7,31 @@ use crate::doc::Span;
 use crate::frontmatter::FrontMatterError;
 use crate::links::LinkProblem;
 use crate::script::ScriptError;
+use crate::site::{PageKey, PageKeyRef};
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("{}: {kind}", path.display())]
+#[error("{}{}: {kind}", path.display(), Item(instance.as_deref()))]
 pub struct Error {
     pub path: PathBuf,
+    /// The item of the page the error is on, when `path` is a source several pages are built from and the error is
+    /// one page's own; `None` otherwise.
+    pub instance: Option<Box<str>>,
     pub kind: ErrorKind,
+}
+
+/// The item of a page built from one item of data, as it follows the source's path in a message: ` (item "alice")`,
+/// or nothing for a page that is its file's only one.
+#[derive(Debug, Clone, Copy)]
+pub struct Item<'a>(pub Option<&'a str>);
+
+impl std::fmt::Display for Item<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            // Quoted as written, not escaped, so the slug reads as the item names it.
+            Some(slug) => write!(f, " (item \"{slug}\")"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -21,8 +40,9 @@ pub enum ErrorKind {
     FrontMatter(#[from] FrontMatterError),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// Boxed, as it is the largest kind and an error is returned by value everywhere.
     #[error("{0}")]
-    Script(ScriptError),
+    Script(Box<ScriptError>),
     #[error("{0}")]
     Block(BlockError),
     #[error("math: {message}")]
@@ -56,6 +76,9 @@ pub enum ErrorKind {
     /// A bad `address` or `slug`, reported on the file that set it or on the page.
     #[error("{0}")]
     Address(String),
+    /// A bad `generate` table, or one where it can't be set, reported on the file that holds it.
+    #[error("{0}")]
+    Generate(String),
     #[error("layout `{0}` not found in the site or its theme")]
     LayoutNotFound(String),
     #[error("invalid layout name `{0}`: a layout is a plain file name in `layouts/`")]
@@ -76,21 +99,22 @@ pub enum ErrorKind {
     UnsplicedPlaceholder,
     #[error("file is not valid UTF-8")]
     NotUtf8,
-    #[error("builds to {}, which {} also {}", file.display(), list_paths(others), if others.len() == 1 { "builds to" } else { "build to" })]
-    OutputCollision { others: Vec<PathBuf>, file: PathBuf },
+    /// Each page is named by its source and, for one of several pages built from it, its item.
+    #[error("builds to {}, which {} also {}", file.display(), list_pages(others), if others.len() == 1 { "builds to" } else { "build to" })]
+    OutputCollision { others: Vec<PageKey>, file: PathBuf },
     #[error("builds to the file {}, but {} inside a folder of that name", file.display(), inside_phrase(inside))]
-    OutputFolderCollision { file: PathBuf, inside: Vec<PathBuf> },
-    #[error("redirects from `{from}`, which {} also redirect{} from", list_paths(others), if others.len() == 1 { "s" } else { "" })]
-    RedirectConflict { from: String, others: Vec<PathBuf> },
+    OutputFolderCollision { file: PathBuf, inside: Vec<PageKey> },
+    #[error("redirects from `{from}`, which {} also redirect{} from", list_pages(others), if others.len() == 1 { "s" } else { "" })]
+    RedirectConflict { from: String, others: Vec<PageKey> },
     #[error(
         "redirects from `{from}`, but {} from inside a folder of that name",
         redirect_inside_phrase(inside)
     )]
-    RedirectFolderConflict { from: String, inside: Vec<PathBuf> },
-    #[error("redirects from `{from}`, but {} builds to that file or to a folder clashing with it", page.display())]
-    RedirectOverPage { from: String, page: PathBuf },
-    #[error("redirects from `{from}`, but {} is at its other form, and hosts send it there", page.display())]
-    RedirectOverOtherForm { from: String, page: PathBuf },
+    RedirectFolderConflict { from: String, inside: Vec<PageKey> },
+    #[error("redirects from `{from}`, but {} builds to that file or to a folder clashing with it", page.borrowed())]
+    RedirectOverPage { from: String, page: PageKey },
+    #[error("redirects from `{from}`, but {} is at its other form, and hosts send it there", page.borrowed())]
+    RedirectOverOtherForm { from: String, page: PageKey },
     #[error("builds to {}, but `__reuben/` is reserved for the dev server", .0.display())]
     ReservedOutputPath(PathBuf),
     #[error(
@@ -99,8 +123,8 @@ pub enum ErrorKind {
     UnsafeOutputDir,
 }
 
-fn inside_phrase(sources: &[PathBuf]) -> String {
-    let names: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+fn inside_phrase(pages: &[PageKey]) -> String {
+    let names: Vec<String> = pages.iter().map(|p| p.borrowed().to_string()).collect();
     match names.as_slice() {
         [one] => format!("{one} writes"),
         [rest @ .., last] => format!("{} and {last} write", rest.join(", ")),
@@ -108,8 +132,8 @@ fn inside_phrase(sources: &[PathBuf]) -> String {
     }
 }
 
-fn redirect_inside_phrase(sources: &[PathBuf]) -> String {
-    let names: Vec<String> = sources.iter().map(|p| p.display().to_string()).collect();
+fn redirect_inside_phrase(pages: &[PageKey]) -> String {
+    let names: Vec<String> = pages.iter().map(|p| p.borrowed().to_string()).collect();
     match names.as_slice() {
         [one] => format!("{one} redirects"),
         [rest @ .., last] => format!("{} and {last} redirect", rest.join(", ")),
@@ -117,8 +141,8 @@ fn redirect_inside_phrase(sources: &[PathBuf]) -> String {
     }
 }
 
-fn list_paths(paths: &[PathBuf]) -> String {
-    let names: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+fn list_pages(pages: &[PageKey]) -> String {
+    let names: Vec<String> = pages.iter().map(|p| p.borrowed().to_string()).collect();
     names.join(", ")
 }
 
@@ -155,6 +179,7 @@ impl Clone for ErrorKind {
             Self::Data(s) => Self::Data(s.clone()),
             Self::UnknownRule(s) => Self::UnknownRule(s.clone()),
             Self::Address(s) => Self::Address(s.clone()),
+            Self::Generate(s) => Self::Generate(s.clone()),
             Self::LayoutNotFound(s) => Self::LayoutNotFound(s.clone()),
             Self::InvalidLayoutName(s) => Self::InvalidLayoutName(s.clone()),
             Self::PageNotFound(s) => Self::PageNotFound(s.clone()),
@@ -210,19 +235,22 @@ impl Error {
         }
     }
 
-    /// Orders errors by path, then line and column, with position-less errors first within a path, and drops repeats.
-    /// A problem in a file that several others import is found once per importer but is one problem.
+    /// Orders errors by path and item, then line and column, with position-less errors first within a page, and
+    /// drops repeats. A problem in a file that several others import is found once per importer but is one problem;
+    /// one in a page's own text that every page built from its source hits is one problem on each page.
     /// The message is the last key so repeats at one position end up adjacent however the errors arrived.
     pub fn sort(errors: &mut Vec<Error>) {
         errors.sort_by_cached_key(|e| {
             (
                 e.path.clone(),
+                e.instance.clone(),
                 e.location().map(|s| (s.line, s.column)),
                 e.kind.to_string(),
             )
         });
         errors.dedup_by(|a, b| {
             let same = a.path == b.path
+                && a.instance == b.instance
                 && a.location() == b.location()
                 && a.kind.to_string() == b.kind.to_string();
             if same
@@ -240,6 +268,16 @@ impl Error {
     pub fn new(path: impl Into<PathBuf>, kind: impl Into<ErrorKind>) -> Self {
         Self {
             path: path.into(),
+            instance: None,
+            kind: kind.into(),
+        }
+    }
+
+    /// An error on the built page `page`: its source, and its item when it is one of several pages built from it.
+    pub fn on_page(page: PageKeyRef<'_>, kind: impl Into<ErrorKind>) -> Self {
+        Self {
+            path: page.source.to_path_buf(),
+            instance: page.instance.map(Box::from),
             kind: kind.into(),
         }
     }
@@ -248,6 +286,7 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::site::PageKey;
 
     #[test]
     fn sort_drops_repeats_that_arrived_interleaved() {
@@ -258,17 +297,72 @@ mod tests {
         assert_eq!(messages, ["a.md: config: A", "a.md: config: B"]);
     }
 
+    fn on(instance: Option<&str>, kind: ErrorKind) -> Error {
+        Error {
+            instance: instance.map(Into::into),
+            ..Error::new("m.md", kind)
+        }
+    }
+
+    #[test]
+    fn sort_keeps_errors_that_differ_only_by_instance() {
+        let e = |instance| on(instance, ErrorKind::Config("A".into()));
+        let mut errors = vec![e(Some("b")), e(None), e(Some("a")), e(Some("b"))];
+        Error::sort(&mut errors);
+        let messages: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "m.md: config: A",
+                "m.md (item \"a\"): config: A",
+                "m.md (item \"b\"): config: A"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_item_is_shown_as_its_slug_is_written() {
+        let e = on(Some("say \"hi\" \\ é"), ErrorKind::Config("A".into()));
+        assert_eq!(e.to_string(), "m.md (item \"say \"hi\" \\ é\"): config: A");
+    }
+
+    #[test]
+    fn sort_merges_script_errors_across_the_instances_that_hit_them() {
+        let e = |slug: &str| {
+            Error::new(
+                "member.rhai",
+                ErrorKind::Script(Box::new(crate::script::ScriptError {
+                    message: "boom".into(),
+                    location: Some(crate::doc::Span { line: 1, column: 1 }),
+                    stack: vec![],
+                    pages: vec![PageKey {
+                        source: "m.md".into(),
+                        instance: Some(slug.into()),
+                    }],
+                })),
+            )
+        };
+        let mut errors = vec![e("bob"), e("alice"), e("bob")];
+        Error::sort(&mut errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let ErrorKind::Script(script) = &errors[0].kind else {
+            panic!("expected a script error");
+        };
+        let slugs: Vec<_> = script.pages.iter().map(|p| p.instance.as_deref()).collect();
+        assert_eq!(slugs, [Some("alice"), Some("bob")]);
+    }
+
     #[test]
     fn sort_merges_the_pages_of_collapsed_script_errors() {
         let e = |pages: &[&str]| {
             Error::new(
                 "layout.html",
-                ErrorKind::Script(crate::script::ScriptError {
+                ErrorKind::Script(Box::new(crate::script::ScriptError {
                     message: "boom".into(),
                     location: Some(crate::doc::Span { line: 1, column: 1 }),
                     stack: vec![],
-                    pages: pages.iter().map(std::path::PathBuf::from).collect(),
-                }),
+                    pages: pages.iter().map(|p| PageKey::new(*p)).collect(),
+                })),
             )
         };
         let mut errors = vec![e(&["c"]), e(&["a"]), e(&["c", "b"])];
@@ -277,7 +371,7 @@ mod tests {
         let ErrorKind::Script(script) = &errors[0].kind else {
             panic!("expected a script error");
         };
-        let expected: Vec<std::path::PathBuf> = ["a", "b", "c"].iter().map(Into::into).collect();
+        let expected: Vec<PageKey> = ["a", "b", "c"].iter().map(|p| PageKey::new(*p)).collect();
         assert_eq!(script.pages, expected);
     }
 }

@@ -1,0 +1,542 @@
+//! The pages a `generate` file makes: one per item of the list its table names, each a copy of the file with its own
+//! address, slug, title and date.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rhai::{Array, Dynamic, Map};
+
+use crate::address::{Facts, Pattern, check_slug, civil_date};
+use crate::collections::{Def, Defs};
+use crate::config::Config;
+use crate::data::SiteData;
+use crate::error::{Error, ErrorKind};
+use crate::frontmatter::{GenerateSpec, Source};
+use crate::route::route_for_address;
+use crate::script::FailedData;
+use crate::site::{Instance, InstanceItem, Page, check_file_names};
+
+/// `pages` with the pages each `generate` file among them makes right after it, in slug order, and every problem
+/// with a source or an item added to `errors`.
+pub(crate) fn expand_all(
+    pages: Vec<Page>,
+    data: &SiteData,
+    defs: &Defs,
+    config: &Config,
+    errors: &mut Vec<Error>,
+) -> Vec<Page> {
+    use rayon::prelude::*;
+    let made: Vec<(usize, Vec<Page>, Vec<Error>)> = pages
+        .par_iter()
+        .enumerate()
+        .filter(|(_, p)| p.generator.is_some())
+        .map(|(i, generator)| {
+            let (made, errors) = expand(generator, data, &pages, defs, config);
+            (i, made, errors)
+        })
+        .collect();
+    let count: usize = made.iter().map(|(_, made, _)| made.len()).sum();
+    if count == 0 {
+        errors.extend(made.into_iter().flat_map(|(_, _, found)| found));
+        return pages;
+    }
+    let mut out = Vec::with_capacity(pages.len() + count);
+    let mut made = made.into_iter().peekable();
+    for (i, page) in pages.into_iter().enumerate() {
+        out.push(page);
+        if let Some((_, pages, found)) = made.next_if(|(at, _, _)| *at == i) {
+            out.extend(pages);
+            errors.extend(found);
+        }
+    }
+    out
+}
+
+/// The pages `generator` makes, one per item of its source, and every problem with the source or an item. `pages`
+/// are the site's loaded pages, which a collection source takes its members from, drafts included: a draft member's
+/// page is a draft too, so the render decides whether it is built, as for any page.
+pub(crate) fn expand(
+    generator: &Page,
+    data: &SiteData,
+    pages: &[Page],
+    defs: &Defs,
+    config: &Config,
+) -> (Vec<Page>, Vec<Error>) {
+    let Some(spec) = generator.generator.as_deref() else {
+        return (Vec::new(), Vec::new());
+    };
+    // The table was checked at load, and a pattern that doesn't parse is reported there.
+    let Ok(pattern) = Pattern::parse(&spec.address) else {
+        return (Vec::new(), Vec::new());
+    };
+    let (folder_collection, collection_drafts_only) =
+        crate::collections::public_name_if_built(&generator.rel, pages, defs, config);
+    let mut expansion = Expansion {
+        generator,
+        spec,
+        pattern,
+        config,
+        collection: folder_collection.into(),
+        collection_drafts_only,
+        made: Vec::new(),
+        errors: Vec::new(),
+        slugs: HashMap::new(),
+    };
+    let found = match &spec.from {
+        Source::Data(keys) => with_list(keys, data, |items| expansion.add_all(&items)),
+        Source::Collection(name) => collection(name, pages, defs).map(|members| {
+            let items: Vec<Item> = members.into_iter().map(Item::Member).collect();
+            expansion.add_all(&items);
+        }),
+    };
+    if let Err(message) = found {
+        expansion.errors.push(expansion.fail(None, message));
+    }
+    let Expansion {
+        mut made, errors, ..
+    } = expansion;
+    made.sort_by(|a, b| a.slug.cmp(&b.slug));
+    (made, errors)
+}
+
+/// One item of a `generate` source.
+enum Item<'a> {
+    /// A map's entry: its key and value.
+    Entry(&'a str, &'a Dynamic),
+    /// An array's item: its index and value.
+    Indexed(usize, &'a Dynamic),
+    /// A collection's member.
+    Member(&'a Page),
+}
+
+impl Item<'_> {
+    /// How a message names the item before it has a slug.
+    fn label(&self) -> String {
+        match self {
+            Item::Entry(key, _) => format!("\"{key}\""),
+            Item::Indexed(i, _) => format!("[{i}]"),
+            Item::Member(page) => format!("`{}`", page.rel.to_string_lossy().replace('\\', "/")),
+        }
+    }
+}
+
+/// A named field of an item.
+enum Field {
+    Value(Dynamic),
+    Missing,
+    /// The item isn't a map, so it has no fields: what it is instead.
+    NotAMap(&'static str),
+}
+
+struct Expansion<'g> {
+    generator: &'g Page,
+    spec: &'g GenerateSpec,
+    pattern: Pattern,
+    config: &'g Config,
+    /// The generated pages' `page.collection`, and whether its collection exists only through drafts.
+    collection: Arc<str>,
+    collection_drafts_only: bool,
+    made: Vec<Page>,
+    errors: Vec<Error>,
+    /// Each slug made so far, with the item that has it.
+    slugs: HashMap<String, String>,
+}
+
+impl Expansion<'_> {
+    /// An error on the generator, or on the page of the item with `slug`.
+    fn fail(&self, slug: Option<&str>, message: String) -> Error {
+        Error {
+            instance: slug.map(Box::from),
+            ..Error::new(&self.generator.source, ErrorKind::Generate(message))
+        }
+    }
+
+    fn add_all(&mut self, items: &[Item]) {
+        self.made.reserve(items.len());
+        for item in items {
+            self.add(item);
+        }
+    }
+
+    /// Makes `item`'s page, or reports each of its problems.
+    fn add(&mut self, item: &Item) {
+        let spec = self.spec;
+        // A member's fields are its page as scripts see it, read only when the table names one.
+        let member = match item {
+            Item::Member(page)
+                if spec.slug.is_some() || spec.title.is_some() || spec.date.is_some() =>
+            {
+                // Front matter that scripts can't see is reported on the member itself.
+                let Ok(map) = crate::page::where_map(page, self.config) else {
+                    return;
+                };
+                Some(map)
+            }
+            _ => None,
+        };
+        let field = |name: &str| match item {
+            Item::Member(_) => member
+                .as_ref()
+                .and_then(|m| m.get(name))
+                .map_or(Field::Missing, |v| Field::Value(v.clone())),
+            Item::Entry(_, value) | Item::Indexed(_, value) => {
+                match value.is_map().then(|| value.read_lock::<Map>()).flatten() {
+                    Some(map) => map
+                        .get(name)
+                        .map_or(Field::Missing, |v| Field::Value(v.clone())),
+                    None => Field::NotAMap(kind(value)),
+                }
+            }
+        };
+        let unnamed =
+            |message: String| format!("item {} of `{}`: {message}", item.label(), spec.from);
+
+        let slug = match &spec.slug {
+            Some(name) => match field(name) {
+                Field::Value(v) => text(&v).ok_or_else(|| {
+                    format!(
+                        "its `{name}` is {}, but `generate.slug` takes text or a number",
+                        kind(&v)
+                    )
+                }),
+                Field::Missing => Err(format!(
+                    "it has no field `{name}`, which `generate.slug` names"
+                )),
+                Field::NotAMap(what) => Err(format!(
+                    "it is {what}, not a map, so it has no field `{name}` for `generate.slug`"
+                )),
+            },
+            None => match item {
+                Item::Entry(key, _) => Ok(key.to_string()),
+                Item::Member(page) => Ok(page.slug.clone()),
+                Item::Indexed(_, value) => text(value).ok_or_else(|| {
+                    format!(
+                        "it is {}, which can't be its own slug; set `generate.slug` to the item field that holds each slug",
+                        kind(value)
+                    )
+                }),
+            },
+        };
+        let slug = slug.and_then(|s| check_slug(&s).map(|()| s));
+
+        let mut problems = Vec::new();
+        let title = match &spec.title {
+            None => Some(self.generator.front_matter.title.clone()),
+            Some(name) => match field(name) {
+                Field::Value(v) => match text(&v) {
+                    Some(title) if title.trim().is_empty() => {
+                        problems.push(format!(
+                            "the item's `{name}` is empty text, but each page needs a title"
+                        ));
+                        None
+                    }
+                    Some(title) => Some(title),
+                    None => {
+                        problems.push(format!(
+                            "the item's `{name}` is {}, but `generate.title` takes text or a number",
+                            kind(&v)
+                        ));
+                        None
+                    }
+                },
+                Field::Missing => {
+                    problems.push(format!(
+                        "the item has no field `{name}`, which `generate.title` names"
+                    ));
+                    None
+                }
+                Field::NotAMap(what) => {
+                    problems.push(format!(
+                        "the item is {what}, not a map, so it has no field `{name}` for `generate.title`"
+                    ));
+                    None
+                }
+            },
+        };
+        let date = match &spec.date {
+            None => Some(self.generator.front_matter.date.clone()),
+            Some(name) => match field(name) {
+                Field::Value(v) if v.is_string() => {
+                    let written = v.to_string();
+                    if civil_date(&written).is_some() {
+                        Some(Some(written))
+                    } else {
+                        problems.push(format!(
+                            "can't read the item's `{name}` \"{written}\" as a date for `generate.date`"
+                        ));
+                        None
+                    }
+                }
+                Field::Value(v) => {
+                    problems.push(format!(
+                        "the item's `{name}` is {}, but `generate.date` takes a date written as text",
+                        kind(&v)
+                    ));
+                    None
+                }
+                Field::Missing => {
+                    problems.push(format!(
+                        "the item has no field `{name}`, which `generate.date` names"
+                    ));
+                    None
+                }
+                Field::NotAMap(what) => {
+                    problems.push(format!(
+                        "the item is {what}, not a map, so it has no field `{name}` for `generate.date`"
+                    ));
+                    None
+                }
+            },
+        };
+        // An item without a slug has its other problems reported too, named as its slug problem is.
+        let slug = match slug {
+            Ok(slug) => slug,
+            Err(message) => {
+                for message in std::iter::once(message).chain(problems) {
+                    let e = self.fail(None, unnamed(message));
+                    self.errors.push(e);
+                }
+                return;
+            }
+        };
+        // An item whose slug another item has is dropped, with its other problems reported as it is named.
+        if let Some(prev) = self.slugs.get(&slug) {
+            let message =
+                format!("it has the same slug as item {prev}; each item needs a slug of its own");
+            for message in std::iter::once(message).chain(problems) {
+                let e = self.fail(Some(&slug), unnamed(message));
+                self.errors.push(e);
+            }
+            return;
+        }
+        self.slugs.insert(slug.clone(), item.label());
+        let (Some(title), Some(date)) = (title, date) else {
+            for message in problems {
+                let e = self.fail(Some(&slug), message);
+                self.errors.push(e);
+            }
+            return;
+        };
+
+        let generator = self.generator;
+        let facts = Facts {
+            slug: &slug,
+            filename: &generator.slug,
+            title: &title,
+            date: date.as_deref(),
+            rel_dir: generator.rel.parent().unwrap_or(std::path::Path::new("")),
+            categories: None,
+        };
+        let route = self.pattern.expand(&facts).and_then(|address| {
+            let route = route_for_address(&address);
+            check_file_names(&route.file).map(|()| route)
+        });
+        let route = match route {
+            Ok(route) => route,
+            Err(e) => {
+                let message = format!("`generate.address` `{}`: {e}", spec.address);
+                let e = self.fail(Some(&slug), message);
+                self.errors.push(e);
+                return;
+            }
+        };
+        let (value, key, draft) = match item {
+            Item::Entry(key, value) => (
+                InstanceItem::Data((*value).clone()),
+                Dynamic::from(key.to_string()),
+                false,
+            ),
+            Item::Indexed(i, value) => (
+                InstanceItem::Data((*value).clone()),
+                Dynamic::from(i64::try_from(*i).unwrap_or(i64::MAX)),
+                false,
+            ),
+            Item::Member(page) => (
+                InstanceItem::Member(page.source.clone()),
+                Dynamic::from(page.rel.to_string_lossy().replace('\\', "/")),
+                page.draft_excluded,
+            ),
+        };
+        let mut front_matter = generator.front_matter.clone();
+        front_matter.title = title;
+        front_matter.date = date;
+        self.made.push(Page {
+            kind: generator.kind,
+            from_static: generator.from_static,
+            source: generator.source.clone(),
+            front_matter,
+            body: Arc::clone(&generator.body),
+            body_line: generator.body_line,
+            rel: generator.rel.clone(),
+            sidecar: generator.sidecar.clone(),
+            scripts: Arc::clone(&generator.scripts),
+            route,
+            instance: Some(Arc::new(Instance {
+                slug: slug.as_str().into(),
+                item: value,
+                key,
+                collection: Arc::clone(&self.collection),
+                collection_drafts_only: self.collection_drafts_only,
+            })),
+            slug,
+            dated: false,
+            redirects: None,
+            front_matter_sources: Arc::clone(&generator.front_matter_sources),
+            draft_excluded: generator.draft_excluded || draft,
+            memberships: Default::default(),
+            rules: generator.rules,
+            pre_block: generator.pre_block.clone(),
+            modules: generator.modules.clone(),
+            // Only a file's own page is reused by a later load, and the generator stands for its pages there.
+            own_modules: None,
+            generator: None,
+        });
+    }
+}
+
+/// Calls `f` with the items of the value at `keys` under `data`, unless the value comes from a data file that failed
+/// to load, whose own error explains it.
+fn with_list(
+    keys: &[Box<str>],
+    data: &SiteData,
+    f: impl FnOnce(Vec<Item<'_>>),
+) -> Result<(), String> {
+    match data.value.get(&*keys[0]) {
+        Some(value) => descend(value, keys, 1, data, f),
+        None if failed_under(data, &keys[..1]) => Ok(()),
+        None => Err(no_key(keys, 0)),
+    }
+}
+
+/// [`with_list`] from `value`, the value at the first `depth` of `keys`. Each level is read under its own lock,
+/// held while the levels below it are, so the items can borrow from it.
+fn descend(
+    value: &Dynamic,
+    keys: &[Box<str>],
+    depth: usize,
+    data: &SiteData,
+    f: impl FnOnce(Vec<Item<'_>>),
+) -> Result<(), String> {
+    if value.is::<FailedData>() {
+        return Ok(());
+    }
+    if depth == keys.len() {
+        if let Some(map) = value.is_map().then(|| value.read_lock::<Map>()).flatten() {
+            let items = map
+                .iter()
+                .map(|(k, v)| Item::Entry(k.as_str(), v))
+                .collect();
+            f(items);
+            return Ok(());
+        }
+        if let Some(array) = value
+            .is_array()
+            .then(|| value.read_lock::<Array>())
+            .flatten()
+        {
+            let items = array
+                .iter()
+                .enumerate()
+                .map(|(i, v)| Item::Indexed(i, v))
+                .collect();
+            f(items);
+            return Ok(());
+        }
+        return Err(format!(
+            "`from`: `{}` is {}, not an array or a map, so it has no items",
+            dotted(keys),
+            kind(value)
+        ));
+    }
+    let Some(map) = value.is_map().then(|| value.read_lock::<Map>()).flatten() else {
+        return Err(format!(
+            "`from`: `{}` is {}, not a map, so it has no key `{}`",
+            dotted(&keys[..depth]),
+            kind(value),
+            keys[depth]
+        ));
+    };
+    match map.get(&*keys[depth]) {
+        Some(next) => descend(next, keys, depth + 1, data, f),
+        None if failed_under(data, &keys[..=depth]) => Ok(()),
+        None => Err(no_key(keys, depth)),
+    }
+}
+
+/// Whether a data file that failed to load would have set a value at or under `keys`.
+fn failed_under(data: &SiteData, keys: &[Box<str>]) -> bool {
+    data.failed.iter().any(|failed| {
+        failed.len() >= keys.len() && failed.iter().zip(keys).all(|(a, b)| a.as_str() == &**b)
+    })
+}
+
+fn no_key(keys: &[Box<str>], depth: usize) -> String {
+    format!(
+        "`from`: there is no `{}`, as `{}` has no key `{}`",
+        dotted(keys),
+        dotted(&keys[..depth]),
+        keys[depth]
+    )
+}
+
+fn dotted(keys: &[Box<str>]) -> String {
+    std::iter::once("data")
+        .chain(keys.iter().map(|k| &**k))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The members of the collection whose public name is `name`, in the order of `pages`, drafts included. A
+/// collection is known when the config sets it up or a page is in it.
+fn collection<'p>(name: &str, pages: &'p [Page], defs: &Defs) -> Result<Vec<&'p Page>, String> {
+    let members = |def: &Def| {
+        pages
+            .iter()
+            .filter(|p| p.memberships.keys.contains(&def.key))
+            .collect::<Vec<_>>()
+    };
+    let mut known = Vec::new();
+    for def in defs.iter() {
+        let found = members(def);
+        if def.name == name && (def.configured || !found.is_empty()) {
+            return Ok(found);
+        }
+        if def.configured || !found.is_empty() {
+            known.push(format!("`{}`", def.name));
+        }
+    }
+    known.sort();
+    known.dedup();
+    Err(match known.as_slice() {
+        [] => format!("`from`: there is no collection `{name}`; this site has none"),
+        [one] => format!("`from`: there is no collection `{name}`; the one collection is {one}"),
+        [rest @ .., last] => format!(
+            "`from`: there is no collection `{name}`; the collections are {} and {last}",
+            rest.join(", ")
+        ),
+    })
+}
+
+/// An item's value as text, when it is text or a number.
+fn text(value: &Dynamic) -> Option<String> {
+    (value.is_string() || value.is_int() || value.is_float()).then(|| value.to_string())
+}
+
+/// What a value is, for a message.
+fn kind(value: &Dynamic) -> &'static str {
+    if value.is_map() {
+        "a map"
+    } else if value.is_array() {
+        "an array"
+    } else if value.is_string() {
+        "text"
+    } else if value.is_int() || value.is_float() {
+        "a number"
+    } else if value.is_bool() {
+        "`true` or `false`"
+    } else if value.is_unit() {
+        "empty"
+    } else {
+        "a value of another kind"
+    }
+}

@@ -18,6 +18,7 @@ use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
 use super::missing;
 use super::modules::{ModuleRegistry, cycle, from_smallest, string_literal};
+use super::shared_data::PerThread;
 use super::{
     Frame, Html, InInclude, SavedPosition, ScriptError, file_span, in_file, own_imports,
     parse_message, runtime_error, set_position, to_output,
@@ -76,10 +77,13 @@ enum Parsed {
         doc: Document,
         /// Each block compiled, in block order.
         asts: Vec<Result<BlockAst, Part>>,
+        /// Whether its blocks can run into a data race, so the include renders with copies from the start.
+        can_race: bool,
     },
     Script {
         ast: AST,
         code: String,
+        can_race: bool,
     },
 }
 
@@ -153,9 +157,14 @@ impl Entry {
     }
 
     /// Records `page` as a caller of this entry and of every failed include its render called.
-    fn record(&self, page: &Path) {
+    /// A render given up on after a data race takes back what it recorded.
+    fn record(self: &Arc<Self>, page: &Path) {
         let new = lock(&self.callers).insert(page.to_path_buf());
         if new {
+            let (entry, caller) = (self.clone(), page.to_path_buf());
+            super::retry::on_give_up(move || {
+                lock(&entry.callers).remove(&caller);
+            });
             for call in self.failed_calls.get().into_iter().flatten() {
                 call.record(page);
             }
@@ -277,8 +286,8 @@ pub(crate) struct IncludeRegistry {
     site_root: Arc<Path>,
     /// What a render outside a page uses; a page render's link context supplies its own.
     markdown: RwLock<MarkdownConfig>,
-    /// `site` and `data` as shared maps, built once, so each render's scope takes a reference-count copy.
-    site: RwLock<(Dynamic, Dynamic)>,
+    /// `site` and `data`, which a render's scope takes a reference-count copy of.
+    site: RwLock<Arc<SiteScope>>,
     files: Mutex<HashMap<PathBuf, FileCell>>,
     state: Mutex<State>,
     reads: AtomicUsize,
@@ -287,6 +296,20 @@ pub(crate) struct IncludeRegistry {
     /// Called by `get` between its bookkeeping and the render or wait, with whether this thread owns the render.
     #[cfg(test)]
     hook: OnceLock<Hook>,
+}
+
+struct SiteScope {
+    site: PerThread<Map>,
+    data: PerThread<Map>,
+}
+
+impl SiteScope {
+    fn new(site: Map, data: Map) -> Arc<Self> {
+        Arc::new(Self {
+            site: PerThread::new(site),
+            data: PerThread::new(data),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -340,7 +363,7 @@ impl IncludeRegistry {
             modules,
             real_roots,
             markdown: RwLock::default(),
-            site: RwLock::new((shared(Map::new()), shared(Map::new()))),
+            site: RwLock::new(SiteScope::new(Map::new(), Map::new())),
             files: Mutex::default(),
             state: Mutex::default(),
             reads: AtomicUsize::new(0),
@@ -354,7 +377,7 @@ impl IncludeRegistry {
     /// The `site` and `data` every include render sees.
     /// Renders made with the earlier ones are dropped, so none is reused with the wrong values.
     pub(crate) fn set_site_scope(&self, site: Map, data: Map) {
-        *self.site.write().unwrap_or_else(|e| e.into_inner()) = (shared(site), shared(data));
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = SiteScope::new(site, data);
         self.lock().entries.clear();
     }
 
@@ -436,12 +459,12 @@ impl IncludeRegistry {
         let located = failure.parts.iter().find(|p| p.span.is_some());
         Some(Error::new(
             &entry.file,
-            ErrorKind::Script(ScriptError {
+            ErrorKind::Script(Box::new(ScriptError {
                 message,
                 location: located.and_then(|p| p.span),
                 stack: located.map(|p| p.stack.clone()).unwrap_or_default(),
                 pages: Vec::new(),
-            }),
+            })),
         ))
     }
 
@@ -568,18 +591,27 @@ impl IncludeRegistry {
         }
         // Only the thread whose stack holds `key` renders it, so the loop check above sees every render in progress.
         if owner {
-            let collector = CallCollector::start();
+            self.renders.fetch_add(1, Ordering::Relaxed);
             // Kept on the entry rather than this thread, so every use of it counts the same whichever page rendered it.
             // Captured whether or not this thread is recording: the entry is reused by every page of the build,
             // and the first to render it may be one that isn't, such as a data script's.
-            let ((result, reached), deps) = record::capture(|| {
-                super::modules::watch_failed_modules(|| self.render(engine, &key.0, args, &entry))
-            });
+            let (((result, reached), deps), calls) = super::retry::on_race(
+                || {
+                    let collector = CallCollector::start();
+                    let rendered = record::capture(|| {
+                        super::modules::watch_failed_modules(|| {
+                            self.render(engine, &key.0, args.clone(), &entry)
+                        })
+                    });
+                    (rendered, collector.finish())
+                },
+                |(((result, _), _), _)| result.is_err(),
+            );
             entry
                 .on_failed_module
                 .store(reached && result.is_err(), Ordering::Release);
             let _ = entry.deps.set(deps);
-            let _ = entry.failed_calls.set(collector.finish());
+            let _ = entry.failed_calls.set(calls);
             let _ = entry.rendered.set(result);
         } else {
             entry.rendered.wait();
@@ -635,7 +667,6 @@ impl IncludeRegistry {
         args: Map,
         entry: &Entry,
     ) -> Result<Html, Failure> {
-        self.renders.fetch_add(1, Ordering::Relaxed);
         let file = entry.file.display().to_string();
         let config = fragment_config(&self.markdown());
         let parsed = self
@@ -650,14 +681,16 @@ impl IncludeRegistry {
             named: &entry.named,
             file: &file,
         };
-        match &*parsed {
+        let (Parsed::Markdown { can_race, .. } | Parsed::Script { can_race, .. }) = &*parsed;
+        super::retry::guarded(*can_race, &mut scope, |scope| match &*parsed {
             Parsed::Markdown {
                 extracted,
                 doc,
                 asts,
-            } => include.markdown(extracted, doc, asts, &mut scope, &config),
-            Parsed::Script { ast, code } => include.script(ast, code, &mut scope, &config),
-        }
+                ..
+            } => include.markdown(extracted, doc, asts, scope, &config),
+            Parsed::Script { ast, code, .. } => include.script(ast, code, scope, &config),
+        })
     }
 
     /// `real` read and parsed, which happens once however many threads ask.
@@ -701,7 +734,12 @@ impl IncludeRegistry {
             .is_some_and(|e| e.eq_ignore_ascii_case("rhai"))
         {
             let ast = compile(&source, &file_span)?;
-            return Ok(Parsed::Script { ast, code: source });
+            let can_race = super::retry::can_race(&source, &ast);
+            return Ok(Parsed::Script {
+                ast,
+                code: source,
+                can_race,
+            });
         }
         if crate::frontmatter::has_front_matter(&source) {
             return Err((
@@ -720,11 +758,14 @@ impl IncludeRegistry {
         // bound modules go before its blocks.
         let mut carried = String::new();
         let mut asts = Vec::with_capacity(extracted.blocks.len());
+        // A closure one block makes can be passed to a method another calls.
+        let mut names = super::retry::RaceNames::default();
         for block in &extracted.blocks {
             let prefix = carried.chars().count();
             let code = format!("{carried}{}", block.source);
             let compiled = compile(&code, &|pos| in_file(block.span, prefix, pos)).map(|ast| {
                 carried.push_str(&own_imports(&ast, prefix, &self.modules, Path::new(file)));
+                names.extend(&super::retry::RaceNames::of(&block.source, &ast));
                 BlockAst { ast, prefix, code }
             });
             asts.push(compiled);
@@ -733,23 +774,23 @@ impl IncludeRegistry {
             extracted,
             doc,
             asts,
+            can_race: names.can_race(),
         })
     }
 
-    /// A fresh scope holding only `include`, `site` and `data`.
+    /// A fresh scope holding only `include`, `site` and `data`, read-only values shared per thread and include
+    /// depth, since a block running a nested include holds its own locked, or copies, for a render again after a
+    /// data race.
     fn scope(&self, args: IncludeArgs) -> Scope<'static> {
-        let (site, data) = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let scopes = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let depth = super::INCLUDE_DEPTH.with(std::cell::Cell::get);
+        let (site, data) = (scopes.site.for_render(depth), scopes.data.for_render(depth));
         let mut scope = Scope::with_capacity(3);
-        scope.push_constant("include", args);
+        scope.push_constant("include", super::retry::constant(Dynamic::from(args)));
         scope.push_constant("site", site);
         scope.push_constant("data", data);
         scope
     }
-}
-
-/// `map` as a shared, read-only value: cloning it copies a reference, not the map, and code can't assign into it.
-fn shared(map: Map) -> Dynamic {
-    Dynamic::from_map(map).into_read_only().into_shared()
 }
 
 /// `path`'s components joined with `/`.
@@ -868,6 +909,7 @@ impl Include<'_> {
             .map_err(|part| Failure::own(part.clone()))?;
         set_position(self.file, block.span, *prefix);
         let at = |pos: Position| in_file(block.span, *prefix, pos);
+        let before = scope.len();
         let result = match block.kind {
             BlockKind::Setup => self.engine.run_ast_with_scope(scope, ast).map(|()| None),
             BlockKind::Output => self
@@ -875,6 +917,9 @@ impl Include<'_> {
                 .eval_ast_with_scope::<Dynamic>(scope, ast)
                 .map(Some),
         };
+        // An include that can race renders with copies from its first line, so what a block declares becomes a copy
+        // too, which a later block's closure can read inside a method called on it.
+        super::retry::copy_constants(scope, before);
         match result {
             Ok(None) => Ok(Output::Nothing),
             Ok(Some(value)) => {
@@ -892,7 +937,7 @@ impl Include<'_> {
         at: impl Fn(Position) -> Option<Span>,
     ) -> Failure {
         let hint = self.import_hint(&err, code);
-        let mut failure = failure_of(err, at);
+        let mut failure = failure_of(err, code, at);
         if let (Some(hint), [part]) = (hint, failure.parts.as_mut_slice()) {
             part.message = hint;
         }
@@ -1102,14 +1147,14 @@ fn unmark_lines(html: Html, file: &str) -> Html {
 
 /// `err`, raised by an include's code, as a failure: an include it called that failed is a cause, not a problem of
 /// its own.
-fn failure_of(err: EvalAltResult, at: impl Fn(Position) -> Option<Span>) -> Failure {
+fn failure_of(err: EvalAltResult, code: &str, at: impl Fn(Position) -> Option<Span>) -> Failure {
     if let Some(entry) = failed_include(&err) {
         return Failure {
             parts: Vec::new(),
             causes: vec![entry],
         };
     }
-    let err = runtime_error(err, at);
+    let err = runtime_error(err, at, Some(code));
     Failure::own(Part {
         span: err.location,
         message: err.message,

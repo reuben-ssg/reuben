@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::doc::{Document, Fill, Node, NodeKind, Span};
+use crate::error::Item;
 use crate::incremental::record::{self, LinkSeen};
+use crate::site::{PageKey, PageKeyRef};
 
 /// A link destination that names a Markdown source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +46,19 @@ pub enum LinkProblem {
     OutsideContent { link: String },
     #[error("link `{link}` must name a .md file")]
     NotMarkdown { link: String },
-    #[error("links to `#{fragment}` on `{}`, which has no such id", slashed(.target))]
-    NoAnchor { target: PathBuf, fragment: String },
+    #[error("links to `{}`, which makes pages but has no page of its own; link to the address of a page it makes{}", slashed(.target), such_as(.example))]
+    Generator {
+        target: PathBuf,
+        /// The address of one of the pages it makes, when it makes any.
+        example: Option<String>,
+    },
+    #[error("links to `#{fragment}` on `{}`{}, which has no such id", slashed(.target), Item(.item.as_deref()))]
+    NoAnchor {
+        target: PathBuf,
+        /// The target's item, when it is one of several pages built from `target`.
+        item: Option<Box<str>>,
+        fragment: String,
+    },
 }
 
 fn slashed(path: &Path) -> String {
@@ -55,6 +68,13 @@ fn slashed(path: &Path) -> String {
         .join("/")
 }
 
+fn such_as(example: &Option<String>) -> String {
+    example
+        .as_ref()
+        .map(|url| format!(", such as `{url}`"))
+        .unwrap_or_default()
+}
+
 fn did_you_mean(suggestion: &Option<PathBuf>) -> String {
     suggestion
         .as_ref()
@@ -62,11 +82,27 @@ fn did_you_mean(suggestion: &Option<PathBuf>) -> String {
         .unwrap_or_default()
 }
 
+/// The entries of a [`PageIndex`] as a snapshot keeps them: each file's own page by its path under `content/`, in
+/// path order, and the pages built from one item of their source by key, in key order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeptEntries {
+    pub pages: Vec<(PathBuf, Target)>,
+    pub generated: Vec<(PageKey, Target)>,
+}
+
 /// A page a source link can point at, keyed elsewhere by its path under `content/`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     /// The site-relative route URL.
     pub url: String,
+    pub excluded_draft: bool,
+}
+
+/// A file that makes pages from its source instead of being one, keyed elsewhere by its path under `content/`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Generator {
+    /// The URL of the first page it makes that is built, with `base_url`'s path, if any is.
+    pub example: Option<String>,
     pub excluded_draft: bool,
 }
 
@@ -157,22 +193,56 @@ pub fn parse_source_link(dest: &str) -> Option<Result<SourceLink, LinkProblem>> 
 /// Every page under `content/`, by path relative to it.
 #[derive(Debug, Default)]
 pub struct PageIndex {
+    /// The `content/` folder, which a page's source is in at its path relative to it.
+    content: PathBuf,
     pages: BTreeMap<PathBuf, Target>,
+    /// The pages built from one item of their source, in key order. A source link names a file, never one of these,
+    /// but a plain URL can.
+    generated: Vec<(PageKey, Target)>,
+    /// The files that make pages instead of being one, which a source link may name only to be told so.
+    generators: BTreeMap<PathBuf, Generator>,
     /// Built by the first plain link that carries a `#fragment`, so a site without one never pays for it.
-    by_url: OnceLock<HashMap<String, PathBuf>>,
+    by_url: OnceLock<HashMap<String, PageKey>>,
 }
 
 impl PageIndex {
-    pub fn new(entries: impl IntoIterator<Item = (PathBuf, Target)>) -> Self {
+    /// The index of the pages `entries` names, each by its path under `content`.
+    pub fn new(content: &Path, entries: impl IntoIterator<Item = (PathBuf, Target)>) -> Self {
         PageIndex {
+            content: content.to_path_buf(),
             pages: entries.into_iter().collect(),
+            generated: Vec::new(),
+            generators: BTreeMap::new(),
             by_url: OnceLock::new(),
         }
     }
 
+    /// The index with `generated`, the pages built from one item of their source, each by its key.
+    pub(crate) fn with_generated(mut self, mut generated: Vec<(PageKey, Target)>) -> Self {
+        generated.sort_by(|a, b| a.0.cmp(&b.0));
+        self.generated = generated;
+        self
+    }
+
+    /// The index with `generators`, the files that make pages instead of being one, each by its path under
+    /// `content/`.
+    pub(crate) fn with_generators(
+        mut self,
+        generators: impl IntoIterator<Item = (PathBuf, Generator)>,
+    ) -> Self {
+        self.generators = generators.into_iter().collect();
+        self
+    }
+
+    /// The key of the page at `rel` under `content/`. A source link names a file, so the page it names is that
+    /// file's own.
+    fn key(&self, rel: &Path) -> PageKey {
+        PageKey::new(self.content.join(rel))
+    }
+
     /// The page a plain root-relative `dest` with a `#fragment` points at, and that fragment. `base` is the path of
     /// `base_url` without its trailing slash. Links to anything else, such as static files or other sites, are `None`.
-    fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PathBuf, String)> {
+    pub(crate) fn plain_anchor(&self, dest: &str, base: &str) -> Option<(PageKey, String)> {
         let (before, fragment) = dest.split_once('#')?;
         let fragment = percent_decode(fragment);
         if fragment.is_empty() || !before.starts_with('/') || before.starts_with("//") {
@@ -187,12 +257,14 @@ impl PageIndex {
         }
         let path = percent_decode(path);
         let path = path.strip_suffix("index.html").unwrap_or(&path);
+        // Reversed, so of two pages at one URL, which is a collision reported by the build, the first is kept.
         let by_url = self.by_url.get_or_init(|| {
-            self.pages
-                .iter()
+            let entries: Vec<(PageKey, &Target)> = self.entries().collect();
+            entries
+                .into_iter()
                 .filter(|(_, t)| !t.excluded_draft)
                 .rev()
-                .map(|(rel, t)| (t.url.clone(), rel.clone()))
+                .map(|(key, t)| (t.url.clone(), key))
                 .collect()
         });
         let target = by_url
@@ -240,30 +312,85 @@ impl PageIndex {
         }
         let target: PathBuf = parts.iter().collect();
         let found = self.pages.get(&target);
-        let suggestion = found.is_none().then(|| self.suggest(&target)).flatten();
+        let generator = self.generators.get(&target);
+        let suggestion = (found.is_none() && generator.is_none())
+            .then(|| self.suggest(&target))
+            .flatten();
         if record::recording() {
-            record::note_link(&target, LinkSeen::new(found, suggestion.clone()));
+            record::note_link(&target, LinkSeen::new(found, generator, suggestion.clone()));
         }
-        match found {
-            Some(t) if t.excluded_draft => Err(LinkProblem::Draft { target }),
-            Some(t) => Ok(Resolved {
+        match (found, generator) {
+            (Some(t), _) if t.excluded_draft => Err(LinkProblem::Draft { target }),
+            (Some(t), _) => Ok(Resolved {
                 route_url: t.url.clone(),
                 target,
                 suffix: link.suffix.clone(),
             }),
-            None => Err(LinkProblem::Missing { target, suggestion }),
+            (None, Some(g)) if g.excluded_draft => Err(LinkProblem::Draft { target }),
+            (None, Some(g)) => Err(LinkProblem::Generator {
+                target,
+                example: g.example.clone(),
+            }),
+            (None, None) => Err(LinkProblem::Missing { target, suggestion }),
         }
     }
 
-    /// Every page a link can name, by its path under `content/`.
-    pub(crate) fn entries(&self) -> &BTreeMap<PathBuf, Target> {
-        &self.pages
+    /// Every page a link can name, with its URL, in key order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (PageKey, &Target)> {
+        let mut generated = self.generated.iter().peekable();
+        let mut pages = self
+            .pages
+            .iter()
+            .map(|(rel, t)| (self.key(rel), t))
+            .peekable();
+        std::iter::from_fn(move || match (pages.peek(), generated.peek()) {
+            (Some((key, _)), Some((made, _))) if made < key => {
+                generated.next().map(|(k, t)| (k.clone(), t))
+            }
+            (Some(_), _) => pages.next(),
+            (None, _) => generated.next().map(|(k, t)| (k.clone(), t)),
+        })
+    }
+
+    /// What a snapshot keeps to tell, with [`PageIndex::has_entries`], whether any page came, went or moved.
+    pub(crate) fn kept_entries(&self) -> KeptEntries {
+        KeptEntries {
+            pages: self
+                .pages
+                .iter()
+                .map(|(rel, t)| (rel.clone(), t.clone()))
+                .collect(),
+            generated: self.generated.clone(),
+        }
+    }
+
+    /// Whether `kept` is what [`PageIndex::kept_entries`] gives. Each file's own page is kept by its path under
+    /// `content/`, which is shorter to compare than its key.
+    pub(crate) fn has_entries(&self, kept: &KeptEntries) -> bool {
+        self.pages.len() == kept.pages.len()
+            && self
+                .pages
+                .iter()
+                .zip(&kept.pages)
+                .all(|((rel, a), (kept_rel, b))| a == b && rel == kept_rel)
+            && self.generated == kept.generated
+    }
+
+    /// The path under `content/` of the page `key` names, for a message about a link to it.
+    pub(crate) fn rel_of<'k>(&self, key: PageKeyRef<'k>) -> &'k Path {
+        key.source.strip_prefix(&self.content).unwrap_or(key.source)
     }
 
     /// What a link to `rel` sees now, to compare with what an earlier render's link saw.
     pub(crate) fn seen(&self, rel: &Path) -> LinkSeen {
         let found = self.pages.get(rel);
-        LinkSeen::new(found, found.is_none().then(|| self.suggest(rel)).flatten())
+        let generator = self.generators.get(rel);
+        let missing = found.is_none() && generator.is_none();
+        LinkSeen::new(
+            found,
+            generator,
+            missing.then(|| self.suggest(rel)).flatten(),
+        )
     }
 
     fn suggest(&self, target: &Path) -> Option<PathBuf> {
@@ -295,7 +422,7 @@ impl PageIndex {
 /// A link's `#fragment`, to be checked against the target page's heading ids once every page has rendered.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AnchorRequest {
-    pub target: PathBuf,
+    pub target: PageKey,
     pub fragment: String,
     pub location: Span,
     /// Written as a plain root-relative link, not `@/page.md`. A missing anchor is then a `link-target` finding,
@@ -439,7 +566,7 @@ impl Resolver<'_> {
             Ok((link, resolved)) => {
                 if let Some(fragment) = link.fragment {
                     self.anchors.push(AnchorRequest {
-                        target: resolved.target,
+                        target: self.index.key(&resolved.target),
                         fragment,
                         location,
                         plain: false,
@@ -619,11 +746,45 @@ mod tests {
     }
 
     fn index() -> PageIndex {
-        PageIndex::new([
-            (PathBuf::from("a/b.md"), target("/a/b/")),
-            (PathBuf::from("a/index.md"), target("/a/")),
-            (PathBuf::from("c.md"), target("/c/")),
-        ])
+        PageIndex::new(
+            Path::new(""),
+            [
+                (PathBuf::from("a/b.md"), target("/a/b/")),
+                (PathBuf::from("a/index.md"), target("/a/")),
+                (PathBuf::from("c.md"), target("/c/")),
+            ],
+        )
+    }
+
+    /// The entries a snapshot keeps match the index they came from, and stop matching when a URL changes or a page
+    /// comes or goes.
+    #[test]
+    fn kept_entries_match_until_a_page_moves_comes_or_goes() {
+        let content = Path::new("/s/content");
+        let pages = index().pages;
+        let index = PageIndex::new(content, pages.clone());
+        let kept = index.kept_entries();
+        assert_eq!(kept.pages[0].0, Path::new("a/b.md"));
+        assert!(index.has_entries(&kept));
+        let mut moved = kept.clone();
+        moved.pages[1].1.url = "/elsewhere/".into();
+        assert!(!index.has_entries(&moved));
+        let mut gone = kept.clone();
+        gone.pages.remove(1);
+        assert!(!index.has_entries(&gone));
+        let mut item = kept.clone();
+        let (rel, target) = item.pages.remove(2);
+        item.generated.push((
+            PageKey {
+                source: content.join(rel),
+                instance: Some("x".into()),
+            },
+            target,
+        ));
+        assert!(!index.has_entries(&item));
+        let generated = PageIndex::new(content, pages).with_generated(item.generated.clone());
+        assert!(generated.has_entries(&generated.kept_entries()));
+        assert!(!generated.has_entries(&kept));
     }
 
     fn tree(markdown: &str) -> crate::doc::Document {
@@ -764,13 +925,16 @@ mod tests {
                 link: "@/a/b".to_string()
             }
         );
-        let drafts = PageIndex::new([(
-            PathBuf::from("d.md"),
-            Target {
-                url: "/d/".to_string(),
-                excluded_draft: true,
-            },
-        )]);
+        let drafts = PageIndex::new(
+            Path::new(""),
+            [(
+                PathBuf::from("d.md"),
+                Target {
+                    url: "/d/".to_string(),
+                    excluded_draft: true,
+                },
+            )],
+        );
         let link = parse_source_link("@/d.md").unwrap().unwrap();
         assert_eq!(
             drafts.resolve(Path::new("x.md"), &link).unwrap_err(),
@@ -839,10 +1003,38 @@ mod tests {
         assert_eq!(
             LinkProblem::NoAnchor {
                 target: PathBuf::from("a/b.md"),
+                item: None,
                 fragment: "zz".into()
             }
             .to_string(),
             "links to `#zz` on `a/b.md`, which has no such id"
+        );
+        assert_eq!(
+            LinkProblem::NoAnchor {
+                target: PathBuf::from("a/b.md"),
+                item: Some("x".into()),
+                fragment: "zz".into()
+            }
+            .to_string(),
+            "links to `#zz` on `a/b.md` (item \"x\"), which has no such id"
+        );
+        assert_eq!(
+            LinkProblem::Generator {
+                target: PathBuf::from("team/member.md"),
+                example: Some("/team/alice/".into()),
+            }
+            .to_string(),
+            "links to `team/member.md`, which makes pages but has no page of its own; link to the address of a page \
+             it makes, such as `/team/alice/`"
+        );
+        assert_eq!(
+            LinkProblem::Generator {
+                target: PathBuf::from("team/member.md"),
+                example: None,
+            }
+            .to_string(),
+            "links to `team/member.md`, which makes pages but has no page of its own; link to the address of a page \
+             it makes"
         );
     }
 }

@@ -10,9 +10,8 @@ use rhai::{Dynamic, Map};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::Xxh3Default;
 
-use crate::collections;
 use crate::page;
-use crate::site::{Page, Site};
+use crate::site::{InstanceItem, Page, PageKey, PageKeyRef, Site};
 
 use super::snapshot::Snapshot;
 
@@ -316,7 +315,7 @@ fn feed_str(s: &str, hasher: &mut Xxh3Default) {
 }
 
 /// Whether two value hashes, as kept in a snapshot, say the value changed. A value of an unknown type always has.
-fn hash_changed(a: Option<u64>, b: Option<u64>) -> bool {
+pub(crate) fn hash_changed(a: Option<u64>, b: Option<u64>) -> bool {
     !matches!((a, b), (Some(x), Some(y)) if x == y)
 }
 
@@ -354,7 +353,7 @@ pub(crate) fn item_hashes(
     page: &Page,
     drafts: bool,
 ) -> Option<BTreeMap<String, Option<u64>>> {
-    if !(collections::is_member(page) && (drafts || !page.draft_excluded)) {
+    if !(site.items_read.reads(page) && (drafts || !page.draft_excluded)) {
         return None;
     }
     let pre = site.pre_block(page);
@@ -367,27 +366,62 @@ pub(crate) fn item_hashes(
     )
 }
 
-/// Compares the items of the pages in `candidates` (sources that changed, appeared or disappeared) between the `old`
-/// snapshot and the `new` load. Every other page's item is the same in both, since an item comes only from the
-/// page's own files, the config and the collection definitions, and a change to either of those re-renders
-/// everything anyway.
+/// One hash of a collection item's field hashes, as [`item_hashes`] gives them; `None` when a field can't be hashed.
+pub(crate) fn item_hash(fields: &BTreeMap<String, Option<u64>>) -> Option<u64> {
+    let mut hasher = Xxh3Default::new();
+    for (name, hash) in fields {
+        feed_str(name, &mut hasher);
+        hasher.update(&(*hash)?.to_le_bytes());
+    }
+    Some(hasher.digest())
+}
+
+/// The hash of everything a generated page takes from its item rather than from its file: the item, which also gives
+/// its slug, title, date and address, the name of its folder's collection, and its `item_key` when `item_key` is
+/// read, since an insert before an array item shifts its key but not its value. `member` gives a collection member's
+/// [`item_hash`] by source. `None` for a page with no item, or one whose item can't be hashed, which counts as
+/// changed every time.
+pub(crate) fn instance_hash(
+    page: &Page,
+    item_key: bool,
+    drafts: bool,
+    member: impl FnOnce(&Path) -> Option<u64>,
+) -> Option<u64> {
+    let instance = page.instance.as_deref()?;
+    let item = match &instance.item {
+        InstanceItem::Data(value) => value_hash(value)?,
+        InstanceItem::Member(source) => member(source)?,
+    };
+    let mut hasher = Xxh3Default::new();
+    hasher.update(&item.to_le_bytes());
+    feed_str(instance.collection(drafts), &mut hasher);
+    if item_key {
+        hasher.update(&value_hash(&instance.key)?.to_le_bytes());
+    }
+    Some(hasher.digest())
+}
+
+/// Compares the items of the pages in `candidates` (pages whose own files changed, that appeared or that disappeared)
+/// between the `old` snapshot and the `new` load. Every other page's item is the same in both, since an item comes
+/// only from the page's own files, the config and the collection definitions, and a change to either of those
+/// re-renders everything anyway.
 pub fn item_changes(
     old: &Snapshot,
     new: &Site,
-    candidates: &BTreeSet<PathBuf>,
+    candidates: &BTreeSet<PageKey>,
     drafts: bool,
 ) -> ItemChanges {
-    let new_at: BTreeMap<&Path, &Page> = new
+    let new_at: BTreeMap<PageKeyRef<'_>, &Page> = new
         .pages
         .iter()
-        .filter(|p| candidates.contains(&p.source))
-        .map(|p| (p.source.as_path(), p))
+        .filter(|p| candidates.contains(p.key().view()))
+        .map(|p| (p.key(), p))
         .collect();
     let mut out = ItemChanges::default();
-    for source in candidates {
-        let before = old.pages.get(source).and_then(|p| p.item.as_ref());
+    for key in candidates {
+        let before = old.pages.get(key).and_then(|p| p.item.as_ref());
         let after = new_at
-            .get(source.as_path())
+            .get(&key.borrowed())
             .and_then(|page| item_hashes(new, page, drafts));
         match (before, after) {
             (None, None) => {}
@@ -408,7 +442,7 @@ pub fn item_changes(
                     }
                 }
                 // The value each of its collections sorts by, or the page's path, decides where the item sits.
-                let page = new_at[source.as_path()];
+                let page = new_at[&key.borrowed()];
                 let sorted_by = |key: &String| {
                     new.collections.get(key).is_some_and(|def| {
                         let sort = def.sort.strip_prefix('-').unwrap_or(&def.sort);

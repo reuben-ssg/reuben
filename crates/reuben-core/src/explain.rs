@@ -100,11 +100,17 @@ impl Site {
         self.data_entries(&mut entries);
 
         let visible: Vec<&Page> = self.pages.iter().filter(|p| !p.draft_excluded).collect();
-        let (collections, _) = collections::build_with(
+        let (collections, _, items) = collections::build_reusing(
             &visible,
             &self.collections,
             &self.config,
-            self.collections_named,
+            // Every collection is listed, so each is built in full, with the summaries and tocs a render can read.
+            &if self.items_read.any() {
+                collections::ItemsRead::All
+            } else {
+                collections::ItemsRead::None
+            },
+            collections::Built::default(),
         );
         for (name, value) in &collections {
             let count = value
@@ -128,16 +134,24 @@ impl Site {
             let index = Arc::new(self.page_index(found.draft_excluded));
             let scopes = SiteScopes {
                 site: &self.site_map,
-                data: &self.data.value,
+                data: crate::script::PageData::new(&self.data.value),
                 collections: &collections,
                 pages: &index,
+                items: &items,
+                drafts: found.draft_excluded,
             };
             let assets = self.asset_map(true);
-            let (built, reached_failed) = watch_failed_modules(|| {
-                with_link_context(self.link_context(found, &index, &assets), || {
-                    page::build_scope(found, &self.engine, &self.config, &scopes)
-                })
-            });
+            // As `render_page` does, scripts that ran into a data race run again with the page's own copies.
+            let (built, reached_failed) = crate::script::retry::on_race(
+                || {
+                    watch_failed_modules(|| {
+                        with_link_context(self.link_context(found, &index, &assets), || {
+                            page::build_scope(found, &self.engine, &self.config, &scopes)
+                        })
+                    })
+                },
+                |(built, _)| built.is_err(),
+            );
             match built {
                 // A sidecar that imports a broken module fails on the module's account, as the render does.
                 Err(_) if reached_failed => {}
@@ -282,7 +296,7 @@ impl Site {
     /// The front matter names, then the computed ones, as the page's own scope has them. Collections give each page
     /// a `summary` too, but the page's scope only has one its front matter sets.
     fn page_entries(&self, page: &Page, map: &Map, texts: &mut Texts, out: &mut Vec<Entry>) {
-        for (key, file) in &page.front_matter_sources {
+        for (key, file) in page.front_matter_sources.iter() {
             let path: Vec<&str> = key.split('.').collect();
             if COMPUTED.contains(&key.as_str()) {
                 continue;
@@ -431,10 +445,11 @@ impl Site {
                 line,
             },
         };
-        // The scope starts with `page`, `site`, `data`, `collections` and maybe the module set. A name declared twice
-        // keeps its last value.
+        // The scope starts with `page`, `site`, `data`, `collections`, a generated page's `item` and `item_key`, and
+        // maybe the module set. A name declared twice keeps its last value.
+        let constants = if page.instance.is_some() { 6 } else { 4 };
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
-        let set = scope.iter().skip(4).filter(|(name, ..)| {
+        let set = scope.iter().skip(constants).filter(|(name, ..)| {
             *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR
         });
         for (name, _, value) in set {

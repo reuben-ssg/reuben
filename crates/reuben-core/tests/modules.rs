@@ -548,6 +548,23 @@ fn private_functions_are_not_offered() {
 }
 
 #[test]
+fn a_private_module_function_stays_in_its_module_however_often_it_runs() {
+    let tmp = site(&[
+        (
+            "modules/m.rhai",
+            "private fn secret() { 1 }\nfn open() { secret() + 1 }\n",
+        ),
+        ("content/_dir.toml", "modules = [\"m\"]\n"),
+        (
+            "content/index.md",
+            "---\ntitle: Home\n---\n{{ let v = m::open() + m::open(); `${v} ${is_def_fn(\"secret\", 0)}` }}\n",
+        ),
+    ]);
+    let html = render(&tmp).unwrap();
+    assert!(html.contains("4 false"), "{html}");
+}
+
+#[test]
 fn errors_across_pages_are_all_reported() {
     let page = "---\ntitle: P\n---\n{{ price::format(1) }}\n";
     let tmp = site(&[
