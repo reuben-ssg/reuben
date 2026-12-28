@@ -18,6 +18,7 @@
 //! from just before the first of its folder scripts, sidecar, blocks and layout's blocks runs whose names, with those
 //! of the ones that ran before it, can race, when its scope's constants become copies, with no render given up and no
 //! wait for the race.
+//! A constant a block, sidecar or folder script declares once the render uses copies becomes a copy too.
 //! A closure made in one of them can be passed to a method called in a later one, but not in one that already ran,
 //! so a page needs copies only from the first one that meets the names before it.
 //! A render that used copies and still runs into the race isn't rendered again.
@@ -30,7 +31,7 @@
 //! writes its own lines a second time, after those of the render given up on.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rhai::{
     AST, ASTFlags, ASTNode, Dynamic, Expr, FnCallExpr, ImmutableString, Locked, Scope, Shared, Stmt,
@@ -73,6 +74,38 @@ pub fn race_counts() -> RaceCounts {
         retries: RETRIES.load(Ordering::Relaxed),
         copied: COPIED_RENDERS.load(Ordering::Relaxed),
     }
+}
+
+static RACE_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// For tests of the render again after a data race, which no known code reaches, as code that can race uses copies
+/// from the start: engines made while it's on have `race_once()`, which fails as Rhai's data race does in a render not
+/// using copies and does nothing in one using them, and `on_copies()`, which says whether the render uses copies.
+#[doc(hidden)]
+pub fn set_race_hook(on: bool) {
+    RACE_HOOK.store(on, Ordering::Relaxed);
+}
+
+/// Registers `race_once()` and `on_copies()` on `engine` when the hook is on, so a test can render again and tell
+/// what only the render given up on did.
+pub(crate) fn register_race_hook(engine: &mut rhai::Engine) {
+    if !RACE_HOOK.load(Ordering::Relaxed) {
+        return;
+    }
+    engine.register_fn("on_copies", copies);
+    engine.register_fn(
+        "race_once",
+        |ctx: rhai::NativeCallContext| -> Result<(), Box<rhai::EvalAltResult>> {
+            if copies() {
+                return Ok(());
+            }
+            Err(rhai::EvalAltResult::ErrorDataRace(
+                "argument #1 of function 'race_once'".into(),
+                ctx.call_position(),
+            )
+            .into())
+        },
+    );
 }
 
 /// Read-only, shared copies of one value, each with the address of the value it holds, and the value itself when the
@@ -294,7 +327,9 @@ pub(crate) fn guarded<'s, R>(
 }
 
 /// Makes each constant of `scope` from entry `from` on a copy of the render's own, when it renders with copies: those
-/// pushed before it switched to copies, and those a script declared, such as a sidecar's.
+/// pushed before it switched to copies, and those a script declared, such as a sidecar's or a block's.
+/// Rhai declares a constant as a plain value, and a closure capturing it later makes that one shared value in the
+/// scope, which a method called on it locks, so one left as it is races though the render uses copies.
 /// Names a script can't spell, such as the bound modules', are left as they are.
 pub(crate) fn copy_constants(scope: &mut Scope<'_>, from: usize) {
     if !copies() {
