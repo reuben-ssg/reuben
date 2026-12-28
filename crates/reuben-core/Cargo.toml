@@ -45,6 +45,11 @@ insta.workspace = true
 assert_fs.workspace = true
 criterion.workspace = true
 
+# The published crate has no self dev-dependency to turn `race-hook` on, so its tests skip this file.
+[[test]]
+name = "races"
+required-features = ["race-hook"]
+
 [[bench]]
 name = "build"
 harness = false
