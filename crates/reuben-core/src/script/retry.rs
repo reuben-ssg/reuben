@@ -29,7 +29,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rhai::{AST, ASTNode, Dynamic, Expr, FnCallExpr, Locked, Scope, Shared, Stmt};
+use rhai::{AST, ASTFlags, ASTNode, Dynamic, Expr, FnCallExpr, Locked, Scope, Shared, Stmt};
 
 use crate::incremental::record;
 
@@ -103,7 +103,8 @@ impl Copies {
 ///
 /// The rule over-approximates what races: some closure captures a variable, which the parser turns into a `curry`
 /// call passing the captured variables after the closure, and the same code calls a method, with any arguments, on a
-/// chain that starts at a variable, which is a constant or a local, as in `data.posts.filter(..)` or `tags.len()`.
+/// chain that starts at a variable, which is a constant or a local, as in `data.posts.filter(..)`,
+/// `data["posts"].filter(..)` or `tags.len()`.
 /// A race needs a captured variable read inside a method call that locks the value its chain starts at, so code with
 /// only one of the two can't race on its own.
 /// Code that makes the closure in one piece and calls the method in another, such as two blocks of a page, is missed
@@ -119,8 +120,8 @@ pub(crate) fn can_race(source: &str, ast: &AST) -> bool {
             Some(ASTNode::Expr(Expr::FnCall(call, _)) | ASTNode::Stmt(Stmt::FnCall(call, _))) => {
                 captures |= captures_variables(call);
             }
-            Some(ASTNode::Expr(Expr::Dot(chain, ..))) => {
-                calls |= starts_at_variable(&chain.lhs) && calls_method(&chain.rhs);
+            Some(ASTNode::Expr(chain @ (Expr::Dot(..) | Expr::Index(..)))) => {
+                calls |= starts_at_variable(chain) && calls_method(chain);
             }
             _ => {}
         }
@@ -134,7 +135,9 @@ fn captures_variables(call: &FnCallExpr) -> bool {
     call.name == "curry" && call.args.len() > 1
 }
 
-/// Whether the chain `expr` starts at a variable of the code, not one of a module.
+/// Whether the chain `expr`, of properties and indexes alike, as in `data.posts` or `data["posts"]`, starts at a
+/// variable of the code, not one of a module. A chain in parentheses, as in `(data.team).tags`, starts where the one
+/// inside them does.
 fn starts_at_variable(expr: &Expr) -> bool {
     match expr {
         Expr::Variable(var, ..) => var.2.is_empty(),
@@ -143,12 +146,26 @@ fn starts_at_variable(expr: &Expr) -> bool {
     }
 }
 
-/// Whether the rest of a chain, `expr`, calls a method.
+/// Whether the chain `expr` calls a method after where it starts.
 fn calls_method(expr: &Expr) -> bool {
     match expr {
+        Expr::Dot(chain, ..) => calls_method_in(&chain.rhs),
+        Expr::Index(chain, flags, _) => {
+            !flags.contains(ASTFlags::BREAK) && calls_method_in(&chain.rhs)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the rest of a chain, `expr`, calls a method.
+/// Rhai ends a chain at an index with `BREAK`, whose right side is only the index, as in `data[k.len()]`.
+fn calls_method_in(expr: &Expr) -> bool {
+    match expr {
         Expr::MethodCall(..) => true,
-        Expr::Dot(chain, ..) | Expr::Index(chain, ..) => {
-            calls_method(&chain.lhs) || calls_method(&chain.rhs)
+        Expr::Dot(chain, ..) => calls_method_in(&chain.lhs) || calls_method_in(&chain.rhs),
+        Expr::Index(chain, flags, _) => {
+            calls_method_in(&chain.lhs)
+                || (!flags.contains(ASTFlags::BREAK) && calls_method_in(&chain.rhs))
         }
         _ => false,
     }
@@ -400,6 +417,19 @@ mod tests {
             ("let d = data; d.posts.filter(|p| d.x)", true),
             ("let n = 1; tags.len() + [1].map(|x| x + n).len()", true),
             ("data.posts[0].tags.map(|t| data.lead + t)", true),
+            ("data[\"posts\"].filter(|p| p.author == data.owner)", true),
+            ("page[\"tags\"].filter(|t| t != page.title)", true),
+            (
+                "collections[\"blog\"].pages.filter(|p| p.x == collections.y)",
+                true,
+            ),
+            ("data[\"team\"][\"tags\"].map(|t| data.lead + t)", true),
+            ("(data.team).tags.map(|t| data.lead + t)", true),
+            ("data?.team.tags.map(|t| data.lead + t)", true),
+            (
+                "let n = 1; data[[1].len()] + [1].map(|x| x + n).len()",
+                false,
+            ),
             ("fn f(d) { d.tags.map(|t| d.lead + t) } f(data)", true),
             ("data.posts.filter(|p| p.author == \"Grace\")", false),
             ("let n = 1; [1, 2].map(|x| x + n)", false),

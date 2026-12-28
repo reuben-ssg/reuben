@@ -138,6 +138,53 @@ fn code_that_can_race_renders_with_copies_without_running_again() {
     }
 }
 
+/// A chain that starts at an index of a variable, as in `data["team"].tags.map(..)`, can race as one starting at a
+/// property can, so it renders with copies without running again, from a block, a data script and a `where` alike.
+#[test]
+fn a_chain_starting_at_an_index_renders_with_copies_without_running_again() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let race = "data[\"team\"].tags.map(|t| data.team.lead + t)";
+    let tmp = site(&[
+        ("content/data.md", &page(&format!("{{{{ {race} }}}}\n"))),
+        (
+            "content/tags.md",
+            "---\ntitle: x\ntags: [x, y]\n---\n{{ page[\"tags\"].filter(|t| t != page.title) }}\n",
+        ),
+        (
+            "content/listed.md",
+            &page(
+                "{{ collections[\"blog\"].pages.filter(|p| p.title != collections.blog.pages[0].title).len() }}\n",
+            ),
+        ),
+        ("data/indexed.rhai", race),
+        ("content/indexed.md", &page("{{ data.indexed }}\n")),
+        (
+            "reuben.toml",
+            "title = \"Deli\"\n\n[collections.tagged]\nfolders = [\"blog\"]\nwhere = 'page[\"tags\"].filter(|t| t != page.title).len() > 0'\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ntags: [x]\n---\nA\n"),
+        ("content/blog/b.md", "---\ntitle: B\ntags: [B]\n---\nB\n"),
+        (
+            "content/count.md",
+            &page("{{ collections.tagged.len() }}\n"),
+        ),
+    ]);
+    for jobs in [Some(1), None] {
+        let (pages, added) = render(&tmp, jobs);
+        for (file, want) in [
+            ("data/index.html", "<p>GraceaGraceb</p>"),
+            ("tags/index.html", "<p>y</p>"),
+            ("listed/index.html", "<p>1</p>"),
+            ("indexed/index.html", "<p>GraceaGraceb</p>"),
+            ("count/index.html", "<p>1</p>"),
+        ] {
+            let html = html_of(&pages, file);
+            assert!(html.contains(want), "{jobs:?} {file}: {want} in {html}");
+        }
+        assert_eq!(added.retries, 0, "{jobs:?}");
+    }
+}
+
 /// A site whose code never reads a value again inside a method called on it renders without copies.
 #[test]
 fn a_plain_site_renders_without_copies() {
