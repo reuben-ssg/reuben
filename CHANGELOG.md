@@ -11,6 +11,7 @@ A page's `a11y` front matter table now reports every error in it in one run, as 
 ### Library API
 
 `frontmatter::from_value_all` and `frontmatter::parse_all` return every problem with the front matter; `from_value` and `parse` still return the first.
+With several bad fields, the first is now the first in the order `title`, `draft`, `description`, `date`, `layout`, `weight`, `slug`, `address`, where it was the first in the file.
 
 ## 0.8.0 (2026-12-28)
 
