@@ -31,7 +31,7 @@
 //! writes its own lines a second time, after those of the render given up on.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rhai::{
     AST, ASTFlags, ASTNode, Dynamic, Expr, FnCallExpr, ImmutableString, Locked, Scope, Shared, Stmt,
@@ -76,20 +76,32 @@ pub fn race_counts() -> RaceCounts {
     }
 }
 
-static RACE_HOOK: AtomicBool = AtomicBool::new(false);
+/// Built only with the `race-hook` feature, which the tests turn on, so a release build never has the hook.
+#[cfg(feature = "race-hook")]
+static RACE_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// For tests of the render again after a data race, which no known code reaches, as code that can race uses copies
 /// from the start: engines made while it's on have `race_once()`, which fails as Rhai's data race does in a render not
 /// using copies and does nothing in one using them, and `on_copies()`, which says whether the render uses copies.
+/// `REUBEN_RACE_HOOK=1` turns it on too, for tests that run the CLI.
+#[cfg(feature = "race-hook")]
 #[doc(hidden)]
 pub fn set_race_hook(on: bool) {
     RACE_HOOK.store(on, Ordering::Relaxed);
 }
 
+/// Whether `REUBEN_RACE_HOOK` is `1`, which turns the hook on for the CLI's tests, as they run a binary.
+#[cfg(feature = "race-hook")]
+fn race_hook_from_env() -> bool {
+    static FROM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FROM_ENV.get_or_init(|| std::env::var_os("REUBEN_RACE_HOOK").is_some_and(|v| v == "1"))
+}
+
 /// Registers `race_once()` and `on_copies()` on `engine` when the hook is on, so a test can render again and tell
 /// what only the render given up on did.
+#[cfg(feature = "race-hook")]
 pub(crate) fn register_race_hook(engine: &mut rhai::Engine) {
-    if !RACE_HOOK.load(Ordering::Relaxed) {
+    if !RACE_HOOK.load(Ordering::Relaxed) && !race_hook_from_env() {
         return;
     }
     engine.register_fn("on_copies", copies);
@@ -99,8 +111,9 @@ pub(crate) fn register_race_hook(engine: &mut rhai::Engine) {
             if copies() {
                 return Ok(());
             }
+            // An `ErrorDataRace`, so the render is given up on and runs again as after a real race.
             Err(rhai::EvalAltResult::ErrorDataRace(
-                "argument #1 of function 'race_once'".into(),
+                "the value the test hook 'race_once()' pretends is shared".into(),
                 ctx.call_position(),
             )
             .into())

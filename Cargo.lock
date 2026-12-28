@@ -1944,6 +1944,7 @@ dependencies = [
  "pulldown-latex",
  "rayon",
  "reuben-a11y",
+ "reuben-core",
  "rhai",
  "serde",
  "serde-saphyr",

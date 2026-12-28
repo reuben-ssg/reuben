@@ -663,15 +663,38 @@ fn print_lines_keep_their_order_when_a_page_renders_again() {
         .env("REUBEN_RACE_HOOK", "1")
         .args(["build", "--jobs", "1", "--root"])
         .arg(tmp.path())
-        .assert()
-        .success()
-        .get_output()
-        .clone();
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Function not found"),
+        "the binary under test was built without reuben-core's `race-hook` feature, which the dev-dependency should turn on:\n{stderr}"
+    );
+    assert!(out.status.success(), "{stderr}");
     let printed: Vec<&str> = stderr
         .lines()
         .filter_map(|line| line.rsplit_once(": ").map(|(_, text)| text))
         .filter(|text| ["one", "inc", "two"].contains(text))
         .collect();
     assert_eq!(printed, ["one", "inc", "two", "one", "two"], "{stderr}");
+}
+
+/// The race hook is on only with `REUBEN_RACE_HOOK=1`, so with any other value a page calling `race_once()` fails as
+/// it does in a release build, which has no hook.
+#[test]
+fn the_race_hook_needs_its_variable_set_to_1() {
+    let tmp = assert_fs::TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("title = \"T\"\n")
+        .unwrap();
+    tmp.child("content/index.md")
+        .write_str("---\ntitle: P\n---\n{% race_once(); %}\n")
+        .unwrap();
+    reuben()
+        .env("REUBEN_RACE_HOOK", "0")
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Function not found: race_once"));
 }
