@@ -852,7 +852,7 @@ fn route_at(
         rel,
         &raw.value,
         dirs,
-        site.config.trailing_slash,
+        crate::site::Routing::of(&site.config),
     ) {
         Ok(routed) => Ok(routed),
         Err(RouteFailure::FrontMatter(mut errors, mut generate)) => {

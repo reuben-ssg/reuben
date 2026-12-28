@@ -3733,3 +3733,32 @@ fn text_naming_a_numbered_page_with_no_redirect_says_the_link_breaks() {
         );
     }
 }
+
+#[test]
+fn a_mapped_category_slug_stays_in_the_new_address_and_the_alias() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[taxonomies.categories.slugs]\n\"Sour Things\" = \"sour\"\n",
+        ),
+        ("content/index.md", &fm("")),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\naddress: /:categories/:slug/\ncategories: [Sour Things]\n---\nbody\n",
+        ),
+    ]);
+    let m = &ok(&tmp, "content/blog/a.md", "content/blog/b.md")[0];
+    assert_eq!(
+        (m.prev_url.as_str(), m.url.as_str()),
+        ("/sour/a/", "/sour/b/")
+    );
+    let plan = planned(&tmp, "content/blog/a.md", "content/blog/b.md");
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    assert_eq!(
+        plan.aliases,
+        [(
+            PathBuf::from("content/blog/b.md"),
+            vec!["/sour/a/".to_string()]
+        )]
+    );
+}

@@ -43,6 +43,7 @@ pub mod serve;
 pub mod site;
 pub mod sitemap;
 pub mod splice;
+pub(crate) mod taxonomy;
 pub mod template;
 #[doc(hidden)]
 pub mod testsite;

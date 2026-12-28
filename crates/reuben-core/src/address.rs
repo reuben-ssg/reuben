@@ -225,9 +225,21 @@ pub(crate) struct Facts<'a> {
     pub date: Option<&'a str>,
     /// The page's folder relative to `content/`.
     pub rel_dir: &'a Path,
-    pub categories: Option<&'a serde_json::Value>,
+    pub categories: Option<Categories<'a>>,
     /// The page's number, for a page of a file split into numbered pages.
     pub number: Option<NonZeroU32>,
+}
+
+/// A page's `categories` field, as `:categories` reads it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Categories<'a> {
+    /// With no `categories` taxonomy declared: each text entry slugified, or the one text.
+    Field(&'a serde_json::Value),
+    /// With one declared: the taxonomy's slugs, `slugs` table included, each once.
+    Taxonomy(
+        &'a serde_json::Value,
+        &'a std::collections::BTreeMap<String, String>,
+    ),
 }
 
 impl Pattern {
@@ -410,8 +422,11 @@ fn expand_token(token: Token, facts: &Facts) -> Result<String, String> {
             .collect::<Vec<_>>()
             .join("/"),
         Token::Categories => match facts.categories {
-            Some(serde_json::Value::String(s)) => slugify(s),
-            Some(serde_json::Value::Array(items)) => items
+            Some(Categories::Taxonomy(value, slugs)) => {
+                crate::taxonomy::category_path(value, slugs)
+            }
+            Some(Categories::Field(serde_json::Value::String(s))) => slugify(s),
+            Some(Categories::Field(serde_json::Value::Array(items))) => items
                 .iter()
                 .filter_map(|v| v.as_str())
                 .map(slugify)
@@ -558,7 +573,7 @@ mod tests {
             title: "Hello World",
             date: Some("2024-05-01"),
             rel_dir,
-            categories,
+            categories: categories.map(Categories::Field),
             number: None,
         }
     }

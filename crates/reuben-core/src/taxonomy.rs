@@ -1,0 +1,710 @@
+//! Taxonomies: the terms each `[taxonomies.<name>]` front matter field gives the pages that carry it.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::address::slugify;
+use crate::config::{Config, dotted};
+use crate::error::{Error, ErrorKind};
+use crate::site::Page;
+
+/// The slug of the term `entry`, trimmed: its `slugs` entry when it has one, else the entry slugified as `:title`
+/// is. `taxonomy` names the table to add a slug to in the error for an entry that slugifies to nothing.
+pub(crate) fn slug_of(
+    taxonomy: &str,
+    entry: &str,
+    slugs: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let entry = entry.trim();
+    if let Some(slug) = slugs.get(entry) {
+        return Ok(slug.clone());
+    }
+    if entry.is_empty() {
+        return Err("a term can't be empty".to_string());
+    }
+    let slug = slugify(entry);
+    if slug.is_empty() {
+        return Err(format!(
+            "{} slugifies to nothing; give it a slug in `[{}]`",
+            Value::from(entry),
+            dotted(&["taxonomies", taxonomy, "slugs"])
+        ));
+    }
+    Ok(slug)
+}
+
+/// An entry of a taxonomy field: its place from 1, and its text or what it is instead.
+type FieldItem<'a> = (usize, Result<Cow<'a, str>, &'static str>);
+
+/// Each entry a taxonomy field lists, with its place from 1, as its text, a number as its decimal text, or what it
+/// is instead; or, for a field that isn't a list, why it lists none, a message that follows the field's name.
+fn items(value: &Value) -> Result<Vec<FieldItem<'_>>, String> {
+    let Value::Array(items) = value else {
+        return Err(match value {
+            // A lone term is clearly meant as a list of one, so the fix is the list.
+            Value::String(_) | Value::Number(_) => format!(
+                " must be a list, even of one term; write it as `{}`",
+                Value::Array(vec![value.clone()])
+            ),
+            _ => format!(" must be a list of text or numbers, not {}", kind(value)),
+        });
+    };
+    Ok(items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let entry = match item {
+                Value::String(s) => Ok(Cow::Borrowed(s.as_str())),
+                Value::Number(n) => Ok(Cow::Owned(n.to_string())),
+                _ => Err(kind(item)),
+            };
+            (i + 1, entry)
+        })
+        .collect())
+}
+
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "true or false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "a map",
+    }
+}
+
+/// The slugs of a page's `categories`, as the declared `categories` taxonomy makes them, each once, in the page's
+/// order, joined by `/`. A field that gives no terms, and an entry with no slug, give nothing: the gathering reports
+/// them.
+pub(crate) fn category_path(value: &Value, slugs: &BTreeMap<String, String>) -> String {
+    let Ok(items) = items(value) else {
+        return String::new();
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for (_, entry) in items {
+        let Ok(entry) = entry else {
+            return String::new();
+        };
+        if let Ok(slug) = slug_of("categories", &entry, slugs)
+            && !seen.contains(&slug)
+        {
+            seen.push(slug);
+        }
+    }
+    seen.join("/")
+}
+
+/// Every declared taxonomy's terms, in name order, and the warnings about them, worked out once per load.
+#[derive(Debug, Default)]
+pub(crate) struct Taxonomies {
+    /// By name.
+    list: BTreeMap<String, Taxonomy>,
+    warnings: Vec<Warning>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Taxonomy {
+    /// In slug order.
+    pub terms: Vec<Term>,
+}
+
+/// One slug within one taxonomy, from every page that lists it, drafts included, so its name is the same with and
+/// without drafts.
+#[derive(Debug)]
+pub(crate) struct Term {
+    pub slug: String,
+    /// The spelling the most pages use, ties going to the first in code point order.
+    pub name: String,
+    /// Each spelling, in code point order.
+    pub spellings: Vec<Spelling>,
+    /// The pages that carry the term, in page order.
+    pub carriers: Vec<Carrier>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Spelling {
+    pub text: String,
+    /// Every page that writes it, in page order, as indices into the site's pages.
+    pub pages: Vec<usize>,
+    /// The pages it is the first spelling of the term on, which is what the name is chosen by.
+    counted: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Carrier {
+    /// The page's index in the site's pages.
+    pub page: usize,
+    /// The page is in only a build with drafts.
+    pub draft: bool,
+}
+
+#[derive(Debug)]
+struct Warning {
+    text: String,
+    /// About pages that are only in a build with drafts, so given only there.
+    drafts_only: bool,
+}
+
+#[cfg(test)]
+pub(crate) static GATHERED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+impl Term {
+    /// Whether some page carries the term in a build with or without `drafts`.
+    pub(crate) fn in_build(&self, drafts: bool) -> bool {
+        drafts || self.carriers.iter().any(|c| !c.draft)
+    }
+}
+
+impl Taxonomies {
+    /// The warnings for a build with or without `drafts`, in a fixed order.
+    pub(crate) fn warnings(&self, drafts: bool) -> impl Iterator<Item = &str> {
+        self.warnings
+            .iter()
+            .filter(move |w| drafts || !w.drafts_only)
+            .map(|w| w.text.as_str())
+    }
+
+    /// Points each page index at the same page in `pages`, the pages as loaded with the pages their files make
+    /// inserted after each file.
+    pub(crate) fn reindex(&mut self, pages: &[Page]) {
+        let own: Vec<usize> = (0..pages.len())
+            .filter(|&i| !pages[i].is_derived())
+            .collect();
+        for term in self.list.values_mut().flat_map(|t| &mut t.terms) {
+            for carrier in &mut term.carriers {
+                carrier.page = own[carrier.page];
+            }
+            for page in term.spellings.iter_mut().flat_map(|s| &mut s.pages) {
+                *page = own[*page];
+            }
+        }
+    }
+}
+
+/// What a page carries in each taxonomy: the pages that can join a collection, which are those in a folder of
+/// `content/`. A taxonomy field on a page directly under `content/` gives it none, with a warning; every bad field
+/// and entry is an error on the file that sets it, and a field of the wrong type gives the page no terms of that
+/// taxonomy. Each error and warning about a field a `_dir.toml` sets is given once.
+pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomies, Vec<Error>) {
+    #[cfg(test)]
+    GATHERED.lock().unwrap().push(root.to_path_buf());
+    let shown = |path: &Path| {
+        let path = path.strip_prefix(root).unwrap_or(path);
+        path.to_string_lossy().replace('\\', "/")
+    };
+    let mut errors = Vec::new();
+    let mut reported: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut warnings = Warnings::default();
+    let mut list = BTreeMap::new();
+    for (name, taxonomy) in &config.taxonomies {
+        let mut terms: BTreeMap<String, Gathered> = BTreeMap::new();
+        let mut mapped: BTreeSet<&str> = BTreeSet::new();
+        for (i, page) in pages.iter().enumerate() {
+            let Some(value) = page.front_matter.extra.get(name) else {
+                continue;
+            };
+            if !crate::collections::joins_collection(page) {
+                continue;
+            }
+            let set_by = set_by(page, name);
+            if crate::collections::collection_of(&page.rel).is_none() {
+                warnings.push(
+                    format!(
+                        "{}: `{name}` gives no terms to pages directly under content/, which are in no collection \
+                         and carry none",
+                        shown(set_by)
+                    ),
+                    page.draft_excluded,
+                );
+                continue;
+            }
+            let mut fail = |problem: String| {
+                let message = format!("`{name}`{problem}");
+                if reported.insert((set_by.to_path_buf(), message.clone())) {
+                    errors.push(Error::new(set_by, ErrorKind::Taxonomy(message)));
+                }
+            };
+            let items = match items(value) {
+                Ok(items) => items,
+                Err(problem) => {
+                    fail(problem);
+                    continue;
+                }
+            };
+            // Every entry is checked, so each problem shows in one run, but an entry that isn't a term at all gives
+            // the page none.
+            let mut typed = true;
+            let mut carried: Vec<(String, &str)> = Vec::new();
+            for (at, entry) in &items {
+                let entry = match entry {
+                    Ok(entry) => entry.trim(),
+                    Err(kind) => {
+                        typed = false;
+                        fail(format!(": entry {at} is {kind}, not text or a number"));
+                        continue;
+                    }
+                };
+                if let Some((key, _)) = taxonomy.slugs.get_key_value(entry) {
+                    mapped.insert(key.as_str());
+                }
+                if entry.is_empty() {
+                    fail(format!(": entry {at} is empty"));
+                    continue;
+                }
+                match slug_of(name, entry, &taxonomy.slugs) {
+                    Ok(slug) => carried.push((slug, entry)),
+                    Err(problem) => fail(format!(": {problem}")),
+                }
+            }
+            if !typed {
+                continue;
+            }
+            let draft = page.draft_excluded;
+            let mut counted: Vec<&str> = Vec::new();
+            for (slug, spelling) in &carried {
+                let first = !counted.contains(&slug.as_str());
+                let term = terms.entry(slug.clone()).or_default();
+                let written = term.spellings.entry((*spelling).to_string()).or_default();
+                if written.pages.last() != Some(&i) {
+                    written.pages.push(i);
+                }
+                // A page counts toward the name once, with its first spelling of the term.
+                if first {
+                    counted.push(slug);
+                    written.counted += 1;
+                    term.carriers.push(Carrier { page: i, draft });
+                }
+            }
+        }
+        let terms: Vec<Term> = terms
+            .into_iter()
+            .map(|(slug, gathered)| gathered.into_term(slug))
+            .collect();
+        // A term only drafts carry is in only a build with drafts, and so is its warning.
+        for term in terms.iter().filter(|t| t.spellings.len() > 1) {
+            warnings.push(
+                merge_warning(name, term, pages, &shown),
+                !term.in_build(false),
+            );
+        }
+        for term in taxonomy.slugs.keys() {
+            if !mapped.contains(term.as_str()) {
+                let parts = ["taxonomies", name, "slugs", term];
+                let file = config.blame(root, &parts.join("."));
+                warnings.push(
+                    format!(
+                        "{}: `{}` maps a term no page uses",
+                        shown(&file),
+                        config.shown(&parts)
+                    ),
+                    false,
+                );
+            }
+        }
+        list.insert(name.clone(), Taxonomy { terms });
+    }
+    let taxonomies = Taxonomies {
+        list,
+        warnings: warnings.list,
+    };
+    (taxonomies, errors)
+}
+
+/// A term as gathered: its spellings, each with its pages, and its carriers.
+#[derive(Default)]
+struct Gathered {
+    spellings: BTreeMap<String, Spelling>,
+    carriers: Vec<Carrier>,
+}
+
+impl Gathered {
+    fn into_term(self, slug: String) -> Term {
+        let spellings: Vec<Spelling> = self
+            .spellings
+            .into_iter()
+            .map(|(text, spelling)| Spelling { text, ..spelling })
+            .collect();
+        // In code point order already, so the first of the most counted wins a tie.
+        let mut name = &spellings[0];
+        for spelling in &spellings[1..] {
+            if spelling.counted > name.counted {
+                name = spelling;
+            }
+        }
+        Term {
+            slug,
+            name: name.text.clone(),
+            carriers: self.carriers,
+            spellings,
+        }
+    }
+}
+
+/// The warning for a term written more than one way, listing each spelling with its pages, drafts marked.
+fn merge_warning(
+    taxonomy: &str,
+    term: &Term,
+    pages: &[Page],
+    shown: &dyn Fn(&Path) -> String,
+) -> String {
+    let written: Vec<String> = term
+        .spellings
+        .iter()
+        .map(|spelling| {
+            let mut on: Vec<String> = spelling
+                .pages
+                .iter()
+                .map(|&i| {
+                    let page = &pages[i];
+                    let draft = if page.draft_excluded { " (draft)" } else { "" };
+                    format!("{}{draft}", shown(&page.source))
+                })
+                .collect();
+            on.sort();
+            format!(
+                "{} ({})",
+                Value::from(spelling.text.as_str()),
+                on.join(", ")
+            )
+        })
+        .collect();
+    let (last, rest) = written
+        .split_last()
+        .expect("a merged term has two spellings");
+    format!(
+        "{taxonomy} term {} is written {} ways: {} and {last}; they are one term, named {}; to keep them apart, give \
+         one a slug of its own in `[{}]`",
+        Value::from(term.slug.as_str()),
+        written.len(),
+        rest.join(", "),
+        Value::from(term.name.as_str()),
+        dotted(&["taxonomies", taxonomy, "slugs"]),
+    )
+}
+
+/// Warnings in the order they were found, each given once, and only with drafts when only drafts gave it.
+#[derive(Default)]
+struct Warnings {
+    list: Vec<Warning>,
+    at: HashMap<String, usize>,
+}
+
+impl Warnings {
+    fn push(&mut self, text: String, drafts_only: bool) {
+        match self.at.get(&text) {
+            Some(&i) => self.list[i].drafts_only &= drafts_only,
+            None => {
+                self.at.insert(text.clone(), self.list.len());
+                self.list.push(Warning { text, drafts_only });
+            }
+        }
+    }
+}
+
+/// The file that sets the page's field `name`: the page, or the `_dir.toml` it inherits it from.
+fn set_by<'a>(page: &'a Page, name: &str) -> &'a Path {
+    let sources = &page.front_matter_sources;
+    // A map has a source for each of its keys rather than one for itself.
+    let nested = format!("{name}.");
+    sources
+        .get(name)
+        .or_else(|| {
+            sources
+                .iter()
+                .find_map(|(k, file)| k.starts_with(&nested).then_some(file))
+        })
+        .map_or(&page.source, PathBuf::as_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::site::Site;
+    use assert_fs::TempDir;
+    use assert_fs::prelude::*;
+
+    fn slugs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_slug_is_the_slugs_entry_or_the_entry_slugified() {
+        let none = BTreeMap::new();
+        let cpp = slugs(&[("C++", "cpp")]);
+        assert_eq!(
+            slug_of("tags", "Sour Things", &none).unwrap(),
+            "sour-things"
+        );
+        assert_eq!(slug_of("tags", "C++", &cpp).unwrap(), "cpp");
+        assert_eq!(slug_of("tags", " C++ ", &cpp).unwrap(), "cpp");
+        assert_eq!(slug_of("tags", "C++", &none).unwrap(), "c");
+        assert_eq!(slug_of("tags", "C#", &none).unwrap(), "c");
+        assert_eq!(slug_of("tags", " Go ", &none).unwrap(), "go");
+        assert_eq!(slug_of("tags", "3", &none).unwrap(), "3");
+        assert_eq!(slug_of("tags", "1.5", &none).unwrap(), "1-5");
+        assert_eq!(
+            slug_of("tags", "日本語", &slugs(&[("日本語", "ja")])).unwrap(),
+            "ja"
+        );
+        for entry in ["🦀", "日本語"] {
+            let e = slug_of("tags", entry, &none).unwrap_err();
+            assert!(
+                e.contains(entry) && e.contains("`[taxonomies.tags.slugs]`"),
+                "{e}"
+            );
+        }
+        assert!(slug_of("tags", "  ", &none).is_err());
+    }
+
+    fn site_of(files: &[(&str, &str)]) -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        for (path, text) in files {
+            tmp.child(path).write_str(text).unwrap();
+        }
+        tmp
+    }
+
+    /// The same site as `tagged()` in `tests/taxonomies.rs`.
+    fn tagged() -> TempDir {
+        site_of(&[
+            (
+                "reuben.toml",
+                "title = \"T\"\n[taxonomies.tags]\n[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n[taxonomies.categories]\nsort = \"-date\"\n",
+            ),
+            (
+                "content/index.md",
+                "---\ntitle: Home\ntags: [Web]\n---\nhome\n",
+            ),
+            (
+                "content/about.md",
+                "---\ntitle: About\ntags: [Web]\n---\nabout\n",
+            ),
+            (
+                "content/blog/a.md",
+                "---\ntitle: A\ndate: 2026-01-01\ntags: [Rust, Web, rust]\ncategories: [Sour Things]\n---\na\n",
+            ),
+            (
+                "content/blog/b.md",
+                "---\ntitle: B\ndate: 2026-02-01\ntags: [rust, \"C++\"]\n---\nb\n",
+            ),
+            (
+                "content/blog/c.md",
+                "---\ntitle: C\ndate: 2026-03-01\ndraft: true\ntags: [Rust, \" Go \"]\n---\nc\n",
+            ),
+            ("content/guide/_dir.toml", "tags = [\"guide\"]\n"),
+            ("content/guide/one.md", "---\ntitle: One\n---\none\n"),
+        ])
+    }
+
+    fn load(tmp: &TempDir) -> Site {
+        Site::load(tmp.path()).unwrap_or_else(|e| panic!("{e:#?}"))
+    }
+
+    /// Each term of `taxonomy` in the build `drafts` says, as (slug, name, its carriers' paths under content/).
+    fn terms(site: &Site, taxonomy: &str, drafts: bool) -> Vec<(String, String, Vec<String>)> {
+        let taxonomy = site
+            .taxonomies
+            .list
+            .get(taxonomy)
+            .unwrap_or_else(|| panic!("no {taxonomy}"));
+        taxonomy
+            .terms
+            .iter()
+            .filter(|t| t.in_build(drafts))
+            .map(|t| {
+                let pages = t
+                    .carriers
+                    .iter()
+                    .filter(|c| drafts || !c.draft)
+                    .map(|c| site.pages[c.page].rel.to_string_lossy().replace('\\', "/"))
+                    .collect();
+                (t.slug.clone(), t.name.clone(), pages)
+            })
+            .collect()
+    }
+
+    fn slugs_of(terms: &[(String, String, Vec<String>)]) -> Vec<&str> {
+        terms.iter().map(|t| t.0.as_str()).collect()
+    }
+
+    #[test]
+    fn terms_come_in_slug_order_named_by_the_most_pages() {
+        let site = load(&tagged());
+        let published = terms(&site, "tags", false);
+        assert_eq!(slugs_of(&published), ["cpp", "guide", "rust", "web"]);
+        let all = terms(&site, "tags", true);
+        assert_eq!(slugs_of(&all), ["cpp", "go", "guide", "rust", "web"]);
+        let find = |terms: &[(String, String, Vec<String>)], slug: &str| {
+            terms.iter().find(|t| t.0 == slug).unwrap().clone()
+        };
+        // `a.md` writes both spellings but counts once, for the first; the draft `c.md` counts toward the name in
+        // every build.
+        assert_eq!(
+            find(&published, "rust"),
+            (
+                "rust".into(),
+                "Rust".into(),
+                vec!["blog/a.md".into(), "blog/b.md".into()]
+            )
+        );
+        assert_eq!(
+            find(&all, "rust").2,
+            ["blog/a.md", "blog/b.md", "blog/c.md"]
+        );
+        assert_eq!(find(&published, "cpp").1, "C++");
+        assert_eq!(find(&all, "go").1, "Go");
+        // The root pages carry none.
+        assert_eq!(find(&all, "web").2, ["blog/a.md"]);
+        assert_eq!(find(&published, "guide").2, ["guide/one.md"]);
+        assert_eq!(
+            terms(&site, "categories", false),
+            [(
+                "sour-things".to_string(),
+                "Sour Things".to_string(),
+                vec!["blog/a.md".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_first_spelling_in_code_point_order() {
+        for (x, y) in [("Go", "go"), ("go", "Go")] {
+            let site = load(&site_of(&[
+                ("reuben.toml", "[taxonomies.tags]\n"),
+                (
+                    "content/blog/x.md",
+                    &format!("---\ntitle: X\ntags: [{x}]\n---\nx\n"),
+                ),
+                (
+                    "content/blog/y.md",
+                    &format!("---\ntitle: Y\ntags: [{y}]\n---\ny\n"),
+                ),
+            ]));
+            let terms = terms(&site, "tags", false);
+            assert_eq!(terms.len(), 1);
+            assert_eq!(terms[0].1, "Go", "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_lists_a_term_twice_counts_once() {
+        let site = load(&site_of(&[
+            ("reuben.toml", "[taxonomies.tags]\n"),
+            (
+                "content/blog/a.md",
+                "---\ntitle: A\ntags: [go, go, go]\n---\na\n",
+            ),
+            ("content/blog/b.md", "---\ntitle: B\ntags: [Go]\n---\nb\n"),
+            ("content/blog/c.md", "---\ntitle: C\ntags: [Go]\n---\nc\n"),
+        ]));
+        let terms = terms(&site, "tags", false);
+        assert_eq!(terms[0].1, "Go");
+        assert_eq!(terms[0].2, ["blog/a.md", "blog/b.md", "blog/c.md"]);
+    }
+
+    #[test]
+    fn pages_that_can_join_a_collection_carry_terms() {
+        let fm = |rest: &str| format!("---\ntitle: T\ntags: [x]\n{rest}---\nbody\n");
+        let site = load(&site_of(&[
+            (
+                "reuben.toml",
+                "[taxonomies.tags]\n[collections.blog]\nexclude = [\"blog/out\"]\nwhere = \"page.title != \\\"T\\\"\"\n",
+            ),
+            ("content/blog/feed.html", &fm("")),
+            ("content/blog/feed.xml", &fm("")),
+            ("content/blog/out/a.md", &fm("")),
+            ("content/blog/index.md", &fm("")),
+            ("content/feed.html", &fm("")),
+            (
+                "content/people/team.md",
+                &fm("generate: {from: data.team, address: /t/:slug/}\n"),
+            ),
+            (
+                "content/list/index.md",
+                &fm("paginate: {from: collections.blog, size: 1}\n"),
+            ),
+            ("data/team.toml", "[alice]\nname = \"Alice\"\n"),
+            ("static/s.html", &fm("")),
+        ]));
+        let terms = terms(&site, "tags", false);
+        assert_eq!(
+            terms[0].2,
+            [
+                "blog/feed.html",
+                "blog/index.md",
+                "blog/out/a.md",
+                "list/index.md"
+            ],
+            "{terms:?}"
+        );
+    }
+
+    #[test]
+    fn a_page_with_a_bad_field_carries_no_terms_of_it_and_keeps_the_others() {
+        let tmp = site_of(&[
+            (
+                "reuben.toml",
+                "[taxonomies.tags]\n[taxonomies.categories]\n",
+            ),
+            (
+                "content/blog/a.md",
+                "---\ntitle: A\ntags: [ok, [x]]\ncategories: [Kept]\n---\na\n",
+            ),
+            (
+                "content/blog/b.md",
+                "---\ntitle: B\ntags: [ok, \"🦀\"]\n---\nb\n",
+            ),
+        ]);
+        let site = Site::load(tmp.path()).unwrap();
+        assert_eq!(site.load_errors.len(), 2, "{:#?}", site.load_errors);
+        assert_eq!(
+            terms(&site, "tags", false),
+            [("ok".into(), "ok".into(), vec!["blog/b.md".to_string()])]
+        );
+        assert_eq!(terms(&site, "categories", false)[0].2, ["blog/a.md"]);
+    }
+
+    #[test]
+    fn carriers_follow_their_pages_past_the_pages_generate_files_make() {
+        let site = load(&site_of(&[
+            ("reuben.toml", "[taxonomies.tags]\n"),
+            (
+                "content/a/team.md",
+                "---\ntitle: T\ngenerate: {from: data.team, address: /t/:slug/}\n---\nx\n",
+            ),
+            ("content/b/x.md", "---\ntitle: X\ntags: [x]\n---\nx\n"),
+            (
+                "data/team.toml",
+                "[alice]\nname = \"Alice\"\n[bob]\nname = \"Bob\"\n",
+            ),
+        ]));
+        assert_eq!(terms(&site, "tags", false)[0].2, ["b/x.md"]);
+    }
+
+    #[test]
+    fn a_site_with_no_taxonomies_never_gathers() {
+        let tmp = site_of(&[("content/blog/a.md", "---\ntitle: A\ntags: [x]\n---\na\n")]);
+        load(&tmp);
+        let gathered = |dir: &Path| {
+            GATHERED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(dir))
+                .count()
+        };
+        assert_eq!(gathered(tmp.path()), 0);
+        tmp.child("reuben.toml")
+            .write_str("[taxonomies.tags]\n")
+            .unwrap();
+        load(&tmp);
+        assert_eq!(gathered(tmp.path()), 1);
+    }
+}

@@ -3,7 +3,7 @@
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_core::error::{Error, Item};
-use reuben_core::site::{BuildOptions, BuildReport, Failure, Site};
+use reuben_core::site::{BuildOptions, BuildReport, Failure, LoadOptions, Site};
 
 fn site_of(files: &[(&str, &str)]) -> TempDir {
     let tmp = TempDir::new().unwrap();
@@ -216,4 +216,320 @@ fn a_dir_tomls_bad_address_and_prev_address_each_name_their_key() {
             .any(|e| e.starts_with("`prev_address`: address `nope/`")),
         "{errors:#?}"
     );
+}
+
+/// Two taxonomies over pages in folders, at the site root, in a draft and under a `_dir.toml` that sets `tags`.
+fn tagged() -> TempDir {
+    site_of(&[
+        (
+            "reuben.toml",
+            "title = \"T\"\n[taxonomies.tags]\n[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n[taxonomies.categories]\nsort = \"-date\"\n",
+        ),
+        (
+            "content/index.md",
+            "---\ntitle: Home\ntags: [Web]\n---\nhome\n",
+        ),
+        (
+            "content/about.md",
+            "---\ntitle: About\ntags: [Web]\n---\nabout\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndate: 2026-01-01\ntags: [Rust, Web, rust]\ncategories: [Sour Things]\n---\na\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndate: 2026-02-01\ntags: [rust, \"C++\"]\n---\nb\n",
+        ),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ndate: 2026-03-01\ndraft: true\ntags: [Rust, \" Go \"]\n---\nc\n",
+        ),
+        ("content/guide/_dir.toml", "tags = [\"guide\"]\n"),
+        ("content/guide/one.md", "---\ntitle: One\n---\none\n"),
+    ])
+}
+
+fn build_with(tmp: &TempDir, drafts: bool, jobs: Option<usize>) -> Result<BuildReport, Failure> {
+    Site::load(tmp.path())?.build(&BuildOptions {
+        drafts,
+        out: tmp.path().join("dist"),
+        jobs,
+    })
+}
+
+fn warnings(tmp: &TempDir, drafts: bool) -> Vec<String> {
+    build_with(tmp, drafts, None)
+        .unwrap_or_else(|f| panic!("{:#?}", f.errors))
+        .warnings
+}
+
+const RUST_MERGED: &str = "tags term \"rust\" is written 2 ways: \"Rust\" (content/blog/a.md, content/blog/c.md (draft)) and \"rust\" (content/blog/a.md, content/blog/b.md); they are one term, named \"Rust\"; to keep them apart, give one a slug of its own in `[taxonomies.tags.slugs]`";
+
+const ROOT_PAGE: &str = "`tags` gives no terms to pages directly under content/, which are in no collection and carry none";
+
+#[test]
+fn every_build_warns_once_of_each_term_written_two_ways() {
+    let tmp = tagged();
+    for drafts in [false, true] {
+        let warnings = warnings(&tmp, drafts);
+        let merged: Vec<&String> = warnings.iter().filter(|w| w.contains("ways")).collect();
+        assert_eq!(merged, [RUST_MERGED], "drafts {drafts}: {warnings:#?}");
+    }
+}
+
+#[test]
+fn a_root_page_with_a_taxonomy_field_is_warned_it_carries_no_terms() {
+    let tmp = tagged();
+    let warnings = warnings(&tmp, false);
+    for page in ["content/about.md", "content/index.md"] {
+        let want = format!("{page}: {ROOT_PAGE}");
+        assert_eq!(
+            warnings.iter().filter(|w| **w == want).count(),
+            1,
+            "{want}: {warnings:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_root_dir_toml_with_a_taxonomy_field_is_warned_once() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/_dir.toml", "tags = [\"x\"]\n"),
+        ("content/a.md", "---\ntitle: A\n---\na\n"),
+        ("content/b.md", "---\ntitle: B\n---\nb\n"),
+        (
+            "content/d.md",
+            "---\ntitle: D\ndraft: true\ntags: [y]\n---\nd\n",
+        ),
+    ]);
+    let want = |file: &str| format!("{file}: {ROOT_PAGE}");
+    assert_eq!(warnings(&tmp, false), [want("content/_dir.toml")]);
+    assert_eq!(
+        warnings(&tmp, true),
+        [want("content/_dir.toml"), want("content/d.md")]
+    );
+}
+
+#[test]
+fn a_merge_whose_term_only_drafts_carry_warns_only_with_drafts() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndraft: true\ntags: [Go]\n---\na\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndraft: true\ntags: [go]\n---\nb\n",
+        ),
+    ]);
+    assert_eq!(warnings(&tmp, false), Vec::<String>::new());
+    assert_eq!(warnings(&tmp, true).len(), 1);
+}
+
+#[test]
+fn a_slugs_entry_no_page_uses_is_warned_in_every_build() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags.slugs]\n\"Golang\" = \"go\"\n\"C++\" = \"cpp\"\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [\"C++\"]\n---\na\n",
+        ),
+    ]);
+    let want = ["reuben.toml: `taxonomies.tags.slugs.Golang` maps a term no page uses".to_string()];
+    for drafts in [false, true] {
+        assert_eq!(warnings(&tmp, drafts), want);
+    }
+    let site = Site::load_with(
+        tmp.path(),
+        &LoadOptions {
+            lint: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = site
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert_eq!(report.warnings, want);
+}
+
+#[test]
+fn a_declared_taxonomy_no_page_uses_is_no_error() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/blog/a.md", "---\ntitle: A\n---\na\n"),
+    ]);
+    assert_eq!(warnings(&tmp, false), Vec::<String>::new());
+}
+
+#[test]
+fn the_warnings_are_the_same_whatever_the_jobs() {
+    let tmp = tagged();
+    let with = |jobs| {
+        build_with(&tmp, false, Some(jobs))
+            .unwrap_or_else(|f| panic!("{:#?}", f.errors))
+            .warnings
+    };
+    let one = with(1);
+    assert!(one.contains(&RUST_MERGED.to_string()), "{one:#?}");
+    assert_eq!(one, with(8));
+}
+
+#[test]
+fn every_bad_taxonomy_field_is_reported_in_one_run_and_its_page_still_builds() {
+    let page = |field: &str| format!("---\ntitle: P\n{field}\n---\n[x](@/nope.md)\n");
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags]\n[taxonomies.categories]\n",
+        ),
+        ("content/blog/map.md", &page("tags: {a: 1}")),
+        ("content/blog/bool.md", &page("tags: true")),
+        ("content/blog/null.md", &page("tags:")),
+        ("content/blog/text.md", &page("tags: Web")),
+        ("content/blog/number.md", &page("tags: 7")),
+        ("content/blog/nested.md", &page("tags: [Rust, [x]]")),
+        ("content/blog/hole.md", &page("tags: [Rust, null]")),
+        ("content/blog/blank.md", &page("tags: [\"  \"]")),
+        ("content/blog/crab.md", &page("tags: [\"🦀\"]")),
+        ("content/blog/two.md", &page("tags: [\"🦀\", {a: 1}, \"\"]")),
+        (
+            "content/blog/cat.md",
+            &page("tags: [ok]\ncategories: [true]"),
+        ),
+    ]);
+    let errors = errors(&tmp);
+    let want = [
+        ("blank", "`tags`: entry 1 is empty"),
+        (
+            "bool",
+            "`tags` must be a list of text or numbers, not true or false",
+        ),
+        (
+            "cat",
+            "`categories`: entry 1 is true or false, not text or a number",
+        ),
+        (
+            "crab",
+            "`tags`: \"🦀\" slugifies to nothing; give it a slug in `[taxonomies.tags.slugs]`",
+        ),
+        ("hole", "`tags`: entry 2 is null, not text or a number"),
+        ("map", "`tags` must be a list of text or numbers, not a map"),
+        ("nested", "`tags`: entry 2 is a list, not text or a number"),
+        ("null", "`tags` must be a list of text or numbers, not null"),
+        (
+            "number",
+            "`tags` must be a list, even of one term; write it as `[7]`",
+        ),
+        (
+            "text",
+            "`tags` must be a list, even of one term; write it as `[\"Web\"]`",
+        ),
+        (
+            "two",
+            "`tags`: \"🦀\" slugifies to nothing; give it a slug in `[taxonomies.tags.slugs]`",
+        ),
+        ("two", "`tags`: entry 2 is a map, not text or a number"),
+        ("two", "`tags`: entry 3 is empty"),
+    ];
+    for (stem, message) in want {
+        let on = on(&errors, &format!("content/blog/{stem}.md"));
+        assert!(
+            on.iter().any(|e| e == message),
+            "{stem}: {message}: {errors:#?}"
+        );
+        // Each page still renders, so its link is checked.
+        assert!(
+            on.iter().any(|e| e.contains("nope")),
+            "{stem} rendered: {errors:#?}"
+        );
+    }
+    let taxonomy = errors.iter().filter(|e| !e.contains("nope")).count();
+    assert_eq!(taxonomy, want.len(), "{errors:#?}");
+}
+
+#[test]
+fn a_bad_field_a_dir_toml_sets_is_one_error_on_the_dir_toml() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/guide/_dir.toml", "tags = \"guide\"\n"),
+        ("content/guide/a.md", "---\ntitle: A\n---\na\n"),
+        ("content/guide/b.md", "---\ntitle: B\n---\nb\n"),
+    ]);
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/guide/_dir.toml: `tags` must be a list, even of one term; write it as `[\"guide\"]`"
+        ]
+    );
+}
+
+#[test]
+fn without_the_declaration_a_bad_field_is_no_error() {
+    let tmp = site_of(&[("content/blog/a.md", "---\ntitle: A\ntags: true\n---\na\n")]);
+    build(&tmp).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+}
+
+fn url_of(tmp: &TempDir, page: &str) -> String {
+    let site = Site::load(tmp.path()).unwrap_or_else(|e| panic!("{e:#?}"));
+    site.find_page(page).unwrap().route.url.clone()
+}
+
+/// A page at `/:categories/:slug/` with `categories`, under `config`.
+fn categorized(config: &str, categories: &str) -> TempDir {
+    site_of(&[
+        ("reuben.toml", config),
+        (
+            "content/blog/a.md",
+            &format!(
+                "---\ntitle: A\naddress: /:categories/:slug/\ncategories: {categories}\n---\na\n"
+            ),
+        ),
+    ])
+}
+
+#[test]
+fn categories_in_an_address_follow_a_declared_taxonomy() {
+    let declared = "[taxonomies.categories.slugs]\n\"Sour Things\" = \"sour\"\n";
+    for (categories, url) in [
+        ("[Sour Things]", "/sour/a/"),
+        ("[Web, web]", "/web/a/"),
+        ("[Web, 3]", "/web/3/a/"),
+        ("[Web, 1.5]", "/web/1-5/a/"),
+    ] {
+        let tmp = categorized(declared, categories);
+        assert_eq!(url_of(&tmp, "blog/a.md"), url, "{categories}");
+    }
+    let tmp = categorized(declared, "[Web, \"🦀\"]");
+    assert_eq!(url_of(&tmp, "blog/a.md"), "/web/a/");
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(errors[0].starts_with("content/blog/a.md: "), "{errors:#?}");
+}
+
+#[test]
+fn categories_in_an_address_are_unchanged_without_the_declaration() {
+    let other = "[taxonomies.tags.slugs]\n\"Sour Things\" = \"sour\"\n";
+    for config in ["", other] {
+        for (categories, url) in [
+            ("[Sour Things]", "/sour-things/a/"),
+            ("[Web, web]", "/web/web/a/"),
+            ("[Web, 3]", "/web/a/"),
+            ("[Web, \"🦀\"]", "/web/a/"),
+            ("Web", "/web/a/"),
+        ] {
+            let tmp = categorized(config, categories);
+            assert_eq!(url_of(&tmp, "blog/a.md"), url, "{config:?} {categories}");
+        }
+    }
 }

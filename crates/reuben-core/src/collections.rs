@@ -646,7 +646,7 @@ pub fn layout_of<'a>(rel: &Path, config: &'a Config) -> Option<&'a str> {
 }
 
 /// Markdown pages and `.html` templates under `content/` are collection members; other templates are not.
-fn joins_collection(page: &Page) -> bool {
+pub(crate) fn joins_collection(page: &Page) -> bool {
     // A generator is a pattern for pages, not a page, and the pages it makes join nothing, so a collection never
     // depends on data and a generator over one can't feed back into it. A file split into numbered pages joins once,
     // through its first.

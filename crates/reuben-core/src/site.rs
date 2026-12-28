@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use reuben_a11y::{LocalLink, Rule, RuleSet};
 
-use crate::address::{Facts, Pattern, check_slug, date_prefix, page_stem};
+use crate::address::{Categories, Facts, Pattern, check_slug, date_prefix, page_stem};
 use crate::assets::{self, AssetMap};
 use crate::check::{self, Finding, TreeReport};
 use crate::collections;
@@ -485,6 +485,8 @@ pub struct Site {
     pub(crate) site_map: rhai::Map,
     /// Every collection, resolved from `[collections]` and the top-level folders of `content/`.
     pub collections: Arc<collections::Defs>,
+    /// Each declared taxonomy's terms, gathered from the pages as loaded.
+    pub(crate) taxonomies: crate::taxonomy::Taxonomies,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -922,30 +924,15 @@ impl Site {
         {
             outcome.read = to_load.len() - outcome.reused;
         }
+        let routing = Routing::of(&config);
         let load_one = |path: &PathBuf, rel: &PathBuf| {
             #[cfg(test)]
             record_work_thread(path);
             if path.extension().is_some_and(|e| e == "md") {
                 let kind = PageKind::Markdown;
-                load_page(
-                    path,
-                    rel,
-                    &folders,
-                    &listing,
-                    kind,
-                    config.a11y,
-                    config.trailing_slash,
-                )
-                .map(Some)
+                load_page(path, rel, &folders, &listing, kind, config.a11y, routing).map(Some)
             } else {
-                load_template(
-                    path,
-                    rel,
-                    &folders,
-                    &listing,
-                    config.a11y,
-                    config.trailing_slash,
-                )
+                load_template(path, rel, &folders, &listing, config.a11y, routing)
             }
         };
         // Loaded in parallel; zipping the results back with the walk list keeps walk order.
@@ -1048,14 +1035,7 @@ impl Site {
                 .zip(taken)
                 .map(|((path, rel), page)| match page {
                     Some(page) => Ok(Some(page)),
-                    None => load_template(
-                        path,
-                        rel,
-                        &folders,
-                        &listing,
-                        config.a11y,
-                        config.trailing_slash,
-                    ),
+                    None => load_template(path, rel, &folders, &listing, config.a11y, routing),
                 })
                 .collect();
             for ((_, rel), loaded) in to_load.into_iter().zip(loaded_all) {
@@ -1092,6 +1072,14 @@ impl Site {
         // Every module a page binds has now been compiled, so the ones that failed are known and reported.
         registry.seal_load_failures();
 
+        // Gathered from the pages as loaded, before any `generate` or `paginate` file makes pages, which carry none.
+        let mut taxonomies = crate::taxonomy::Taxonomies::default();
+        if !config.taxonomies.is_empty() {
+            let (gathered, mut taxonomy_errors) = crate::taxonomy::gather(root, &pages, &config);
+            taxonomies = gathered;
+            errors.append(&mut taxonomy_errors);
+        }
+
         // Collection items carry each member's summary and toc before blocks run, which takes a parse of its own.
         // Only a script that names `collections` can read them, so without one the items go without and each page
         // is parsed only when it renders.
@@ -1127,6 +1115,7 @@ impl Site {
                 &config,
                 &mut errors,
             );
+            taxonomies.reindex(&pages);
         }
 
         let site = Site {
@@ -1147,6 +1136,7 @@ impl Site {
             site_map: site_scope,
             items_read,
             collections: Arc::new(collection_defs),
+            taxonomies,
         };
         Ok((site, outcome))
     }
@@ -1773,7 +1763,11 @@ impl Site {
             ..
         } = m;
 
-        let mut warnings = Vec::new();
+        let mut warnings: Vec<String> = self
+            .taxonomies
+            .warnings(opts.drafts)
+            .map(str::to_string)
+            .collect();
         // From page data alone, like the sitemap, so an incremental rebuild writes what a clean one does.
         if !redirects.is_empty() {
             match self.write_redirects(&redirects, &pages, &statics, &mut output, &mut extras) {
@@ -3852,6 +3846,23 @@ impl<'a> Folders<'a> {
     }
 }
 
+/// What a page's address takes from the config, beside the page itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Routing<'a> {
+    pub trailing_slash: bool,
+    /// The `slugs` of a declared `categories` taxonomy, which `:categories` then follows.
+    pub category_slugs: Option<&'a BTreeMap<String, String>>,
+}
+
+impl<'a> Routing<'a> {
+    pub(crate) fn of(config: &'a Config) -> Self {
+        Routing {
+            trailing_slash: config.trailing_slash,
+            category_slugs: config.taxonomies.get("categories").map(|t| &t.slugs),
+        }
+    }
+}
+
 /// Reads a content or static file. Markdown always becomes a page; other files do only if they start with front
 /// matter, and `Ok(None)` means the file is not a template.
 fn load_template(
@@ -3860,7 +3871,7 @@ fn load_template(
     folders: &Folders,
     listing: &Listing,
     rules: RuleSet,
-    trailing_slash: bool,
+    routing: Routing<'_>,
 ) -> Result<Option<Page>, LoadFailure> {
     let io = |e: std::io::Error| Error::new(path, e);
     // Most static files are binary, so read just enough to rule them out before loading the rest.
@@ -3881,17 +3892,7 @@ fn load_template(
     let kind = PageKind::Template {
         escape: template::escape_for(rel),
     };
-    load_page_from(
-        path,
-        rel,
-        bytes,
-        folders,
-        listing,
-        kind,
-        rules,
-        trailing_slash,
-    )
-    .map(Some)
+    load_page_from(path, rel, bytes, folders, listing, kind, rules, routing).map(Some)
 }
 
 fn load_page(
@@ -3901,19 +3902,10 @@ fn load_page(
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
-    trailing_slash: bool,
+    routing: Routing<'_>,
 ) -> Result<Page, LoadFailure> {
     let bytes = fs::read(path).map_err(|e| Error::new(path, e))?;
-    load_page_from(
-        path,
-        rel,
-        bytes,
-        folders,
-        listing,
-        kind,
-        rules,
-        trailing_slash,
-    )
+    load_page_from(path, rel, bytes, folders, listing, kind, rules, routing)
 }
 
 /// `rules` are the rules the config leaves on; the page's merged `a11y.disable` switches more off.
@@ -3927,7 +3919,7 @@ fn load_page_from(
     listing: &Listing,
     kind: PageKind,
     rules: RuleSet,
-    trailing_slash: bool,
+    routing: Routing<'_>,
 ) -> Result<Page, LoadFailure> {
     let src = String::from_utf8(bytes).map_err(|_| Error::new(path, ErrorKind::NotUtf8))?;
     let mut raw = frontmatter::parse_raw(&src).map_err(|e| Error::new(path, e))?;
@@ -3952,7 +3944,7 @@ fn load_page_from(
     let modules = folders.bind(&layers, own_modules.as_ref(), path);
     layers.push((&raw.value, path));
     let rules = page_rules(rules, &layers);
-    let routed = route_page(kind, path, rel, &raw.value, dirs, trailing_slash);
+    let routed = route_page(kind, path, rel, &raw.value, dirs, routing);
     let (routed, rules, modules) = match (routed, rules, modules, own_scripts) {
         (Ok(routed), Ok(rules), Ok(modules), None) => (routed, rules, modules),
         (routed, rules, modules, own_scripts) => {
@@ -4048,7 +4040,7 @@ pub(crate) fn route_page(
     rel: &Path,
     own: &serde_json::Map<String, serde_json::Value>,
     dirs: Option<&DirDefaults>,
-    trailing_slash: bool,
+    routing: Routing<'_>,
 ) -> Result<Routed, RouteFailure> {
     let rel_dir = rel.parent().unwrap_or(Path::new(""));
     let mut merged = dirs.map_or_else(Default::default, |d| d.defaults_for(rel_dir));
@@ -4123,7 +4115,7 @@ pub(crate) fn route_page(
                     aliases: own_aliases,
                     prev_address: prev_address.as_ref(),
                 },
-                trailing_slash,
+                routing,
             )
             .map_err(|mut errors| {
                 errors.append(&mut table_errors);
@@ -4178,8 +4170,9 @@ fn place(
     fm: &mut FrontMatter,
     sources: &mut BTreeMap<String, PathBuf>,
     asked: RedirectFields,
-    trailing_slash: bool,
+    routing: Routing<'_>,
 ) -> Result<Placed, Vec<Error>> {
+    let trailing_slash = routing.trailing_slash;
     let fail = |message: String| Error::new(path, ErrorKind::Address(message));
     let address_from = fm
         .address
@@ -4317,7 +4310,13 @@ fn place(
         title: &fm.title,
         date: fm.date.as_deref(),
         rel_dir: rel.parent().unwrap_or(Path::new("")),
-        categories: fm.extra.get("categories"),
+        categories: fm
+            .extra
+            .get("categories")
+            .map(|value| match routing.category_slugs {
+                Some(slugs) => Categories::Taxonomy(value, slugs),
+                None => Categories::Field(value),
+            }),
         number: None,
     };
     let address = address_from

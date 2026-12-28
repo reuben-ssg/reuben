@@ -96,8 +96,8 @@ pub enum ErrorKind {
     /// A bad `paginate` table, or one where it can't be set, reported on the file that holds it.
     #[error("{0}")]
     Paginate(String),
-    /// A page or `_dir.toml` that sets `terms`, which Reuben gives each page from its taxonomies, reported on the file
-    /// that sets it.
+    /// A page or `_dir.toml` that sets `terms`, which Reuben gives each page from its taxonomies, or a taxonomy field
+    /// that lists no terms or a bad entry, reported on the file that sets it.
     #[error("{0}")]
     Taxonomy(String),
     #[error("layout `{0}` not found in the site or its theme")]
