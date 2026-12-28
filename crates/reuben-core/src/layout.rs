@@ -146,7 +146,10 @@ pub fn render_layout(
 ) -> Result<String, Vec<Error>> {
     let fail = |kind: ErrorKind| vec![Error::new(path, kind)];
     let text = layouts.text(path).map_err(|e| vec![e])?;
-    scope.push_constant("content", content);
+    scope.push_constant(
+        "content",
+        crate::script::retry::constant(rhai::Dynamic::from(content)),
+    );
     let extracted = blocks::extract_all(&text, 1).map_err(|e| fail(ErrorKind::Block(e)))?;
 
     let mut outputs = Vec::with_capacity(extracted.blocks.len());

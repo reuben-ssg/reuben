@@ -2562,11 +2562,18 @@ impl Site {
         }
         // Rayon reuses threads, so misses left by an earlier page must not leak into this one.
         take_asset_misses();
-        let (result, reached_failed) = watch_failed_modules(|| {
-            with_link_context(self.link_context(page, scopes.pages, assets), || {
-                self.render_page_in_context(page, scopes, layouts)
-            })
-        });
+        // A page that ran into a data race renders again with its own copies of its constants, so only that render's
+        // failed modules, misses and recorded inputs count.
+        let (result, reached_failed) = crate::script::retry::on_race(
+            || {
+                watch_failed_modules(|| {
+                    with_link_context(self.link_context(page, scopes.pages, assets), || {
+                        self.render_page_in_context(page, scopes, layouts)
+                    })
+                })
+            },
+            |(result, _)| result.is_err(),
+        );
         if reached_failed && result.is_err() {
             take_asset_misses();
             return Err(Failed::default());

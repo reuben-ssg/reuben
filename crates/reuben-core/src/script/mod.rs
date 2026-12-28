@@ -11,6 +11,7 @@ mod include_args;
 pub(crate) mod lookup;
 mod missing;
 pub(crate) mod modules;
+pub(crate) mod retry;
 pub(crate) mod shared_data;
 mod sidecar;
 
@@ -153,7 +154,8 @@ thread_local! {
     /// How many characters of imports `eval_block` put before the block's first line.
     static CURRENT_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LINK_CONTEXT: std::cell::RefCell<Option<LinkContext>> = const { std::cell::RefCell::new(None) };
-    static ASSET_MISSES: std::cell::RefCell<Vec<RecordedMiss>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Each with whether a render given up on keeps it, as an include's that rendered for the first time.
+    static ASSET_MISSES: std::cell::RefCell<Vec<(RecordedMiss, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The page whose block `eval_block` is running, which an include that fails records as a caller.
     static CURRENT_PAGE: std::cell::RefCell<Option<std::rc::Rc<Path>>> = const { std::cell::RefCell::new(None) };
     /// Whether the last block `eval_block` ran failed only because an include it called failed.
@@ -287,17 +289,21 @@ fn record_asset_miss(ctx: &rhai::NativeCallContext, includes: &IncludeFiles, mis
         }
     };
     ASSET_MISSES.with(|m| {
-        m.borrow_mut().push(RecordedMiss {
+        let recorded = RecordedMiss {
             miss,
             file,
             location,
-        });
+        };
+        m.borrow_mut().push((recorded, false));
     });
 }
 
 /// The `asset()` misses since the last call, in call order. Drains this thread's list.
 pub fn take_asset_misses() -> Vec<RecordedMiss> {
-    ASSET_MISSES.with(|m| std::mem::take(&mut *m.borrow_mut()))
+    ASSET_MISSES.with(|m| {
+        let misses = std::mem::take(&mut *m.borrow_mut());
+        misses.into_iter().map(|(miss, _)| miss).collect()
+    })
 }
 
 /// Runs `f` with `ctx` as this thread's link context, then restores the previous one.
@@ -356,14 +362,16 @@ impl ScriptEngine {
         engine.set_module_resolver(modules.clone());
         let includes = Arc::new(include::IncludeRegistry::new(roots, modules.clone()));
         include::register(&mut engine, includes.clone());
+        // Only a render running again after a data race resolves a variable itself.
+        engine.on_var(|name, _, ctx| Ok(retry::resolve(name, &ctx)));
         engine.on_print(|text| {
-            CURRENT_FILE.with(|f| eprintln!("{}: {text}", f.borrow()));
+            CURRENT_FILE.with(|f| retry::print(format!("{}: {text}", f.borrow())));
         });
         engine.on_debug(|text, source, _| {
             let prefix = source.map(str::to_owned);
             CURRENT_FILE.with(|f| {
                 let file = f.borrow();
-                eprintln!("{}: {text}", prefix.as_deref().unwrap_or(&file));
+                retry::print(format!("{}: {text}", prefix.as_deref().unwrap_or(&file)));
             });
         });
         engine

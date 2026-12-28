@@ -2875,3 +2875,41 @@ fn a_total_read_through_another_name_or_file_renders_every_page() {
     assert_eq!(h.rebuild().rendered, 3);
     assert!(h.built("team/page/2/index.html").unwrap().contains("] 6"));
 }
+
+/// A page, layout or include that reads `data` again inside a method called on it renders a second time with its own
+/// copy, and a rebuild after an edit to the data, the include or the page gives what a clean build does.
+#[test]
+fn a_render_again_after_a_data_race_rebuilds_as_a_clean_build_does() {
+    let race = "{{ data.team.tags.map(|t| data.team.lead + t) }}";
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"Race\"\n"),
+        (
+            "data/team.toml",
+            "lead = \"Grace\"\ntags = [\"a\", \"b\"]\n",
+        ),
+        (
+            "layouts/default.html",
+            &format!("<html><body><p>{race}</p>{{{{ content }}}}</body></html>"),
+        ),
+        ("includes/race.md", &format!("{race}\n")),
+        ("content/a.md", &page("A", &format!("{race}\n"))),
+        ("content/b.md", &page("B", "{{ include(\"race.md\") }}\n")),
+        ("content/c.md", &page("C", "Plain.\n")),
+    ]);
+    h.edit("data/team.toml", "Grace", "Lin");
+    h.rebuild();
+    h.edit(
+        "includes/race.md",
+        "data.team.lead + t",
+        "t + data.team.lead",
+    );
+    h.rebuild();
+    h.edit(
+        "content/a.md",
+        "data.team.lead + t",
+        "data.team.lead + t + t",
+    );
+    h.rebuild();
+    h.edit("data/team.toml", "\"b\"", "\"b\", \"c\"");
+    h.rebuild();
+}

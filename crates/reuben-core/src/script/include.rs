@@ -154,9 +154,14 @@ impl Entry {
     }
 
     /// Records `page` as a caller of this entry and of every failed include its render called.
-    fn record(&self, page: &Path) {
+    /// A render given up on after a data race takes back what it recorded.
+    fn record(self: &Arc<Self>, page: &Path) {
         let new = lock(&self.callers).insert(page.to_path_buf());
         if new {
+            let (entry, caller) = (self.clone(), page.to_path_buf());
+            super::retry::on_give_up(move || {
+                lock(&entry.callers).remove(&caller);
+            });
             for call in self.failed_calls.get().into_iter().flatten() {
                 call.record(page);
             }
@@ -583,18 +588,27 @@ impl IncludeRegistry {
         }
         // Only the thread whose stack holds `key` renders it, so the loop check above sees every render in progress.
         if owner {
-            let collector = CallCollector::start();
+            self.renders.fetch_add(1, Ordering::Relaxed);
             // Kept on the entry rather than this thread, so every use of it counts the same whichever page rendered it.
             // Captured whether or not this thread is recording: the entry is reused by every page of the build,
             // and the first to render it may be one that isn't, such as a data script's.
-            let ((result, reached), deps) = record::capture(|| {
-                super::modules::watch_failed_modules(|| self.render(engine, &key.0, args, &entry))
-            });
+            let (((result, reached), deps), calls) = super::retry::on_race(
+                || {
+                    let collector = CallCollector::start();
+                    let rendered = record::capture(|| {
+                        super::modules::watch_failed_modules(|| {
+                            self.render(engine, &key.0, args.clone(), &entry)
+                        })
+                    });
+                    (rendered, collector.finish())
+                },
+                |(((result, _), _), _)| result.is_err(),
+            );
             entry
                 .on_failed_module
                 .store(reached && result.is_err(), Ordering::Release);
             let _ = entry.deps.set(deps);
-            let _ = entry.failed_calls.set(collector.finish());
+            let _ = entry.failed_calls.set(calls);
             let _ = entry.rendered.set(result);
         } else {
             entry.rendered.wait();
@@ -650,7 +664,6 @@ impl IncludeRegistry {
         args: Map,
         entry: &Entry,
     ) -> Result<Html, Failure> {
-        self.renders.fetch_add(1, Ordering::Relaxed);
         let file = entry.file.display().to_string();
         let config = fragment_config(&self.markdown());
         let parsed = self
@@ -752,13 +765,14 @@ impl IncludeRegistry {
     }
 
     /// A fresh scope holding only `include`, `site` and `data`, read-only values shared per thread and include
-    /// depth, since a block running a nested include holds its own locked.
+    /// depth, since a block running a nested include holds its own locked, or copies, for a render again after a
+    /// data race.
     fn scope(&self, args: IncludeArgs) -> Scope<'static> {
         let scopes = self.site.read().unwrap_or_else(|e| e.into_inner()).clone();
         let depth = super::INCLUDE_DEPTH.with(std::cell::Cell::get);
-        let (site, data) = (scopes.site.get(depth), scopes.data.get(depth));
+        let (site, data) = (scopes.site.for_render(depth), scopes.data.for_render(depth));
         let mut scope = Scope::with_capacity(3);
-        scope.push_constant("include", args);
+        scope.push_constant("include", super::retry::constant(Dynamic::from(args)));
         scope.push_constant("site", site);
         scope.push_constant("data", data);
         scope

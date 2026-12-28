@@ -825,3 +825,265 @@ fn a_module_method_called_on_data_cannot_write_into_it() {
         );
     }
 }
+
+/// Expressions that read `data` again in a closure passed to a method called on part of it, with what each gives:
+/// Rhai locks a shared value for the whole method call.
+const RACES: [(&str, &str); 4] = [
+    ("data.team.tags.map(|t| data.team.lead + t)", "GraceaGraceb"),
+    ("data.team.tags.filter(|t| t != data.team.lead)", "ab"),
+    ("data.team.sub.keys().map(|k| data.team.sub[k])", "12"),
+    (
+        "data.posts.filter(|p| p.author == data.site.owner).map(|p| p.title)",
+        "First",
+    ),
+];
+
+/// What every place running [`RACES`] in order writes.
+const RACED: &str = "GraceaGraceb ab 12 First";
+
+/// Each of [`RACES`] as an output block, separated by spaces.
+fn race_blocks() -> String {
+    RACES
+        .iter()
+        .map(|(code, _)| format!("{{{{ {code} }}}}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A script setting `r0` to `r3` to [`RACES`], and a page body writing them.
+fn race_script() -> (String, String) {
+    let lets = RACES
+        .iter()
+        .enumerate()
+        .map(|(i, (code, _))| format!("let r{i} = {code};\n"))
+        .collect();
+    (lets, page("{{ r0 }} {{ r1 }} {{ r2 }} {{ r3 }}\n"))
+}
+
+/// A site whose `data` has what [`RACES`] reads, with `files` added.
+fn race_site(files: &[(&str, &str)]) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let data = [
+        ("reuben.toml", "title = \"Deli\"\n"),
+        (
+            "data/team.toml",
+            "lead = \"Grace\"\ntags = [\"a\", \"b\"]\n\n[sub]\nx = 1\ny = 2\n",
+        ),
+        (
+            "data/posts.json",
+            "[{\"author\": \"Grace\", \"title\": \"First\"}, {\"author\": \"Lin\", \"title\": \"Second\"}]",
+        ),
+        ("data/site.toml", "owner = \"Grace\"\n"),
+        (
+            "data/crew.toml",
+            "[ada]\nname = \"Ada\"\n\n[lin]\nname = \"Lin\"\n",
+        ),
+    ];
+    for (path, text) in data.iter().chain(files) {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+/// A page that reads `data` again inside a method called on it renders as with a copy of `data`, from a block, a
+/// sidecar, a layout, a folder script, an include and a generated page, whatever the threads.
+#[test]
+fn reading_data_inside_a_method_called_on_it_renders() {
+    for (code, want) in RACES {
+        let tmp = race_site(&[("content/index.md", &page(&format!("{{{{ {code} }}}}\n")))]);
+        let pages = same_on_any_threads(&tmp);
+        let html = html_of(&pages, "index.html");
+        assert!(html.contains(&format!("<p>{want}</p>")), "{code}: {html}");
+    }
+    let blocks = race_blocks();
+    let (lets, reads) = race_script();
+    let tmp = race_site(&[
+        ("content/block.md", &page(&format!("{blocks}\n"))),
+        ("content/sidecar.md", &reads),
+        ("content/sidecar.rhai", &lets),
+        ("content/folder/_dir.toml", "scripts = [\"f.rhai\"]\n"),
+        ("content/folder/f.rhai", &lets),
+        ("content/folder/index.md", &reads),
+        (
+            "layouts/race.html",
+            &format!("<p>{blocks}</p>{{{{ content }}}}"),
+        ),
+        (
+            "content/layout.md",
+            "---\ntitle: L\nlayout: race\n---\nBody\n",
+        ),
+        ("includes/race.md", &format!("{blocks}\n")),
+        ("content/include.md", &page("{{ include(\"race.md\") }}\n")),
+        (
+            "content/crew.md",
+            &format!(
+                "---\ntitle: Crew\ngenerate:\n  from: data.crew\n  address: /crew/:slug/\n---\n{{{{ item.name }}}} {blocks}\n"
+            ),
+        ),
+    ]);
+    let pages = same_on_any_threads(&tmp);
+    for (file, want) in [
+        ("block/index.html", format!("<p>{RACED}</p>")),
+        ("sidecar/index.html", format!("<p>{RACED}</p>")),
+        ("folder/index.html", format!("<p>{RACED}</p>")),
+        ("layout/index.html", format!("<p>{RACED}</p><p>Body</p>")),
+        ("include/index.html", format!("<p>{RACED}</p>")),
+        ("crew/ada/index.html", format!("<p>Ada {RACED}</p>")),
+        ("crew/lin/index.html", format!("<p>Lin {RACED}</p>")),
+    ] {
+        let html = html_of(&pages, file);
+        assert!(html.contains(&want), "{file}: {want} in {html}");
+    }
+}
+
+/// A race that a page's own copy of a value still runs into, through a variable the closure captures, is the page's
+/// error, reported once, from a page and from an include alike.
+#[test]
+fn a_race_a_copy_still_runs_into_is_reported() {
+    let code = "{{ let d = data; d.team.tags.map(|t| d.team.lead + t) }}\n";
+    for (file, files) in [
+        ("index.md", vec![("content/index.md", page(code))]),
+        (
+            "own.md",
+            vec![
+                ("content/index.md", page("{{ include(\"own.md\") }}\n")),
+                ("includes/own.md", code.to_string()),
+            ],
+        ),
+    ] {
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let tmp = race_site(&files);
+        for jobs in [Some(1), Some(3), None] {
+            let errors = errors_of(&tmp, jobs);
+            assert_eq!(errors.len(), 1, "{file} {jobs:?}: {errors:#?}");
+            assert_eq!(errors[0].0, file, "{jobs:?}: {errors:#?}");
+            assert!(
+                errors[0].1.starts_with("Data race detected"),
+                "{file} {jobs:?}: {errors:#?}"
+            );
+        }
+    }
+}
+
+/// What a render that ran into a race did before it's rendered again leaves nothing behind: an include it called or
+/// an asset it missed on a path the second render doesn't take adds no error, and the errors the page has either way,
+/// a write into `data` among them, are reported once.
+#[test]
+fn a_render_given_up_on_a_race_leaves_nothing_behind() {
+    let branch = "{% let ok = false; %}\n\n{% ok = data.team.tags.map(|t| data.team.lead + t).len() == 2; %}\n\n";
+    let taken = "{{ if ok { \"fine\" } else { include(\"broken.md\") + asset(\"nope.css\") } }}\n";
+    let tmp = race_site(&[
+        ("content/index.md", &page(&format!("{branch}{taken}"))),
+        ("includes/broken.md", "{{ nope() }}\n"),
+        ("includes/race.md", &format!("{branch}{taken}")),
+        ("content/inc.md", &page("{{ include(\"race.md\") }}\n")),
+    ]);
+    for (path, html) in same_on_any_threads(&tmp) {
+        if path.ends_with("index.html") {
+            assert!(html.contains("<p>fine</p>"), "{path}: {html}");
+        }
+    }
+    tmp.child("content/index.md")
+        .write_str(&page(&format!(
+            "{branch}{taken}\n{{{{ include(\"broken.md\") }}}} {{{{ asset(\"gone.css\") }}}} {{{{ x }}}} [a](@/missing.md)\n\n{{{{ data.team.lead = \"X\"; \"\" }}}}\n"
+        )))
+        .unwrap();
+    for jobs in [Some(1), Some(3), None] {
+        let errors = render_all(&tmp, jobs).unwrap_err();
+        let mut found: Vec<String> = errors
+            .iter()
+            .map(|e| {
+                let file = e.path.file_name().unwrap().to_string_lossy();
+                match &e.kind {
+                    ErrorKind::Script(s) => format!("{file}: {}", s.message),
+                    ErrorKind::Asset { spec, .. } => format!("{file}: asset {spec}"),
+                    ErrorKind::Link { .. } => format!("{file}: link"),
+                    other => format!("{file}: {other:?}"),
+                }
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found.len(), 5, "{jobs:?}: {found:#?}");
+        assert_eq!(
+            found[0], "broken.md: Function not found: nope () (called from `content/index.md`)",
+            "{jobs:?}"
+        );
+        assert!(
+            found[1].starts_with("index.md: Cannot modify constant data;"),
+            "{jobs:?}: {found:#?}"
+        );
+        assert_eq!(found[2], "index.md: Variable not found: x", "{jobs:?}");
+        assert_eq!(found[3], "index.md: asset gone.css", "{jobs:?}");
+        assert_eq!(found[4], "index.md: link", "{jobs:?}");
+    }
+}
+
+/// `explain` runs a page's scripts and renders it, so a sidecar or block that reads `data` again inside a method
+/// called on it is no error there either, and the sidecar's variable shows its value.
+#[test]
+fn explain_reads_data_inside_a_method_called_on_it() {
+    let (lets, reads) = race_script();
+    let tmp = race_site(&[
+        ("content/index.md", &format!("{reads}\n{}\n", race_blocks())),
+        ("content/index.rhai", &lets),
+        ("includes/race.md", &format!("{}\n", race_blocks())),
+        ("content/inc.md", &page("{{ include(\"race.md\") }}\n")),
+    ]);
+    let site = Site::load(tmp.path()).unwrap();
+    for file in ["content/index.md", "content/inc.md"] {
+        let ex = site.explain(file).unwrap();
+        assert!(ex.errors.is_empty(), "{file}: {:?}", ex.errors);
+    }
+    let ex = site.explain("content/index.md").unwrap();
+    let r0 = ex.entries.iter().find(|e| e.name == "r0").unwrap();
+    assert_eq!(r0.value, "[\"Gracea\", \"Graceb\"]");
+}
+
+/// What a page holds besides `data`, read again inside a method called on it, renders too, once the page renders
+/// again: its own copies of `page`, `site`, `item` and `item_key` are read without a race, in a block or a layout, as
+/// are an include's `include` and `site`.
+#[test]
+fn reading_another_constant_inside_a_method_called_on_it_renders() {
+    let tmp = race_site(&[
+        (
+            "content/a.md",
+            &format!(
+                "---\ntitle: A\ntags: [x, y]\n---\n{} {{{{ page.tags.map(|t| page.title + t) }}}}\n",
+                race_blocks()
+            ),
+        ),
+        (
+            "content/b.md",
+            "---\ntitle: B\ntags: [u]\nlayout: tags\n---\nBody\n",
+        ),
+        (
+            "layouts/tags.html",
+            "<p>{{ page.tags.map(|t| page.title + t) }} {{ site.title }}</p>{{ content }}",
+        ),
+        (
+            "content/crew.md",
+            "---\ntitle: Crew\ngenerate:\n  from: data.crew\n  address: /crew/:slug/\n---\n{{ item.name.split(\"\").map(|c| item.name + c) }} {{ item_key.split(\"\").map(|c| item_key + c) }}\n",
+        ),
+    ]);
+    tmp.child("includes/args.md")
+        .write_str("{{ include.tags.map(|t| include.name + t) }} {{ site.title.split(\"e\").map(|p| site.title + p) }}\n")
+        .unwrap();
+    tmp.child("content/inc.md")
+        .write_str(&page(
+            "{{ include(\"args.md\", #{ name: \"N\", tags: [\"p\", \"q\"] }) }}\n",
+        ))
+        .unwrap();
+    let pages = same_on_any_threads(&tmp);
+    for (file, want) in [
+        ("inc/index.html", "<p>NpNq DeliDDelili</p>".to_string()),
+        ("a/index.html", format!("<p>{RACED} AxAy</p>")),
+        ("b/index.html", "<p>Bu Deli</p><p>Body</p>".to_string()),
+        (
+            "crew/ada/index.html",
+            "<p>AdaAdaAAdadAdaaAda adaadaaadadadaaada</p>".to_string(),
+        ),
+    ] {
+        let html = html_of(&pages, file);
+        assert!(html.contains(&want), "{file}: {want} in {html}");
+    }
+}

@@ -1266,3 +1266,51 @@ fn reads_through_the_pager_never_warn_of_a_missing_field() {
         .collect();
     assert_eq!(missing, ["no page has a field named `nope`"]);
 }
+
+/// A closure passed to a method called on `pager` can read `pager` again, from the page's block and from its layout,
+/// as it can `data`, on one thread or several.
+#[test]
+fn a_closure_inside_a_method_on_pager_reads_pager() {
+    let tmp = site_with(
+        &[
+            ("data/team.toml", "lead = \"Grace\"\n"),
+            (
+                "content/blog/index.md",
+                &fm(
+                    "paginate:\n  from: collections.blog\n  size: 2\nlayout: list",
+                    "{{ pager.items.map(|p| `${pager.number}:${p.title}:${data.team.lead}`) }}",
+                ),
+            ),
+            (
+                "layouts/list.html",
+                "[{{ pager.urls.map(|u| pager.number + u) }}]{{ content }}",
+            ),
+        ],
+        &posts(3),
+    );
+    let mut first = None;
+    for jobs in [Some(1), Some(3), None] {
+        let report = Site::load(tmp.path()).unwrap().build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs,
+        });
+        assert!(
+            report.is_ok(),
+            "{jobs:?}: {:?}",
+            report.err().map(|f| f.errors)
+        );
+        let all = outputs(&tmp);
+        assert_eq!(first.get_or_insert_with(|| all.clone()), &all, "{jobs:?}");
+        let one = read(&tmp, "blog/index.html");
+        assert!(
+            one.starts_with("[1/blog/1/blog/page/2/]<p>1:Post 01:Grace1:Post 02:Grace</p>"),
+            "{jobs:?}: {one}"
+        );
+        let two = read(&tmp, "blog/page/2/index.html");
+        assert!(
+            two.starts_with("[2/blog/2/blog/page/2/]<p>2:Post 03:Grace</p>"),
+            "{jobs:?}: {two}"
+        );
+    }
+}
