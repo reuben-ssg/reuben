@@ -7,13 +7,13 @@
 A `[taxonomies.<name>]` table in `reuben.toml` makes the front matter field `<name>` a taxonomy, such as `[taxonomies.tags]` and `[taxonomies.categories]`, with an optional `sort`, the page field that orders each term's pages as a collection's `sort` does, and an optional `slugs` table from a term as written to its slug, such as `"C++" = "cpp"`.
 A taxonomy name that isn't letters, digits, `_` and `-`, that is a field Reuben reads, such as `title` or `terms`, an unknown key in the entry, a `slugs` term that is empty or has spaces around it, and a `slugs` value that isn't a valid, already slugified slug are each a config error naming the file and the key, all reported in one run.
 A page carries the terms its taxonomy fields list when it is a Markdown page or `.html` template in a folder of `content/`, `index.md` files included, and a field may come from a `_dir.toml`.
-Pages directly under `content/`, the home page included, are in no collection and carry no terms, and neither do other templates, such as `feed.xml`, files under `static/` or `generate` files; each such file that sets a taxonomy field itself gets a warning saying so.
-A draft's terms count only with `--drafts`, so a term that only drafts carry exists only then, and a `generate` file, the pages it makes and pages 2 onwards of a paginated file carry none.
-A taxonomy field is a list of text or numbers, a number being its decimal text, so `1.5` is the term `1.5` with the slug `1-5`; each entry is trimmed, and an entry listed twice on one page, in any spelling of one slug, counts once.
+Pages directly under `content/`, the home page included, are in no collection and carry no terms, and neither do other templates, such as `feed.xml`, files under `static/`, `generate` files, the pages they make or pages 2 onwards of a paginated file; each such file that sets a taxonomy field itself gets a warning saying so.
+A draft's terms count only with `--drafts`, so a term that only drafts carry exists only then.
+A taxonomy field is a list of text or numbers, a whole number being its integer text and any other the shortest text that reads back as it, so `2.0` is the term `2`, `1e3` is `1000`, and `1.5` is `1.5` with the slug `1-5`; each entry is trimmed, and an entry listed twice on one page, in any spelling of one slug, counts once.
 A term's slug is its `slugs` entry when it has one, else the entry slugified as `:title` is, so `Sour Things` is `sour-things` and `C++` is `c`.
 Two spellings with one slug, such as `Rust` and `rust`, are one term, named by the spelling the most pages use, drafts included, ties going to the first in code point order, so a term's name and slug are the same with and without `--drafts`.
-Every build warns once for each term written more than one way, listing each spelling with its pages, drafts marked.
-With `[taxonomies.categories]` declared, `:categories` gives the page's category slugs as the taxonomy makes them, `slugs` included, numbers counted and each slug once, in the page's order, so declaring it can move a page's address; without it, `:categories` is unchanged.
+A build warns once for each term its pages write more than one way, listing each spelling with its pages, drafts marked, so a merge that only drafts cause warns only with `--drafts`.
+With `[taxonomies.categories]` declared, `:categories` gives the page's category slugs as the taxonomy makes them, `slugs` included, numbers counted and each slug once, in the page's order, and none for a page with a bad entry, so declaring it can move a page's address; without it, `:categories` is unchanged.
 
 ### Changed scripting
 
@@ -23,7 +23,7 @@ With `[taxonomies.categories]` declared, `:categories` gives the page's category
 
 A taxonomy field that isn't a list is an error, and one that is a lone term, such as `tags: Web`, says to write it as a list, such as `["Web"]`.
 A list entry that is a list, a map, `true`, `false` or `null`, an entry empty once trimmed, and an entry with no slug and no `slugs` entry, such as `🦀`, are each an error naming the page or `_dir.toml`, the field and the entry, all reported in one run.
-These are checked on every page, including pages that carry no terms, and a page with such an error still builds, without any of that taxonomy's terms.
+These are checked on every page, including pages that carry no terms and pages that fail to load for another reason, so each shows in one run; a page with such an error carries none of that taxonomy's terms and otherwise builds as usual.
 Every build warns about each `slugs` entry that no page uses.
 
 ### Fixed

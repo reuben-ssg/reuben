@@ -529,15 +529,19 @@ fn categories_in_an_address_follow_a_declared_taxonomy() {
         ("[Web, web]", "/web/a/"),
         ("[Web, 3]", "/web/3/a/"),
         ("[Web, 1.5]", "/web/1-5/a/"),
+        ("[Web, 2.0, 1e3]", "/web/2/1000/a/"),
     ] {
         let tmp = categorized(declared, categories);
         assert_eq!(url_of(&tmp, "blog/a.md"), url, "{categories}");
     }
-    let tmp = categorized(declared, "[Web, \"🦀\"]");
-    assert_eq!(url_of(&tmp, "blog/a.md"), "/web/a/");
-    let errors = errors(&tmp);
-    assert_eq!(errors.len(), 1, "{errors:#?}");
-    assert!(errors[0].starts_with("content/blog/a.md: "), "{errors:#?}");
+    // A page with a bad entry carries none of its categories, so the address has none either.
+    for categories in ["[Web, \"🦀\"]", "[Web, true]", "[Web, \" \"]"] {
+        let tmp = categorized(declared, categories);
+        assert_eq!(url_of(&tmp, "blog/a.md"), "/a/", "{categories}");
+        let errors = errors(&tmp);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].starts_with("content/blog/a.md: "), "{errors:#?}");
+    }
 }
 
 #[test]
@@ -606,4 +610,78 @@ fn categories_on_a_root_page_are_checked_when_declared() {
             "content/a.md: `categories`: \"🦀\" slugifies to nothing; give it a slug in `[taxonomies.categories.slugs]`"
         ]
     );
+}
+
+#[test]
+fn a_merge_only_drafts_cause_warns_only_with_drafts() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/blog/a.md", "---\ntitle: A\ntags: [Go]\n---\na\n"),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndraft: true\ntags: [go]\n---\nb\n",
+        ),
+    ]);
+    assert_eq!(warnings(&tmp, false), Vec::<String>::new());
+    assert_eq!(
+        warnings(&tmp, true),
+        [
+            "tags term \"go\" is written 2 ways: \"Go\" (content/blog/a.md) and \"go\" (content/blog/b.md (draft)); they are one term, named \"Go\"; to keep them apart, give one a slug of its own in `[taxonomies.tags.slugs]`"
+        ]
+    );
+}
+
+#[test]
+fn a_page_that_fails_to_load_still_reports_its_taxonomy_fields() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\naddress: /:nope/\ntags: [true]\n---\na\n",
+        ),
+        ("content/blog/b.md", "---\ntags: [\"🦀\"]\n---\nb\n"),
+        ("content/guide/_dir.toml", "tags = 3\n"),
+        ("content/guide/c.md", "---\naddress: /:nope/\n---\nc\n"),
+        ("content/guide/d.md", "---\ntitle: D\n---\nd\n"),
+    ]);
+    let errors = errors(&tmp);
+    let a = on(&errors, "content/blog/a.md");
+    assert_eq!(a.len(), 2, "{errors:#?}");
+    assert!(a.iter().any(|e| e.contains(":nope")), "{errors:#?}");
+    assert!(
+        a.contains(&"`tags`: entry 1 is true or false, not text or a number".to_string()),
+        "{errors:#?}"
+    );
+    let b = on(&errors, "content/blog/b.md");
+    assert_eq!(b.len(), 2, "{errors:#?}");
+    assert!(
+        b.iter().any(|e| e.contains("`title` is required")),
+        "{errors:#?}"
+    );
+    assert!(
+        b.iter().any(|e| e.contains("slugifies to nothing")),
+        "{errors:#?}"
+    );
+    // Once on the `_dir.toml`, whether its pages load or not.
+    assert_eq!(
+        on(&errors, "content/guide/_dir.toml"),
+        ["`tags` must be a list, even of one term; write it as `[3]`"]
+    );
+}
+
+#[test]
+fn a_lone_term_that_slugs_maps_is_not_also_unused() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: \"C++\"\n---\na\n",
+        ),
+    ]);
+    let failure = build(&tmp).expect_err("the build should fail");
+    assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
+    assert_eq!(failure.warnings, Vec::<String>::new());
 }

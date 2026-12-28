@@ -58,12 +58,25 @@ fn items(value: &Value) -> Result<Vec<FieldItem<'_>>, String> {
         .map(|(i, item)| {
             let entry = match item {
                 Value::String(s) => Ok(Cow::Borrowed(s.as_str())),
-                Value::Number(n) => Ok(Cow::Owned(n.to_string())),
+                Value::Number(n) => Ok(Cow::Owned(number_text(n))),
                 _ => Err(kind(item)),
             };
             (i + 1, entry)
         })
         .collect())
+}
+
+/// A number as a term: a whole number as its integer text, so `2.0` is `2` and `1e3` is `1000`, and any other as
+/// the shortest text that reads back as it.
+fn number_text(n: &serde_json::Number) -> String {
+    match n.as_f64() {
+        Some(f) if !n.is_i64() && !n.is_u64() && f.is_finite() && f.fract() == 0.0 => {
+            // `+ 0.0` turns `-0` into `0`.
+            format!("{:.0}", f + 0.0)
+        }
+        Some(f) if !n.is_i64() && !n.is_u64() => f.to_string(),
+        _ => n.to_string(),
+    }
 }
 
 fn kind(value: &Value) -> &'static str {
@@ -78,20 +91,18 @@ fn kind(value: &Value) -> &'static str {
 }
 
 /// The slugs of a page's `categories`, as the declared `categories` taxonomy makes them, each once, in the page's
-/// order, joined by `/`. A field that gives no terms, and an entry with no slug, give nothing: the gathering reports
-/// them.
+/// order, joined by `/`. A page with a bad entry carries no categories, so its path is empty; the gathering reports
+/// the entry.
 pub(crate) fn category_path(value: &Value, slugs: &BTreeMap<String, String>) -> String {
     let Ok(items) = items(value) else {
         return String::new();
     };
     let mut seen: Vec<String> = Vec::new();
     for (_, entry) in items {
-        let Ok(entry) = entry else {
+        let Ok(slug) = entry.and_then(|e| slug_of("categories", &e, slugs).map_err(|_| "")) else {
             return String::new();
         };
-        if let Ok(slug) = slug_of("categories", &entry, slugs)
-            && !seen.contains(&slug)
-        {
+        if !seen.contains(&slug) {
             seen.push(slug);
         }
     }
@@ -154,6 +165,7 @@ pub(crate) static GATHERED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::n
 
 impl Term {
     /// Whether some page carries the term in a build with or without `drafts`.
+    #[cfg(test)]
     pub(crate) fn in_build(&self, drafts: bool) -> bool {
         drafts || self.carriers.iter().any(|c| !c.draft)
     }
@@ -171,6 +183,9 @@ impl Taxonomies {
     /// Points each page index at the same page in `pages`, the pages as loaded with the pages their files make
     /// inserted after each file.
     pub(crate) fn reindex(&mut self, pages: &[Page]) {
+        if self.list.is_empty() {
+            return;
+        }
         let own: Vec<usize> = (0..pages.len())
             .filter(|&i| !pages[i].is_derived())
             .collect();
@@ -185,19 +200,106 @@ impl Taxonomies {
     }
 }
 
+/// A taxonomy field of a page that failed to load, checked as a loaded page's is, though the page carries nothing.
+#[derive(Debug)]
+pub(crate) struct FailedField {
+    pub name: String,
+    pub value: Value,
+    /// The page, or the `_dir.toml` the page inherits the field from.
+    pub set_by: PathBuf,
+}
+
+/// Each problem with a taxonomy field, reported on the file that sets it, each once however many pages inherit it.
+struct Problems<'a> {
+    errors: Vec<Error>,
+    reported: HashSet<(&'a Path, String)>,
+}
+
+impl<'a> Problems<'a> {
+    fn fail(&mut self, set_by: &'a Path, message: String) {
+        if !self.reported.contains(&(set_by, message.clone())) {
+            self.errors
+                .push(Error::new(set_by, ErrorKind::Taxonomy(message.clone())));
+            self.reported.insert((set_by, message));
+        }
+    }
+}
+
+/// The terms the field `name` gives a page, each as (slug, spelling) in the field's order, or `None` when an entry
+/// is bad, which gives the page none; every problem is reported, so each shows in one run. Each `slugs` entry the
+/// field writes is added to `mapped`, a bad field's too, so it isn't also called unused.
+fn check_field<'v>(
+    name: &str,
+    slugs: &'v BTreeMap<String, String>,
+    value: &'v Value,
+    set_by: &'v Path,
+    problems: &mut Problems<'v>,
+    mapped: &mut BTreeSet<&'v str>,
+) -> Option<Vec<(String, String)>> {
+    let mut map = |entry: &str| {
+        if let Some((key, _)) = slugs.get_key_value(entry.trim()) {
+            mapped.insert(key.as_str());
+        }
+    };
+    let items = match items(value) {
+        Ok(items) => items,
+        Err(problem) => {
+            match value {
+                Value::String(s) => map(s),
+                Value::Number(n) => map(&number_text(n)),
+                _ => {}
+            }
+            problems.fail(set_by, format!("`{name}`{problem}"));
+            return None;
+        }
+    };
+    let mut clean = true;
+    let mut carried = Vec::with_capacity(items.len());
+    for (at, entry) in &items {
+        let problem = match entry {
+            Err(kind) => format!(": entry {at} is {kind}, not text or a number"),
+            Ok(entry) => {
+                let entry = entry.trim();
+                map(entry);
+                if entry.is_empty() {
+                    format!(": entry {at} is empty")
+                } else {
+                    match slug_of(name, entry, slugs) {
+                        Ok(slug) => {
+                            carried.push((slug, entry.to_string()));
+                            continue;
+                        }
+                        Err(problem) => format!(": {problem}"),
+                    }
+                }
+            }
+        };
+        clean = false;
+        problems.fail(set_by, format!("`{name}`{problem}"));
+    }
+    clean.then_some(carried)
+}
+
 /// What a page carries in each taxonomy: the pages that can join a collection, which are those in a folder of
 /// `content/`. Any other file that sets a taxonomy field itself carries none, with a warning. Every bad field and
-/// entry, on any page, is an error on the file that sets it, and gives the page no terms of that taxonomy. Each
-/// error about a field a `_dir.toml` sets is given once.
-pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomies, Vec<Error>) {
+/// entry, on any page, loaded or in `failed`, is an error on the file that sets it, and gives the page no terms of
+/// that taxonomy.
+pub(crate) fn gather(
+    root: &Path,
+    pages: &[Page],
+    failed: &[FailedField],
+    config: &Config,
+) -> (Taxonomies, Vec<Error>) {
     #[cfg(test)]
     GATHERED.lock().unwrap().push(root.to_path_buf());
     let shown = |path: &Path| {
         let path = path.strip_prefix(root).unwrap_or(path);
         path.to_string_lossy().replace('\\', "/")
     };
-    let mut errors = Vec::new();
-    let mut reported: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut problems = Problems {
+        errors: Vec::new(),
+        reported: HashSet::new(),
+    };
     let mut warnings = Warnings::default();
     let mut list = BTreeMap::new();
     for (name, taxonomy) in &config.taxonomies {
@@ -225,57 +327,24 @@ pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomie
                     page.draft_excluded,
                 );
             }
-            let mut fail = |problem: String| {
-                let message = format!("`{name}`{problem}");
-                if reported.insert((set_by.to_path_buf(), message.clone())) {
-                    errors.push(Error::new(set_by, ErrorKind::Taxonomy(message)));
-                }
-            };
-            let items = match items(value) {
-                Ok(items) => items,
-                Err(problem) => {
-                    fail(problem);
-                    continue;
-                }
-            };
             // Checked on every page, whether it carries terms or not, so `:categories` never drops an entry unseen.
-            // Every entry is checked, so each problem shows in one run, and any bad one gives the page no terms.
-            let mut clean = true;
-            let mut carried: Vec<(String, &str)> = Vec::new();
-            for (at, entry) in &items {
-                let entry = match entry {
-                    Ok(entry) => entry.trim(),
-                    Err(kind) => {
-                        clean = false;
-                        fail(format!(": entry {at} is {kind}, not text or a number"));
-                        continue;
-                    }
-                };
-                if let Some((key, _)) = taxonomy.slugs.get_key_value(entry) {
-                    mapped.insert(key.as_str());
-                }
-                if entry.is_empty() {
-                    clean = false;
-                    fail(format!(": entry {at} is empty"));
-                    continue;
-                }
-                match slug_of(name, entry, &taxonomy.slugs) {
-                    Ok(slug) => carried.push((slug, entry)),
-                    Err(problem) => {
-                        clean = false;
-                        fail(format!(": {problem}"));
-                    }
-                }
-            }
-            if !carries || !clean {
+            let checked = check_field(
+                name,
+                &taxonomy.slugs,
+                value,
+                set_by,
+                &mut problems,
+                &mut mapped,
+            );
+            let (Some(carried), true) = (checked, carries) else {
                 continue;
-            }
+            };
             let draft = page.draft_excluded;
             let mut counted: Vec<&str> = Vec::new();
             for (slug, spelling) in &carried {
                 let first = !counted.contains(&slug.as_str());
                 let term = terms.entry(slug.clone()).or_default();
-                let written = term.spellings.entry((*spelling).to_string()).or_default();
+                let written = term.spellings.entry(spelling.clone()).or_default();
                 if written.pages.last() != Some(&i) {
                     written.pages.push(i);
                 }
@@ -287,16 +356,29 @@ pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomie
                 }
             }
         }
+        for field in failed.iter().filter(|f| f.name == *name) {
+            check_field(
+                name,
+                &taxonomy.slugs,
+                &field.value,
+                &field.set_by,
+                &mut problems,
+                &mut mapped,
+            );
+        }
         let terms: Vec<Term> = terms
             .into_iter()
             .map(|(slug, gathered)| gathered.into_term(slug))
             .collect();
-        // A term only drafts carry is in only a build with drafts, and so is its warning.
+        // Given in a build only when that build's pages write the term two ways, so a merge only drafts cause
+        // warns only with drafts.
         for term in terms.iter().filter(|t| t.spellings.len() > 1) {
-            warnings.push(
-                merge_warning(name, term, pages, &shown),
-                !term.in_build(false),
-            );
+            let published = term
+                .spellings
+                .iter()
+                .filter(|s| s.pages.iter().any(|&i| !pages[i].draft_excluded))
+                .count();
+            warnings.push(merge_warning(name, term, pages, &shown), published < 2);
         }
         for term in taxonomy.slugs.keys() {
             if !mapped.contains(term.as_str()) {
@@ -318,7 +400,7 @@ pub(crate) fn gather(root: &Path, pages: &[Page], config: &Config) -> (Taxonomie
         list,
         warnings: warnings.list,
     };
-    (taxonomies, errors)
+    (taxonomies, problems.errors)
 }
 
 /// A term as gathered: its spellings, each with its pages, and its carriers.
@@ -414,7 +496,14 @@ impl Warnings {
 
 /// The file that sets the page's field `name`: the page, or the `_dir.toml` it inherits it from.
 fn set_by<'a>(page: &'a Page, name: &str) -> &'a Path {
-    let sources = &page.front_matter_sources;
+    source_of(&page.front_matter_sources, name).unwrap_or(&page.source)
+}
+
+/// The file `sources` says set the field `name`, if any.
+pub(crate) fn source_of<'a>(
+    sources: &'a BTreeMap<String, PathBuf>,
+    name: &str,
+) -> Option<&'a Path> {
     // A map has a source for each of its keys rather than one for itself.
     let nested = format!("{name}.");
     sources
@@ -424,7 +513,7 @@ fn set_by<'a>(page: &'a Page, name: &str) -> &'a Path {
                 .iter()
                 .find_map(|(k, file)| k.starts_with(&nested).then_some(file))
         })
-        .map_or(&page.source, PathBuf::as_path)
+        .map(PathBuf::as_path)
 }
 
 #[cfg(test)]
@@ -582,22 +671,59 @@ mod tests {
 
     #[test]
     fn a_tie_goes_to_the_first_spelling_in_code_point_order() {
-        for (x, y) in [("Go", "go"), ("go", "Go")] {
-            let site = load(&site_of(&[
-                ("reuben.toml", "[taxonomies.tags]\n"),
-                (
-                    "content/blog/x.md",
-                    &format!("---\ntitle: X\ntags: [{x}]\n---\nx\n"),
-                ),
-                (
-                    "content/blog/y.md",
-                    &format!("---\ntitle: Y\ntags: [{y}]\n---\ny\n"),
-                ),
-            ]));
-            let terms = terms(&site, "tags", false);
-            assert_eq!(terms.len(), 1);
-            assert_eq!(terms[0].1, "Go", "{x} {y}");
+        // Every way of giving three spellings to three files, under four sets of names, so the order the pages are
+        // read in never picks the name.
+        let spellings = ["go", "Go", "GO"];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let names = [
+            ["a", "b", "c"],
+            ["z", "y", "x"],
+            ["m", "a", "z"],
+            ["q1", "q0", "q2"],
+        ];
+        for order in orders {
+            for files in names {
+                let pages: Vec<(String, String)> = files
+                    .iter()
+                    .zip(order)
+                    .map(|(file, s)| {
+                        (
+                            format!("content/blog/{file}.md"),
+                            format!("---\ntitle: T\ntags: [{}]\n---\nx\n", spellings[s]),
+                        )
+                    })
+                    .collect();
+                let mut files: Vec<(&str, &str)> = vec![("reuben.toml", "[taxonomies.tags]\n")];
+                files.extend(pages.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+                let site = load(&site_of(&files));
+                let terms = terms(&site, "tags", false);
+                assert_eq!(terms.len(), 1);
+                assert_eq!(terms[0].1, "GO", "{order:?} {files:?}");
+            }
         }
+    }
+
+    #[test]
+    fn a_number_is_its_shortest_text_and_a_whole_one_its_integer() {
+        let site = load(&site_of(&[
+            ("reuben.toml", "[taxonomies.tags]\n"),
+            (
+                "content/blog/a.md",
+                "---\ntitle: A\ntags: [2.0, 1e3, 1.5, 0.1, 7]\n---\na\n",
+            ),
+        ]));
+        let names: Vec<String> = terms(&site, "tags", false)
+            .into_iter()
+            .map(|t| t.1)
+            .collect();
+        assert_eq!(names, ["0.1", "1.5", "1000", "2", "7"]);
     }
 
     #[test]

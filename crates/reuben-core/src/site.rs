@@ -899,6 +899,7 @@ impl Site {
             );
         let mut asset_rels = Vec::new();
         let mut failed_markdown = Vec::new();
+        let mut failed_fields = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
             .into_iter()
             .filter(|(_, rel)| content_walk_loads(rel))
@@ -968,6 +969,7 @@ impl Site {
                     if is_markdown {
                         failed_markdown.push((rel.clone(), f.generator));
                     }
+                    failed_fields.extend(f.fields);
                     errors.extend(f.errors);
                     // The broken `_dir.toml` is already reported, and without its defaults a page would only add
                     // misleading errors (a missing title, say). Problems in the file itself are its own.
@@ -1045,7 +1047,10 @@ impl Site {
                         pages.push(page);
                     }
                     Ok(None) => static_files.push(rel),
-                    Err(f) => errors.extend(f.errors),
+                    Err(f) => {
+                        failed_fields.extend(f.fields);
+                        errors.extend(f.errors);
+                    }
                 }
             }
         }
@@ -1075,7 +1080,8 @@ impl Site {
         // Gathered from the pages as loaded, before any `generate` or `paginate` file makes pages, which carry none.
         let mut taxonomies = crate::taxonomy::Taxonomies::default();
         if !config.taxonomies.is_empty() {
-            let (gathered, mut taxonomy_errors) = crate::taxonomy::gather(root, &pages, &config);
+            let (gathered, mut taxonomy_errors) =
+                crate::taxonomy::gather(root, &pages, &failed_fields, &config);
             taxonomies = gathered;
             errors.append(&mut taxonomy_errors);
         }
@@ -3431,6 +3437,8 @@ struct LoadFailure {
     from_defaults: Vec<Error>,
     /// The file's own front matter has a `generate` table.
     generator: bool,
+    /// The page's taxonomy fields, checked beside its other problems.
+    fields: Vec<crate::taxonomy::FailedField>,
 }
 
 impl From<Error> for LoadFailure {
@@ -3439,6 +3447,7 @@ impl From<Error> for LoadFailure {
             errors: vec![error],
             from_defaults: Vec::new(),
             generator: false,
+            fields: Vec::new(),
         }
     }
 }
@@ -3852,6 +3861,8 @@ pub(crate) struct Routing<'a> {
     pub trailing_slash: bool,
     /// The `slugs` of a declared `categories` taxonomy, which `:categories` then follows.
     pub category_slugs: Option<&'a BTreeMap<String, String>>,
+    /// The declared taxonomies, whose fields a page that fails to load still has checked.
+    pub taxonomies: &'a BTreeMap<String, crate::config::TaxonomyConfig>,
 }
 
 impl<'a> Routing<'a> {
@@ -3859,8 +3870,38 @@ impl<'a> Routing<'a> {
         Routing {
             trailing_slash: config.trailing_slash,
             category_slugs: config.taxonomies.get("categories").map(|t| &t.slugs),
+            taxonomies: &config.taxonomies,
         }
     }
+}
+
+/// The taxonomy fields of a page that failed to load, with the file that sets each, from its front matter over its
+/// folder defaults.
+fn taxonomy_fields(
+    path: &Path,
+    rel_dir: &Path,
+    own: &serde_json::Map<String, serde_json::Value>,
+    dirs: Option<&DirDefaults>,
+    routing: Routing<'_>,
+) -> Vec<crate::taxonomy::FailedField> {
+    if routing.taxonomies.is_empty() {
+        return Vec::new();
+    }
+    let mut merged = dirs.map_or_else(Default::default, |d| d.defaults_for(rel_dir));
+    merged.merge(own.clone(), path);
+    routing
+        .taxonomies
+        .keys()
+        .filter_map(|name| {
+            let value = merged.value.get(name)?.clone();
+            let set_by = crate::taxonomy::source_of(&merged.sources, name).unwrap_or(path);
+            Some(crate::taxonomy::FailedField {
+                name: name.clone(),
+                value,
+                set_by: set_by.to_path_buf(),
+            })
+        })
+        .collect()
 }
 
 /// Reads a content or static file. Markdown always becomes a page; other files do only if they start with front
@@ -3967,6 +4008,7 @@ fn load_page_from(
                 errors,
                 from_defaults,
                 generator,
+                fields: taxonomy_fields(path, rel_dir, &raw.value, dirs, routing),
             });
         }
     };
