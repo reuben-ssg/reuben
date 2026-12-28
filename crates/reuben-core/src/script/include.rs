@@ -77,7 +77,7 @@ enum Parsed {
         doc: Document,
         /// Each block compiled, in block order.
         asts: Vec<Result<BlockAst, Part>>,
-        /// Whether a block can run into a data race, so the include renders with copies from the start.
+        /// Whether its blocks can run into a data race, so the include renders with copies from the start.
         can_race: bool,
     },
     Script {
@@ -758,13 +758,14 @@ impl IncludeRegistry {
         // bound modules go before its blocks.
         let mut carried = String::new();
         let mut asts = Vec::with_capacity(extracted.blocks.len());
-        let mut can_race = false;
+        // A closure one block makes can be passed to a method another calls.
+        let mut names = super::retry::RaceNames::default();
         for block in &extracted.blocks {
             let prefix = carried.chars().count();
             let code = format!("{carried}{}", block.source);
             let compiled = compile(&code, &|pos| in_file(block.span, prefix, pos)).map(|ast| {
                 carried.push_str(&own_imports(&ast, prefix, &self.modules, Path::new(file)));
-                can_race |= super::retry::can_race(&block.source, &ast);
+                names.extend(&super::retry::RaceNames::of(&block.source, &ast));
                 BlockAst { ast, prefix, code }
             });
             asts.push(compiled);
@@ -773,7 +774,7 @@ impl IncludeRegistry {
             extracted,
             doc,
             asts,
-            can_race,
+            can_race: names.can_race(),
         })
     }
 
