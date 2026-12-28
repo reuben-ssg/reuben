@@ -7,28 +7,42 @@ use crate::doc::Span;
 use crate::frontmatter::FrontMatterError;
 use crate::links::LinkProblem;
 use crate::script::ScriptError;
-use crate::site::{PageKey, PageKeyRef};
+use crate::site::{InstanceId, InstanceRef, PageKey, PageKeyRef};
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("{}{}: {kind}", path.display(), Item(instance.as_deref()))]
+#[error("{}{}: {kind}", path.display(), Item::from(instance))]
 pub struct Error {
     pub path: PathBuf,
-    /// The item of the page the error is on, when `path` is a source several pages are built from and the error is
-    /// one page's own; `None` otherwise.
-    pub instance: Option<Box<str>>,
+    /// The item or number of the page the error is on, when `path` is a source several pages are built from and the
+    /// error is one page's own; `None` otherwise. Boxed, so an error stays small enough to return by value.
+    pub instance: Option<Box<InstanceId>>,
     pub kind: ErrorKind,
 }
 
-/// The item of a page built from one item of data, as it follows the source's path in a message: ` (item "alice")`,
-/// or nothing for a page that is its file's only one.
+/// What tells a page apart from the others built from its source, as it follows the source's path in a message:
+/// ` (item "alice")` for a page built from one item of data, ` (page 2)` for a numbered page, or nothing for a file's
+/// own page.
 #[derive(Debug, Clone, Copy)]
-pub struct Item<'a>(pub Option<&'a str>);
+pub struct Item<'a>(pub Option<InstanceRef<'a>>);
+
+impl<'a> From<&'a Option<InstanceId>> for Item<'a> {
+    fn from(instance: &'a Option<InstanceId>) -> Self {
+        Self(instance.as_ref().map(InstanceId::borrowed))
+    }
+}
+
+impl<'a> From<&'a Option<Box<InstanceId>>> for Item<'a> {
+    fn from(instance: &'a Option<Box<InstanceId>>) -> Self {
+        Self(instance.as_deref().map(InstanceId::borrowed))
+    }
+}
 
 impl std::fmt::Display for Item<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
             // Quoted as written, not escaped, so the slug reads as the item names it.
-            Some(slug) => write!(f, " (item \"{slug}\")"),
+            Some(InstanceRef::Item(slug)) => write!(f, " (item \"{slug}\")"),
+            Some(InstanceRef::Page(n)) => write!(f, " (page {n})"),
             None => Ok(()),
         }
     }
@@ -79,6 +93,9 @@ pub enum ErrorKind {
     /// A bad `generate` table, or one where it can't be set, reported on the file that holds it.
     #[error("{0}")]
     Generate(String),
+    /// A bad `paginate` table, or one where it can't be set, reported on the file that holds it.
+    #[error("{0}")]
+    Paginate(String),
     #[error("layout `{0}` not found in the site or its theme")]
     LayoutNotFound(String),
     #[error("invalid layout name `{0}`: a layout is a plain file name in `layouts/`")]
@@ -180,6 +197,7 @@ impl Clone for ErrorKind {
             Self::UnknownRule(s) => Self::UnknownRule(s.clone()),
             Self::Address(s) => Self::Address(s.clone()),
             Self::Generate(s) => Self::Generate(s.clone()),
+            Self::Paginate(s) => Self::Paginate(s.clone()),
             Self::LayoutNotFound(s) => Self::LayoutNotFound(s.clone()),
             Self::InvalidLayoutName(s) => Self::InvalidLayoutName(s.clone()),
             Self::PageNotFound(s) => Self::PageNotFound(s.clone()),
@@ -273,11 +291,12 @@ impl Error {
         }
     }
 
-    /// An error on the built page `page`: its source, and its item when it is one of several pages built from it.
+    /// An error on the built page `page`: its source, and its item or number when it is one of several pages built
+    /// from it.
     pub fn on_page(page: PageKeyRef<'_>, kind: impl Into<ErrorKind>) -> Self {
         Self {
             path: page.source.to_path_buf(),
-            instance: page.instance.map(Box::from),
+            instance: page.instance.map(|i| Box::new(i.owned())),
             kind: kind.into(),
         }
     }
@@ -286,7 +305,7 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::site::PageKey;
+    use crate::site::{InstanceRef, PageKey};
 
     #[test]
     fn sort_drops_repeats_that_arrived_interleaved() {
@@ -299,7 +318,16 @@ mod tests {
 
     fn on(instance: Option<&str>, kind: ErrorKind) -> Error {
         Error {
-            instance: instance.map(Into::into),
+            instance: instance.map(|slug| Box::new(InstanceId::Item(slug.into()))),
+            ..Error::new("m.md", kind)
+        }
+    }
+
+    fn on_page(n: u32, kind: ErrorKind) -> Error {
+        Error {
+            instance: Some(Box::new(InstanceId::Page(
+                std::num::NonZeroU32::new(n).unwrap(),
+            ))),
             ..Error::new("m.md", kind)
         }
     }
@@ -321,6 +349,22 @@ mod tests {
     }
 
     #[test]
+    fn sort_keeps_errors_that_differ_only_by_page_number() {
+        let e = |n| on_page(n, ErrorKind::Config("A".into()));
+        let mut errors = vec![e(10), e(2), on(None, ErrorKind::Config("A".into())), e(2)];
+        Error::sort(&mut errors);
+        let messages: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "m.md: config: A",
+                "m.md (page 2): config: A",
+                "m.md (page 10): config: A"
+            ]
+        );
+    }
+
+    #[test]
     fn an_item_is_shown_as_its_slug_is_written() {
         let e = on(Some("say \"hi\" \\ é"), ErrorKind::Config("A".into()));
         assert_eq!(e.to_string(), "m.md (item \"say \"hi\" \\ é\"): config: A");
@@ -337,7 +381,7 @@ mod tests {
                     stack: vec![],
                     pages: vec![PageKey {
                         source: "m.md".into(),
-                        instance: Some(slug.into()),
+                        instance: Some(InstanceId::Item(slug.into())),
                     }],
                 })),
             )
@@ -348,8 +392,14 @@ mod tests {
         let ErrorKind::Script(script) = &errors[0].kind else {
             panic!("expected a script error");
         };
-        let slugs: Vec<_> = script.pages.iter().map(|p| p.instance.as_deref()).collect();
-        assert_eq!(slugs, [Some("alice"), Some("bob")]);
+        let slugs: Vec<_> = script.pages.iter().map(|p| p.borrowed().instance).collect();
+        assert_eq!(
+            slugs,
+            [
+                Some(InstanceRef::Item("alice")),
+                Some(InstanceRef::Item("bob"))
+            ]
+        );
     }
 
     #[test]

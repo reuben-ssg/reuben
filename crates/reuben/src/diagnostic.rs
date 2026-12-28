@@ -42,7 +42,7 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
                 "error",
                 &message,
                 &error.path,
-                error.instance.as_deref(),
+                Item::from(&error.instance),
                 *location,
                 source,
                 root,
@@ -62,7 +62,7 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
                 "error",
                 &message,
                 &error.path,
-                error.instance.as_deref(),
+                Item::from(&error.instance),
                 *location,
                 source,
                 root,
@@ -75,7 +75,7 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
         "error",
         message,
         &error.path,
-        error.instance.as_deref(),
+        Item::from(&error.instance),
         span,
         source,
         root,
@@ -97,7 +97,7 @@ pub fn render(error: &Error, source: Option<&str>, root: &Path) -> String {
 
 /// `a`, `a and b`, `a, b and c`, or the first three and a count of the rest.
 fn page_list(pages: &[PageKey], root: &Path) -> String {
-    let name = |p: &PageKey| format!("{}{}", shown(&p.source, root), Item(p.instance.as_deref()));
+    let name = |p: &PageKey| format!("{}{}", shown(&p.source, root), Item::from(&p.instance));
     match pages {
         [] => String::new(),
         [a] => name(a),
@@ -115,13 +115,13 @@ fn page_list(pages: &[PageKey], root: &Path) -> String {
 }
 
 /// The heading, `-->` line and source snippet shared by errors and findings, plus the gutter padding for lines
-/// that follow. `instance` is the item of the page the problem is on, named after the position.
+/// that follow. `instance` names the page the problem is on, by item or number, after the position.
 #[allow(clippy::too_many_arguments)]
 fn located(
     kind: &str,
     message: &str,
     path: &Path,
-    instance: Option<&str>,
+    instance: Item<'_>,
     span: Span,
     source: Option<&str>,
     root: &Path,
@@ -133,7 +133,7 @@ fn located(
         shown(path, root),
         span.line,
         span.column,
-        Item(instance)
+        instance
     );
     let text = source.and_then(|s| s.lines().nth(span.line.saturating_sub(1)));
     if let Some(text) = text {
@@ -152,7 +152,7 @@ pub fn render_finding(finding: &Finding, source: Option<&str>, root: &Path) -> S
             &kind,
             &finding.message,
             &finding.path,
-            finding.item(),
+            Item(finding.item()),
             span,
             source,
             root,
@@ -235,7 +235,7 @@ fn plain(error: &Error, root: &Path) -> String {
     format!(
         "error: {}{}: {}\n",
         shown(&error.path, root),
-        Item(error.instance.as_deref()),
+        Item::from(&error.instance),
         error.kind
     )
 }
@@ -245,6 +245,7 @@ mod tests {
     use super::*;
     use reuben_core::doc::Span;
     use reuben_core::script::{Frame, ScriptError};
+    use reuben_core::site::InstanceId;
 
     #[test]
     fn renders_snippet_with_caret() {
@@ -516,7 +517,7 @@ mod tests {
     fn a_page_built_from_an_item_is_named_with_it() {
         let item = |slug: &str| PageKey {
             source: "/site/content/team/member.md".into(),
-            instance: Some(slug.into()),
+            instance: Some(InstanceId::Item(slug.into())),
         };
         let err = Error::new(
             "/site/layouts/default.html",
@@ -535,7 +536,7 @@ mod tests {
             "  = while rendering content/team/member.md (item \"alice\") and content/team/member.md (item \"bob\")"
         );
         let own = Error {
-            instance: Some("alice".into()),
+            instance: Some(Box::new(InstanceId::Item("alice".into()))),
             ..Error::new(
                 "/site/content/team/member.md",
                 ErrorKind::Config("x".into()),

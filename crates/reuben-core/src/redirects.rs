@@ -325,6 +325,38 @@ mod tests {
         );
     }
 
+    /// Pages 2 to 11 of one file, each clashing with another page's alias, are named in number order, not as text.
+    #[test]
+    fn errors_on_numbered_pages_come_in_number_order() {
+        let mut files = vec![
+            ("data/nums.toml".to_string(), {
+                let items: Vec<String> = (1..=11).map(|i| i.to_string()).collect();
+                format!("list = [{}]\n", items.join(", "))
+            }),
+            (
+                "content/blog/index.md".to_string(),
+                "---\ntitle: T\npaginate:\n  from: data.nums.list\n  size: 1\naliases: [\"/posts/\"]\n---\nl\n"
+                    .to_string(),
+            ),
+        ];
+        let others: Vec<String> = (2..=11).map(|n| format!("\"/posts/page/{n}/\"")).collect();
+        files.push((
+            "content/z.md".to_string(),
+            format!("---\ntitle: T\naliases: [{}]\n---\nz\n", others.join(", ")),
+        ));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+        let tmp = site_of(&files);
+        let site = crate::site::Site::load(tmp.path()).unwrap();
+        let pages: Vec<&Page> = site.pages.iter().collect();
+        let (_, errors) = collect(&pages);
+        let numbers: Vec<String> = errors
+            .iter()
+            .map(|e| crate::error::Item::from(&e.instance).to_string())
+            .collect();
+        let want: Vec<String> = (2..=11).map(|n| format!(" (page {n})")).collect();
+        assert_eq!(numbers, want, "{errors:?}");
+    }
+
     #[test]
     fn rule_lines_are_sorted_and_encoded() {
         let tmp = site_of(&[(

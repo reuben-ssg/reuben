@@ -2971,3 +2971,192 @@ fn a_destination_that_exists_is_named_once() {
         ["`content/a.md` can't move to `content/blog/b.md`, which exists"]
     );
 }
+
+// A paginated file and a `generate` file move as their files.
+
+/// A site under an outer folder, which `built` writes beside it, with its root.
+fn site_in(files: &[(&str, &str)]) -> (TempDir, PathBuf) {
+    let outer = TempDir::new().unwrap();
+    for (path, text) in files {
+        outer.child("site").child(path).write_str(text).unwrap();
+    }
+    let root = outer.path().join("site");
+    (outer, root)
+}
+
+/// What moving `from` to `to` in the site at `root` moves, as (previous URL, URL) for each page, once it is checked to
+/// plan with no problems; then the move is made and the site built.
+fn move_and_build(
+    root: &Path,
+    from: &str,
+    to: &str,
+) -> (
+    Vec<(String, String)>,
+    std::collections::BTreeMap<String, String>,
+) {
+    let site = Site::load(root).unwrap();
+    let plan = plan(&site, &request(from, to));
+    assert!(plan.problems.is_empty(), "{:?}", plan.problems);
+    let (moved, _) = moved(&site, &request(from, to));
+    let mut pages: Vec<(String, String)> = moved
+        .iter()
+        .filter(|m| m.kind == MovedKind::Page)
+        .map(|m| (m.prev_url.clone(), m.url.clone()))
+        .collect();
+    pages.sort();
+    plan.apply(root).unwrap();
+    (pages, built(root, "after"))
+}
+
+/// A site whose `content/blog/index.md` lists `data.nums.list` one to a page, three pages, each linking to the next.
+fn paged_blog() -> (TempDir, PathBuf) {
+    site_in(&[
+        ("content/index.md", &fm("[blog](@/blog/index.md)\n")),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\nlayout: list\npaginate:\n  from: data.nums.list\n  size: 1\n---\nlist\n",
+        ),
+        ("content/blog/a.md", &fm("")),
+        ("data/nums.toml", "list = [1, 2, 3]\n"),
+        (
+            "layouts/list.html",
+            "<main>{{ content }} next={{ pager.next }}</main>\n",
+        ),
+    ])
+}
+
+#[test]
+fn a_paginated_file_moves_and_its_numbered_pages_follow() {
+    let (_outer, root) = paged_blog();
+    let (pages, after) = move_and_build(&root, "content/blog/index.md", "content/news/index.md");
+    assert_eq!(pages, [("/blog/".to_string(), "/news/".to_string())]);
+    assert!(
+        after["news/index.html"].contains("next=/news/page/2/"),
+        "{after:?}"
+    );
+    assert!(
+        after["news/page/2/index.html"].contains("next=/news/page/3/"),
+        "{after:?}"
+    );
+    assert!(after.contains_key("news/page/3/index.html"), "{after:?}");
+    // Each page's previous address redirects to where it is now.
+    for (prev, now) in [
+        ("blog/index.html", "/news/"),
+        ("blog/page/2/index.html", "/news/page/2/"),
+        ("blog/page/3/index.html", "/news/page/3/"),
+    ] {
+        assert!(after[prev].contains(now), "{prev}: {}", after[prev]);
+    }
+    assert!(
+        after["index.html"].contains("href=\"/news/\""),
+        "{}",
+        after["index.html"]
+    );
+}
+
+#[test]
+fn a_folder_holding_a_paginated_file_moves() {
+    let (_outer, root) = paged_blog();
+    let (pages, after) = move_and_build(&root, "content/blog", "content/news");
+    assert_eq!(
+        pages,
+        [
+            ("/blog/".to_string(), "/news/".to_string()),
+            ("/blog/a/".to_string(), "/news/a/".to_string())
+        ]
+    );
+    assert!(
+        after["news/page/2/index.html"].contains("next=/news/page/3/"),
+        "{after:?}"
+    );
+    assert!(
+        after["blog/page/3/index.html"].contains("/news/page/3/"),
+        "{after:?}"
+    );
+    assert!(
+        after["index.html"].contains("href=\"/news/\""),
+        "{}",
+        after["index.html"]
+    );
+}
+
+/// A site whose `content/team/member.md` makes a page at `address` for each of `data.team`'s two entries.
+fn team_site(address: &str) -> (TempDir, PathBuf) {
+    let member = format!(
+        "---\ntitle: T\ngenerate:\n  from: data.team\n  address: \"{address}\"\n---\nmember\n"
+    );
+    site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/team/member.md", &member),
+        (
+            "data/team.toml",
+            "[alice]\nname = \"A\"\n\n[bob]\nname = \"B\"\n",
+        ),
+    ])
+}
+
+#[test]
+fn a_generate_file_whose_pages_stay_put_moves() {
+    for from in ["content/team/member.md", "content/team"] {
+        let (_outer, root) = team_site("/team/:slug/");
+        let to = from.replace("team", "people");
+        let (pages, after) = move_and_build(&root, from, &to);
+        // The file has no address of its own, and its pages keep theirs.
+        assert_eq!(pages, [(String::new(), String::new())], "{from}");
+        assert!(
+            after.contains_key("team/alice/index.html"),
+            "{from}: {after:?}"
+        );
+        assert!(
+            after.contains_key("team/bob/index.html"),
+            "{from}: {after:?}"
+        );
+        assert!(root.join(&to).exists(), "{from}");
+    }
+}
+
+#[test]
+fn a_generate_file_whose_pages_would_lose_their_addresses_stays() {
+    for from in ["content/team/member.md", "content/team"] {
+        let (_outer, root) = team_site("/:path/:slug/");
+        let to = from.replace("team", "people");
+        let site = Site::load(&root).unwrap();
+        let plan = plan(&site, &request(from, &to));
+        assert_eq!(
+            plan.problems
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>(),
+            [
+                "`content/team/member.md` makes pages whose addresses the move changes, such as `/team/alice/` to \
+                 `/people/alice/`, with no redirect from them; give it an address pattern that doesn't depend on its \
+                 place (for a `paginate` file, drop `paginate.address` so the default addresses, which get \
+                 redirects, apply), or move it by hand and accept that the previous addresses break"
+            ],
+            "{from}"
+        );
+    }
+}
+
+#[test]
+fn numbered_pages_at_their_own_address_would_lose_it() {
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        (
+            "content/blog/list.md",
+            "---\ntitle: Blog\npaginate:\n  from: data.nums.list\n  size: 1\n  address: \"/:path/p:number/\"\n---\nlist\n",
+        ),
+        ("data/nums.toml", "list = [1, 2]\n"),
+    ]);
+    let site = Site::load(&root).unwrap();
+    let plan = plan(
+        &site,
+        &request("content/blog/list.md", "content/news/list.md"),
+    );
+    assert_eq!(
+        names(&plan.problems),
+        ["Unredirected"],
+        "{:?}",
+        plan.problems
+    );
+}

@@ -445,9 +445,10 @@ impl Site {
                 line,
             },
         };
-        // The scope starts with `page`, `site`, `data`, `collections`, a generated page's `item` and `item_key`, and
-        // maybe the module set. A name declared twice keeps its last value.
-        let constants = if page.instance.is_some() { 6 } else { 4 };
+        // The scope starts with `page`, `site`, `data`, `collections`, a generated page's `item` and `item_key`, a
+        // paginated file's page's `pager`, and maybe the module set. A name declared twice keeps its last value.
+        let constants =
+            4 + 2 * usize::from(page.instance.is_some()) + usize::from(page.pager.is_some());
         let mut variables: Vec<(&str, Dynamic)> = Vec::new();
         let set = scope.iter().skip(constants).filter(|(name, ..)| {
             *name != MODULES_VAR && *name != IMPORTS_VAR && *name != SIDECAR_FNS_VAR

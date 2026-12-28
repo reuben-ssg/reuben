@@ -1,5 +1,6 @@
 //! Front matter: YAML between `---` lines or TOML between `+++` lines, only at the very start of a file.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -48,6 +49,9 @@ struct RawFrontMatter {
     /// Makes the file a pattern for pages, which the site reads with [`read_generate`], so kept out of `extra` too.
     #[serde(default, rename = "generate")]
     _generate: Option<serde::de::IgnoredAny>,
+    /// Splits the page into numbered pages, which the site reads with [`read_paginate`], so kept out of `extra` too.
+    #[serde(default, rename = "paginate")]
+    _paginate: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -71,8 +75,35 @@ pub struct GenerateSpec {
     pub prev_address: Option<Vec<Box<str>>>,
 }
 
-/// The list a `generate` table makes pages from. It is a path rather than an expression, so what a generator reads
-/// is known without running a script.
+/// A page's `paginate` table: the list to split across numbered pages, how many of its items each page shows, and
+/// where pages 2 onwards are placed. The file's own page is page 1.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaginateSpec {
+    pub from: Source,
+    /// How many items each page shows.
+    #[serde(deserialize_with = "page_size")]
+    pub size: NonZeroU32,
+    /// A pattern for the address of pages 2 onwards, holding `:number`; without one they follow page 1's URL.
+    pub address: Option<Box<str>>,
+}
+
+/// `size` as a whole number of at least 1, which serde's own message for `NonZeroU32` doesn't say plainly.
+fn page_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<NonZeroU32, D::Error> {
+    let value = Value::deserialize(d)?;
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "`size` must be a whole number of at least 1, not `{value}`"
+            ))
+        })
+}
+
+/// The list a `generate` table makes pages from, or a `paginate` table splits. It is a path rather than an expression,
+/// so what the file reads is known without running a script.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
 pub enum Source {
@@ -149,6 +180,17 @@ pub fn read_generate(value: &Value) -> Result<GenerateSpec, String> {
         );
     }
     GenerateSpec::deserialize(value).map_err(|e| format!("`generate`: {e}"))
+}
+
+/// Types a page's `paginate` value. The message names the key, as it becomes the page's error.
+pub fn read_paginate(value: &Value) -> Result<PaginateSpec, String> {
+    if !value.is_object() {
+        return Err(
+            "`paginate` splits a page's list across numbered pages, so it must be a table with `from` and `size`; rename a field of your own that uses the name"
+                .to_string(),
+        );
+    }
+    PaginateSpec::deserialize(value).map_err(|e| format!("`paginate`: {e}"))
 }
 
 #[derive(Debug, PartialEq)]

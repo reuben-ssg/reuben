@@ -1270,3 +1270,209 @@ fn an_alias_of_a_generated_pages_address_is_the_clash_error_naming_its_item() {
         "{errors:#?}"
     );
 }
+
+// ----- a paginated file's redirects -----
+
+/// A list of `count` pages over `data.nums`, one item a page, with `front` as extra front matter lines.
+fn numbered(count: usize, front: &str) -> [(String, String); 2] {
+    let items: Vec<String> = (1..=count).map(|i| i.to_string()).collect();
+    [
+        (
+            "data/nums.toml".to_string(),
+            format!("list = [{}]\n", items.join(", ")),
+        ),
+        (
+            "content/blog/index.md".to_string(),
+            fm(
+                &format!("paginate:\n  from: data.nums.list\n  size: 1\n{front}"),
+                "list",
+            ),
+        ),
+    ]
+}
+
+fn site_with(numbered: &[(String, String)], files: &[(&str, &str)]) -> TempDir {
+    let tmp = site_of(files);
+    for (path, text) in numbered {
+        tmp.child(path).write_str(text).unwrap();
+    }
+    tmp
+}
+
+fn build_report_with(tmp: &TempDir, drafts: bool) -> reuben_core::site::BuildReport {
+    Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_or_else(|f| panic!("{f:?}"))
+}
+
+#[test]
+fn each_alias_and_the_prev_address_of_a_paginated_file_redirect_every_page() {
+    let tmp = site_with(
+        &numbered(
+            3,
+            "aliases: [\"/posts/\", \"/feed\"]\nprev_address: /archive/",
+        ),
+        &[],
+    );
+    let report = build_report(&tmp);
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/archive/ /blog/ 301\n/archive/page/2/ /blog/page/2/ 301\n/archive/page/3/ /blog/page/3/ 301\n\
+         /feed /blog/ 301\n/feed/page/2 /blog/page/2/ 301\n/feed/page/3 /blog/page/3/ 301\n\
+         /posts/ /blog/ 301\n/posts/page/2/ /blog/page/2/ 301\n/posts/page/3/ /blog/page/3/ 301\n"
+    );
+    assert_eq!(
+        read(&tmp, "posts/page/2/index.html"),
+        moved("T", "/blog/page/2/", "/blog/page/2/")
+    );
+    assert_eq!(
+        read(&tmp, "feed/page/3.html"),
+        moved("T", "/blog/page/3/", "/blog/page/3/")
+    );
+    assert_eq!(
+        read(&tmp, "archive/page/3/index.html"),
+        moved("T", "/blog/page/3/", "/blog/page/3/")
+    );
+}
+
+#[test]
+fn a_paginated_files_aliases_number_in_page_1s_default_form() {
+    // An alias of the home page numbers as the home page does, in the site's form; an `.html` alias has no
+    // numbered form, as an `.html` page 1 has no default address.
+    for (config, want) in [
+        (
+            "",
+            "/ /blog/ 301\n/page/2/ /blog/page/2/ 301\n/x.html /blog/ 301\n",
+        ),
+        (
+            "trailing_slash = false\n",
+            "/ /blog 301\n/page/2 /blog/page/2 301\n/x.html /blog 301\n",
+        ),
+    ] {
+        let tmp = site_with(
+            &numbered(2, "aliases: [\"/\", \"/x.html\"]"),
+            &[("reuben.toml", config)],
+        );
+        build_report(&tmp);
+        assert_eq!(read(&tmp, "_redirects"), want, "{config}");
+    }
+}
+
+#[test]
+fn a_numbered_page_that_only_drafts_make_has_no_redirect_without_drafts() {
+    let tmp = site_of(&[
+        (
+            "content/blog/index.md",
+            &fm(
+                "paginate:\n  from: collections.blog\n  size: 1\naliases: [\"/posts/\"]",
+                "list",
+            ),
+        ),
+        ("content/blog/a.md", &page("a")),
+        ("content/blog/b.md", &fm("draft: true", "b")),
+    ]);
+    build_report_with(&tmp, false);
+    assert_eq!(read(&tmp, "_redirects"), "/posts/ /blog/ 301\n");
+    assert!(!tmp.path().join("dist/posts/page/2").exists());
+
+    std::fs::remove_dir_all(tmp.path().join("dist")).unwrap();
+    build_report_with(&tmp, true);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/posts/ /blog/ 301\n/posts/page/2/ /blog/page/2/ 301\n"
+    );
+}
+
+#[test]
+fn a_paginate_address_of_its_own_redirects_page_1_only_and_warns() {
+    let tmp = site_with(
+        &numbered(3, "  address: /blog/:number/\naliases: [\"/posts/\"]"),
+        &[],
+    );
+    let report = build_report(&tmp);
+    assert_eq!(read(&tmp, "_redirects"), "/posts/ /blog/ 301\n");
+    assert_eq!(
+        report.warnings,
+        [
+            "content/blog/index.md has `aliases` and its own `paginate.address`, so only page 1 gets a redirect; \
+          pages 2 onwards get none"
+        ]
+    );
+
+    // A previous address numbers as an alias does, so it is warned of too.
+    for (front, has) in [
+        ("prev_address: /archive/", "`prev_address`"),
+        (
+            "aliases: [\"/posts/\"]\nprev_address: /archive/",
+            "`aliases` and `prev_address`",
+        ),
+    ] {
+        let tmp = site_with(
+            &numbered(3, &format!("  address: /blog/:number/\n{front}")),
+            &[],
+        );
+        assert_eq!(
+            build_report(&tmp).warnings,
+            [format!(
+                "content/blog/index.md has {has} and its own `paginate.address`, so only page 1 gets a redirect; \
+                 pages 2 onwards get none"
+            )],
+            "{front}"
+        );
+    }
+
+    // Without aliases, or without a page 2, there is nothing to say.
+    for front in [
+        "  address: /blog/:number/",
+        "  address: /blog/:number/\naliases: [\"/posts/\"]",
+    ] {
+        let count = if front.contains("aliases") { 1 } else { 3 };
+        let tmp = site_with(&numbered(count, front), &[]);
+        assert!(build_report(&tmp).warnings.is_empty(), "{front}");
+    }
+}
+
+#[test]
+fn a_numbered_pages_alias_onto_a_page_is_an_error_naming_the_page_by_number() {
+    let tmp = site_with(
+        &numbered(3, "aliases: [\"/posts/\"]"),
+        &[("content/posts/page/2.md", &page("p"))],
+    );
+    let errors = build(&tmp).unwrap_err();
+    let [
+        Error {
+            path,
+            instance: Some(instance),
+            kind: ErrorKind::RedirectOverPage { from, page },
+        },
+    ] = errors.as_slice()
+    else {
+        panic!("expected one RedirectOverPage, got {errors:?}");
+    };
+    assert!(path.ends_with("content/blog/index.md"), "{path:?}");
+    assert_eq!(
+        **instance,
+        reuben_core::site::InstanceId::Page(std::num::NonZeroU32::new(2).unwrap())
+    );
+    assert_eq!(from, "/posts/page/2/");
+    assert!(page.source.ends_with("content/posts/page/2.md"), "{page:?}");
+}
+
+#[test]
+fn an_alias_that_is_page_1_in_another_case_warns_once() {
+    let tmp = site_with(&numbered(3, "aliases: [\"/Blog/\"]"), &[]);
+    let report = build_report(&tmp);
+    assert_eq!(report.warnings.len(), 1, "{:#?}", report.warnings);
+    assert!(
+        report.warnings[0].contains("gets no redirect from `/Blog/`"),
+        "{:#?}",
+        report.warnings
+    );
+    assert!(!tmp.path().join("dist/_redirects").exists());
+}

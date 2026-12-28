@@ -28,6 +28,9 @@ struct Harness {
     drafts: bool,
     /// Paths written since the last rebuild, as the watcher would report them.
     touched: BTreeSet<PathBuf>,
+    /// A session warmed from a clean build's cache may render again: some page has an input that can't be
+    /// compared, so it renders on every rebuild.
+    restart_renders: bool,
 }
 
 impl Harness {
@@ -36,6 +39,11 @@ impl Harness {
     }
 
     fn with(files: &[(&str, &str)], drafts: bool) -> Self {
+        Self::start(files, drafts, false)
+    }
+
+    /// A harness over `files`, whose first rebuild has run; `restart_renders` as [`Harness::restart_renders`].
+    fn start(files: &[(&str, &str)], drafts: bool, restart_renders: bool) -> Self {
         let dir = TempDir::new().unwrap();
         // The output folders and caches sit beside the site, where no walk of it can find them.
         let root = dir.path().join("site");
@@ -49,6 +57,7 @@ impl Harness {
             session,
             drafts,
             touched: BTreeSet::new(),
+            restart_renders,
         };
         h.rebuild();
         h
@@ -218,7 +227,7 @@ impl Harness {
             (_, result) => comparable(result, &self.root),
         };
         assert_same("a session warmed from the clean build's cache", &got, clean);
-        if fresh_saved {
+        if fresh_saved && !self.restart_renders {
             assert_eq!(
                 restarted.stats.rendered, 0,
                 "a session warmed from the clean build's cache renders again"
@@ -500,6 +509,7 @@ impl Harness {
             session,
             drafts: false,
             touched: BTreeSet::new(),
+            restart_renders: false,
         };
         h.rebuild();
         h
@@ -594,8 +604,18 @@ impl Rng {
 
 impl Harness {
     fn owned(files: &[(&'static str, String)]) -> Self {
+        Self::with_owned(files, false)
+    }
+
+    /// [`Harness::owned`] for a site where some page renders on every rebuild, even right after a restart.
+    fn unhashable(files: &[(&'static str, String)]) -> Self {
         let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
-        Self::new(&refs)
+        Self::start(&refs, false, true)
+    }
+
+    fn with_owned(files: &[(&'static str, String)], drafts: bool) -> Self {
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        Self::with(&refs, drafts)
     }
 
     /// The Markdown pages under `content/`, relative to the site.
@@ -2258,6 +2278,551 @@ fn a_page_of_a_collection_no_card_reads_renders_alone() {
     h.rebuild();
     h.edit("content/blog/b.md", "B.", "B, edited.");
     assert_eq!(h.rebuild().rendered, 2, "the member and its card");
+}
+
+// ----- paginated pages -----
+
+#[test]
+fn a_paginated_files_pages_come_and_go_with_its_list() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"Blog\"\n"),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\nList.\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\n---\nA.\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
+        ("content/blog/c.md", "---\ntitle: C\n---\nC.\n"),
+    ]);
+    assert_eq!(h.pages(), 5);
+    assert!(h.built("blog/page/2/index.html").is_some());
+    // The edit changes the post's summary, so its item, which only page 1 holds.
+    h.edit("content/blog/a.md", "A.", "A, edited.");
+    assert_eq!(h.rebuild().rendered, 2, "the post and page 1");
+    h.write("content/blog/d.md", "---\ntitle: D\n---\nD.\n");
+    h.write("content/blog/e.md", "---\ntitle: E\n---\nE.\n");
+    h.rebuild();
+    assert!(h.built("blog/page/3/index.html").is_some());
+    h.remove("content/blog/e.md");
+    h.rebuild();
+    assert!(h.built("blog/page/3/index.html").is_none());
+    assert!(h.built("blog/page/2/index.html").is_some());
+}
+
+#[test]
+fn a_member_title_edit_shows_on_the_paginated_page_that_lists_it() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"Blog\"\n"),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\n\
+             [{{ pager.number }}/{{ pager.count }}: {{ pager.items.reduce(|s, p| s + p.title + \",\", \"\") }}]\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\n---\nA.\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
+        ("content/blog/c.md", "---\ntitle: C\n---\nC.\n"),
+    ]);
+    let page2 = h.built("blog/page/2/index.html").unwrap();
+    assert!(page2.contains("[2/2: C,]"), "{page2}");
+    h.edit("content/blog/c.md", "title: C", "title: See");
+    h.rebuild();
+    let page2 = h.built("blog/page/2/index.html").unwrap();
+    assert!(page2.contains("[2/2: See,]"), "{page2}");
+    h.edit("content/blog/a.md", "title: A", "title: Ay");
+    h.rebuild();
+    let page1 = h.built("blog/index.html").unwrap();
+    assert!(page1.contains("[1/2: Ay,B,]"), "{page1}");
+}
+
+/// A blog whose list shows its pager and its items' titles, two a page, over posts `a` to `e`.
+fn paged_blog() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("reuben.toml", "title = \"Blog\"\n"),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\n\
+             [{{ pager.number }}/{{ pager.count }}/{{ pager.total }}/{{ pager.last }}: \
+             {{ pager.items.reduce(|s, p| s + p.title + p.draft + \",\", \"\") }}]\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\n---\nA.\n"),
+        ("content/blog/b.md", "---\ntitle: B\n---\nB.\n"),
+        ("content/blog/c.md", "---\ntitle: C\n---\nC.\n"),
+        ("content/blog/d.md", "---\ntitle: D\n---\nD.\n"),
+        ("content/blog/e.md", "---\ntitle: E\n---\nE.\n"),
+    ]
+}
+
+#[test]
+fn toggling_a_members_draft_moves_the_paginated_pages_items() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&paged_blog(), drafts);
+        let page2 = h.built("blog/page/2/index.html").unwrap();
+        assert!(
+            page2.contains("[2/3/5//blog/page/3/: Cfalse,Dfalse,]"),
+            "{page2}"
+        );
+        h.edit("content/blog/b.md", "title: B", "title: B\ndraft: true");
+        h.rebuild();
+        let page1 = h.built("blog/index.html").unwrap();
+        let page2 = h.built("blog/page/2/index.html").unwrap();
+        let page3 = h.built("blog/page/3/index.html");
+        if drafts {
+            // B stays listed, now as a draft, so only a page 1 rendered again shows it.
+            assert!(
+                page1.contains("[1/3/5//blog/page/3/: Afalse,Btrue,]"),
+                "{page1}"
+            );
+            assert!(
+                page2.contains("[2/3/5//blog/page/3/: Cfalse,Dfalse,]"),
+                "{page2}"
+            );
+            assert!(page3.is_some());
+        } else {
+            assert!(
+                page1.contains("[1/2/4//blog/page/2/: Afalse,Cfalse,]"),
+                "{page1}"
+            );
+            assert!(
+                page2.contains("[2/2/4//blog/page/2/: Dfalse,Efalse,]"),
+                "{page2}"
+            );
+            assert!(page3.is_none());
+        }
+        h.edit("content/blog/b.md", "\ndraft: true", "");
+        h.rebuild();
+        let page1 = h.built("blog/index.html").unwrap();
+        assert!(
+            page1.contains("[1/3/5//blog/page/3/: Afalse,Bfalse,]"),
+            "{page1}"
+        );
+        let page2 = h.built("blog/page/2/index.html").unwrap();
+        assert!(
+            page2.contains("[2/3/5//blog/page/3/: Cfalse,Dfalse,]"),
+            "{page2}"
+        );
+        assert!(h.built("blog/page/3/index.html").is_some());
+    }
+}
+
+#[test]
+fn a_data_item_edit_shows_on_the_paginated_page_that_lists_it() {
+    let mut h = Harness::new(&[
+        ("reuben.toml", "title = \"Team\"\n"),
+        (
+            "data/team.toml",
+            "[[people]]\nname = \"Alice\"\n\n[[people]]\nname = \"Bob\"\n\n[[people]]\nname = \"Carol\"\n",
+        ),
+        (
+            "content/team.md",
+            "---\ntitle: Team\npaginate:\n  from: data.team.people\n  size: 2\n---\n\
+             [{{ pager.number }}: {{ pager.items.reduce(|s, p| s + p.name + \",\", \"\") }}]\n",
+        ),
+    ]);
+    let page2 = h.built("team/page/2/index.html").unwrap();
+    assert!(page2.contains("[2: Carol,]"), "{page2}");
+    h.edit("data/team.toml", "Carol", "Caroline");
+    h.rebuild();
+    let page2 = h.built("team/page/2/index.html").unwrap();
+    assert!(page2.contains("[2: Caroline,]"), "{page2}");
+    h.edit("data/team.toml", "Alice", "Alicia");
+    h.rebuild();
+    assert!(
+        h.built("team/index.html")
+            .unwrap()
+            .contains("[1: Alicia,Bob,]")
+    );
+}
+
+// ----- which numbered pages render -----
+
+/// The pager and the names of its items, as a list's pages show them: `[number/count/last: names]`. A loop, as
+/// the analysis can't follow `reduce`'s accumulator and would have the page read everything.
+const PAGER_LINE: &str = "[{{ pager.number }}/{{ pager.count }}/{{ pager.last }}: \
+     {{ let s = \"\"; for p in pager.items { s += p.name + \",\"; } s }}]";
+
+/// `data/team.toml` with one person per name, in order.
+fn people(names: &[&str]) -> String {
+    let rows: Vec<String> = names
+        .iter()
+        .map(|n| format!("{{ name = \"{n}\" }}"))
+        .collect();
+    format!("people = [{}]\n", rows.join(", "))
+}
+
+/// A team list two people a page over `data.team.people`, which shows `PAGER_LINE` and then `extra`.
+fn roster(names: &[&str], extra: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("reuben.toml", "title = \"Team\"\n".to_string()),
+        ("data/team.toml", people(names)),
+        ("data/other.toml", "n = 1\n".to_string()),
+        (
+            "content/team.md",
+            format!(
+                "---\ntitle: Team\npaginate:\n  from: data.team.people\n  size: 2\n---\n{PAGER_LINE}{extra}\n"
+            ),
+        ),
+    ]
+}
+
+const FIVE: [&str; 5] = ["Ann", "Ben", "Cat", "Dan", "Eve"];
+
+#[test]
+fn a_data_item_edit_renders_only_the_page_holding_it() {
+    let mut h = Harness::owned(&roster(&FIVE, ""));
+    assert_eq!(h.pages(), 3);
+    h.write(
+        "data/team.toml",
+        &people(&["Ann", "Ben", "Cy", "Dan", "Eve"]),
+    );
+    assert_eq!(h.rebuild().rendered, 1);
+    let page2 = h.built("team/page/2/index.html").unwrap();
+    assert!(page2.contains("[2/3//team/page/3/: Cy,Dan,]"), "{page2}");
+    h.edit("data/other.toml", "1", "2");
+    assert_eq!(h.rebuild().rendered, 0, "no page reads `data.other`");
+}
+
+#[test]
+fn an_item_appended_to_the_last_page_renders_only_that_page() {
+    let mut h = Harness::owned(&roster(&FIVE, ""));
+    h.write(
+        "data/team.toml",
+        &people(&["Ann", "Ben", "Cat", "Dan", "Eve", "Fay"]),
+    );
+    assert_eq!(h.rebuild().rendered, 1);
+    let page3 = h.built("team/page/3/index.html").unwrap();
+    assert!(page3.contains("[3/3//team/page/3/: Eve,Fay,]"), "{page3}");
+
+    // Every page shows the total, which the new item changes.
+    let mut h = Harness::owned(&roster(&FIVE, " {{ pager.total }}"));
+    h.write(
+        "data/team.toml",
+        &people(&["Ann", "Ben", "Cat", "Dan", "Eve", "Fay"]),
+    );
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(h.built("team/index.html").unwrap().contains("] 6"));
+}
+
+#[test]
+fn an_item_that_makes_a_new_page_renders_it_and_every_page_whose_urls_changed() {
+    let six = ["Ann", "Ben", "Cat", "Dan", "Eve", "Fay"];
+    let mut h = Harness::owned(&roster(&six, ""));
+    assert_eq!(h.pages(), 3);
+    let mut seven = six.to_vec();
+    seven.push("Gus");
+    h.write("data/team.toml", &people(&seven));
+    assert_eq!(
+        h.rebuild().rendered,
+        4,
+        "page 4, and pages 1 to 3 for the count"
+    );
+    let page4 = h.built("team/page/4/index.html").unwrap();
+    assert!(page4.contains("[4/4//team/page/4/: Gus,]"), "{page4}");
+    assert!(
+        h.built("team/index.html")
+            .unwrap()
+            .contains("[1/4//team/page/4/: Ann,Ben,]")
+    );
+}
+
+#[test]
+fn a_removed_item_shifts_later_pages_and_an_emptied_last_page_goes() {
+    let mut h = Harness::owned(&roster(&FIVE, ""));
+    h.write("data/team.toml", &people(&["Ben", "Cat", "Dan", "Eve"]));
+    assert_eq!(h.rebuild().rendered, 2, "pages 1 and 2 shift; page 3 goes");
+    assert!(h.built("team/page/3/index.html").is_none());
+    let page2 = h.built("team/page/2/index.html").unwrap();
+    assert!(page2.contains("[2/2//team/page/2/: Dan,Eve,]"), "{page2}");
+    h.write("data/team.toml", &people(&["Ben", "Cat", "Dan"]));
+    assert_eq!(h.rebuild().rendered, 1, "only page 2 holds a changed item");
+    assert!(
+        h.built("team/page/2/index.html")
+            .unwrap()
+            .contains(": Dan,]")
+    );
+}
+
+#[test]
+fn reordering_a_data_array_renders_the_pages_whose_items_changed() {
+    let mut h = Harness::owned(&roster(&FIVE, ""));
+    h.write(
+        "data/team.toml",
+        &people(&["Ben", "Ann", "Cat", "Dan", "Eve"]),
+    );
+    assert_eq!(h.rebuild().rendered, 1, "both stay on page 1");
+    h.write(
+        "data/team.toml",
+        &people(&["Ben", "Cat", "Ann", "Dan", "Eve"]),
+    );
+    assert_eq!(h.rebuild().rendered, 2);
+    assert!(
+        h.built("team/page/2/index.html")
+            .unwrap()
+            .contains(": Ann,Dan,]")
+    );
+}
+
+#[test]
+fn an_unhashable_item_renders_its_page_on_every_rebuild() {
+    let mut files = roster(&FIVE, "");
+    files.retain(|(path, _)| *path != "data/team.toml");
+    // A function pointer has no hash, so the page holding it can't be compared and renders every time.
+    files.push((
+        "data/team.rhai",
+        "#{ people: [#{ name: \"Ann\" }, #{ name: \"Ben\" }, #{ name: \"Cat\", f: Fn(\"x\") }, \
+         #{ name: \"Dan\" }, #{ name: \"Eve\" }] }"
+            .to_string(),
+    ));
+    files.push(("content/other.md", page("Other", "Other.")));
+    let mut h = Harness::unhashable(&files);
+    h.edit("content/other.md", "Other.", "Other, edited.");
+    assert_eq!(h.rebuild().rendered, 2, "the edited page and page 2");
+    h.edit("content/other.md", "Other, edited.", "Other.");
+    assert_eq!(h.rebuild().rendered, 2);
+}
+
+/// A blog listed two posts a page in its posts' order, with posts `a` to `e` titled `A` to `E`, each with a
+/// description, so a body edit leaves its item as it was; `config` ends `reuben.toml`.
+fn listed_blog(config: &str, extra: &str) -> Vec<(&'static str, String)> {
+    let post = |t: &str| format!("---\ntitle: {t}\ndescription: About {t}\n---\n{t}.\n");
+    vec![
+        ("reuben.toml", format!("title = \"Blog\"\n{config}")),
+        (
+            "content/blog/index.md",
+            format!(
+                "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\n{}{extra}\n",
+                PAGER_LINE.replace("p.name", "p.title")
+            ),
+        ),
+        ("content/blog/a.md", post("A")),
+        ("content/blog/b.md", post("B")),
+        ("content/blog/c.md", post("C")),
+        ("content/blog/d.md", post("D")),
+        ("content/blog/e.md", post("E")),
+    ]
+}
+
+#[test]
+fn a_post_body_edit_that_keeps_its_item_renders_no_list_page() {
+    let mut h = Harness::owned(&listed_blog("", ""));
+    assert_eq!(h.pages(), 8);
+    h.edit("content/blog/c.md", "C.", "C, edited.");
+    assert_eq!(h.rebuild().rendered, 1, "only the post");
+}
+
+#[test]
+fn a_post_title_edit_renders_the_page_listing_it_and_a_move_the_pages_it_shifts() {
+    let mut h = Harness::owned(&listed_blog(
+        "[collections.blog]\nfolders = [\"blog\"]\nsort = \"title\"\n",
+        "",
+    ));
+    h.edit("content/blog/c.md", "title: C", "title: Cy");
+    assert_eq!(h.rebuild().rendered, 2, "the post and page 2");
+    assert!(
+        h.built("blog/page/2/index.html")
+            .unwrap()
+            .contains(": Cy,D,]")
+    );
+    // From page 3 to the front of page 1, which shifts every item after it.
+    h.edit("content/blog/e.md", "title: E", "title: \"0\"");
+    assert_eq!(h.rebuild().rendered, 4, "the post and every page");
+    assert!(h.built("blog/index.html").unwrap().contains(": 0,A,]"));
+    // Within page 1, only page 1 changes.
+    h.edit("content/blog/a.md", "title: A", "title: \"00\"");
+    assert_eq!(h.rebuild().rendered, 2, "the post and page 1");
+    assert!(h.built("blog/index.html").unwrap().contains(": 0,00,]"));
+}
+
+#[test]
+fn an_item_appended_to_a_collection_renders_only_the_last_page() {
+    let mut h = Harness::owned(&listed_blog("", ""));
+    h.write("content/blog/f.md", "---\ntitle: F\n---\nF.\n");
+    assert_eq!(h.rebuild().rendered, 2, "the post and page 3");
+    let page3 = h.built("blog/page/3/index.html").unwrap();
+    assert!(page3.contains("[3/3//blog/page/3/: E,F,]"), "{page3}");
+    h.write("content/blog/g.md", "---\ntitle: G\n---\nG.\n");
+    assert_eq!(
+        h.rebuild().rendered,
+        5,
+        "the post, page 4, and pages 1 to 3 for the count"
+    );
+    h.remove("content/blog/a.md");
+    assert_eq!(h.rebuild().rendered, 3, "pages 1 to 3 shift; page 4 goes");
+    assert!(h.built("blog/page/4/index.html").is_none());
+}
+
+#[test]
+fn a_draft_post_shifts_the_pages_only_of_a_build_with_drafts() {
+    let draft = "---\ntitle: Z\ndraft: true\ndescription: About Z\n---\nZ.\n";
+    let mut h = Harness::owned(&listed_blog("", ""));
+    h.write("content/blog/z.md", draft);
+    assert_eq!(h.rebuild().rendered, 0);
+    h.write("content/blog/f.md", "---\ntitle: F\n---\nF.\n");
+    h.rebuild();
+    // A seventh item with drafts makes a page 4 that a build without them leaves out.
+    h.write("content/blog/y.md", draft.replace("Z", "Y").as_str());
+    assert_eq!(h.rebuild().rendered, 0);
+    assert!(h.built("blog/page/4/index.html").is_none());
+
+    let mut h = Harness::with_owned(&listed_blog("", ""), true);
+    h.write("content/blog/z.md", draft);
+    assert_eq!(h.rebuild().rendered, 2, "the draft and page 3");
+    assert!(
+        h.built("blog/page/3/index.html")
+            .unwrap()
+            .contains(": E,Z,]")
+    );
+}
+
+#[test]
+fn a_list_becomes_paginated_and_back() {
+    let mut files = roster(&FIVE, "");
+    for (path, text) in &mut files {
+        if *path == "content/team.md" {
+            *text = text.replace(PAGER_LINE, "Team.");
+        }
+    }
+    let mut h = Harness::owned(&files);
+    h.edit("content/team.md", "paginate:", "unused:");
+    assert_eq!(
+        h.rebuild().rendered,
+        1,
+        "page 1 alone, as a page of its own"
+    );
+    assert!(h.built("team/index.html").is_some());
+    assert!(h.built("team/page/2/index.html").is_none());
+    h.edit("content/team.md", "unused:", "paginate:");
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(h.built("team/page/3/index.html").is_some());
+
+    // A list of a collection is what has scripts read the collections, and that changing renders every page.
+    let mut files = listed_blog("", "");
+    for (path, text) in &mut files {
+        if *path == "content/blog/index.md" {
+            *text =
+                "---\ntitle: Blog\npaginate:\n  from: collections.blog\n  size: 2\n---\nBlog.\n"
+                    .to_string();
+        }
+    }
+    let mut h = Harness::owned(&files);
+    h.edit("content/blog/index.md", "paginate:", "unused:");
+    assert_eq!(h.rebuild().rendered, 6);
+    assert!(h.built("blog/index.html").is_some());
+    assert!(h.built("blog/page/2/index.html").is_none());
+    h.edit("content/blog/index.md", "unused:", "paginate:");
+    assert_eq!(h.rebuild().rendered, 8);
+    assert!(h.built("blog/page/3/index.html").is_some());
+}
+
+#[test]
+fn a_list_body_edit_renders_every_page() {
+    let mut h = Harness::owned(&listed_blog("", ""));
+    h.edit(
+        "content/blog/index.md",
+        "size: 2\n---\n",
+        "size: 2\n---\nPosts: ",
+    );
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(
+        h.built("blog/page/3/index.html")
+            .unwrap()
+            .contains("Posts: ")
+    );
+}
+
+const BROKEN_PAGE_3: &str = "links to `/blog/page/3/`, which isn't built";
+
+#[test]
+fn a_link_by_url_to_a_numbered_page_breaks_and_heals_with_the_list() {
+    let mut files = listed_blog("", "");
+    files.retain(|(path, _)| *path != "content/blog/e.md");
+    files.push((
+        "content/links.md",
+        page("Links", "See [page 3](/blog/page/3/)."),
+    ));
+    let mut h = Harness::owned(&files);
+    assert!(h.clean_text().contains(BROKEN_PAGE_3), "the link is broken");
+    h.write("content/blog/e.md", "---\ntitle: E\n---\nE.\n");
+    h.rebuild();
+    assert!(!h.clean_text().contains(BROKEN_PAGE_3));
+    h.remove("content/blog/e.md");
+    h.rebuild();
+    assert!(h.clean_text().contains(BROKEN_PAGE_3));
+}
+
+#[test]
+fn a_member_that_starts_failing_leaves_the_list_and_comes_back() {
+    let mut h = Harness::owned(&listed_blog(
+        "[collections.blog]\nfolders = [\"blog\"]\nwhere = \"page.n == () || page.n * 2 > 0\"\n",
+        "",
+    ));
+    // A `where` that fails on a post leaves it out of the collection, and so out of the list.
+    h.edit("content/blog/a.md", "title: A", "title: A\nn: x");
+    h.rebuild();
+    assert!(h.clean_text().contains("`where`"));
+    h.edit("content/blog/a.md", "title: A\nn: x", "title: A");
+    h.rebuild();
+    assert!(h.built("blog/index.html").unwrap().contains(": A,B,]"));
+}
+
+#[test]
+fn an_aliased_list_redirects_each_page_it_gains_and_drops_each_it_loses() {
+    let mut files = listed_blog("", "");
+    files.retain(|(path, _)| *path != "content/blog/e.md");
+    for (path, text) in &mut files {
+        if *path == "content/blog/index.md" {
+            *text = text.replace("title: Blog\n", "title: Blog\naliases: [\"/posts/\"]\n");
+        }
+    }
+    let mut h = Harness::owned(&files);
+    let two = "/posts/ /blog/ 301\n/posts/page/2/ /blog/page/2/ 301\n";
+    assert_eq!(h.built("_redirects").unwrap(), two);
+    h.write("content/blog/e.md", "---\ntitle: E\n---\nE.\n");
+    h.rebuild();
+    assert_eq!(
+        h.built("_redirects").unwrap(),
+        format!("{two}/posts/page/3/ /blog/page/3/ 301\n")
+    );
+    assert!(h.built("posts/page/3/index.html").is_some());
+    h.remove("content/blog/e.md");
+    h.rebuild();
+    assert_eq!(h.built("_redirects").unwrap(), two);
+    assert!(h.built("posts/page/3/index.html").is_none());
+}
+
+#[test]
+fn a_collection_list_that_shows_its_total_renders_every_page_for_an_appended_item() {
+    let mut h = Harness::owned(&listed_blog("", " {{ pager.total }}"));
+    h.write("content/blog/f.md", "---\ntitle: F\n---\nF.\n");
+    assert_eq!(h.rebuild().rendered, 4, "the post and every page");
+    assert!(h.built("blog/index.html").unwrap().contains("] 6"));
+}
+
+#[test]
+fn a_total_read_through_another_name_or_file_renders_every_page() {
+    // In the layout, through a variable of its own.
+    let mut files = roster(&FIVE, "");
+    files.push((
+        "layouts/default.html",
+        "<body>{{ content }} {{ let p = pager; p.total }}</body>\n".to_string(),
+    ));
+    let mut h = Harness::owned(&files);
+    h.write(
+        "data/team.toml",
+        &people(&["Ann", "Ben", "Cat", "Dan", "Eve", "Fay"]),
+    );
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(h.built("team/index.html").unwrap().contains(" 6</body>"));
+
+    // In a sidecar function the body calls.
+    let mut files = roster(&FIVE, " {{ shown(pager) }}");
+    files.push(("content/team.rhai", "fn shown(p) { p.total }\n".to_string()));
+    let mut h = Harness::owned(&files);
+    h.write(
+        "data/team.toml",
+        &people(&["Ann", "Ben", "Cat", "Dan", "Eve", "Fay"]),
+    );
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(h.built("team/page/2/index.html").unwrap().contains("] 6"));
 }
 
 /// A page, layout or include that reads `data` again inside a method called on it renders a second time with its own

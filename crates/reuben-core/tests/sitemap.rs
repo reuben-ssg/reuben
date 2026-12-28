@@ -190,3 +190,50 @@ fn each_generated_page_is_listed_with_its_generators_date() {
     assert_eq!(xml.matches("<url>").count(), 2, "{xml}");
     assert_eq!(xml.matches("<lastmod>").count(), 2, "{xml}");
 }
+
+#[test]
+fn sitemap_lists_every_numbered_page_with_its_files_date() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("sitemap = true\nbase_url = \"https://x.dev/\"\n")
+        .unwrap();
+    tmp.child("data/nums.toml")
+        .write_str("list = [1, 2, 3]\n")
+        .unwrap();
+    let list = tmp.child("content/blog/index.md");
+    list.write_str(&page(
+        "Blog",
+        "paginate:\n  from: data.nums.list\n  size: 1\n",
+    ))
+    .unwrap();
+    // 2001-02-03, so the numbered pages' date can only be their file's.
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_201_600);
+    fs::File::options()
+        .write(true)
+        .open(list.path())
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap();
+    let xml = fs::read_to_string(tmp.path().join("dist/sitemap.xml")).unwrap();
+    let entries: Vec<&str> = xml.split("<url>").skip(1).collect();
+    assert_eq!(entries.len(), 3, "{xml}");
+    for url in [
+        "https://x.dev/blog/",
+        "https://x.dev/blog/page/2/",
+        "https://x.dev/blog/page/3/",
+    ] {
+        let entry = entries
+            .iter()
+            .find(|e| e.contains(&format!("<loc>{url}</loc>")))
+            .unwrap_or_else(|| panic!("no {url} in {xml}"));
+        assert!(entry.contains("<lastmod>2001-02-03</lastmod>"), "{xml}");
+    }
+}

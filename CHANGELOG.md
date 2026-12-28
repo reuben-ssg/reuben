@@ -26,11 +26,41 @@ Accessibility and link checks run on each generated page, and each finding names
 `sitemap.xml` lists every generated page, with its file's date.
 `serve` renders a generated page again only when its item, its folder's collection, its file and that file's sidecar, folder scripts and `_dir.toml` files, or what its code reads changed, so an edit to one item of a data list or to one collection member's page renders that item's page alone.
 A page that reads `item_key` also renders again when its key changes, as an array item's index does when an item is added or removed before it; an item that can't be compared, such as one holding a function pointer, renders its page on every rebuild.
+A `paginate` table in a Markdown page's front matter splits a list across numbered pages: `from` names the list as `generate.from` does, `size` is how many items each page shows, a whole number of at least 1, and `address`, optional, is the pattern for pages 2 onwards and must hold the new `:number` token.
+The page still builds as page 1, at its usual address and in its collection, and its list is split into pages of `size` items, with one page for an empty list.
+Pages 2 onwards follow page 1's address, so `/blog/` gives `/blog/page/2/`, `/blog` (with `trailing_slash = false`) gives `/blog/page/2`, written as `blog/page/2.html`, and the home page gives `/page/2/` or `/page/2`; `paginate.address`, if set, places them instead, and no page is built at `page/1/`.
+A file is never one of its own items, so `content/blog/index.md` over `collections.blog` leaves itself out of its list, and stays in the collection everywhere else.
+Pages 2 onwards are in no collection, and a `generate` over the collection makes no page for them; `reuben build` and `reuben check` count them.
+A draft member counts only in a build with drafts, so a page that only it fills is built only with `--drafts`; a draft paginated file builds none of its pages without it.
+A `from` that names nothing, or a value that is neither an array nor a map, is an error naming the page and the path; a data value that failed to load reports its own error, and the file builds one page.
+A `paginate.address` that doesn't expand, such as one using `:year` on a file with no `date`, is one error on the file, which then builds no numbered pages.
+A numbered page whose address another page has is the usual collision error, naming the page as `content/blog/index.md (page 2)`.
+A plain link to a numbered page's address, and to an `#anchor` on it, resolves and is checked against that page's own ids, and a source link to the file, such as `@/blog/index.md`, is to page 1.
+Accessibility and link checks run on each numbered page, and each finding names its page, so a problem every page has is reported once for each.
+`sitemap.xml` lists every numbered page, with its file's date.
+A paginated file's `aliases` and `prev_address` redirect to page 1; with the default pagination address, each alias and the previous address also redirect their own numbered addresses, such as `/posts/page/2/` for `/posts/`, to the pages there, so a list that moved keeps every page's address.
+A numbered page that only `--drafts` builds gets its redirect only then, and an alias ending in `.html` redirects page 1 alone, as such an address has no numbered form.
+With a `paginate.address` of its own, a file's aliases and previous address redirect page 1 alone, and `reuben build` and `reuben check` warn that pages 2 onwards get none.
+A numbered page's redirect onto another page's address is the usual redirect error, naming the page as `content/blog/index.md (page 2)`.
+Every page of a paginated file, page 1 included, sees `pager` in its blocks, sidecar, folder scripts and layout: `items`, the page's items, each as `generate` gives `item` (a collection's in its `sort` order, as `collections.<name>.pages` lists them); `number`, from 1; `count`, how many pages there are; `size`; `total`, how many items there are; `prev` and `next`, the neighbouring pages' URLs, or `""` at either end; `first` and `last`; and `urls`, every page's URL in order.
+With `--drafts`, a draft member counts in `pager.total`, `pager.count`, `pager.last` and `pager.urls`.
+Between a file's pages only `page.url` and `pager` change: `page.title`, `page.draft`, `page.collection`, `page.collections` and `page.toc` are page 1's, so a page that only a draft member fills still shows its file's own `draft`.
+A page that isn't paginated has no `pager`, and naming it is the usual unknown-variable error.
+A script error that several pages of a paginated file run into is reported once, listing each page, as `content/blog/index.md (page 2)`.
+The `missing-field` check never warns about a field read through `pager`, as it never does through `item`.
+`serve` renders a page of a paginated file again only when its `pager` (its items, how many pages there are and their URLs), its file and that file's sidecar, folder scripts and `_dir.toml` files, any file it used, such as its layout, includes and modules, or what its code reads changed, so an edit to one item renders the page that lists it alone, and an item added to the last page renders that page alone.
+A change to `pager.total` alone renders only the pages whose code may read it, and an item that can't be compared renders its page on every rebuild.
+A `paginate` table is an error in a `_dir.toml`, on a template, on `404.md` and on a file that also sets `generate`, and so is an unknown key in it, a `from` of any other form, a `size` that isn't a whole number of at least 1, a `paginate.address` that doesn't parse, has no `:number` or uses `:categories`, and a missing `paginate.address` when page 1's URL ends in `.html`.
+Every such error in a site is reported in one run, beside any error in the file's other front matter.
+`:number` anywhere but `paginate.address`, such as in a page's `address`, `prev_address` or `aliases`, a `_dir.toml` `address` or `generate.address`, is an error saying so.
+`reuben mv` moves a paginated file, or a folder holding one, with its numbered pages, which follow page 1 to its new address and keep their previous ones as redirects under the default pagination address.
+It moves a `generate` file, or a folder holding one, when its pages keep their addresses, and refuses a move that would give a `generate` file's pages, or the numbered pages of a file with its own `paginate.address`, new addresses with no redirect from their previous ones.
 
 ### Changed scripting
 
 `generate` is no longer a free-form extra front matter field (breaking): scripts can't read it as `page.generate`, and a site that kept something else under that name, such as `generate: true`, now gets an error naming the field; rename it.
-Adding a key to `data`, `page`, `site`, `item` or `collections`, or to a map or array element in one, is now an error (breaking), as assigning into them already was, since Rhai 1.28 refuses adding a key to a constant.
+`paginate` is no longer a free-form extra front matter field either (breaking): scripts can't read it as `page.paginate`, and a site that kept something else under that name, such as `paginate: true`, now gets an error naming the field; rename it.
+Adding a key to `data`, `page`, `site`, `item`, `collections` or `pager`, or to a map or array element in one, is now an error (breaking), as assigning into them already was, since Rhai 1.28 refuses adding a key to a constant.
 That covers `data.extra = 1`, `page.badge = true` and `data.team.extra = 1` in a block, sidecar, folder script, layout, include or data script, and `this.seen = 1` in a function called on part of one, such as a module's `fn map.poke()` or a closure passed to `data.people.map`, one with no parameters included, as in `data.people.map(|| { this.seen = 1; this })`.
 It covers writing into a character, slice or bit of one too, as in `page.title[0] = 'X'`.
 To keep doing it, copy the value first and change the copy: `let d = data; d.extra = 1;`, or `let team = data.team; team.poke();`.
@@ -65,8 +95,7 @@ A bit field of a negative integer, as in `x[0..4]`, reads that integer's bits.
 
 `site::Page` gains `instance`, the item a page was built from when it is one of several pages built from its source, and `key()`, which names the page by its source and that item as a `site::PageKeyRef`; `site::PageKey` is the owned form.
 `Page::body` is an `Arc<str>` and `Page::front_matter_sources` an `Arc<BTreeMap<String, PathBuf>>` (breaking).
-`Error` and `check::Finding` gain `instance`, the item of the page they are on, shown after the path as ` (item "alice")` through `error::Item`, so struct literals no longer compile.
-`check::Finding::instance` holds the item behind one pointer, which `Finding::item` reads as a `&str` and `check::boxed_instance` makes from one.
+`Error` and `check::Finding` gain `instance`, which tells their page apart from others built from the same source and is shown after the path, as ` (item "alice")` or ` (page 2)`, through `error::Item`, so struct literals no longer compile.
 `ErrorKind::Script` holds a `Box<ScriptError>`, and `ScriptError::pages` lists `PageKey`s (breaking).
 `links::PageIndex::new` takes the `content/` folder before the entries, and `links::AnchorRequest::target` is a `PageKey` (breaking).
 `site::Instance` is the item a page was built from, and `site::KeyView` is the trait through which a map keyed by `PageKey` is looked up with a `PageKeyRef`, without building a key.
@@ -82,9 +111,19 @@ A bit field of a negative integer, as in `x[0..4]`, reads that integer's bits.
 `frontmatter::Source` implements `Display` as written.
 `check::Finding::page` gives the key of the page a finding is on.
 `testsite::Features` gains `generated`, how many pages the test site makes from one data file, so struct literals no longer compile.
+`testsite::Features` gains `paginate`, how many guides each page of the test site's paginated guides index lists, so struct literals no longer compile.
 `check::tree_pass`, `check::html_pass` and `check::unbuilt_links` take the page as a `PageKeyRef` instead of its source path (breaking), and so does `layout::render_layout`.
-`links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, the target page's item (breaking for exhaustive matches and patterns).
+`links::LinkProblem` gains `Generator`, a source link to a file that makes pages, and `LinkProblem::NoAnchor` gains `item`, which tells which of its source's pages the target is (breaking for exhaustive matches and patterns).
 `links::Generator` is such a file as a link sees it.
+`site::InstanceId` tells apart the pages built from one source: `Item`, by the slug of the page's item, or `Page`, by its number from 2 for a file split into numbered pages, where page 1 is the file's own page and numbered pages sort by number.
+`PageKey::instance` and `LinkProblem::NoAnchor`'s `item` hold an `InstanceId`, `Error::instance` and `check::Finding::instance` a `Box<InstanceId>`, and `PageKeyRef::instance` the borrowed form, `site::InstanceRef`.
+`check::Finding::item` reads a finding's `instance` as an `InstanceRef`, and `check::boxed_instance` makes one from an `InstanceRef`.
+`error::Item` wraps an `Option<InstanceRef>` and converts from a reference to either owned form.
+`site::Page::is_derived` tells whether a page is built from its file rather than being the file's own page.
+`frontmatter::PaginateSpec` is a page's `paginate` table, which `frontmatter::read_paginate` types, and `error::ErrorKind` gains a `Paginate` variant (breaking for exhaustive matches).
+`site::Site::pages` holds each paginated file's pages 2 onwards right after its own page, in number order.
+`site::Page::redirects` on a numbered page holds the redirects to that page alone, from its file's aliases and previous address.
+`mv::MoveProblem` gains `Unredirected`, a file whose pages a move would give new addresses with no redirect from their previous ones (breaking for exhaustive matches).
 
 ## 0.7.1 (2026-12-25)
 

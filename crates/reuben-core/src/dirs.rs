@@ -145,6 +145,15 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Error> {
             ),
         ));
     }
+    if value.contains_key("paginate") {
+        return Err(Error::new(
+            path,
+            ErrorKind::Paginate(
+                "`paginate` splits one page's list across numbered pages, so it can't be set in `_dir.toml`, where every page beneath would inherit it"
+                    .to_string(),
+            ),
+        ));
+    }
     // Checked here so a bad pattern is one error on this file, not one on every page beneath it.
     for key in ["address", "prev_address"] {
         match value.get(key) {

@@ -210,6 +210,20 @@ pub struct Memberships {
     stamp: Option<(u64, bool)>,
 }
 
+impl Memberships {
+    /// The memberships of a page that shows the collections of the page these are for without being in them: it has
+    /// none of their keys, so it is never an item and repeats no `where` failure, and their names, which
+    /// `page.collections` reads.
+    pub(crate) fn names_only(&self) -> Self {
+        Memberships {
+            keys: Arc::from([]),
+            names: Arc::clone(&self.names),
+            failed: Vec::new(),
+            stamp: None,
+        }
+    }
+}
+
 impl Def {
     /// Whether the page at `rel`, relative to `content/`, is under one of the folders and none of the exclusions.
     fn contains(&self, rel: &Path) -> bool {
@@ -634,8 +648,9 @@ pub fn layout_of<'a>(rel: &Path, config: &'a Config) -> Option<&'a str> {
 /// Markdown pages and `.html` templates under `content/` are collection members; other templates are not.
 fn joins_collection(page: &Page) -> bool {
     // A generator is a pattern for pages, not a page, and the pages it makes join nothing, so a collection never
-    // depends on data and a generator over one can't feed back into it.
-    if page.from_static || page.generator.is_some() || page.instance.is_some() {
+    // depends on data and a generator over one can't feed back into it. A file split into numbered pages joins once,
+    // through its first.
+    if page.from_static || page.generator.is_some() || page.is_derived() {
         return false;
     }
     match page.kind {
@@ -653,31 +668,36 @@ pub(crate) fn is_member(page: &Page) -> bool {
 /// summary and toc.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ItemsRead {
-    /// No script names `collections`, and no page is made from a collection's members.
+    /// No script names `collections`, and no page is made from a collection's members or split over them.
     #[default]
     None,
-    /// No script names `collections`, so only the pages made from a collection's members read items, each its own
-    /// member's: the items of these collections, by key.
+    /// No script names `collections`, so only the pages made from a collection's members or split over them read
+    /// items, their own members': the items of these collections, by key.
     Of(BTreeSet<String>),
     /// A script names `collections`, so it can read any item.
     All,
 }
 
 impl ItemsRead {
-    /// What a load reads: everything when a script names `collections`, else the collections the generators over
-    /// `pages` take their members from.
-    pub(crate) fn of_generators(named: bool, pages: &[Page], defs: &Defs) -> Self {
+    /// What a load reads: everything when a script names `collections`, else the collections the generators and
+    /// paginated files among `pages` take their members from.
+    pub(crate) fn of_sources(named: bool, pages: &[Page], defs: &Defs) -> Self {
         if named {
             return ItemsRead::All;
         }
         let names: BTreeSet<&str> = pages
             .iter()
-            .filter_map(|p| match &p.generator.as_deref()?.from {
+            .flat_map(|p| {
+                let generated = p.generator.as_deref().map(|g| &g.from);
+                let paginated = p.paginate.as_deref().map(|s| &s.from);
+                generated.into_iter().chain(paginated)
+            })
+            .filter_map(|from| match from {
                 crate::frontmatter::Source::Collection(name) => Some(&**name),
                 crate::frontmatter::Source::Data(_) => None,
             })
             .collect();
-        // A generator takes the first collection of its name, but members of a later one only gain an item.
+        // A source takes the first collection of its name, but members of a later one only gain an item.
         let keys: BTreeSet<String> = defs
             .iter()
             .filter(|d| names.contains(d.name.as_str()))
@@ -1132,6 +1152,8 @@ mod tests {
             rules: reuben_a11y::RuleSet::all(),
             instance: None,
             generator: None,
+            paginate: None,
+            pager: None,
         }
     }
 

@@ -22,6 +22,12 @@ fn reads(scripts: &[&str]) -> Reads {
     analyse(&units.iter().collect::<Vec<_>>())
 }
 
+/// Whether `scripts`, as one paginated page's code, may read `pager.total`.
+fn reads_total(scripts: &[&str]) -> bool {
+    let units = units(scripts);
+    may_read_pager_total(&units.iter().collect::<Vec<_>>())
+}
+
 fn names(list: &[&str]) -> Fields {
     Fields::Names(list.iter().map(ToString::to_string).collect())
 }
@@ -812,6 +818,53 @@ fn item_is_a_root_that_records_no_reads() {
     assert!(!r.item_key);
     // The fields of a generated page's item come from its source, not from any page, so no read of one is checked.
     assert_eq!(read_at(&r, 1, 9).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn pager_is_a_root_that_records_no_reads() {
+    let r = reads(&["`${pager.number} ${pager.items[0].title} ${pager[\"urls\"]}`"]);
+    assert!(!r.collections);
+    assert_eq!(r.fields, names(&[]));
+    assert!(!r.presence);
+    assert_eq!(r.data, keys(&[]));
+    assert!(!r.item_key);
+    // A paginated page's items are read through its pager, not through `collections`, so no read of one is checked.
+    assert_eq!(read_at(&r, 1, 35).receiver, Receiver::Unknown);
+}
+
+#[test]
+fn only_pager_fields_named_other_than_total_leave_the_total_unread() {
+    for script in [
+        "`${pager.number} ${pager.items[0].title} ${pager[\"urls\"]} ${pager.items.len()}`",
+        "pager?.last",
+        "for p in pager.items { p.total }",
+        "item.total + page.title",
+    ] {
+        assert!(!reads_total(&[script]), "{script}");
+    }
+    for script in [
+        "pager.total",
+        "pager?.total",
+        "pager[\"total\"]",
+        "let p = pager; p.count",
+        "`${pager}`",
+        "pager.keys()",
+        "let k = \"count\"; pager[k]",
+        "fn f(p) { p.count } f(pager)",
+        "#{ p: pager }",
+        "\"total\" in pager",
+        "fn f() { pager.total } f()",
+        "let f = || pager.count; f.call()",
+    ] {
+        assert!(reads_total(&[script]), "{script}");
+        assert!(
+            !reads(&[script]).pager_total,
+            "{script}: only asked of a paginated page"
+        );
+    }
+    assert!(reads_total(&["1", "pager.total"]), "any unit of the page");
+    assert!(Reads::everything().pager_total);
+    assert!(!Reads::nothing().pager_total);
 }
 
 #[test]

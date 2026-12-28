@@ -10,12 +10,13 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use reuben_a11y::{LocalLink, Rule, RuleSet};
 
-use crate::address::{Facts, Pattern, check_slug, date_prefix};
+use crate::address::{Facts, Pattern, check_slug, date_prefix, page_stem};
 use crate::assets::{self, AssetMap};
 use crate::check::{self, Finding, TreeReport};
 use crate::collections;
@@ -24,8 +25,9 @@ use crate::css::{self, CssInput, CssJob, CssTemplates, is_css, is_partial_css};
 use crate::data::{self, SiteData};
 use crate::dirs::{self, DirDefaults};
 use crate::error::{Error, ErrorKind, Item};
-use crate::frontmatter::{self, FrontMatter, GenerateSpec};
+use crate::frontmatter::{self, FrontMatter, GenerateSpec, PaginateSpec};
 use crate::ignore::Ignore;
+use crate::incremental::changes::PagerHash;
 use crate::lastmod;
 use crate::layout::Layouts;
 use crate::links::{AnchorRequest, Generator, LinkProblem, PageIndex, Target};
@@ -98,12 +100,26 @@ pub struct Page {
     /// The `modules` value of the page's own front matter, if it has one, whose names were resolved against the
     /// site's modules. Kept so a later load can resolve them again before it takes the page.
     pub(crate) own_modules: Option<Box<serde_json::Value>>,
-    /// The item the page was built from, when it is one of several pages built from its source; `None` for a page
-    /// that is its file's only one.
+    /// The item the page was built from, when it is one of the pages a `generate` file makes; `None` for a file's own
+    /// page and for its numbered pages, which [`Page::key`] tells apart by number.
     pub instance: Option<Arc<Instance>>,
     /// The file's `generate` table, when it is a pattern for pages rather than a page: it has an empty route and is
     /// never rendered, listed, linked to or counted itself.
     pub generator: Option<Arc<GenerateSpec>>,
+    /// The file's `paginate` table, on its own page (page 1), which the numbered pages are made from at each load.
+    pub(crate) paginate: Option<Arc<PaginateSpec>>,
+    /// Where the page falls among the numbered pages of its file, when the file has a `paginate` table, even if its
+    /// list fills one page; `None` otherwise.
+    pub(crate) pager: Option<PagerRef>,
+}
+
+/// A page's place among the numbered pages its file is split into.
+#[derive(Debug, Clone)]
+pub(crate) struct PagerRef {
+    /// What all the file's pages share.
+    pub set: Arc<crate::paginate::PagerSet>,
+    /// 1 for the file's own page.
+    pub number: NonZeroU32,
 }
 
 /// The item of data a page was built from, which tells it apart from the other pages built from its source.
@@ -142,26 +158,67 @@ pub enum InstanceItem {
     Member(PathBuf),
 }
 
-/// Which built page something belongs to: its source file and, for one of several pages built from that file, the
-/// slug of its item. A file's own page has no instance. Ordered by source first, so the pages of one file sort
-/// together, after the file's own page, and a site whose pages all have none keeps the order of their sources.
+/// Which built page something belongs to: its source file and, for one of several pages built from that file, what
+/// tells it apart from the others. A file's own page has no instance. Ordered by source first, so the pages of one
+/// file sort together, after the file's own page, and a site whose pages all have none keeps the order of their
+/// sources.
 ///
 /// Maps keyed by it are looked up with a [`PageKeyRef`] through [`KeyView`], without building a key.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PageKey {
     pub source: PathBuf,
-    pub instance: Option<Box<str>>,
+    pub instance: Option<InstanceId>,
+}
+
+/// What tells one of several pages built from a source apart from the others.
+///
+/// Derived order: a source's pages are either all items or all numbered, so how the two compare never matters, and
+/// numbered pages sort by number, page 2 before page 10.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum InstanceId {
+    /// A page built from one item of data, by the item's slug.
+    Item(Box<str>),
+    /// A numbered page of a file split into several, from 2: page 1 is the file's own page.
+    Page(NonZeroU32),
+}
+
+/// An [`InstanceId`] borrowed from a page or a key. It compares and hashes as the owned form does, so maps keyed by
+/// [`PageKey`] can be looked up with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InstanceRef<'a> {
+    Item(&'a str),
+    Page(NonZeroU32),
+}
+
+impl InstanceId {
+    pub fn borrowed(&self) -> InstanceRef<'_> {
+        match self {
+            Self::Item(slug) => InstanceRef::Item(slug),
+            Self::Page(n) => InstanceRef::Page(*n),
+        }
+    }
+}
+
+impl InstanceRef<'_> {
+    pub fn owned(self) -> InstanceId {
+        match self {
+            Self::Item(slug) => InstanceId::Item(slug.into()),
+            Self::Page(n) => InstanceId::Page(n),
+        }
+    }
 }
 
 /// A [`PageKey`] borrowed from a page or another key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PageKeyRef<'a> {
     pub source: &'a Path,
-    pub instance: Option<&'a str>,
+    pub instance: Option<InstanceRef<'a>>,
 }
 
-/// Most pages are their file's only one, so a key without an item hashes as its source alone, as a map keyed by
-/// source did. A `str` hashes with a terminator, so a key with an item never hashes as its source alone does.
+/// Most pages are their file's only one, so a key without an instance hashes as its source alone, as a map keyed by
+/// source did.
 impl std::hash::Hash for PageKeyRef<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.source.hash(state);
@@ -183,7 +240,7 @@ impl PageKey {
     pub fn borrowed(&self) -> PageKeyRef<'_> {
         PageKeyRef {
             source: &self.source,
-            instance: self.instance.as_deref(),
+            instance: self.instance.as_ref().map(InstanceId::borrowed),
         }
     }
 }
@@ -200,7 +257,7 @@ impl<'a> PageKeyRef<'a> {
     pub fn owned(self) -> PageKey {
         PageKey {
             source: self.source.to_path_buf(),
-            instance: self.instance.map(Box::from),
+            instance: self.instance.map(InstanceRef::owned),
         }
     }
 
@@ -349,12 +406,24 @@ pub(crate) struct LoadOutcome {
 }
 
 impl Page {
-    /// The page's identity among the built pages.
+    /// The page's identity among the built pages: its item's slug, else its number when it isn't its file's first
+    /// page, else nothing.
     pub fn key(&self) -> PageKeyRef<'_> {
+        let instance = match (&self.instance, &self.pager) {
+            (Some(i), _) => Some(InstanceRef::Item(&i.slug)),
+            (None, Some(pager)) if pager.number.get() > 1 => Some(InstanceRef::Page(pager.number)),
+            (None, _) => None,
+        };
         PageKeyRef {
             source: &self.source,
-            instance: self.instance.as_deref().map(|i| &*i.slug),
+            instance,
         }
+    }
+
+    /// Built from its file rather than being the file's own page: a page of an item, or a numbered page after the
+    /// first. These are the pages a later load makes again rather than reusing, and that join no collection.
+    pub fn is_derived(&self) -> bool {
+        self.key().instance.is_some()
     }
 
     /// The table of contents before blocks run and the summary: the ones parsed at load, or else parsed now.
@@ -501,8 +570,15 @@ pub(crate) struct Rendered {
 /// Gives a render earlier results for pages whose inputs haven't changed.
 pub(crate) trait Reuse: Sync {
     /// The stored result of `page`, if it can stand for a fresh render. `assets` is the map the page would render
-    /// with, and `ids_now` whether its ids would be collected now because another file may replace its output.
-    fn reuse(&self, page: &Page, assets: &AssetMap, ids_now: bool) -> Option<Rendered>;
+    /// with, `ids_now` whether its ids would be collected now because another file may replace its output, and
+    /// `pager` works out the hash of the `pager` the page would see, if it is one of a paginated file's pages.
+    fn reuse(
+        &self,
+        page: &Page,
+        assets: &AssetMap,
+        ids_now: bool,
+        pager: &dyn Fn() -> Option<PagerHash>,
+    ) -> Option<Rendered>;
 }
 
 /// One page a render rendered rather than reused.
@@ -515,6 +591,8 @@ pub(crate) struct Done {
     pub ids_now: bool,
     /// The hash of the HTML when the page was written to the stage, and `result`'s text left empty.
     pub staged: Option<u64>,
+    /// For one of a paginated file's pages, the hash of the `pager` it saw.
+    pub pager: Option<PagerHash>,
 }
 
 /// A render that reuses what it can, and collects what it rendered.
@@ -1015,9 +1093,10 @@ impl Site {
         // Collection items carry each member's summary and toc before blocks run, which takes a parse of its own.
         // Only a script that names `collections` can read them, so without one the items go without and each page
         // is parsed only when it renders.
-        // A generator over a collection gives each page its member's item, which is built at render, so its members
-        // are parsed too, and only they when no script names `collections`.
-        let items_read = collections::ItemsRead::of_generators(
+        // A generator over a collection gives each page its member's item, and a paginated file over one gives each
+        // page its members' items, which are built at render, so their members are parsed too, and only they when no
+        // script names `collections`.
+        let items_read = collections::ItemsRead::of_sources(
             collections_named(root, &config, &pages, &engine),
             &pages,
             &collection_defs,
@@ -1035,7 +1114,10 @@ impl Site {
             });
         }
         // After the scans above, which the pages made here would only repeat, as they share their file's text.
-        if pages.iter().any(|p| p.generator.is_some()) {
+        if pages
+            .iter()
+            .any(|p| p.generator.is_some() || p.paginate.is_some())
+        {
             pages = crate::generate::expand_all(
                 pages,
                 &site_data,
@@ -1088,20 +1170,20 @@ impl Site {
             .pages
             .iter()
             .filter(linkable)
-            .filter(|p| p.instance.is_some())
+            .filter(|p| p.is_derived())
             .map(|p| (p.key().owned(), target(p)))
             .collect();
         let loaded = self
             .pages
             .iter()
             .filter(linkable)
-            .filter(|p| p.instance.is_none())
+            .filter(|p| !p.is_derived())
             .map(|p| (p.rel.clone(), target(p)));
         debug_assert!(
-            self.pages.windows(2).all(|w| w[1].instance.is_none()
+            self.pages.windows(2).all(|w| !w[1].is_derived()
                 || (w[0].source == w[1].source
-                    && (w[0].generator.is_some() || w[0].instance.is_some()))),
-            "a generator's pages follow it"
+                    && (w[0].generator.is_some() || w[0].pager.is_some() || w[0].is_derived()))),
+            "a generator's pages follow it, and a file's numbered pages follow its first"
         );
         // Written as a link to it would be, so the advice can be followed as given.
         let base = check::base_path(&self.config.base_url);
@@ -1115,7 +1197,7 @@ impl Site {
             .map(|(at, p)| {
                 let example = self.pages[at + 1..]
                     .iter()
-                    .take_while(|made| made.source == p.source && made.instance.is_some())
+                    .take_while(|made| made.source == p.source && made.is_derived())
                     .find(|made| !excluded(made))
                     .map(|made| format!("{base}{}", made.route.url));
                 let excluded_draft = excluded(p);
@@ -1420,6 +1502,9 @@ impl Site {
                 stage_one(page, checked, Some(html))
             };
         errors.extend(pool.error.clone());
+        // What the `pager` of one of a paginated file's pages holds, which for a list of a collection is known only
+        // now, with the collections built. Worked out only for a page that is waiting for it or that renders.
+        let pager_hash = |p: &Page| page::pager_hash(p, &collections, opts.drafts);
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
         // as empty. Each result comes with whether it was reused.
         let render_all =
@@ -1437,7 +1522,9 @@ impl Site {
                 let mut results: Vec<Option<(Result<Rendered, Failed>, bool)>> = batch
                     .iter()
                     .map(|p| {
-                        let reused = session.reuse.reuse(p, assets, ids_now(p))?;
+                        let reused = session
+                            .reuse
+                            .reuse(p, assets, ids_now(p), &|| pager_hash(p))?;
                         Some((stage_one(p, reused, None).map(|(done, _)| done), true))
                     })
                     .collect();
@@ -1452,7 +1539,7 @@ impl Site {
                         .map(|&(i, page)| {
                             let (result, deps) =
                                 crate::incremental::record::capture(|| render_one(&page, assets));
-                            (i, page, result, deps)
+                            (i, page, result, deps, pager_hash(page))
                         })
                         .collect()
                 });
@@ -1460,13 +1547,14 @@ impl Site {
                     .done
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (i, page, result, deps) in fresh {
+                for (i, page, result, deps, pager) in fresh {
                     done.push(Done {
                         key: page.key().owned(),
                         result: result.as_ref().ok().map(|(r, _)| r.clone()),
                         deps,
                         ids_now: ids_now(page),
                         staged: result.as_ref().ok().and_then(|(_, hash)| *hash),
+                        pager,
                     });
                     results[i] = Some((result.map(|(done, _)| done), false));
                 }
@@ -1498,7 +1586,7 @@ impl Site {
                     && k.pages.len() == non_css().count()
                     && k.pages.iter().zip(non_css()).all(|((key, f), p)| {
                         key.source.as_os_str() == p.source.as_os_str()
-                            && key.instance.as_deref() == p.key().instance
+                            && key.borrowed().instance == p.key().instance
                             && f.as_os_str() == p.route.file.as_os_str()
                     })
             });
@@ -1745,6 +1833,26 @@ impl Site {
                     name(p),
                 ));
             }
+            // Only the default address says where a paginated file's pages 2 onwards were under an alias or a
+            // previous address.
+            let redirected = match (r.aliases.is_empty(), r.prev.is_some()) {
+                (false, false) => Some("`aliases`"),
+                (true, true) => Some("`prev_address`"),
+                (false, true) => Some("`aliases` and `prev_address`"),
+                (true, false) => None,
+            };
+            if let Some(pager) = &p.pager
+                && let Some(redirected) = redirected
+                && pager.number == NonZeroU32::MIN
+                && pager.set.spec.address.is_some()
+                && pager.set.split(opts.drafts).pages > NonZeroU32::MIN
+            {
+                warnings.push(format!(
+                    "{} has {redirected} and its own `paginate.address`, so only page 1 gets a redirect; \
+                     pages 2 onwards get none",
+                    name(p),
+                ));
+            }
             // An alias or previous address that is the page's own file only as macOS or Windows reads it gets no
             // redirect: its page would replace the page there, and a rule could send the page to itself on a host
             // that ignores case.
@@ -1891,7 +1999,7 @@ impl Site {
                         });
                     } else if missing {
                         errors.push(Error {
-                            instance: e.page.key().instance.map(Box::from),
+                            instance: e.page.key().instance.map(|i| Box::new(i.owned())),
                             ..Error::new(
                                 &e.page.source,
                                 ErrorKind::Link {
@@ -1990,7 +2098,7 @@ impl Site {
                     && last.pages.iter().zip(&order).all(|(key, &i)| {
                         let page = entries[i].page.key();
                         key.source.as_os_str() == page.source.as_os_str()
-                            && key.instance.as_deref() == page.instance
+                            && key.borrowed().instance == page.instance
                     })
                     && last.keys.iter().eq(output.files.keys())
                     && last.redirects == redirect_targets
@@ -3846,6 +3954,7 @@ fn load_page_from(
         front_matter,
         sources,
         generator,
+        paginate,
         placed:
             Placed {
                 route,
@@ -3879,6 +3988,8 @@ fn load_page_from(
         rules,
         instance: None,
         generator,
+        paginate,
+        pager: None,
     })
 }
 
@@ -3889,10 +4000,12 @@ pub(crate) struct Routed {
     pub placed: Placed,
     /// The page's `generate` table, when it has one.
     pub generator: Option<Arc<GenerateSpec>>,
+    /// The page's `paginate` table, when it has one.
+    pub paginate: Option<Arc<PaginateSpec>>,
 }
 
 /// Why a page couldn't be routed: its merged front matter doesn't type, with any problems with the file's own
-/// `generate` table, or placing it failed.
+/// `generate` and `paginate` tables, or placing it failed.
 pub(crate) enum RouteFailure {
     FrontMatter(Box<Error>, Vec<Error>),
     Place(Vec<Error>),
@@ -3931,17 +4044,23 @@ pub(crate) fn route_page(
     // Only the page's own, as a `_dir.toml` can't set it.
     let generate = own
         .get("generate")
-        .map(|table| check_generator(kind, path, rel, own, frontmatter::read_generate(table)));
+        .map(|table| check_generator(kind, path, rel, own, table));
+    let has_generate = own.contains_key("generate");
+    let paginate = own
+        .get("paginate")
+        .map(|table| check_paginate(kind, path, rel, has_generate, table));
+    // The tables' problems, which are reported whatever else fails.
+    let mut table_errors = Vec::new();
+    let generate =
+        generate.map(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
+    let paginate =
+        paginate.and_then(|checked| checked.map_err(|errors| table_errors.extend(errors)).ok());
     let mut front_matter = match frontmatter::from_value(merged.value) {
         Ok(front_matter) => front_matter,
         Err(e) => {
-            let generate = match generate {
-                Some(Err(errors)) => errors,
-                _ => Vec::new(),
-            };
             return Err(RouteFailure::FrontMatter(
                 Box::new(Error::new(path, e)),
-                generate,
+                table_errors,
             ));
         }
     };
@@ -3960,20 +4079,30 @@ pub(crate) fn route_page(
                 },
                 trailing_slash,
             )
-            .map_err(RouteFailure::Place)?;
+            .map_err(|mut errors| {
+                errors.append(&mut table_errors);
+                RouteFailure::Place(errors)
+            })?;
+            if let Some(spec) = &paginate {
+                check_paged_url(path, spec, &placed.route, &mut table_errors);
+            }
             (placed, None)
         }
-        Some(spec) => {
-            let spec = spec.map_err(RouteFailure::Place)?;
+        Some(Some(spec)) if table_errors.is_empty() => {
             let placed = place_generator(path, rel, &mut front_matter, &mut sources);
             (placed, Some(Arc::new(spec)))
         }
+        Some(_) => return Err(RouteFailure::Place(table_errors)),
     };
+    if !table_errors.is_empty() {
+        return Err(RouteFailure::Place(table_errors));
+    }
     Ok(Routed {
         front_matter,
         sources,
         placed,
         generator,
+        paginate: paginate.map(Arc::new),
     })
 }
 
@@ -4106,9 +4235,10 @@ fn place(
         });
     }
 
-    let prefix = if is_index { None } else { date_prefix(&stem) };
-    let filename = prefix.map_or(stem.as_str(), |(_, rest)| rest).to_string();
-    if let Some((date, _)) = prefix
+    // Past the templates above, so `is_index` is just the stem's.
+    let (prefix, filename) = page_stem(&stem);
+    let filename = filename.to_string();
+    if let Some(date) = prefix
         && fm.date.is_none()
     {
         fm.date = Some(date.to_string());
@@ -4142,6 +4272,7 @@ fn place(
         date: fm.date.as_deref(),
         rel_dir: rel.parent().unwrap_or(Path::new("")),
         categories: fm.extra.get("categories"),
+        number: None,
     };
     let address = address_from
         .as_deref()
@@ -4212,7 +4343,7 @@ fn place(
     })
 }
 
-/// Checks a file whose own front matter has a `generate` table, `spec` as it was read: the file is a pattern for pages,
+/// Checks a file whose own front matter has a `generate` table, `table` as written: the file is a pattern for pages,
 /// not a page, so its own `address`, `slug`, `aliases` and `prev_address` are errors. Every problem with the file and
 /// the table is returned. Only the file's own front matter is read, so its problems are found even when the merged
 /// front matter doesn't type.
@@ -4221,7 +4352,7 @@ fn check_generator(
     path: &Path,
     rel: &Path,
     own: &serde_json::Map<String, serde_json::Value>,
-    spec: Result<GenerateSpec, String>,
+    table: &serde_json::Value,
 ) -> Result<GenerateSpec, Vec<Error>> {
     let fail = |message: String| Error::new(path, ErrorKind::Generate(message));
     let mut errors = Vec::new();
@@ -4266,15 +4397,29 @@ fn check_generator(
             )));
         }
     }
-    let spec = match spec {
+    let spec = match frontmatter::read_generate(table) {
         Ok(spec) => Some(spec),
         Err(e) => {
             errors.push(fail(e));
             None
         }
     };
-    if let Some(spec) = &spec {
-        let written = &spec.address;
+    // A table that doesn't type still has its patterns checked, so each of its problems is reported in one run.
+    let address = spec
+        .as_ref()
+        .map(|s| &*s.address)
+        .or_else(|| table.get("address").and_then(serde_json::Value::as_str));
+    let prev_address: Vec<&str> = match &spec {
+        Some(spec) => spec.prev_address.iter().flatten().map(|p| &**p).collect(),
+        None => match table.get("prev_address") {
+            Some(serde_json::Value::String(one)) => vec![one.as_str()],
+            Some(serde_json::Value::Array(items)) => {
+                items.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        },
+    };
+    if let Some(written) = address {
         match Pattern::parse(written) {
             Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
                 "`generate.address` `{written}` uses `:categories`, which reads front matter an item doesn't have"
@@ -4285,13 +4430,82 @@ fn check_generator(
             Ok(_) => {}
             Err(e) => errors.push(fail(format!("`generate.address`: {e}"))),
         }
-        for written in spec.prev_address.iter().flatten() {
-            if let Err(e) = Pattern::parse(written) {
-                errors.push(fail(format!("`generate.prev_address`: {e}")));
-            }
+    }
+    for written in prev_address {
+        if let Err(e) = Pattern::parse(written) {
+            errors.push(fail(format!("`generate.prev_address`: {e}")));
         }
     }
     spec.filter(|_| errors.is_empty()).ok_or(errors)
+}
+
+/// Checks a file whose own front matter has a `paginate` table, `table` as written: the file's own page is page 1,
+/// so it must be a Markdown page that can be numbered, and `generate`, set too, is an error. Every problem with the file
+/// and the table is returned, from the file's own front matter alone, as for [`check_generator`]. Whether pages 2
+/// onwards have an address needs page 1's, which [`check_paged_url`] checks once the page is placed.
+fn check_paginate(
+    kind: PageKind,
+    path: &Path,
+    rel: &Path,
+    generate: bool,
+    table: &serde_json::Value,
+) -> Result<PaginateSpec, Vec<Error>> {
+    let fail = |message: String| Error::new(path, ErrorKind::Paginate(message));
+    let mut errors = Vec::new();
+    if matches!(kind, PageKind::Template { .. }) {
+        errors.push(fail(
+            "`paginate` applies to Markdown pages only; a template keeps its path".to_string(),
+        ));
+    } else if rel == Path::new("404.md") {
+        errors.push(fail(
+            "`404.md` is the one not-found page, so it can't set `paginate`".to_string(),
+        ));
+    }
+    if generate {
+        errors.push(fail(
+            "`paginate` and `generate` can't both be set: a `generate` file has no page of its own to split"
+                .to_string(),
+        ));
+    }
+    let spec = match frontmatter::read_paginate(table) {
+        Ok(spec) => Some(spec),
+        Err(e) => {
+            errors.push(fail(e));
+            None
+        }
+    };
+    // A table that doesn't type still has its address checked, so each of its problems is reported in one run.
+    let address = match &spec {
+        Some(spec) => spec.address.as_deref(),
+        None => table.get("address").and_then(serde_json::Value::as_str),
+    };
+    if let Some(written) = address {
+        match Pattern::parse_paged(written) {
+            Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
+                "`paginate.address` `{written}` can't use `:categories`"
+            ))),
+            Ok(pattern) if !pattern.uses_number() => errors.push(fail(format!(
+                "`paginate.address` `{written}` has no `:number`, so every numbered page would share it"
+            ))),
+            Ok(_) => {}
+            Err(e) => errors.push(fail(format!("`paginate.address`: {e}"))),
+        }
+    }
+    spec.filter(|_| errors.is_empty()).ok_or(errors)
+}
+
+/// Pages 2 onwards follow page 1's URL unless `paginate.address` places them, which a URL ending in `.html` can't
+/// be followed by.
+fn check_paged_url(path: &Path, spec: &PaginateSpec, page_one: &Route, errors: &mut Vec<Error>) {
+    if spec.address.is_none() && page_one.url.ends_with(".html") {
+        errors.push(Error::new(
+            path,
+            ErrorKind::Paginate(format!(
+                "page 1 is at `{}`, which pages 2 onwards can't follow, so set `paginate.address` for them",
+                page_one.url
+            )),
+        ));
+    }
 }
 
 /// Places a file checked by [`check_generator`]. It gets an empty route, as an inherited `address` or `prev_address`
@@ -4680,6 +4894,8 @@ mod tests {
             rules: RuleSet::all(),
             instance: None,
             generator: None,
+            paginate: None,
+            pager: None,
         }
     }
 
@@ -4717,6 +4933,38 @@ mod tests {
             "/s/static/side.css (item \"alice\")"
         );
         assert_eq!(own.key().to_string(), "/s/static/side.css");
+    }
+
+    #[test]
+    fn numbered_pages_sort_by_number_after_the_files_own_page() {
+        let numbered = |n: u32| {
+            let mut page = static_template(None);
+            page.pager = Some(PagerRef {
+                set: crate::paginate::PagerSet::empty(),
+                number: NonZeroU32::new(n).unwrap(),
+            });
+            page
+        };
+        let (own, first, second, tenth) = (
+            static_template(None),
+            numbered(1),
+            numbered(2),
+            numbered(10),
+        );
+        // Page 1 is the file's own page.
+        assert_eq!(first.key(), own.key());
+        assert!(!first.is_derived() && !own.is_derived());
+        assert!(second.is_derived() && tenth.is_derived());
+        let mut keys = vec![tenth.key(), own.key(), second.key()];
+        keys.sort();
+        assert_eq!(keys, [own.key(), second.key(), tenth.key()]);
+        let mut owned: Vec<PageKey> = keys.iter().map(|k| k.owned()).collect();
+        owned.reverse();
+        owned.sort();
+        assert!(owned.iter().map(PageKey::borrowed).eq(keys.iter().copied()));
+        let set: HashSet<PageKey> = owned.into_iter().collect();
+        assert!(keys.iter().all(|k| set.contains(k.view())));
+        assert_eq!(second.key().to_string(), "/s/static/side.css (page 2)");
     }
 
     #[test]
@@ -4782,7 +5030,13 @@ mod tests {
     struct Stored(HashMap<PageKey, Rendered>);
 
     impl Reuse for Stored {
-        fn reuse(&self, page: &Page, _: &AssetMap, _: bool) -> Option<Rendered> {
+        fn reuse(
+            &self,
+            page: &Page,
+            _: &AssetMap,
+            _: bool,
+            _: &dyn Fn() -> Option<PagerHash>,
+        ) -> Option<Rendered> {
             self.0.get(page.key().view()).cloned()
         }
     }
@@ -4897,7 +5151,7 @@ mod tests {
         let index = site.pages.iter().find(|p| p.rel == Path::new("index.md"));
         let index = index.unwrap();
         let reused = stored
-            .reuse(index, &AssetMap::new(false, "/"), false)
+            .reuse(index, &AssetMap::new(false, "/"), false, &|| None)
             .unwrap();
         let kept = &stored.0[index.key().view()];
         assert!(Arc::ptr_eq(&reused.html, &kept.html));
@@ -5144,7 +5398,7 @@ mod tests {
             .iter()
             .map(|(k, t)| {
                 let rel = k.source.strip_prefix(tmp.path()).unwrap();
-                format!("{}{} {}", rel.display(), Item(k.instance.as_deref()), t.url)
+                format!("{}{} {}", rel.display(), Item::from(&k.instance), t.url)
             })
             .collect();
         let member = Path::new("content").join("team").join("member.md");
@@ -5169,7 +5423,7 @@ mod tests {
             index.plain_anchor("/team/bob/#top", "").map(|(key, _)| key),
             Some(PageKey {
                 source: tmp.path().join(&member),
-                instance: Some("bob".into()),
+                instance: Some(InstanceId::Item("bob".into())),
             })
         );
     }
@@ -5806,6 +6060,45 @@ mod tests {
         assert_eq!(built, [blog.join("a.md"), blog.join("b.md")]);
         let card = html_of(&output, "cards/a/index.html");
         assert!(card.contains("only-A-body text 1"), "{card}");
+    }
+
+    /// A paginated file over a collection reads only that collection's items, as a generator does.
+    #[test]
+    fn a_paginated_file_over_a_collection_builds_only_that_collections_items() {
+        let page = |title: &str| {
+            format!("---\ntitle: {title}\n---\n# {title}\n\nonly-{title}-body text\n")
+        };
+        let list = "---\ntitle: List\npaginate:\n  from: collections.blog\n  size: 1\n---\n\
+            {{ pager.items.map(|p| p.summary + p.toc.len()) }}\n";
+        let files = [
+            ("content/blog/a.md", page("A")),
+            ("content/blog/b.md", page("B")),
+            ("content/docs/c.md", page("C")),
+            ("content/list.md", list.to_string()),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let tmp = site_dir(&files);
+        let site = Site::load(tmp.path()).unwrap();
+        let early: Vec<&Path> = site
+            .pages
+            .iter()
+            .filter(|p| p.pre_block.is_some())
+            .map(|p| p.rel.as_path())
+            .collect();
+        assert_eq!(early, [Path::new("blog/a.md"), Path::new("blog/b.md")]);
+        let (output, _) = render_site(tmp.path()).unwrap();
+        let mut built: Vec<PathBuf> = collections::ITEMS_BUILT
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.strip_prefix(tmp.path()).ok().map(Path::to_path_buf))
+            .collect();
+        built.sort();
+        built.dedup();
+        let blog = Path::new("content").join("blog");
+        assert_eq!(built, [blog.join("a.md"), blog.join("b.md")]);
+        let second = html_of(&output, "list/page/2/index.html");
+        assert!(second.contains("only-B-body text1"), "{second}");
     }
 
     #[test]
