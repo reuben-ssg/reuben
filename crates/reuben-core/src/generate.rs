@@ -520,6 +520,7 @@ impl Expansion<'_> {
             paginate: None,
             pager: None,
             terms: None,
+            front_matter_print: Default::default(),
         });
     }
 }

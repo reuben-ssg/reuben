@@ -3267,6 +3267,7 @@ fn moved_site_errors(
         page.source = root.join(&m.dest);
         page.rel = m.dest.components().skip(1).collect();
         page.front_matter = r.front_matter.clone();
+        page.front_matter_print = Default::default();
         page.front_matter_sources = Arc::new(r.sources.clone());
         page.generator = r.generator.clone();
         page.paginate = r.paginate.clone();

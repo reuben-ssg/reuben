@@ -497,6 +497,7 @@ fn numbered(
             number,
         }),
         terms: None,
+        front_matter_print: Default::default(),
     }
 }
 

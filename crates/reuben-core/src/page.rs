@@ -205,6 +205,8 @@ pub struct PreBlock {
     /// Byte ranges of the body inside code, where `{{` stays literal, kept so the page's render needn't find them
     /// again.
     pub(crate) code_ranges: Box<[Range<usize>]>,
+    /// The print of `toc` and `summary`, for the page's collection item, worked out once.
+    pub(crate) print: crate::collections::PrintCache,
 }
 
 /// From one parse of the body. A body whose blocks can't be extracted has neither a toc nor a summary beyond its
@@ -236,6 +238,7 @@ pub(crate) fn pre_block(page: &Page, math: bool) -> PreBlock {
             None => first_paragraph_text(&doc),
         },
         code_ranges,
+        print: Default::default(),
     }
 }
 

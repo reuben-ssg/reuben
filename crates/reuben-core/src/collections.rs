@@ -960,22 +960,60 @@ fn print_of(args: std::fmt::Arguments<'_>) -> u128 {
     hasher.digest128()
 }
 
+/// A print of a value that is never changed once made, worked out once and kept beside it. A copy starts empty, as
+/// the copy may be changed, and any two compare equal and show the same, so the value compares and shows as before.
+#[derive(Default)]
+pub(crate) struct PrintCache(std::sync::OnceLock<u128>);
+
+impl PrintCache {
+    /// The print, worked out by `print` the first time.
+    pub(crate) fn get_or(&self, print: impl FnOnce() -> u128) -> u128 {
+        *self.0.get_or_init(print)
+    }
+}
+
+impl Clone for PrintCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for PrintCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PrintCache {}
+
+impl std::fmt::Debug for PrintCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrintCache")
+    }
+}
+
 /// The print of everything [`page_map`] reads to make `page`'s item in a build with or without `drafts`, and the
-/// item's `summary`.
+/// item's `summary`. The front matter's, the toc's and the summary's prints are kept with them, so a page a load takes
+/// from the last one, and the early parse it keeps, aren't printed again.
 fn item_print(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> u128 {
+    let front_matter = page
+        .front_matter_print
+        .get_or(|| print_of(format_args!("{:?}", page.front_matter)));
+    let early = early
+        .print
+        .get_or(|| print_of(format_args!("{:?}", (&early.toc, &early.summary))));
     print_of(format_args!(
         "{:?}",
         (
             page.terms.as_ref().map(|t| t.hash(drafts)),
             &page.rel,
-            &page.front_matter,
+            front_matter,
             page.draft_excluded,
             &page.route.url,
             &page.slug,
             &page.memberships.names,
             public_name(&page.rel, config),
-            &early.toc,
-            &early.summary,
+            early,
         )
     ))
 }
@@ -1342,6 +1380,7 @@ mod tests {
             paginate: None,
             pager: None,
             terms: None,
+            front_matter_print: Default::default(),
         }
     }
 

@@ -3795,3 +3795,41 @@ fn carriers_edited_in_turn_show_on_their_term_pages_as_a_clean_build_does() {
         renders(&mut h, 2, 2);
     }
 }
+
+#[test]
+fn drafting_the_folder_index_over_carriers_shows_on_their_term_pages_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut files = summaries_site();
+        files.retain(|(path, _)| *path != "layouts/tag.html");
+        files.extend([
+            ("content/blog/index.md", "---\ntitle: Blog\n---\nBlog.\n"),
+            (
+                "layouts/tag.html",
+                "<h1>{{ page.title }}</h1>{{ item.pages.map(|p| p.title + \"=\" + p.draft) }}",
+            ),
+        ]);
+        let mut h = Harness::with(&files, drafts);
+        // The posts' own files are as they were, but each is now a draft: without drafts the index, the posts and the
+        // pages for `x` and `y` go; with them the index, `a.md`, `b.md` and the pages for `x` and `y` render, each post
+        // a draft, and `c.md` was one already.
+        h.edit(
+            "content/blog/index.md",
+            "title: Blog",
+            "title: Blog\ndraft: true",
+        );
+        renders(&mut h, 0, 5);
+        assert_eq!(h.built("tags/y/index.html").is_some(), drafts);
+        if drafts {
+            let y = h.built("tags/y/index.html").unwrap();
+            assert!(y.contains("A=true") && y.contains("B=true"), "{y}");
+        }
+        h.edit(
+            "content/blog/index.md",
+            "title: Blog\ndraft: true",
+            "title: Blog",
+        );
+        renders(&mut h, 5, 5);
+        let y = h.built("tags/y/index.html").unwrap();
+        assert!(y.contains("A=false") && y.contains("B=false"), "{y}");
+    }
+}
