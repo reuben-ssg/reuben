@@ -119,15 +119,12 @@ pub fn sorted(items: &Array, key: &str) -> Array {
     out
 }
 
-/// The error for a write into a collection, which would otherwise change a copy Rhai makes and drops.
+/// The advice for a write to a collection's `pages`.
 pub(crate) const READ_ONLY: &str = "a collection's pages are read-only: copy them into an array first and change that, as in `let p = collections.blog.pages; p[0].title = \"New\";`, or `let p = item.pages.pages;` for a term's pages";
 
 pub fn register(engine: &mut Engine) {
     engine
         .register_type_with_name::<Collection>("Collection")
-        .register_indexer_set(|_: &mut Collection, _: i64, _: Dynamic| -> RhaiResult<()> {
-            Err(READ_ONLY.into())
-        })
         .register_get("pages", |c: &mut Collection| c.pages.as_ref().clone())
         .register_get("tree", |c: &mut Collection| c.tree.as_ref().clone())
         .register_fn("len", |c: &mut Collection| c.pages.len() as i64)
@@ -163,7 +160,8 @@ pub fn register(engine: &mut Engine) {
             usize::try_from(index)
                 .ok()
                 .and_then(|i| c.pages.get(i))
-                .cloned()
+                // Read-only, so a write into the item, which would change a copy Rhai then drops, is an error.
+                .map(|item| item.clone().into_read_only())
                 .ok_or_else(|| {
                     format!(
                         "index {index} is out of range for a collection of {}",

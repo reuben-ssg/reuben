@@ -1907,18 +1907,55 @@ fn a_draft_term_file_gives_no_url_without_drafts_but_counts_and_lists_its_pages(
 }
 
 #[test]
-fn a_write_into_a_collection_or_a_terms_pages_is_an_error_naming_the_copy() {
-    for (n, write) in [
-        "item.pages[0].title = \"Z\";",
-        "let t = item; t.pages[0].title = \"Z\";",
-        "let c = collections.blog; c[0].title = \"Z\";",
-        "let c = collections.blog; c.pages = [];",
-        "collections.blog[0].title = \"Z\";",
-        "collections.blog.pages = [];",
-    ]
-    .iter()
-    .enumerate()
-    {
+fn a_write_into_a_collection_or_a_terms_pages_is_an_error_naming_a_copy_that_works() {
+    // Each write, the advice its error gives, and that advice run.
+    for (write, advice, copy) in [
+        (
+            "item.pages[0].title = \"Z\";",
+            "`let copy = item.pages[0]; copy.title = \"Z\";`",
+            "let copy = item.pages[0]; copy.title = \"Z\"; copy.title",
+        ),
+        (
+            "let t = item; t.pages[0].title = \"Z\";",
+            "`let copy = t.pages[0]; copy.title = \"Z\";`",
+            "let t = item; let copy = t.pages[0]; copy.title = \"Z\"; copy.title",
+        ),
+        (
+            "collections.blog[0].title = \"Z\";",
+            "`let copy = collections.blog[0]; copy.title = \"Z\";`",
+            "let copy = collections.blog[0]; copy.title = \"Z\"; copy.title",
+        ),
+        (
+            "let c = collections.blog; c[0].title = \"Z\";",
+            "`let copy = c[0]; copy.title = \"Z\";`",
+            "let c = collections.blog; let copy = c[0]; copy.title = \"Z\"; copy.title",
+        ),
+        (
+            "let c = collections.blog; c[0].tags.push(\"Z\");",
+            "`let tags = c[0].tags; tags.push(\"Z\");`",
+            "let c = collections.blog; let tags = c[0].tags; tags.push(\"Z\"); tags[-1]",
+        ),
+        (
+            "item.pages[0].tags[0] = \"Z\";",
+            "`let tags = item.pages[0].tags; tags[0] = \"Z\";`",
+            "let tags = item.pages[0].tags; tags[0] = \"Z\"; tags[0]",
+        ),
+        (
+            "collections.blog.pages = [];",
+            "`let p = collections.blog.pages; p[0].title = \"New\";`",
+            "let p = collections.blog.pages; p[0].title = \"Z\"; p[0].title",
+        ),
+        (
+            "let c = collections.blog; c.pages = [];",
+            "`let p = item.pages.pages;`",
+            "let p = item.pages.pages; p[0].title = \"Z\"; p[0].title",
+        ),
+        (
+            "let c = collections.blog; c.tree = #{};",
+            "`let tree = collections.blog.tree;`",
+            "let tree = collections.blog.tree; tree.x = \"Z\"; tree.x",
+        ),
+    ] {
         let tmp = listing();
         with_blog(&tmp);
         tmp.child("layouts/tag.html")
@@ -1927,25 +1964,16 @@ fn a_write_into_a_collection_or_a_terms_pages_is_an_error_naming_the_copy() {
         let failure = build_with(&tmp, false, Some(1)).expect_err(write);
         let messages: Vec<String> = failure.errors.iter().map(|e| e.to_string()).collect();
         assert!(
-            messages
-                .iter()
-                .any(|m| m.contains("a collection's pages are read-only")
-                    && m.contains("let p = collections.blog.pages;")),
-            "{n}: {messages:#?}"
+            messages.iter().any(|m| m.contains(advice)),
+            "{write}: {messages:#?}"
         );
+        tmp.child("layouts/tag.html")
+            .write_str(&format!("copy={{{{ {copy} }}}}\n"))
+            .unwrap();
+        build_with(&tmp, false, Some(1)).unwrap_or_else(|f| panic!("{copy}: {:#?}", f.errors));
+        let rust = output(&tmp, "tags/rust/index.html").unwrap();
+        assert!(rust.contains("copy=Z"), "{copy}: {rust}");
     }
-    // The copy the error names can be changed.
-    let tmp = listing();
-    with_blog(&tmp);
-    tmp.child("layouts/tag.html")
-        .write_str("{{ let p = item.pages.pages; p[0].title = \"Z\"; `first=${p[0].title}` }}\n")
-        .unwrap();
-    build_with(&tmp, false, Some(1)).unwrap_or_else(|f| panic!("{:#?}", f.errors));
-    assert!(
-        output(&tmp, "tags/rust/index.html")
-            .unwrap()
-            .contains("first=Z")
-    );
 }
 
 /// Declares the collection `blog` on `tmp`.
@@ -1991,4 +2019,45 @@ fn an_include_gets_a_term_an_item_or_a_collection_with_its_pages_as_a_list() {
         .unwrap();
     assert!(blog.starts_with("<p>array:"), "{home}");
     assert_eq!(blog, members, "{home}");
+}
+
+/// Every pure call on an item fetched through a collection's index, which Rhai writes back through the index when the
+/// collection has a setter for it.
+const INDEXED_READS: [&str; 5] = [
+    "{L}[0].keys().len()",
+    "{L}[0].tags.contains(\"x\")",
+    "{L}[0].tags.len()",
+    "{L}[0].get(\"title\")",
+    "{L}[0].terms.to_json()",
+];
+
+#[test]
+fn a_call_that_only_reads_an_indexed_collection_item_works_on_a_constant_and_a_copy() {
+    let tmp = listing();
+    with_blog(&tmp);
+    let mut reads = Vec::new();
+    for list in ["collections.blog", "item.pages"] {
+        for copy in [false, true] {
+            let at = if copy { "c" } else { list };
+            for read in INDEXED_READS {
+                let code = read.replace("{L}", at);
+                let set = if copy {
+                    format!("let c = {list}; ")
+                } else {
+                    String::new()
+                };
+                reads.push(format!("{{{{ {set}type_of({code}) }}}}"));
+            }
+        }
+    }
+    reads.push("{{ let n = 0; for p in collections.blog { n += p.keys().len(); } n > 0 }}".into());
+    reads.push("{{ let n = 0; for p in item.pages { n += p.keys().len(); } n > 0 }}".into());
+    tmp.child("layouts/tag.html")
+        .write_str(&format!("reads={}\n", reads.join("|")))
+        .unwrap();
+    build_with(&tmp, false, Some(1)).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let rust = output(&tmp, "tags/rust/index.html").unwrap();
+    let line = rust.split("reads=").nth(1).unwrap().lines().next().unwrap();
+    let one = "i64|bool|i64|string|string";
+    assert_eq!(line, format!("{one}|{one}|{one}|{one}|true|true"), "{rust}");
 }

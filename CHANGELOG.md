@@ -41,7 +41,8 @@ A term's `pages` are built only when some script names `taxonomies` or a `genera
 
 ### Changed scripting
 
-Writing through a collection's index, as in `collections.blog[0].title = "New"`, or to its `pages`, is an error saying how to copy the pages first; a write through the index into a copy used to change nothing.
+An item read through a collection's index, as `collections.blog[0]` or a term's `item.pages[0]` is, is read-only, so a write into it, such as `let c = collections.blog; c[0].title = "New";` or `c[0].tags.push(x)`, is an error naming a copy to change, as in `let copy = c[0]; copy.title = "New";`, where it used to change nothing; reads, `for` and a copy made with `let` are as they were.
+Assigning to a collection's `pages` or `tree` is an error, as it was, that now says how to copy them first.
 `terms` is no longer a free-form extra front matter field (breaking): a page or `_dir.toml` that sets `terms` now gets an error naming the field; rename it.
 `page` and every collection item now have a `terms` key on every site, `#{}` on a site with no taxonomies, so `page.keys()` and a page or item printed whole include it.
 Every page's scope now has the constant `taxonomies`, on every site, so a script that assigns to a variable of that name without declaring it gets the read-only error.
