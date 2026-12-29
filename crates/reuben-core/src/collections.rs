@@ -880,12 +880,20 @@ pub struct Built {
     items: HashMap<PathBuf, (u128, Map)>,
     /// Each collection, by key, with the print of its definition and its items.
     collections: HashMap<String, (u128, Dynamic)>,
+    /// The terms of the taxonomies whose terms are read, as a session's render built them, with the print of what
+    /// they were built from, as [`crate::taxonomy::Taxonomies::print`] gives it.
+    pub(crate) taxonomies: Option<(u128, Map)>,
 }
 
 impl Built {
     /// The item built for the page at `source`, as its collections list it.
     pub fn item(&self, source: &Path) -> Option<&Map> {
         self.items.get(source).map(|(_, map)| map)
+    }
+
+    /// The print of what the item for the page at `source` was built from, `None` when it has none.
+    pub(crate) fn print(&self, source: &Path) -> Option<u128> {
+        self.items.get(source).map(|(print, _)| *print)
     }
 
     /// The item built for the page at `source`, taken out, when nothing else will read it.

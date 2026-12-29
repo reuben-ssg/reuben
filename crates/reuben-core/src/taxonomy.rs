@@ -341,32 +341,66 @@ impl Taxonomies {
             .keys()
             .map(|name| (name.as_str().into(), Dynamic::from_array(Array::new())))
             .collect();
-        // Each page's two maps, its taxonomies' names, and whether the maps differ, as when a term's page is a draft.
-        type Carried = ([Map; 2], Vec<Box<str>>, bool);
-        let mut carried: BTreeMap<usize, Carried> = BTreeMap::new();
-        for (name, taxonomy) in &self.list {
+        // Each term as a page lists it without drafts, and with them when its URL differs there, as when its page is
+        // a draft; made once and copied onto every page that carries it.
+        let values: Vec<Vec<(Dynamic, Option<Dynamic>)>> = self
+            .list
+            .values()
+            .map(|taxonomy| {
+                taxonomy
+                    .terms
+                    .iter()
+                    .map(|term| {
+                        let with = (term.url(false) != term.url(true)).then(|| term.value(true));
+                        (term.value(false), with)
+                    })
+                    .collect()
+            })
+            .collect();
+        // Each page's taxonomies, as indices into `values` with the page's terms of each.
+        let mut carried: BTreeMap<usize, Vec<(usize, &[usize])>> = BTreeMap::new();
+        for (at, taxonomy) in self.list.values().enumerate() {
             for (page, terms) in &taxonomy.pages {
-                let (maps, names, differ) = carried
-                    .entry(*page)
-                    .or_insert_with(|| ([none.clone(), none.clone()], Vec::new(), false));
-                names.push(name.as_str().into());
-                *differ |= terms.iter().any(|&t| {
-                    let term = &taxonomy.terms[t];
-                    term.url(false) != term.url(true)
-                });
-                for (map, drafts) in maps.iter_mut().zip([false, true]) {
-                    let list: Array = terms
-                        .iter()
-                        .map(|&t| taxonomy.terms[t].value(drafts))
-                        .collect();
-                    map.insert(name.as_str().into(), list.into());
-                }
+                carried.entry(*page).or_default().push((at, terms));
             }
         }
-        let shared = Arc::new(PageTerms::new([none.clone(), none], false, Box::default()));
+        let names: Vec<&str> = self.list.keys().map(String::as_str).collect();
+        let map_of = |lists: &[(usize, &[usize])], drafts: bool| {
+            let mut map = none.clone();
+            for &(at, terms) in lists {
+                let list: Array = terms
+                    .iter()
+                    .map(|&t| match &values[at][t] {
+                        (_, Some(with)) if drafts => with.clone(),
+                        (without, _) => without.clone(),
+                    })
+                    .collect();
+                map.insert(names[at].into(), list.into());
+            }
+            map
+        };
+        let shared = Arc::new(PageTerms::new(
+            [none.clone(), Map::new()],
+            false,
+            Box::default(),
+        ));
         for (i, page) in pages.iter_mut().enumerate() {
-            page.terms = Some(match carried.remove(&i) {
-                Some((maps, names, differ)) => Arc::new(PageTerms::new(maps, differ, names.into())),
+            page.terms = Some(match carried.get(&i) {
+                Some(lists) => {
+                    let differ = lists
+                        .iter()
+                        .any(|&(at, terms)| terms.iter().any(|&t| values[at][t].1.is_some()));
+                    let maps = [
+                        map_of(lists, false),
+                        if differ {
+                            map_of(lists, true)
+                        } else {
+                            Map::new()
+                        },
+                    ];
+                    let carries = lists.iter().map(|&(at, _)| names[at].into()).collect();
+                    Arc::new(PageTerms::new(maps, differ, carries))
+                }
                 None => Arc::clone(&shared),
             });
         }
@@ -386,6 +420,66 @@ impl Taxonomies {
             }
         }
         carried
+    }
+
+    /// The print of everything [`Taxonomies::build`] reads to make the terms of the taxonomies in `read`, given
+    /// `print`, the print of what each carrier's item is made from by source, `None` for a page with no item: each
+    /// taxonomy's name and `sort`, and each term in the build with its name, slug, URL, and its carriers' sources and
+    /// item prints in page order. Equal prints make equal terms.
+    pub(crate) fn print(
+        &self,
+        pages: &[Page],
+        print: impl Fn(&Path) -> Option<u128>,
+        read: &BTreeSet<String>,
+        config: &Config,
+        drafts: bool,
+    ) -> u128 {
+        let mut hasher = xxhash_rust::xxh3::Xxh3Default::new();
+        let text = |hasher: &mut xxhash_rust::xxh3::Xxh3Default, s: &[u8]| {
+            hasher.update(&(s.len() as u64).to_le_bytes());
+            hasher.update(s);
+        };
+        hasher.update(&[u8::from(drafts)]);
+        // Each taxonomy, term and carrier is marked by a 1 ahead of it, and each list ended by a 0.
+        for (name, taxonomy) in self.list.iter().filter(|(name, _)| read.contains(*name)) {
+            hasher.update(&[1]);
+            text(&mut hasher, name.as_bytes());
+            let sort = config
+                .taxonomies
+                .get(name)
+                .and_then(|t| t.sort.as_deref())
+                .unwrap_or_default();
+            text(&mut hasher, sort.as_bytes());
+            for term in &taxonomy.terms {
+                let mut carriers = term
+                    .carriers
+                    .iter()
+                    .filter(|c| drafts || !c.draft)
+                    .peekable();
+                if carriers.peek().is_none() {
+                    continue;
+                }
+                hasher.update(&[1]);
+                text(&mut hasher, term.name.as_bytes());
+                text(&mut hasher, term.slug.as_bytes());
+                text(&mut hasher, term.url(drafts).as_bytes());
+                for carrier in carriers {
+                    let source = pages[carrier.page].source.as_path();
+                    hasher.update(&[1]);
+                    text(&mut hasher, source.as_os_str().as_encoded_bytes());
+                    match print(source) {
+                        Some(print) => {
+                            hasher.update(&[1]);
+                            hasher.update(&print.to_le_bytes());
+                        }
+                        None => hasher.update(&[0]),
+                    }
+                }
+                hasher.update(&[0]);
+            }
+            hasher.update(&[0]);
+        }
+        hasher.digest128()
     }
 
     /// The terms of each taxonomy in `read` as scripts see them in a build with or without `drafts`, by name: each
@@ -497,7 +591,7 @@ pub(crate) struct PageTerms {
 }
 
 impl PageTerms {
-    /// `maps` without and with drafts, which `differ` says aren't the same.
+    /// `maps` without and with drafts, which `differ` says aren't the same; the second is read only when they aren't.
     fn new(maps: [Map; 2], differ: bool, carries: Box<[Box<str>]>) -> Self {
         let [plain, drafts] = maps;
         let values = (

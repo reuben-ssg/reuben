@@ -486,6 +486,9 @@ impl TermHashes {
     /// included, apart from a change to the `sort` itself, which is in the config and renders every page.
     pub(crate) fn of(site: &Site, drafts: bool, item: impl Fn(&Page) -> Option<u64>) -> Self {
         let mut out = Self::default();
+        // By page index, each carrier's hash, asked for once however many terms it carries.
+        let mut hashes: Vec<Option<Option<u64>>> = vec![None; site.pages.len()];
+        let mut item = |at: usize| *hashes[at].get_or_insert_with(|| item(&site.pages[at]));
         for (name, taxonomy) in site
             .taxonomies
             .iter()
@@ -495,11 +498,11 @@ impl TermHashes {
             let mut hashed = true;
             let mut terms = BTreeMap::new();
             for term in &taxonomy.terms {
-                let carriers: Vec<&Page> = term
+                let carriers: Vec<usize> = term
                     .carriers
                     .iter()
                     .filter(|c| drafts || !c.draft)
-                    .map(|c| &site.pages[c.page])
+                    .map(|c| c.page)
                     .collect();
                 if carriers.is_empty() {
                     continue;
@@ -510,11 +513,11 @@ impl TermHashes {
                     feed_str(&term.slug, &mut hasher);
                     feed_str(term.url(drafts), &mut hasher);
                     hasher.update(&(carriers.len() as u64).to_le_bytes());
-                    for page in carriers {
-                        let source = page.source.as_os_str().as_encoded_bytes();
+                    for at in carriers {
+                        let source = site.pages[at].source.as_os_str().as_encoded_bytes();
                         hasher.update(&(source.len() as u64).to_le_bytes());
                         hasher.update(source);
-                        hasher.update(&item(page)?.to_le_bytes());
+                        hasher.update(&item(at)?.to_le_bytes());
                     }
                     Some(hasher.digest())
                 })();

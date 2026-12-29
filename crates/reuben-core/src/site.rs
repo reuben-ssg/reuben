@@ -1459,8 +1459,8 @@ impl Site {
         errors.append(&mut collision_errors);
         let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
-        let (collections, mut items) = if self.items_read.any() {
-            let prev = session
+        let (collections, mut items, prev_terms) = if self.items_read.any() {
+            let mut prev: collections::Built = session
                 .and_then(|s| {
                     s.collections
                         .lock()
@@ -1468,6 +1468,7 @@ impl Site {
                         .take()
                 })
                 .unwrap_or_default();
+            let prev_terms = prev.taxonomies.take();
             let (collections, mut collection_errors, built) = collections::build_reusing(
                 &pages,
                 &self.collections,
@@ -1477,26 +1478,42 @@ impl Site {
                 opts.drafts,
             );
             errors.append(&mut collection_errors);
-            (collections, built)
+            (collections, built, prev_terms)
         } else {
             errors.extend(collections::check(&pages, &self.collections));
-            (rhai::Map::new(), collections::Built::default())
+            (rhai::Map::new(), collections::Built::default(), None)
         };
-        // A carrier's item is read again only as a member of a collection whose items are read, or by the next render
-        // of a session, so the terms take the others rather than copy them.
-        let taxonomies = self.taxonomies.build(
-            &self.pages,
-            |page| {
-                if session.is_some() || self.items_read.reads_member(page) {
-                    items.item(&page.source).cloned()
-                } else {
-                    items.take(&page.source)
-                }
-            },
-            &self.items_read.taxonomies,
-            &self.config,
-            opts.drafts,
-        );
+        // A session keeps its terms for the next render, which takes them whole when everything they are made from is
+        // as it was, as after an edit to a page's body that leaves its item as it was.
+        let terms_print = session
+            .filter(|_| !self.items_read.taxonomies.is_empty())
+            .map(|_| {
+                self.taxonomies.print(
+                    &self.pages,
+                    |source| items.print(source),
+                    &self.items_read.taxonomies,
+                    &self.config,
+                    opts.drafts,
+                )
+            });
+        let taxonomies = match (prev_terms, terms_print) {
+            (Some((prev, terms)), Some(print)) if prev == print => terms,
+            // A carrier's item is read again only as a member of a collection whose items are read, or by the next
+            // render of a session, so the terms take the others rather than copy them.
+            _ => self.taxonomies.build(
+                &self.pages,
+                |page| {
+                    if session.is_some() || self.items_read.reads_member(page) {
+                        items.item(&page.source).cloned()
+                    } else {
+                        items.take(&page.source)
+                    }
+                },
+                &self.items_read.taxonomies,
+                &self.config,
+                opts.drafts,
+            ),
+        };
 
         let index = session
             .and_then(|s| s.index.clone())
@@ -2323,6 +2340,7 @@ impl Site {
         if let Some(session) = session
             && self.items_read.any()
         {
+            items.taxonomies = terms_print.map(|print| (print, taxonomies));
             *session
                 .collections
                 .lock()

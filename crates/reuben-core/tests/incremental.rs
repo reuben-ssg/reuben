@@ -3650,3 +3650,94 @@ fn the_term_file_moving_or_going_renders_every_page_showing_a_terms_url() {
         );
     }
 }
+
+/// Posts in two taxonomies whose term pages show each carrier's summary, the first paragraph of its body, in the
+/// order of `sort`; only `tags` is read until a file lists `cats`.
+fn summaries_site() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "reuben.toml",
+            "title = \"T\"\n[taxonomies.tags]\nsort = \"title\"\n[taxonomies.cats]\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [x, y]\ncats: [p]\n---\nFirst of A.\n\nRest of A.\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ntags: [y]\n---\nFirst of B.\n\nRest of B.\n",
+        ),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ndraft: true\ntags: [y]\n---\nFirst of C.\n\nRest of C.\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nTerm.\n",
+        ),
+        (
+            "layouts/tag.html",
+            "<h1>{{ page.title }}</h1>{{ item.pages.map(|p| p.title + \"=\" + p.summary) }}",
+        ),
+    ]
+}
+
+#[test]
+fn a_carriers_summary_edit_after_edits_that_leave_its_item_renders_its_term_pages_as_a_clean_build_does()
+ {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&summaries_site(), drafts);
+        // Past the first paragraph, the item, and so every term, stays as it was: `a.md` renders alone.
+        h.edit("content/blog/a.md", "Rest of A.", "Rest of A, edited.");
+        renders(&mut h, 1, 1);
+        // Its summary shows on the pages for `x` and `y`.
+        h.edit("content/blog/a.md", "First of A.", "First of A, edited.");
+        renders(&mut h, 3, 3);
+        let y = h.built("tags/y/index.html").unwrap();
+        assert!(y.contains("A=First of A, edited."), "{y}");
+        // Back as it was two rebuilds ago, and then left as it is.
+        h.edit("content/blog/a.md", "First of A, edited.", "First of A.");
+        renders(&mut h, 3, 3);
+        h.edit("content/blog/a.md", "Rest of A, edited.", "Rest of A.");
+        renders(&mut h, 1, 1);
+        // The draft's summary shows only with drafts.
+        h.edit("content/blog/c.md", "First of C.", "First of C, edited.");
+        renders(&mut h, 0, 2);
+        assert_eq!(
+            h.built("tags/y/index.html")
+                .unwrap()
+                .contains("C=First of C, edited."),
+            drafts
+        );
+    }
+}
+
+#[test]
+fn a_new_sort_for_a_taxonomy_reorders_its_term_pages_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&summaries_site(), drafts);
+        let y = h.built("tags/y/index.html").unwrap();
+        assert!(y.find("A=").unwrap() < y.find("B=").unwrap(), "{y}");
+        h.edit("reuben.toml", "sort = \"title\"", "sort = \"-title\"");
+        let pages = h.pages();
+        renders(&mut h, pages, pages);
+        let y = h.built("tags/y/index.html").unwrap();
+        assert!(y.find("B=").unwrap() < y.find("A=").unwrap(), "{y}");
+    }
+}
+
+#[test]
+fn a_file_that_starts_listing_a_second_taxonomy_lists_its_terms_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&summaries_site(), drafts);
+        // Every page that carries `cats` carries `tags` too, so its item was built already.
+        h.write(
+            "content/cats/all.md",
+            "---\ntitle: Cats\npaginate: {from: taxonomies.cats, size: 5}\n---\n{{ pager.items.map(|t| t.slug + \":\" + t.pages.map(|p| p.title)) }}\n",
+        );
+        let pages = h.pages();
+        renders(&mut h, pages, pages);
+        let cats = h.built("cats/all/index.html").unwrap();
+        assert!(cats.contains("p:[&quot;A&quot;]"), "{cats}");
+    }
+}
