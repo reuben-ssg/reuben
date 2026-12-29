@@ -1907,39 +1907,53 @@ fn a_draft_term_file_gives_no_url_without_drafts_but_counts_and_lists_its_pages(
 }
 
 #[test]
-fn a_write_into_a_collection_or_a_terms_pages_is_an_error_naming_a_copy_that_works() {
-    // Each write, the advice its error gives, and that advice run.
+fn an_indexed_item_put_in_a_scripts_own_array_can_be_changed_there() {
+    let tmp = listing();
+    with_blog(&tmp);
+    let mut code = Vec::new();
+    for list in ["collections.blog", "item.pages"] {
+        for write in [
+            "let a = []; a.push({L}[0]); a[0].title = \"Z\"; a[0].title",
+            "let a = []; a += [{L}[0]]; a[0].title = \"Z\"; a[0].title",
+            "let a = []; a.append([{L}[0]]); a[0].title = \"Z\"; a[0].title",
+            "let a = []; a.push({L}[0]); a[0].tags.push(\"Z\"); a[0].tags[-1]",
+            "let a = []; a.push({L}[0]); a[0] = \"Z\"; a[0]",
+            "let c = {L}; let a = [c[0]]; a[0].title = \"Z\"; a[0].title",
+        ] {
+            code.push(format!("{{{{ {} }}}}", write.replace("{L}", list)));
+        }
+    }
+    tmp.child("layouts/tag.html")
+        .write_str(&format!("writes={}\n", code.join("|")))
+        .unwrap();
+    build_with(&tmp, false, Some(1)).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let rust = output(&tmp, "tags/rust/index.html").unwrap();
+    let line = rust
+        .split("writes=")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(line, ["Z"; 12].join("|"), "{rust}");
+}
+
+/// A write through a collection's index changes a copy of the item, which is dropped, as in 0.8.
+#[test]
+fn a_write_through_a_collections_index_changes_nothing() {
+    let tmp = listing();
+    with_blog(&tmp);
+    tmp.child("layouts/tag.html")
+        .write_str("blog={{ let c = collections.blog; let was = c[0].title; c[0].title = \"Z\"; c[0].tags.push(\"Z\"); c[0].title == was && !c[0].tags.contains(\"Z\") }} term={{ let t = item; let was = t.pages[0].title; t.pages[0].title = \"Z\"; t.pages[0].title == was }}\n")
+        .unwrap();
+    build_with(&tmp, false, Some(1)).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let rust = output(&tmp, "tags/rust/index.html").unwrap();
+    assert!(rust.contains("blog=true term=true"), "{rust}");
+}
+
+#[test]
+fn assigning_to_a_collections_pages_or_tree_is_an_error_naming_a_copy_that_works() {
     for (write, advice, copy) in [
-        (
-            "item.pages[0].title = \"Z\";",
-            "`let copy = item.pages[0]; copy.title = \"Z\";`",
-            "let copy = item.pages[0]; copy.title = \"Z\"; copy.title",
-        ),
-        (
-            "let t = item; t.pages[0].title = \"Z\";",
-            "`let copy = t.pages[0]; copy.title = \"Z\";`",
-            "let t = item; let copy = t.pages[0]; copy.title = \"Z\"; copy.title",
-        ),
-        (
-            "collections.blog[0].title = \"Z\";",
-            "`let copy = collections.blog[0]; copy.title = \"Z\";`",
-            "let copy = collections.blog[0]; copy.title = \"Z\"; copy.title",
-        ),
-        (
-            "let c = collections.blog; c[0].title = \"Z\";",
-            "`let copy = c[0]; copy.title = \"Z\";`",
-            "let c = collections.blog; let copy = c[0]; copy.title = \"Z\"; copy.title",
-        ),
-        (
-            "let c = collections.blog; c[0].tags.push(\"Z\");",
-            "`let tags = c[0].tags; tags.push(\"Z\");`",
-            "let c = collections.blog; let tags = c[0].tags; tags.push(\"Z\"); tags[-1]",
-        ),
-        (
-            "item.pages[0].tags[0] = \"Z\";",
-            "`let tags = item.pages[0].tags; tags[0] = \"Z\";`",
-            "let tags = item.pages[0].tags; tags[0] = \"Z\"; tags[0]",
-        ),
         (
             "collections.blog.pages = [];",
             "`let p = collections.blog.pages; p[0].title = \"New\";`",

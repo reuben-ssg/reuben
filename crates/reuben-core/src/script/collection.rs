@@ -160,8 +160,9 @@ pub fn register(engine: &mut Engine) {
             usize::try_from(index)
                 .ok()
                 .and_then(|i| c.pages.get(i))
-                // Read-only, so a write into the item, which would change a copy Rhai then drops, is an error.
-                .map(|item| item.clone().into_read_only())
+                // A copy, so a write into the item changes nothing; a setter for the index would make Rhai write the
+                // item back after every method call on it, reads included.
+                .cloned()
                 .ok_or_else(|| {
                     format!(
                         "index {index} is out of range for a collection of {}",
