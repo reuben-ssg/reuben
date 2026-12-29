@@ -357,6 +357,34 @@ impl Taxonomies {
                     .collect()
             })
             .collect();
+        // What each term gives a page, and the declared taxonomies, printed, so a page a load takes from the last one
+        // keeps its value while what it is made from is as it was.
+        let text = |hasher: &mut xxhash_rust::xxh3::Xxh3Default, s: &str| {
+            hasher.update(&(s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        };
+        let prints: Vec<Vec<u128>> = self
+            .list
+            .values()
+            .map(|taxonomy| {
+                taxonomy
+                    .terms
+                    .iter()
+                    .map(|term| {
+                        let mut hasher = xxhash_rust::xxh3::Xxh3Default::new();
+                        for part in [&term.name, &term.slug, term.url(false), term.url(true)] {
+                            text(&mut hasher, part);
+                        }
+                        hasher.digest128()
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut declared = xxhash_rust::xxh3::Xxh3Default::new();
+        for name in self.list.keys() {
+            text(&mut declared, name);
+        }
+        let declared = declared.digest128();
         // Each page's taxonomies, as indices into `values` with the page's terms of each.
         let mut carried: BTreeMap<usize, Vec<(usize, &[usize])>> = BTreeMap::new();
         for (at, taxonomy) in self.list.values().enumerate() {
@@ -383,26 +411,43 @@ impl Taxonomies {
             [none.clone(), Map::new()],
             false,
             Box::default(),
+            declared,
         ));
-        for (i, page) in pages.iter_mut().enumerate() {
-            page.terms = Some(match carried.get(&i) {
-                Some(lists) => {
-                    let differ = lists
-                        .iter()
-                        .any(|&(at, terms)| terms.iter().any(|&t| values[at][t].1.is_some()));
-                    let maps = [
-                        map_of(lists, false),
-                        if differ {
-                            map_of(lists, true)
-                        } else {
-                            Map::new()
-                        },
-                    ];
-                    let carries = lists.iter().map(|&(at, _)| names[at].into()).collect();
-                    Arc::new(PageTerms::new(maps, differ, carries))
+        let print_of = |lists: &[(usize, &[usize])]| {
+            let mut hasher = xxhash_rust::xxh3::Xxh3Default::new();
+            hasher.update(&declared.to_le_bytes());
+            for &(at, terms) in lists {
+                hasher.update(&(at as u64).to_le_bytes());
+                hasher.update(&(terms.len() as u64).to_le_bytes());
+                for &t in terms {
+                    hasher.update(&prints[at][t].to_le_bytes());
                 }
-                None => Arc::clone(&shared),
-            });
+            }
+            hasher.digest128()
+        };
+        for (i, page) in pages.iter_mut().enumerate() {
+            let Some(lists) = carried.get(&i) else {
+                page.terms = Some(Arc::clone(&shared));
+                continue;
+            };
+            // A page the load took from the last one has the value that load gave it.
+            let print = print_of(lists);
+            if page.terms.as_ref().is_some_and(|t| t.print == print) {
+                continue;
+            }
+            let differ = lists
+                .iter()
+                .any(|&(at, terms)| terms.iter().any(|&t| values[at][t].1.is_some()));
+            let maps = [
+                map_of(lists, false),
+                if differ {
+                    map_of(lists, true)
+                } else {
+                    Map::new()
+                },
+            ];
+            let carries = lists.iter().map(|&(at, _)| names[at].into()).collect();
+            page.terms = Some(Arc::new(PageTerms::new(maps, differ, carries, print)));
         }
     }
 
@@ -606,11 +651,14 @@ pub(crate) struct PageTerms {
     hashes: [u64; 2],
     /// The taxonomies the page carries terms of, by name.
     carries: Box<[Box<str>]>,
+    /// The print of what the value is made from: the declared taxonomies, and the name, slug and URLs of each term
+    /// the page carries, in the order its fields list them.
+    print: u128,
 }
 
 impl PageTerms {
     /// `maps` without and with drafts, which `differ` says aren't the same; the second is read only when they aren't.
-    fn new(maps: [Map; 2], differ: bool, carries: Box<[Box<str>]>) -> Self {
+    fn new(maps: [Map; 2], differ: bool, carries: Box<[Box<str>]>, print: u128) -> Self {
         let [plain, drafts] = maps;
         let values = (
             Dynamic::from_map(plain),
@@ -624,6 +672,7 @@ impl PageTerms {
             values,
             hashes,
             carries,
+            print,
         }
     }
 
