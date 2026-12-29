@@ -3374,10 +3374,16 @@ fn moved_site_errors(
         })
         .collect();
     renamed_paths.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+    // The error's own path by whole components, and each path its message names only where it ends, so a folder
+    // `notes` never matches `notes2`.
     let as_after = |e: &Error| {
+        let mut e = e.clone();
+        if let Ok(rel) = e.path.strip_prefix(root) {
+            e.path = root.join(renamed(renames, rel));
+        }
         let mut text = e.to_string();
         for (f, d) in &renamed_paths {
-            text = text.replace(f.as_str(), d);
+            text = replace_paths(&text, f, d);
         }
         text
     };
@@ -3671,6 +3677,28 @@ fn derived_after(
 }
 
 /// Where `path` (relative to the root) is after `renames`, each of which carries what's under it.
+/// `text` with each mention of the path `from` that ends where a path component does replaced by `to`: one followed
+/// by a separator, by the end, or by a character no name in a message runs on with, such as a space or a backtick.
+/// A `.` ends it only before a space or the end, so `notes` matches `notes.` but not `notes.md`.
+fn replace_paths(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let after = &rest[at + from.len()..];
+        let mut next = after.chars();
+        let ends = match next.next() {
+            None => true,
+            Some('.') => next.next().is_none_or(char::is_whitespace),
+            Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+')),
+        };
+        out.push_str(&rest[..at]);
+        out.push_str(if ends { to } else { from });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn renamed(renames: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
     for (from, dest) in renames {
         match path.strip_prefix(from) {

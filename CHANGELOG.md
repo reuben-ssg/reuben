@@ -23,7 +23,7 @@ A term's `url` is the address of its page from the `generate` file over its taxo
 A term that no page carries any more, as when its only spelling is renamed, has no page and gets no redirect, so a link to its previous address is a broken link.
 A second `generate` file over the same taxonomy is an error on each file naming the other.
 `from: taxonomies.<name>` for an undeclared taxonomy is an error listing the declared ones.
-`reuben mv` checks the terms each page carries at its new place: a move that leaves a term with no page names its term page and says to keep a page that carries the term or to redirect the address, and a taxonomy field a page inherits at its new place is checked.
+`reuben mv` checks the terms each page carries at its new place: a move that leaves a term with no page names its term page and says to keep a page that carries the term or to redirect the address, and each page's taxonomy fields are checked at its new place, where an error the site already has isn't repeated as one the move makes.
 Every page has `page.terms`, a map from each declared taxonomy's name to the page's terms in it, each `#{ name, slug, url }` with the term's `url` in that build, in the order the page's field lists them, so a layout links to a tag page with `t.url`.
 Every declared taxonomy is a key on every page, `[]` where the page carries none of its terms, root pages, generated pages, term pages and pages 2 onwards included, so a layout every page shares can read `page.terms.tags`; on a site with no taxonomies `page.terms` is `#{}`.
 Collection items carry `terms` too, so an index lists each post's terms with links.
@@ -53,6 +53,7 @@ Every page's scope now has the constant `taxonomies`, on every site, so a script
 A taxonomy field that isn't a list is an error, and one that is a lone term, such as `tags: Web`, says to write it as a list, such as `["Web"]`.
 A list entry that is a list, a map, `true`, `false` or `null`, an entry empty once trimmed, an entry with no slug and no `slugs` entry, such as `🦀`, and one whose slug is over 200 bytes are each an error naming the page or `_dir.toml`, the field and the entry, all reported in one run.
 These are checked on every page, including pages that carry no terms and pages that fail to load for another reason, so each shows in one run; a page with such an error carries none of that taxonomy's terms and otherwise builds as usual.
+Every `_dir.toml`'s taxonomy fields are checked on it too, whether it loads or not and even with no page under it, so fixing its other errors never hides one, and a `slugs` entry only a `_dir.toml` with no page under it writes is still one no page uses.
 Every build warns about each `slugs` entry that no page uses.
 
 ### Fixed
@@ -60,6 +61,7 @@ Every build warns about each `slugs` entry that no page uses.
 A page's bad `generate` or `paginate` table and a bad `address`, `slug`, `aliases` or `prev_address` are now reported beside a bad `a11y` table or `modules` entry in the same page, where only the `a11y` or `modules` error was reported.
 `scripts` in a page's front matter is now reported beside the page's other errors, such as a missing `title`, where it hid them.
 A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a bad `address`, `prev_address` and `scripts` reports all four, where only the first was reported, and an error in its `prev_address` pattern names `prev_address`.
+`reuben mv` of a folder no longer refuses for an error the site already has in a folder whose name only starts with the moved folder's, such as `content/notes2` beside a moved `content/notes`, which it reported again as an error after the move.
 
 ### Library API
 

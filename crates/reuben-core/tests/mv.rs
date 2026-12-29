@@ -3951,3 +3951,39 @@ fn a_taxonomy_error_in_a_moved_folder_isnt_new() {
     let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
     assert_eq!(names(&plan.problems), ["LoadError"], "{shown:?}");
 }
+
+/// An error the site has on a folder whose name only starts with the moved folder's is the site's already, not one
+/// the move makes, as the moved folder's path is matched by whole components.
+#[test]
+fn an_error_beside_a_moved_folder_of_a_longer_name_isnt_new() {
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/notes/a.md", &page("")),
+        ("content/notes2/_dir.toml", "tags = \"Web\"\n"),
+        ("content/notes2/b.md", &page("")),
+        ("content/blog/c.md", &page("tags: [x]")),
+        ("content/tags/term.md", TERM_FILE),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert_eq!(site.load_errors.len(), 1, "{:?}", site.load_errors);
+    let moved = plan(&site, &request("content/notes", "content/n2"));
+    let shown: Vec<String> = moved.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&moved.problems), ["LoadError"], "{shown:?}");
+
+    // A clash the site has between two pages there, which names both, isn't new either.
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/notes/a.md", &page("")),
+        ("content/notes2/b.md", &page("address: /same/")),
+        ("content/notes2/c.md", &page("address: /same/")),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert!(site.load_errors.is_empty(), "{:?}", site.load_errors);
+    let moved = plan(&site, &request("content/notes", "content/n2"));
+    let shown: Vec<String> = moved.problems.iter().map(|p| p.to_string()).collect();
+    assert!(
+        shown.iter().all(|s| !s.contains("after the move")),
+        "{shown:?}"
+    );
+}
