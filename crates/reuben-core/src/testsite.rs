@@ -21,6 +21,11 @@ pub struct Features {
     /// How many pages each page of `content/guides/index.md` lists, a `paginate` file over its own folder's
     /// collection; `None` writes no such file.
     pub paginate: Option<NonZeroU32>,
+    /// How many tags and how many categories the plain pages share: `reuben.toml` declares both taxonomies, each
+    /// page carries one to three tags and one category, `content/tags/term.md` and `content/categories/term.md` make
+    /// a page per term, and `content/tags/index.md` lists every tag at `/tags/`; `None` declares neither and writes
+    /// no such field or file.
+    pub taxonomies: Option<(usize, usize)>,
 }
 
 impl Default for Features {
@@ -30,8 +35,39 @@ impl Default for Features {
             include_pages: 0,
             generated: 0,
             paginate: None,
+            taxonomies: None,
         }
     }
+}
+
+/// The tags and the category page `i` carries out of `tags` and `categories`: one to three tags, spread so that
+/// neighbouring pages share some, and none of a taxonomy with no terms.
+fn terms_of(i: usize, tags: usize, categories: usize) -> (Vec<usize>, Option<usize>) {
+    let count = (1 + i % 3).min(tags);
+    let tags = (0..count).map(|k| (i * 7 + k) % tags).collect();
+    let category = (categories > 0).then(|| (i / COLLECTIONS.len()) % categories);
+    (tags, category)
+}
+
+/// How many pages [`generate_with`] adds for terms on a site of `pages` plain pages: one per tag and per category
+/// some page carries, and the tags index; none without taxonomies.
+pub fn term_pages(pages: usize, features: Features) -> usize {
+    let Some((tags, categories)) = features.taxonomies else {
+        return 0;
+    };
+    let mut used_tags = vec![false; tags];
+    let mut used_categories = vec![false; categories];
+    for i in 0..pages {
+        let (page_tags, category) = terms_of(i, tags, categories);
+        for t in page_tags {
+            used_tags[t] = true;
+        }
+        if let Some(c) = category {
+            used_categories[c] = true;
+        }
+    }
+    let used = |v: &[bool]| v.iter().filter(|u| **u).count();
+    used(&used_tags) + used(&used_categories) + 1
 }
 
 /// Writes a site with `pages` Markdown pages spread over four collections, plus config, a layout, a module every
@@ -49,10 +85,12 @@ pub fn generate_with(dir: &Path, pages: usize, features: Features) -> io::Result
         }
         fs::write(path, text)
     };
-    write(
-        "reuben.toml",
-        "title = \"Generated\"\n\n[markdown]\nhighlight = true\nmath = true\n",
-    )?;
+    let mut config =
+        String::from("title = \"Generated\"\n\n[markdown]\nhighlight = true\nmath = true\n");
+    if features.taxonomies.is_some() {
+        config.push_str("\n[taxonomies.tags]\n\n[taxonomies.categories]\n");
+    }
+    write("reuben.toml", &config)?;
     write(
         "layouts/default.html",
         "<!doctype html>\n<html><body><main>{{ content }}</main></body></html>\n",
@@ -89,7 +127,18 @@ pub fn generate_with(dir: &Path, pages: usize, features: Features) -> io::Result
     for i in 0..pages {
         let name = COLLECTIONS[i % COLLECTIONS.len()];
         let extra = 3 + i % 3;
-        let mut body = format!("---\ntitle: Page {i}\nweight: {i}\n---\n");
+        let mut body = format!("---\ntitle: Page {i}\nweight: {i}\n");
+        if let Some((tags, categories)) = features.taxonomies {
+            let (page_tags, category) = terms_of(i, tags, categories);
+            let names: Vec<String> = page_tags.iter().map(|t| format!("Topic {t}")).collect();
+            if !names.is_empty() {
+                writeln!(body, "tags: [{}]", names.join(", ")).unwrap();
+            }
+            if let Some(c) = category {
+                writeln!(body, "categories: [Area {c}]").unwrap();
+            }
+        }
+        body.push_str("---\n");
         for h in 0..extra {
             write!(
                 body,
@@ -154,6 +203,27 @@ pub fn generate_with(dir: &Path, pages: usize, features: Features) -> io::Result
             &format!(
                 "---\ntitle: Guides\nlayout: list.html\npaginate:\n  from: collections.guides\n  size: {size}\n---\nEvery *guide*.\n"
             ),
+        )?;
+    }
+    if features.taxonomies.is_some() {
+        write(
+            "layouts/term.html",
+            "<!doctype html>\n<html><body><main><h1>{{ page.title }}</h1>{{ content }}\n\
+             <ul>{{ raw(item.pages.map(|p| \"<li><a href=\\\"\" + escape(p.url) + \"\\\">\" + escape(p.title) + \"</a></li>\").reduce(|s, x| s + x, \"\")) }}</ul>\n\
+             </main></body></html>\n",
+        )?;
+        for (name, title) in [("tags", "Tag"), ("categories", "Category")] {
+            write(
+                &format!("content/{name}/term.md"),
+                &format!(
+                    "---\ntitle: {title}\nlayout: term.html\ngenerate:\n  from: taxonomies.{name}\n  address: /{name}/:slug/\n  title: name\n---\nEvery page with this *term*.\n"
+                ),
+            )?;
+        }
+        write(
+            "content/tags/index.md",
+            "---\ntitle: Tags\nlayout: default.html\n---\nEvery *tag*.\n\n\
+             <ul>{{ raw(taxonomies.tags.map(|t| \"<li><a href=\\\"\" + escape(t.url) + \"\\\">\" + escape(t.name) + \"</a> \" + t.count + \"</li>\").reduce(|s, x| s + x, \"\")) }}</ul>\n",
         )?;
     }
     Ok(())
@@ -230,6 +300,7 @@ mod tests {
             include_pages: 3,
             generated: 0,
             paginate: None,
+            taxonomies: None,
         };
         generate_with(tmp.path(), 8, features).unwrap();
         assert!(!tmp.path().join("modules").exists());
@@ -383,6 +454,67 @@ mod tests {
             );
             let (output, _) = rebuilt.result.as_ref().unwrap();
             assert!(text(output, list).contains("edited</li>"), "{guide}");
+        }
+    }
+
+    #[test]
+    fn taxonomies_add_term_pages_and_a_tags_index() {
+        let tmp = TempDir::new().unwrap();
+        let features = Features {
+            taxonomies: Some((5, 2)),
+            ..Features::default()
+        };
+        // 12 pages carry all 5 tags and both categories: 5 + 2 term pages and the index.
+        assert_eq!(term_pages(12, features), 5 + 2 + 1);
+        generate_with(tmp.path(), 12, features).unwrap();
+        let site = Site::load(tmp.path()).unwrap();
+        let (output, report) = site
+            .render(&RenderOptions {
+                drafts: false,
+                jobs: None,
+            })
+            .unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.pages_written, 12 + term_pages(12, features));
+        // Page 2 is the third note: three tags from 14 on, and the category of the third group of four.
+        let source = fs::read_to_string(tmp.path().join("content/posts/p00002.md")).unwrap();
+        assert!(
+            source.contains("tags: [Topic 4, Topic 0, Topic 1]\ncategories: [Area 0]\n"),
+            "{source}"
+        );
+        let tag = text(&output, "tags/topic-4/index.html");
+        assert!(tag.contains("<h1>Topic 4</h1>"), "{tag}");
+        assert!(
+            tag.contains("<li><a href=\"/posts/p00002/\">Page 2</a></li>"),
+            "{tag}"
+        );
+        let area = text(&output, "categories/area-1/index.html");
+        assert!(
+            area.contains("<li><a href=\"/guides/p00004/\">Page 4</a></li>"),
+            "{area}"
+        );
+        let index = text(&output, "tags/index.html");
+        assert_eq!(
+            index.matches("<li><a href=\"/tags/topic-").count(),
+            5,
+            "{index}"
+        );
+    }
+
+    #[test]
+    fn no_taxonomies_writes_no_terms() {
+        let tmp = TempDir::new().unwrap();
+        generate(tmp.path(), 4).unwrap();
+        assert_eq!(term_pages(4, Features::default()), 0);
+        let config = fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
+        assert!(!config.contains("taxonomies"), "{config}");
+        let page = fs::read_to_string(tmp.path().join("content/guides/p00000.md")).unwrap();
+        assert!(
+            !page.contains("tags:") && !page.contains("categories:"),
+            "{page}"
+        );
+        for rel in ["content/tags", "content/categories", "layouts/term.html"] {
+            assert!(!tmp.path().join(rel).exists(), "{rel}");
         }
     }
 
