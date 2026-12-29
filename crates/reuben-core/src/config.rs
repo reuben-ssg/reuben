@@ -626,24 +626,6 @@ fn collection_checks(
     }
 }
 
-/// The front matter fields Reuben reads, which a taxonomy can't take as its field.
-const READ_FIELDS: [&str; 14] = [
-    "title",
-    "draft",
-    "description",
-    "date",
-    "layout",
-    "weight",
-    "slug",
-    "address",
-    "aliases",
-    "prev_address",
-    "modules",
-    "generate",
-    "paginate",
-    "terms",
-];
-
 /// The checks on `[taxonomies]` that serde can't make: each name is a field name Reuben doesn't read, and each
 /// `slugs` value is a valid slug that is already slugified, so a mapped slug can't hold what an address can't. They
 /// read the merged values directly, so an unknown key in the same entry hides none of them.
@@ -678,7 +660,7 @@ fn taxonomy_checks(
                 &["taxonomies", name],
                 format!("a taxonomy name must be letters, digits, `_` and `-`, not `{name}`"),
             );
-        } else if READ_FIELDS.contains(&name.as_str()) {
+        } else if crate::frontmatter::READ_FIELDS.contains(&name.as_str()) {
             push(
                 &["taxonomies", name],
                 format!("`{name}` is a front matter field Reuben reads, so it can't be a taxonomy"),
@@ -1904,6 +1886,8 @@ mod tests {
                 "[taxonomies.\"my tags\"]\n",
                 "[taxonomies.title]\n",
                 "[taxonomies.terms]\n",
+                "[taxonomies.scripts]\n",
+                "[taxonomies.a11y]\n",
                 "[taxonomies.tags]\n",
                 "feed = true\n",
                 "[taxonomies.tags.slugs]\n",
@@ -1916,7 +1900,7 @@ mod tests {
                 "slugs = 3\n",
             ),
         )]);
-        assert_eq!(errors.len(), 9, "{errors:#?}");
+        assert_eq!(errors.len(), 11, "{errors:#?}");
         assert!(
             errors
                 .iter()
@@ -1940,6 +1924,14 @@ mod tests {
             "taxonomies.terms",
             "`terms` is a front matter field Reuben reads",
         );
+        has(
+            "taxonomies.scripts",
+            "`scripts` is a front matter field Reuben reads",
+        );
+        has(
+            "taxonomies.a11y",
+            "`a11y` is a front matter field Reuben reads",
+        );
         has("taxonomies.tags.feed", "expected `sort` or `slugs`");
         has("taxonomies.tags.slugs.Go", "use `go-lang`");
         has("taxonomies.tags.slugs.X", "can't be empty");
@@ -1949,6 +1941,22 @@ mod tests {
             "is 201 bytes, over the 200 a slug can be",
         );
         has("taxonomies.cats.slugs", "expected a map");
+    }
+
+    #[test]
+    fn no_read_field_can_be_a_taxonomy() {
+        let read = crate::frontmatter::READ_FIELDS;
+        let text: String = read.iter().map(|f| format!("[taxonomies.{f}]\n")).collect();
+        let errors = config_errors(&[("reuben.toml", &text)]);
+        assert_eq!(errors.len(), read.len(), "{errors:#?}");
+        for field in read {
+            let said =
+                format!("`taxonomies.{field}`: `{field}` is a front matter field Reuben reads");
+            assert!(
+                errors.iter().any(|e| e.contains(&said)),
+                "{said} not in {errors:#?}"
+            );
+        }
     }
 
     #[test]

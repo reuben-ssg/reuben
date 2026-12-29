@@ -26,6 +26,31 @@ pub struct FrontMatter {
     pub extra: Arc<Map<String, Value>>,
 }
 
+/// The page's `a11y` table, which switches accessibility rules off for it and is read beside the typed fields.
+pub(crate) const A11Y_KEY: &str = "a11y";
+
+/// Every front matter field Reuben reads, in a page or a `_dir.toml`, which a taxonomy can't take as its field: those
+/// `RawFrontMatter` types or keeps out of `extra`, and those read beside it. A test checks the first against the
+/// struct, so a field added there must be added here.
+pub(crate) const READ_FIELDS: [&str; 16] = [
+    "title",
+    "draft",
+    "description",
+    "date",
+    "layout",
+    "weight",
+    "slug",
+    "address",
+    crate::script::bindings::KEY,
+    "aliases",
+    "prev_address",
+    "generate",
+    "paginate",
+    "terms",
+    A11Y_KEY,
+    crate::dirs::SCRIPTS_KEY,
+];
+
 /// Each field Reuben types is a [`Field`], so one bad field doesn't hide another, and every one is reported.
 /// `title` is optional here only so a missing title can get its own error instead of a generic one.
 #[derive(Deserialize)]
@@ -580,6 +605,31 @@ mod raw_tests {
         ));
         let fm = from_value(map(json!({"title": "Hi"}))).unwrap();
         assert_eq!(fm.title, "Hi");
+    }
+
+    /// Each field `RawFrontMatter` names, as its source spells it, is in [`READ_FIELDS`], so a taxonomy can't read it
+    /// as terms too.
+    #[test]
+    fn every_field_the_front_matter_types_is_a_read_field() {
+        let source = include_str!("frontmatter.rs");
+        let start = source.find("struct RawFrontMatter {").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        let mut renamed = None;
+        let mut names = Vec::new();
+        for line in body.lines().skip(1).map(str::trim) {
+            if let Some(rest) = line.split("rename = \"").nth(1) {
+                renamed = rest.split('"').next();
+            } else if !line.starts_with("#[") && !line.starts_with("///") {
+                let field = line.split(':').next().unwrap();
+                if field != "extra" {
+                    names.push(renamed.take().unwrap_or(field));
+                }
+            }
+        }
+        assert!(names.len() >= 14, "{names:?}");
+        for name in names {
+            assert!(READ_FIELDS.contains(&name), "`{name}` isn't in READ_FIELDS");
+        }
     }
 
     #[test]

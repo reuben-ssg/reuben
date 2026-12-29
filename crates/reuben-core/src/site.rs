@@ -5048,7 +5048,7 @@ fn page_rules(
     let mut rules = base;
     let mut errors = Vec::new();
     for (layer, file) in layers {
-        let Some(table) = layer.get("a11y") else {
+        let Some(table) = layer.get(frontmatter::A11Y_KEY) else {
             continue;
         };
         match frontmatter::type_table::<PageA11y>(table, &[]) {
