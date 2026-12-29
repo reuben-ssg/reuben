@@ -594,3 +594,48 @@ fn each_numbered_page_is_checked_and_named_by_its_number() {
     let pages: Vec<Option<InstanceRef>> = shown.iter().map(|(_, page, _)| *page).collect();
     assert!(pages.is_sorted(), "{all:#?}");
 }
+
+#[test]
+fn each_term_page_is_checked_and_named_by_its_term() {
+    let tmp = site(&[
+        (
+            "reuben.toml",
+            "title = \"S\"\n[taxonomies.tags]\n[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n",
+        ),
+        (
+            "layouts/default.html",
+            "<!doctype html><html lang=\"en\"><head><title>{{ page.title }}</title></head><body><main>{{ content }}</main></body></html>\n",
+        ),
+        (
+            "layouts/tag.html",
+            "<!doctype html><html lang=\"en\"><head><title>{{ page.title }}</title></head><body><main><p>{{ page.title }}</p></main></body></html>\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [Rust, \"C++\"]\n---\n# A\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nterm\n",
+        ),
+    ]);
+    // The layout of every other page is clean, so the term layout's missing `<h1>` is the only finding, once on each term page.
+    let all = findings(&tmp);
+    let content = tmp.path().join("content");
+    let shown: Vec<(String, Option<InstanceRef>, Rule)> = all
+        .iter()
+        .map(|f| {
+            let rel = f.path.strip_prefix(&content).unwrap_or(&f.path);
+            (rel.to_string_lossy().replace('\\', "/"), f.item(), f.rule)
+        })
+        .collect();
+    let term = "tags/term.md".to_string();
+    assert_eq!(
+        shown,
+        [
+            (term.clone(), Some(InstanceRef::Item("cpp")), Rule::SingleH1),
+            (term, Some(InstanceRef::Item("rust")), Rule::SingleH1),
+        ],
+        "{all:#?}"
+    );
+}

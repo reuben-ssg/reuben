@@ -279,3 +279,53 @@ fn prev_address_warning_is_listed() {
     );
     assert_eq!(last_line(&out.stderr), "Found 1 warning");
 }
+
+/// Two posts tagged `Rust` and `Web` between them, with a page per tag and `extra` added to the config.
+fn term_site(extra: &str) -> TempDir {
+    site(&[
+        (
+            "reuben.toml",
+            &format!("title = \"S\"\n[taxonomies.tags]\n{extra}"),
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [Rust, Web]\n---\n# A\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ntags: [Rust]\n---\n# B\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\n# Tag\n",
+        ),
+    ])
+}
+
+#[test]
+fn build_and_check_count_term_pages() {
+    // Two posts and the term pages `rust` and `web`; the term file makes no page of its own.
+    let tmp = term_site("");
+    let out = check(&tmp).success().get_output().clone();
+    assert_eq!(last_line(&out.stderr), "No problems found in 4 pages");
+    reuben()
+        .args(["build", "--root"])
+        .arg(tmp.path())
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Built 4 pages"));
+}
+
+#[test]
+fn check_shows_a_slugs_entry_no_page_uses() {
+    let tmp = term_site("[taxonomies.tags.slugs]\nGolang = \"go\"\n");
+    let out = check(&tmp).success().get_output().clone();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "warning: reuben.toml: `taxonomies.tags.slugs.Golang` maps a term no page uses"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(last_line(&out.stderr), "Found 1 warning");
+}

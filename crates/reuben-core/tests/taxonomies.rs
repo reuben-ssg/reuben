@@ -2075,3 +2075,55 @@ fn a_call_that_only_reads_an_indexed_collection_item_works_on_a_constant_and_a_c
     let one = "i64|bool|i64|string|string";
     assert_eq!(line, format!("{one}|{one}|{one}|{one}|true|true"), "{rust}");
 }
+
+#[test]
+fn a_term_no_page_carries_any_more_leaves_no_page_and_no_redirect() {
+    let tmp = site_of(&[
+        (
+            "reuben.toml",
+            "title = \"S\"\nsitemap = true\nbase_url = \"https://x.dev/\"\n[taxonomies.tags]\n",
+        ),
+        ("content/blog/a.md", "---\ntitle: A\ntags: [Rust]\n---\na\n"),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\n---\n[r](/tags/rust/)\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, prev_address: /topics/:slug/, title: name}\n---\nterm\n",
+        ),
+    ]);
+    let broken = |report: &BuildReport| -> Vec<String> {
+        report
+            .findings
+            .iter()
+            .filter(|f| f.rule == reuben_a11y::Rule::LinkTarget)
+            .map(|f| f.message.clone())
+            .collect()
+    };
+    let report = build_with(&tmp, false, None).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert_eq!(broken(&report), Vec::<String>::new());
+    assert!(output(&tmp, "tags/rust/index.html").is_some());
+    // The only spelling becomes another term, built into the same output folder.
+    tmp.child("content/blog/a.md")
+        .write_str("---\ntitle: A\ntags: [rustlang]\n---\na\n")
+        .unwrap();
+    let report = build_with(&tmp, false, None).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert_eq!(term_dirs(&tmp), ["rustlang"]);
+    assert_eq!(output(&tmp, "tags/rust/index.html"), None);
+    let sitemap = output(&tmp, "sitemap.xml").unwrap();
+    assert!(
+        sitemap.contains("<loc>https://x.dev/tags/rustlang/</loc>"),
+        "{sitemap}"
+    );
+    assert!(!sitemap.contains("/tags/rust/"), "{sitemap}");
+    assert_eq!(
+        output(&tmp, "_redirects").unwrap(),
+        "/topics/rustlang/ /tags/rustlang/ 301\n"
+    );
+    assert_eq!(output(&tmp, "topics/rust/index.html"), None);
+    assert_eq!(
+        broken(&report),
+        ["links to `/tags/rust/`, which isn't built"]
+    );
+}

@@ -237,3 +237,51 @@ fn sitemap_lists_every_numbered_page_with_its_files_date() {
         assert!(entry.contains("<lastmod>2001-02-03</lastmod>"), "{xml}");
     }
 }
+
+#[test]
+fn sitemap_lists_every_term_page_with_its_term_files_date() {
+    let tmp = TempDir::new().unwrap();
+    tmp.child("reuben.toml")
+        .write_str("sitemap = true\nbase_url = \"https://x.dev/\"\n[taxonomies.tags]\n")
+        .unwrap();
+    tmp.child("content/blog/a.md")
+        .write_str(&page("A", "date: 2026-01-01\ntags: [Rust, Web]\n"))
+        .unwrap();
+    tmp.child("content/blog/d.md")
+        .write_str(&page("D", "date: 2026-01-01\ndraft: true\ntags: [Go]\n"))
+        .unwrap();
+    let term = tmp.child("content/tags/term.md");
+    term.write_str(&page(
+        "Tag",
+        "generate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n",
+    ))
+    .unwrap();
+    // 2001-02-03, so the term pages' date can only be their file's, not a carrier's.
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_201_600);
+    fs::File::options()
+        .write(true)
+        .open(term.path())
+        .unwrap()
+        .set_modified(then)
+        .unwrap();
+    Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: false,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap();
+    let xml = fs::read_to_string(tmp.path().join("dist/sitemap.xml")).unwrap();
+    let entries: Vec<&str> = xml.split("<url>").skip(1).collect();
+    // The post and a page per term in the build; `go`, which only a draft carries, has none.
+    assert_eq!(entries.len(), 3, "{xml}");
+    for url in ["https://x.dev/tags/rust/", "https://x.dev/tags/web/"] {
+        let entry = entries
+            .iter()
+            .find(|e| e.contains(&format!("<loc>{url}</loc>")))
+            .unwrap_or_else(|| panic!("no {url} in {xml}"));
+        assert!(entry.contains("<lastmod>2001-02-03</lastmod>"), "{xml}");
+    }
+    assert!(!xml.contains("term") && !xml.contains("/go/"), "{xml}");
+}

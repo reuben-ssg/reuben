@@ -936,3 +936,96 @@ fn a_link_on_a_numbered_page_to_its_own_id_is_checked_against_that_page() {
         report.findings
     );
 }
+
+// ----- term pages -----
+
+/// A site with a page per tag at `/tags/:slug/`, each with a `#more` id from its layout: `cpp` and `rust` from
+/// `blog/a.md`, and `go` from the draft `blog/d.md` alone, so `/tags/go/` is built only with `--drafts`.
+fn term_site(home: &str) -> TempDir {
+    site_of(&[
+        (
+            "reuben.toml",
+            "title = \"S\"\n[taxonomies.tags]\n[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [Rust, \"C++\"]\n---\na\n",
+        ),
+        (
+            "content/blog/d.md",
+            "---\ntitle: D\ndraft: true\ntags: [Go]\n---\nd\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nterm\n",
+        ),
+        (
+            "layouts/tag.html",
+            "<h1>{{ page.title }}</h1>{{ content }}<h2 id=\"more\">More</h2>",
+        ),
+        ("content/index.md", &page(home)),
+    ])
+}
+
+/// The link-target findings of a build of `tmp`, each as `<line>: <message>`, with line 0 for a finding found in the
+/// built page rather than the source.
+fn link_targets_with(tmp: &TempDir, drafts: bool) -> Vec<String> {
+    let report = Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    report
+        .findings
+        .iter()
+        .filter(|f| f.rule == Rule::LinkTarget)
+        .map(|f| {
+            let line = f.location.map_or(0, |at| at.line);
+            format!("{line}: {}", f.message)
+        })
+        .collect()
+}
+
+#[test]
+fn plain_links_to_a_term_page_resolve_and_check_its_own_anchors() {
+    let tmp = term_site(
+        "[r](/tags/rust/)\n\n[r](/tags/rust/#more)\n\n[c](/tags/cpp/#more)\n\n[no](/tags/rust/#nope)\n\n[gone](/tags/nope/)",
+    );
+    assert_eq!(
+        link_targets_with(&tmp, false),
+        [
+            "0: links to `/tags/nope/`, which isn't built",
+            "10: links to `#nope` on `tags/term.md` (item \"rust\"), which has no such id",
+        ]
+    );
+}
+
+#[test]
+fn a_link_to_a_term_page_only_drafts_build_is_a_draft_link() {
+    let tmp = term_site("[g](/tags/go/)\n\n[g](/tags/go/#more)");
+    assert_eq!(
+        link_targets_with(&tmp, false),
+        [
+            "0: links to `/tags/go/`, which isn't built",
+            "0: links to `/tags/go/#more`, which isn't built",
+        ]
+    );
+    assert_eq!(link_targets_with(&tmp, true), Vec::<String>::new());
+}
+
+#[test]
+fn a_source_link_to_a_term_file_says_it_has_no_page_of_its_own() {
+    let tmp = term_site("[t](@/tags/term.md)");
+    let failure = build(&tmp).unwrap_err();
+    let messages: Vec<String> = failure.errors.iter().map(|e| e.kind.to_string()).collect();
+    assert_eq!(
+        messages,
+        [
+            "links to `tags/term.md`, which makes pages but has no page of its own; link to the address of a page it makes, such as `/tags/cpp/`"
+        ],
+        "{messages:#?}"
+    );
+}

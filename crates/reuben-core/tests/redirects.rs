@@ -1529,3 +1529,64 @@ fn an_alias_that_is_page_1_in_another_case_warns_once() {
     );
     assert!(!tmp.path().join("dist/_redirects").exists());
 }
+
+// ----- term pages' redirects -----
+
+/// A page per tag at `/tags/:slug/`, previously at `/topics/:slug/`, for the tags `rust` and `web`, with `about`'s
+/// front matter as given.
+fn term_site(about: &str) -> TempDir {
+    site_of(&[
+        ("reuben.toml", "title = \"S\"\n[taxonomies.tags]\n"),
+        ("content/blog/a.md", &fm("tags: [Rust, Web]", "a")),
+        (
+            "content/tags/term.md",
+            &fm(
+                "generate: {from: taxonomies.tags, address: /tags/:slug/, prev_address: /topics/:slug/, title: name}",
+                "t",
+            ),
+        ),
+        ("content/about.md", &fm(about, "about")),
+    ])
+}
+
+#[test]
+fn generate_prev_address_redirects_each_term_page() {
+    let tmp = term_site("");
+    build_report(&tmp);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/topics/rust/ /tags/rust/ 301\n/topics/web/ /tags/web/ 301\n"
+    );
+    assert_eq!(
+        read(&tmp, "topics/rust/index.html"),
+        moved("Rust", "/tags/rust/", "/tags/rust/")
+    );
+    assert_eq!(
+        read(&tmp, "topics/web/index.html"),
+        moved("Web", "/tags/web/", "/tags/web/")
+    );
+}
+
+#[test]
+fn an_alias_of_a_term_pages_address_is_the_clash_error_naming_its_term() {
+    let tmp = term_site("aliases: [/tags/rust/]");
+    let errors = build(&tmp).unwrap_err();
+    let shown: Vec<String> = errors
+        .iter()
+        .map(|e| {
+            let path = e.path.strip_prefix(tmp.path()).unwrap().display();
+            let kind = e
+                .kind
+                .to_string()
+                .replace(&*tmp.path().to_string_lossy(), "");
+            format!("{path}: {kind}")
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "content/about.md: redirects from `/tags/rust/`, but /content/tags/term.md (item \"rust\") builds to that file or to a folder clashing with it"
+        ],
+        "{errors:#?}"
+    );
+}
