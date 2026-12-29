@@ -67,7 +67,7 @@ A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a b
 `error::ErrorKind` gains a `Taxonomy` variant (breaking for exhaustive matches).
 `frontmatter::parse`, `parse_all`, `from_value` and `from_value_all` no longer put a `terms` field in `FrontMatter::extra` (breaking).
 `frontmatter::Source` gains `Taxonomy`, and `site::InstanceItem` gains `Term`, so exhaustive matches no longer compile (breaking).
-`mv::MoveProblem` gains `LostTermPage`, a `generate` file over a taxonomy that would no longer make the pages at `prev` of the `terms` no page would carry after the move (breaking for exhaustive matches).
+`mv::MoveProblem` gains `LostTermPage`, a `generate` file over a taxonomy that would no longer make the pages at `prev` of the `terms`, by name, that no page would carry after the move (breaking for exhaustive matches).
 `collections::build` takes `drafts`, the build's drafts mode, which decides the term URLs in each item's `terms` (breaking).
 `page::SiteScopes` gains `taxonomies`, a `script::PageTaxonomies`, so struct literals no longer compile (breaking).
 

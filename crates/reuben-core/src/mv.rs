@@ -272,7 +272,8 @@ pub enum MoveProblem {
     )]
     LostPage { file: PathBuf, prev: Vec<String> },
     /// A `generate` file over a taxonomy would no longer make the page of each of `terms`, at `prev` in the same
-    /// order, as no page would carry the term after the move.
+    /// order, as no page would carry the term after the move. Each term is its name, as its pages write it, not its
+    /// slug.
     #[error(
         "`{}` would no longer make its {} at {} after the move, as no page would carry the `{taxonomy}` {} {}; keep a \
          page that carries {}, or redirect {} in `static/_redirects`",
@@ -3288,16 +3289,9 @@ fn moved_site_errors(
     let mut made_errors = Vec::new();
     if made_now {
         // A page's terms follow its place, as a page directly under `content/` carries none, and so may its fields,
-        // from a `_dir.toml` there.
-        let over_terms = |p: &Page| {
-            let generated = p.generator.as_deref().map(|g| &g.from);
-            let paginated = p.paginate.as_deref().map(|s| &s.from);
-            generated
-                .into_iter()
-                .chain(paginated)
-                .any(|from| matches!(from, crate::frontmatter::Source::Taxonomy(_)))
-        };
-        if !after.config.taxonomies.is_empty() && after.pages.iter().any(over_terms) {
+        // from a `_dir.toml` there. Gathered again whenever the site declares a taxonomy, even with no file over one,
+        // as the loaded terms point at the pages as the load made them, which the pages here no longer are.
+        if !after.config.taxonomies.is_empty() {
             let (taxonomies, errors) =
                 crate::taxonomy::gather(root, &after.pages, &[], &after.config);
             after.taxonomies = taxonomies;
@@ -3361,7 +3355,8 @@ fn moved_site_errors(
         }
         out
     };
-    // The current site's errors, with each moved path written as it will be, so one it has already isn't new.
+    // The current site's errors, with each moved path written as it will be, so one it has already isn't new; its
+    // taxonomy errors among them, as gathering the moved site's terms finds them again.
     let mut renamed_paths: Vec<(String, String)> = renames
         .iter()
         .map(|(f, d)| {
@@ -3384,7 +3379,7 @@ fn moved_site_errors(
         .chain(
             site.load_errors
                 .iter()
-                .filter(|e| made_pages_error(site, e)),
+                .filter(|e| made_pages_error(site, e) || matches!(e.kind, ErrorKind::Taxonomy(_))),
         )
         .map(as_after)
         .collect();
@@ -3536,6 +3531,16 @@ fn derived_after(
             };
             if let (Some((taxonomy, slug)), false) = (term, explained) {
                 // A term with no page left to carry it is gone, so its page can't be kept by moving files by hand.
+                // It is named as its pages write it.
+                let name = site
+                    .taxonomies
+                    .terms(taxonomy)
+                    .ok()
+                    .and_then(|terms| {
+                        let i = terms.binary_search_by(|t| t.slug.as_str().cmp(slug)).ok()?;
+                        Some(terms[i].name.clone())
+                    })
+                    .unwrap_or_else(|| slug.to_string());
                 let listed = out.iter_mut().find_map(|p| match p {
                     MoveProblem::LostTermPage {
                         file: f,
@@ -3547,13 +3552,13 @@ fn derived_after(
                 });
                 match listed {
                     Some((terms, prev)) => {
-                        terms.push(slug.to_string());
+                        terms.push(name);
                         prev.push(page.route.url.clone());
                     }
                     None => out.push(MoveProblem::LostTermPage {
                         file: file.to_path_buf(),
                         taxonomy: taxonomy.to_string(),
-                        terms: vec![slug.to_string()],
+                        terms: vec![name],
                         prev: vec![page.route.url.clone()],
                     }),
                 }

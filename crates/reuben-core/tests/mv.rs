@@ -3815,3 +3815,119 @@ fn a_bad_taxonomy_field_a_move_gives_a_page_is_reported() {
         "{shown:?}"
     );
 }
+
+const TERM_FILE: &str =
+    "---\ntitle: Tag\ngenerate:\n  from: taxonomies.tags\n  address: /tags/:slug/\n---\ntag\n";
+
+/// A `generate` file over data that sorts before a page carrying terms makes pages ahead of it, which the moved site's
+/// terms must not count when they point at its pages.
+#[test]
+fn a_data_generator_ahead_of_a_term_carrier_is_checked() {
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        (
+            "content/a/gen.md",
+            "---\ntitle: G\ngenerate: { from: data.things, address: /things/:slug/, slug: slug }\n---\nhi\n",
+        ),
+        (
+            "data/things.json",
+            r#"[{"slug":"one"},{"slug":"two"},{"slug":"three"}]"#,
+        ),
+        ("content/z/z.md", &page("tags: [t]")),
+        ("content/z/y.md", &page("")),
+    ]);
+    clean_plan(&root, "content/z/y.md", "content/z/y2.md");
+    // And with a term page too, made after the data generator's pages.
+    std::fs::create_dir_all(root.join("content/tags")).unwrap();
+    std::fs::write(root.join("content/tags/term.md"), TERM_FILE).unwrap();
+    let plan = clean_plan(&root, "content/z/y.md", "content/z/y2.md");
+    assert_eq!(plan.renames.len(), 1, "{:?}", plan.renames);
+}
+
+/// A site that already has load errors is checked after the move too, and refused only for those errors.
+#[test]
+fn a_site_with_load_errors_and_terms_is_refused_for_its_errors() {
+    for term_file in [None, Some(TERM_FILE)] {
+        let mut files = vec![
+            ("reuben.toml", "[taxonomies.tags]\n"),
+            ("content/index.md", "---\ntitle: Home\n---\nhi\n"),
+            (
+                "content/a/gen.md",
+                "---\ntitle: G\ngenerate: { from: data.things, address: /things/:slug/, slug: slug }\n---\nhi\n",
+            ),
+            ("data/things.json", r#"[{"slug":"one"},{"slug":"two"}]"#),
+            (
+                "content/blog/a.md",
+                "---\ntitle: A\ntags: [Rust, Web]\n---\nA\n",
+            ),
+            ("content/blog/c.md", "---\ntitle: C\ntags: [Only]\n---\nC\n"),
+            ("content/blog/e.md", "---\nx: 1\n---\nE\n"),
+            ("content/blog/bad.md", "---\ntitle: [\n---\nx\n"),
+        ];
+        files.extend(term_file.map(|t| ("content/tags/term.md", t)));
+        let (_outer, root) = site_in(&files);
+        let site = Site::load(&root).unwrap();
+        assert!(!site.load_errors.is_empty());
+        let plan = plan(&site, &request("content/blog/a.md", "content/blog/a2.md"));
+        let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+        assert!(
+            names(&plan.problems).iter().all(|n| n == "LoadError"),
+            "{term_file:?}: {shown:?}"
+        );
+    }
+}
+
+/// A taxonomy error the site has already isn't one the move makes, however the moved site's terms are gathered.
+#[test]
+fn a_taxonomy_error_the_site_has_already_isnt_new() {
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &page("tags: [x]")),
+        ("content/blog/b.md", &page("")),
+        ("content/blog/e.md", &page("tags: Bad")),
+        ("content/notes/_dir.toml", "tags = \"Web\"\n"),
+        ("content/notes/n.md", &page("")),
+        ("content/tags/term.md", TERM_FILE),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert_eq!(site.load_errors.len(), 2, "{:?}", site.load_errors);
+    let plan = plan(&site, &request("content/blog/b.md", "content/blog/b2.md"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(
+        names(&plan.problems),
+        ["LoadError", "LoadError"],
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().all(|s| !s.contains("after the move")),
+        "{shown:?}"
+    );
+}
+
+/// A lost term is named as its pages write it, not by its slug.
+#[test]
+fn a_lost_term_is_named_as_written() {
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &page("tags: [C++, Only, kept]")),
+        ("content/blog/b.md", &page("tags: [kept]")),
+        ("content/tags/term.md", TERM_FILE),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert!(site.load_errors.is_empty(), "{:?}", site.load_errors);
+    let plan = plan(&site, &request("content/blog/a.md", "content/a.md"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["LostTermPage"], "{shown:?}");
+    assert!(
+        shown[0].contains("the `tags` terms \"C++\" and \"Only\";"),
+        "{shown:?}"
+    );
+    let MoveProblem::LostTermPage { terms, prev, .. } = &plan.problems[0] else {
+        unreachable!();
+    };
+    assert_eq!(terms, &["C++", "Only"]);
+    assert_eq!(prev, &["/tags/c/", "/tags/only/"]);
+}
