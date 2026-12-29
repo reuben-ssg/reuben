@@ -2181,3 +2181,33 @@ fn a_dir_tomls_taxonomy_fields_are_checked_with_no_page_under_it() {
         );
     }
 }
+
+/// A `_dir.toml` with no page under it is checked for errors only: it uses no `slugs` entry and writes no spelling,
+/// whether it loads or not, so the warnings are the pages' alone.
+#[test]
+fn a_pageless_dir_toml_uses_no_slugs_entry_and_writes_no_spelling() {
+    for broken in ["", "terms = 1\n"] {
+        let tmp = site_of(&[
+            (
+                "reuben.toml",
+                "[taxonomies.tags.slugs]\n\"Golang\" = \"go\"\n",
+            ),
+            ("content/blog/a.md", "---\ntitle: A\ntags: [Rust]\n---\na\n"),
+            (
+                "content/notes/_dir.toml",
+                &format!("{broken}tags = [\"Golang\", \"rust\"]\n"),
+            ),
+        ]);
+        let want =
+            ["reuben.toml: `taxonomies.tags.slugs.Golang` maps a term no page uses".to_string()];
+        if broken.is_empty() {
+            for drafts in [false, true] {
+                assert_eq!(warnings(&tmp, drafts), want, "{broken:?}");
+            }
+        } else {
+            let failure = build(&tmp).expect_err("the `_dir.toml` is broken");
+            let warned: Vec<&str> = failure.warnings.iter().map(String::as_str).collect();
+            assert_eq!(warned, want, "{broken:?}");
+        }
+    }
+}

@@ -505,6 +505,9 @@ pub(crate) struct FailedField {
     pub value: Value,
     /// The page, or the `_dir.toml` that sets the field.
     pub set_by: PathBuf,
+    /// A page has the field, so a `slugs` entry it writes counts as used. A `_dir.toml`'s own field, checked on it
+    /// directly, is no page's and is checked for errors alone.
+    pub page: bool,
 }
 
 /// Each problem with a taxonomy field, reported on the file that sets it, each once however many pages inherit it.
@@ -659,13 +662,14 @@ pub(crate) fn gather(
             }
         }
         for field in failed.iter().filter(|f| f.name == *name) {
+            let mut unused = BTreeSet::new();
             check_field(
                 name,
                 &taxonomy.slugs,
                 &field.value,
                 &field.set_by,
                 &mut problems,
-                &mut mapped,
+                if field.page { &mut mapped } else { &mut unused },
             );
         }
         let terms: Vec<Term> = terms

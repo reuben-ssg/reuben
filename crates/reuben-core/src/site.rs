@@ -1095,6 +1095,7 @@ impl Site {
                         name: name.clone(),
                         value: value.get(name)?.clone(),
                         set_by: file.to_path_buf(),
+                        page: false,
                     })
                 }));
             }
@@ -4010,6 +4011,7 @@ fn taxonomy_fields(
                 name: name.clone(),
                 value,
                 set_by: set_by.to_path_buf(),
+                page: true,
             })
         })
         .collect()
