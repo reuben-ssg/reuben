@@ -880,9 +880,32 @@ pub struct Built {
     items: HashMap<PathBuf, (u128, Map)>,
     /// Each collection, by key, with the print of its definition and its items.
     collections: HashMap<String, (u128, Dynamic)>,
-    /// The terms of the taxonomies whose terms are read, as a session's render built them, with the print of what
-    /// they were built from, as [`crate::taxonomy::Taxonomies::print`] gives it.
-    pub(crate) taxonomies: Option<(u128, Map)>,
+    /// The print of each item, by source, that only [`Built::taxonomies`] holds, its terms having taken it.
+    in_terms: HashMap<PathBuf, u128>,
+    /// The terms of the taxonomies whose terms are read, as a session's last render built them.
+    pub(crate) taxonomies: Option<KeptTerms>,
+}
+
+/// The terms a session's render built, kept for the next render to take whole while what they are made from is as
+/// it was, or else to take its carriers' items from.
+pub(crate) struct KeptTerms {
+    /// The print of what the terms were made from, as [`crate::taxonomy::Taxonomies::print`] gives it.
+    pub print: u128,
+    pub terms: Map,
+    /// Every carrier's item once, which the terms list by position.
+    pub items: Arc<Array>,
+    /// Each item's position in `items`, by source.
+    pub at: HashMap<PathBuf, u32>,
+}
+
+impl KeptTerms {
+    /// The items and their positions, taken from the terms, which are dropped: the items are moved out of an array
+    /// nothing else holds rather than copied.
+    pub(crate) fn into_items(self) -> (Array, HashMap<PathBuf, u32>) {
+        drop(self.terms);
+        let items = Arc::try_unwrap(self.items).unwrap_or_else(|shared| shared.as_ref().clone());
+        (items, self.at)
+    }
 }
 
 impl Built {
@@ -893,12 +916,22 @@ impl Built {
 
     /// The print of what the item for the page at `source` was built from, `None` when it has none.
     pub(crate) fn print(&self, source: &Path) -> Option<u128> {
-        self.items.get(source).map(|(print, _)| *print)
+        self.items
+            .get(source)
+            .map(|(print, _)| *print)
+            .or_else(|| self.in_terms.get(source).copied())
     }
 
-    /// The item built for the page at `source`, taken out, when nothing else will read it.
+    /// The item built for the page at `source`, taken out for the terms to hold, when nothing else will read it.
     pub(crate) fn take(&mut self, source: &Path) -> Option<Map> {
-        self.items.remove(source).map(|(_, map)| map)
+        let (print, map) = self.items.remove(source)?;
+        self.in_terms.insert(source.to_path_buf(), print);
+        Some(map)
+    }
+
+    /// Whether the item for the page at `source` is one that only the last render's terms hold.
+    pub(crate) fn in_terms(&self, source: &Path) -> bool {
+        self.in_terms.contains_key(source)
     }
 }
 
@@ -971,8 +1004,14 @@ pub(crate) fn build_reusing<'p>(
     // A page in several collections is one item in each, built once.
     let mut items: HashMap<&'p Path, (u128, Option<Map>)> = HashMap::new();
     let mut seen: HashMap<&str, &Def> = HashMap::new();
+    // Where the last render's terms hold each item they took. A page that isn't a member of a read collection leaves
+    // its item there while its print is unchanged, for this render's terms to take.
+    let prev_at = prev.taxonomies.as_ref().map(|t| &t.at);
+    let mut in_terms: HashMap<&'p Path, u128> = HashMap::new();
     let mut make = |page: &'p Page,
+                    member: bool,
                     items: &mut HashMap<&'p Path, (u128, Option<Map>)>,
+                    in_terms: &mut HashMap<&'p Path, u128>,
                     errors: &mut Vec<Error>| {
         items.entry(page.source.as_path()).or_insert_with(|| {
             let early = if pre_block {
@@ -985,6 +1024,13 @@ pub(crate) fn build_reusing<'p>(
                 && kept == print
             {
                 return (print, Some(map));
+            }
+            if !member
+                && prev.in_terms.get(&page.source) == Some(&print)
+                && prev_at.is_some_and(|at| at.contains_key(&page.source))
+            {
+                in_terms.insert(page.source.as_path(), print);
+                return (print, None);
             }
             #[cfg(test)]
             ITEMS_BUILT.lock().unwrap().push(page.source.clone());
@@ -1013,7 +1059,7 @@ pub(crate) fn build_reusing<'p>(
             continue;
         }
         for page in &group {
-            make(page, &mut items, &mut errors);
+            make(page, true, &mut items, &mut in_terms, &mut errors);
         }
         let rows: Vec<(&Path, u128, Option<&Map>)> = group
             .iter()
@@ -1058,7 +1104,7 @@ pub(crate) fn build_reusing<'p>(
     }
     // A term lists the pages that carry it as a collection lists its members, whether or not they are in one.
     for page in pages.iter().filter(|p| read.carried(p)) {
-        make(page, &mut items, &mut errors);
+        make(page, false, &mut items, &mut in_terms, &mut errors);
     }
     let mut checked = std::collections::HashSet::new();
     for page in skipped {
@@ -1070,6 +1116,11 @@ pub(crate) fn build_reusing<'p>(
         .into_iter()
         .filter_map(|(source, (print, item))| Some((source.to_path_buf(), (print, item?))))
         .collect();
+    next.in_terms = in_terms
+        .into_iter()
+        .map(|(source, print)| (source.to_path_buf(), print))
+        .collect();
+    next.taxonomies = prev.taxonomies.take();
     (out, errors, next)
 }
 

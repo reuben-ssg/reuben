@@ -3741,3 +3741,57 @@ fn a_file_that_starts_listing_a_second_taxonomy_lists_its_terms_as_a_clean_build
         assert!(cats.contains("p:[&quot;A&quot;]"), "{cats}");
     }
 }
+
+#[test]
+fn a_dir_toml_edit_that_changes_its_carriers_items_renders_their_term_pages_as_a_clean_build_does()
+{
+    for drafts in [false, true] {
+        let mut files = summaries_site();
+        files.retain(|(path, _)| *path != "layouts/tag.html");
+        files.extend([
+            ("content/blog/_dir.toml", "[params]\nby = \"Ann\"\n"),
+            (
+                "layouts/tag.html",
+                "<h1>{{ page.title }}</h1>{{ item.pages.map(|p| p.title + \"=\" + p.params.by) }}",
+            ),
+        ]);
+        let mut h = Harness::with(&files, drafts);
+        // Every post's item changes, but no post shows `params`: the posts, and the pages for `x` and `y`. The term
+        // file isn't under `content/blog/`.
+        h.edit("content/blog/_dir.toml", "Ann", "Bea");
+        renders(&mut h, 4, 5);
+        let y = h.built("tags/y/index.html").unwrap();
+        assert!(y.contains("A=Bea") && y.contains("B=Bea"), "{y}");
+        assert!(!y.contains("Ann"), "{y}");
+    }
+}
+
+#[test]
+fn carriers_edited_in_turn_show_on_their_term_pages_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut files = summaries_site();
+        files.retain(|(path, _)| *path != "layouts/tag.html");
+        files.push((
+            "layouts/tag.html",
+            "<h1>{{ page.title }}</h1>{{ item.pages.map(|p| p.title + \"=\" + p.summary) }}",
+        ));
+        let mut h = Harness::with(&files, drafts);
+        // Each title edit changes the terms, which keep the items of the posts left as they were: `b.md` and the page
+        // for `y`, then `a.md` and the pages for `x` and `y`, after an edit that leaves every term as it was.
+        h.edit("content/blog/b.md", "title: B", "title: Bee");
+        renders(&mut h, 2, 2);
+        h.edit("content/blog/b.md", "Rest of B.", "Rest of B, edited.");
+        renders(&mut h, 1, 1);
+        h.edit("content/blog/a.md", "title: A", "title: Ay");
+        renders(&mut h, 3, 3);
+        let y = h.built("tags/y/index.html").unwrap();
+        assert!(
+            y.contains("Ay=First of A.") && y.contains("Bee=First of B."),
+            "{y}"
+        );
+        h.edit("content/blog/c.md", "title: C", "title: Sea");
+        renders(&mut h, 0, 2);
+        h.edit("content/blog/b.md", "title: Bee", "title: B");
+        renders(&mut h, 2, 2);
+    }
+}

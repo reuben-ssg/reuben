@@ -425,7 +425,8 @@ impl Taxonomies {
     /// The print of everything [`Taxonomies::build`] reads to make the terms of the taxonomies in `read`, given
     /// `print`, the print of what each carrier's item is made from by source, `None` for a page with no item: each
     /// taxonomy's name and `sort`, and each term in the build with its name, slug, URL, and its carriers' sources and
-    /// item prints in page order. Equal prints make equal terms.
+    /// item prints in page order. Equal prints make equal terms as far as an item's print covers everything the item
+    /// holds, as [`crate::collections::build_reusing`] trusts it to.
     pub(crate) fn print(
         &self,
         pages: &[Page],
@@ -489,11 +490,24 @@ impl Taxonomies {
     pub(crate) fn build(
         &self,
         pages: &[Page],
-        mut item: impl FnMut(&Page) -> Option<Map>,
+        item: impl FnMut(&Page) -> Option<Map>,
         read: &BTreeSet<String>,
         config: &Config,
         drafts: bool,
     ) -> Map {
+        self.build_sharing(pages, item, read, config, drafts).0
+    }
+
+    /// [`Taxonomies::build`], with the array of every carrier's item once that the terms list, and each item's
+    /// position in it by source.
+    pub(crate) fn build_sharing<'p>(
+        &self,
+        pages: &'p [Page],
+        mut item: impl FnMut(&Page) -> Option<Map>,
+        read: &BTreeSet<String>,
+        config: &Config,
+        drafts: bool,
+    ) -> (Map, Arc<Array>, HashMap<&'p Path, u32>) {
         let mut out = Map::new();
         // Every carrier's item once, which every term it carries lists by its position here.
         let mut shared = Array::new();
@@ -559,7 +573,11 @@ impl Taxonomies {
                 .collect();
             out.insert(name.as_str().into(), terms.into());
         }
-        out
+        let at = position
+            .into_iter()
+            .filter_map(|(source, at)| Some((source, at?)))
+            .collect();
+        (out, shared, at)
     }
 }
 

@@ -1459,8 +1459,8 @@ impl Site {
         errors.append(&mut collision_errors);
         let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
-        let (collections, mut items, prev_terms) = if self.items_read.any() {
-            let mut prev: collections::Built = session
+        let (collections, mut items) = if self.items_read.any() {
+            let prev = session
                 .and_then(|s| {
                     s.collections
                         .lock()
@@ -1468,7 +1468,6 @@ impl Site {
                         .take()
                 })
                 .unwrap_or_default();
-            let prev_terms = prev.taxonomies.take();
             let (collections, mut collection_errors, built) = collections::build_reusing(
                 &pages,
                 &self.collections,
@@ -1478,11 +1477,12 @@ impl Site {
                 opts.drafts,
             );
             errors.append(&mut collection_errors);
-            (collections, built, prev_terms)
+            (collections, built)
         } else {
             errors.extend(collections::check(&pages, &self.collections));
-            (rhai::Map::new(), collections::Built::default(), None)
+            (rhai::Map::new(), collections::Built::default())
         };
+        let prev_terms = items.taxonomies.take();
         // A session keeps its terms for the next render, which takes them whole when everything they are made from is
         // as it was, as after an edit to a page's body that leaves its item as it was.
         let terms_print = session
@@ -1496,24 +1496,56 @@ impl Site {
                     opts.drafts,
                 )
             });
-        let taxonomies = match (prev_terms, terms_print) {
-            (Some((prev, terms)), Some(print)) if prev == print => terms,
-            // A carrier's item is read again only as a member of a collection whose items are read, or by the next
-            // render of a session, so the terms take the others rather than copy them.
-            _ => self.taxonomies.build(
-                &self.pages,
-                |page| {
-                    if session.is_some() || self.items_read.reads_member(page) {
-                        items.item(&page.source).cloned()
-                    } else {
-                        items.take(&page.source)
+        let (fresh, kept_terms) = match (prev_terms, terms_print) {
+            (Some(prev), Some(print)) if prev.print == print => (rhai::Map::new(), Some(prev)),
+            (prev, print) => {
+                // A carrier's item is read again only as a member of a collection whose items are read, so the terms
+                // take the others: from this render's items, or from the last render's terms when unchanged there.
+                let mut prev = prev.map(collections::KeptTerms::into_items);
+                let (terms, shared, at) = self.taxonomies.build_sharing(
+                    &self.pages,
+                    |page| {
+                        if self.items_read.reads_member(page) {
+                            return items.item(&page.source).cloned();
+                        }
+                        if let Some(map) = items.take(&page.source) {
+                            return Some(map);
+                        }
+                        if !items.in_terms(&page.source) {
+                            return None;
+                        }
+                        // The last render's items take only an item those terms hold.
+                        let found = prev.as_mut().and_then(|(list, at)| {
+                            let at = *at.get(&page.source)? as usize;
+                            std::mem::take(list.get_mut(at)?).try_cast::<rhai::Map>()
+                        });
+                        debug_assert!(found.is_some(), "the last render's terms hold the item");
+                        found
+                    },
+                    &self.items_read.taxonomies,
+                    &self.config,
+                    opts.drafts,
+                );
+                drop(prev);
+                match print {
+                    Some(print) => {
+                        let at = at
+                            .into_iter()
+                            .map(|(source, at)| (source.to_path_buf(), at))
+                            .collect();
+                        let kept_terms = collections::KeptTerms {
+                            print,
+                            terms,
+                            items: shared,
+                            at,
+                        };
+                        (rhai::Map::new(), Some(kept_terms))
                     }
-                },
-                &self.items_read.taxonomies,
-                &self.config,
-                opts.drafts,
-            ),
+                    None => (terms, None),
+                }
+            }
         };
+        let taxonomies = kept_terms.as_ref().map_or(&fresh, |k| &k.terms);
 
         let index = session
             .and_then(|s| s.index.clone())
@@ -1527,7 +1559,7 @@ impl Site {
             site: &self.site_map,
             data: crate::script::PageData::new(&self.data.value),
             collections: &collections,
-            taxonomies: crate::script::PageTaxonomies::new(&taxonomies),
+            taxonomies: crate::script::PageTaxonomies::new(taxonomies),
             pages: &index,
             items: &items,
             drafts: opts.drafts,
@@ -1583,7 +1615,7 @@ impl Site {
         // now, with the collections built. Worked out only for a page that is waiting for it or that renders.
         let lists = page::Lists {
             collections: &collections,
-            taxonomies: &taxonomies,
+            taxonomies,
         };
         let pager_hash = |p: &Page| page::pager_hash(p, lists, opts.drafts);
         // A page skipped for a broken module counts as failed with nothing to add, so a templated partial still imports
@@ -2340,7 +2372,7 @@ impl Site {
         if let Some(session) = session
             && self.items_read.any()
         {
-            items.taxonomies = terms_print.map(|print| (print, taxonomies));
+            items.taxonomies = kept_terms;
             *session
                 .collections
                 .lock()
