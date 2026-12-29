@@ -651,6 +651,33 @@ mod tests {
             rhai::Array::from([1_i64.into(), "x".into()]).into(),
             Map::from_iter([("k".into(), 1_i64.into())]).into(),
         ];
+        // Collections: equal contents in separate `Arc`s, and one differing in an item or in the tree.
+        let item =
+            |title: &str| Dynamic::from_map(Map::from_iter([("title".into(), title.into())]));
+        let tree = |key: &str| Map::from_iter([(key.into(), 1_i64.into())]);
+        let collection = |titles: &[&str], key: &str| {
+            Dynamic::from(Collection::new(
+                titles.iter().map(|t| item(t)).collect(),
+                tree(key),
+            ))
+        };
+        let cases: Vec<Dynamic> = cases
+            .into_iter()
+            .chain([
+                collection(&["A", "B"], "blog"),
+                collection(&["A", "B"], "blog"),
+                collection(&["A", "C"], "blog"),
+                collection(&["A", "B"], "news"),
+                collection(&[], "blog"),
+                rhai::Array::from([item("A"), item("B")]).into(),
+            ])
+            .collect();
+        let at = cases.len() - 6;
+        assert!(value_hash(&cases[at]).is_some());
+        assert_eq!(value_hash(&cases[at]), value_hash(&cases[at + 1]));
+        for other in &cases[at + 2..] {
+            assert_ne!(value_hash(&cases[at]), value_hash(other), "{other:?}");
+        }
         for a in &cases {
             for b in &cases {
                 assert_eq!(same(a, b), value_hash(a) == value_hash(b), "{a:?} vs {b:?}");

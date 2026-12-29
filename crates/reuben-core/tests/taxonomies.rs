@@ -1736,10 +1736,13 @@ fn taxonomies_its_terms_and_a_term_pages_item_are_read_only_with_the_copy_first_
     );
 }
 
+/// Rhai copies a value on `let` and a collection has nothing that changes it, so this passes today by construction;
+/// it guards against a regression that made the items, or the array `.pages` gives, Rhai shared values, which a
+/// copy would still point into.
 #[test]
 fn a_copy_of_taxonomies_or_an_item_changes_on_that_page_alone() {
     let tmp = listing();
-    let change = "{{ let t = taxonomies.tags; t.sort(|a, b| b.count - a.count); t[0].name = \"X\"; t.push(1); let all = taxonomies; all.tags.clear(); `changed=${t[0].slug}:${t.len()}` }}";
+    let change = "{{ let t = taxonomies.tags; t.sort(|a, b| b.count - a.count); t[0].name = \"X\"; let p = t[0].pages.pages; p[0].title = \"Z\"; p.clear(); t.push(1); let all = taxonomies; all.tags.clear(); `changed=${t[0].slug}:${t.len()}` }}";
     for page in ["content/blog/a.md", "content/guide/one.md"] {
         let text = std::fs::read_to_string(tmp.path().join(page)).unwrap();
         tmp.child(page)
@@ -1808,11 +1811,11 @@ fn a_closure_reading_taxonomies_inside_a_method_on_it_renders_on_many_threads() 
 fn an_include_sees_taxonomies_only_when_passed_and_a_where_never() {
     let tmp = listing();
     tmp.child("includes/peek.rhai")
-        .write_str("include.names.len()\n")
+        .write_str("include.t.tags.len()\n")
         .unwrap();
     tmp.child("content/index.md")
         .write_str(
-            "---\ntitle: Home\n---\npassed={{ include(\"peek.rhai\", #{ names: taxonomies.tags.map(|t| t.name) }) }}\n",
+            "---\ntitle: Home\n---\npassed={{ include(\"peek.rhai\", #{ t: taxonomies }) }}\n",
         )
         .unwrap();
     built_with(&tmp, false);
@@ -1901,4 +1904,91 @@ fn a_draft_term_file_gives_no_url_without_drafts_but_counts_and_lists_its_pages(
         home.contains("terms=cpp=/tags/cpp/:1:1;go=/tags/go/:1:1;guide=/tags/guide/:1:1;rust=/tags/rust/:3:3;web=/tags/web/:1:1;</p>"),
         "{home}"
     );
+}
+
+#[test]
+fn a_write_into_a_collection_or_a_terms_pages_is_an_error_naming_the_copy() {
+    for (n, write) in [
+        "item.pages[0].title = \"Z\";",
+        "let t = item; t.pages[0].title = \"Z\";",
+        "let c = collections.blog; c[0].title = \"Z\";",
+        "let c = collections.blog; c.pages = [];",
+        "collections.blog[0].title = \"Z\";",
+        "collections.blog.pages = [];",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let tmp = listing();
+        with_blog(&tmp);
+        tmp.child("layouts/tag.html")
+            .write_str(&format!("{{{{ {write} \"\" }}}}\n"))
+            .unwrap();
+        let failure = build_with(&tmp, false, Some(1)).expect_err(write);
+        let messages: Vec<String> = failure.errors.iter().map(|e| e.to_string()).collect();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("a collection's pages are read-only")
+                    && m.contains("let p = collections.blog.pages;")),
+            "{n}: {messages:#?}"
+        );
+    }
+    // The copy the error names can be changed.
+    let tmp = listing();
+    with_blog(&tmp);
+    tmp.child("layouts/tag.html")
+        .write_str("{{ let p = item.pages.pages; p[0].title = \"Z\"; `first=${p[0].title}` }}\n")
+        .unwrap();
+    build_with(&tmp, false, Some(1)).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    assert!(
+        output(&tmp, "tags/rust/index.html")
+            .unwrap()
+            .contains("first=Z")
+    );
+}
+
+/// Declares the collection `blog` on `tmp`.
+fn with_blog(tmp: &TempDir) {
+    let config = std::fs::read_to_string(tmp.path().join("reuben.toml")).unwrap();
+    tmp.child("reuben.toml")
+        .write_str(&format!("{config}[collections.blog]\n"))
+        .unwrap();
+}
+
+#[test]
+fn an_include_gets_a_term_an_item_or_a_collection_with_its_pages_as_a_list() {
+    let tmp = listing();
+    with_blog(&tmp);
+    tmp.child("includes/titles.rhai")
+        .write_str("let titles = \"\";\nfor p in include.pages { titles += p.title; }\n`${type_of(include.pages)}:${titles}`\n")
+        .unwrap();
+    tmp.child("layouts/tag.html")
+        .write_str("item={{ include(\"titles.rhai\", #{ pages: item.pages }) }} whole={{ include(\"titles.rhai\", item) }}\n")
+        .unwrap();
+    tmp.child("content/index.md")
+        .write_str("---\ntitle: Home\n---\nterm={{ include(\"titles.rhai\", taxonomies.tags[2]) }}\n\nblog={{ include(\"titles.rhai\", #{ pages: collections.blog }) }}\n\nmembers={{ include(\"titles.rhai\", #{ pages: collections.blog.pages }) }}\n")
+        .unwrap();
+    build_with(&tmp, false, Some(1)).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+    let rust = output(&tmp, "tags/rust/index.html").unwrap();
+    assert!(rust.contains("item=<p>array:AB</p>"), "{rust}");
+    assert!(rust.contains("whole=<p>array:AB</p>"), "{rust}");
+    let home = output(&tmp, "index.html").unwrap();
+    assert!(home.contains("term=<p>array:AB</p>"), "{home}");
+    let blog = home
+        .split("blog=")
+        .nth(1)
+        .unwrap()
+        .split("</p>")
+        .next()
+        .unwrap();
+    let members = home
+        .split("members=")
+        .nth(1)
+        .unwrap()
+        .split("</p>")
+        .next()
+        .unwrap();
+    assert!(blog.starts_with("<p>array:"), "{home}");
+    assert_eq!(blog, members, "{home}");
 }

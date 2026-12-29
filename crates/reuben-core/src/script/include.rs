@@ -13,6 +13,7 @@ use std::thread::ThreadId;
 
 use rhai::{AST, Dynamic, Engine, EvalAltResult, Map, NativeCallContext, Position, Scope};
 
+use super::collection::Collection;
 use super::helpers::{fragment_config, render_fragment_with_headings};
 use super::include_args::IncludeArgs;
 use super::lookup::{self, Kind, Roots};
@@ -1164,13 +1165,17 @@ fn failure_of(err: EvalAltResult, code: &str, at: impl Fn(Position) -> Option<Sp
 
 /// An error naming the first value in `args`, however deep, that an include can't take.
 /// An include's own `include` nested in `args` becomes the map it holds, as it was before `include` had a type of
-/// its own.
+/// its own, and a collection, such as a term's `pages`, becomes its array of pages.
 fn check_args(engine: &Engine, name: &str, args: &mut Map) -> Result<(), String> {
-    /// `value` with every `include` in it made a map, or `None` when it holds none.
+    /// `value` with every `include` in it made a map and every collection its pages, or `None` when it holds neither.
     /// Only what leads to one is copied, so a shared value such as `site` is never written to.
     fn plain(value: &Dynamic) -> Option<Dynamic> {
         if let Some(nested) = value.read_lock::<IncludeArgs>() {
             return Some(Dynamic::from_map(nested.map().clone()));
+        }
+        if let Some(collection) = value.read_lock::<Collection>() {
+            let pages = Dynamic::from_array(collection.pages().clone());
+            return Some(plain(&pages).unwrap_or(pages));
         }
         if let Some(map) = value.read_lock::<Map>() {
             let mut changed: Option<Map> = None;

@@ -3305,3 +3305,36 @@ fn only_pages_that_read_the_terms_render_for_a_carrier_and_none_for_a_page_witho
         );
     }
 }
+
+#[test]
+fn a_term_passed_to_an_include_shows_a_carriers_new_title_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut files = term_lists_site();
+        files.retain(|(path, _)| !matches!(*path, "content/tags/index.md" | "layouts/tag.html"));
+        files.extend([
+            (
+                "includes/titles.rhai",
+                "let titles = \"\";\nfor p in include.pages { titles += p.title; }\ntitles\n",
+            ),
+            (
+                "includes/all.rhai",
+                "include.t.tags.map(|t| t.pages.map(|p| p.title))\n",
+            ),
+            (
+                "content/tags/index.md",
+                "---\ntitle: Tags\n---\n{{ include(\"all.rhai\", #{ t: taxonomies }) }}\n",
+            ),
+            (
+                "layouts/tag.html",
+                "<h1>{{ page.title }}</h1>{{ include(\"titles.rhai\", item) }}",
+            ),
+        ]);
+        let mut h = Harness::with(&files, drafts);
+        h.edit("content/blog/a.md", "title: A", "title: Alpha");
+        h.rebuild();
+        assert!(h.built("tags/rust/index.html").unwrap().contains("Alpha"));
+        assert!(h.built("tags/index.html").unwrap().contains("Alpha"));
+        h.edit("content/blog/d.md", "D.", "D, edited.");
+        assert_eq!(h.rebuild().rendered, 1, "drafts {drafts}");
+    }
+}

@@ -97,6 +97,12 @@ fn constant_message(name: &str, pos: rhai::Position, written: Option<&Written>) 
 
 /// The message for a method that changes the value it's called on, called on a constant or part of one.
 fn non_pure_message(err: &rhai::EvalAltResult, written: Option<&Written>) -> String {
+    // Only a collection has an indexer that writes, so a write through one into a constant is a write into a
+    // collection's pages, which a copy of the constant can't change either.
+    if matches!(err, rhai::EvalAltResult::ErrorNonPureMethodCallOnConstant(name, _) if name == "index$set$")
+    {
+        return format!("{err}; {}", super::collection::READ_ONLY);
+    }
     let example = written
         .and_then(Written::copy_receiver)
         .unwrap_or_else(|| "let tags = data.tags; tags.push(x);".to_string());
@@ -381,6 +387,12 @@ pub(super) fn runtime_error(
         race @ rhai::EvalAltResult::ErrorDataRace(..) => format!(
             "{race}; the closure reads a value the method call is using, so copy what it reads into its own variable first, as in `let owner = data.site.owner; data.posts.filter(|p| p.author == owner)`"
         ),
+        // A collection has no `pages` setter, as Rhai would write a method call's result on `pages` back through it.
+        rhai::EvalAltResult::ErrorDotExpr(ref text, _)
+            if text.starts_with("No writable property 'pages'") && text.contains("type 'Collection'") =>
+        {
+            format!("{inner}; {}", super::collection::READ_ONLY)
+        }
         other => other.to_string(),
     };
     ScriptError {

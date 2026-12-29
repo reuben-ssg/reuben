@@ -31,8 +31,9 @@ A collection's `where` doesn't see `terms`: one that reads `page.terms` is an er
 Blocks, sidecars, folder scripts and layouts see `taxonomies`, a read-only map from each declared taxonomy's name to its terms in slug order, each `#{ name, slug, url, count, pages }`, where `count` is how many pages in the build carry the term and `pages` lists them, each as `collections.<name>.pages` lists a page, `summary` and `terms` included, in the taxonomy's `sort` order, else by path; `pages` is a collection, as `collections.<name>` is, with `len`, indexing, `for`, `map`, `filter`, `sort_by` and `.pages` for an array of the items; `taxonomies` is `#{}` on a site with none.
 A term's `count` and `pages` follow the build's drafts mode, and a term that only drafts carry is in `taxonomies` only with `--drafts`.
 A page in a collection folder that `exclude` or `where` leaves out of every collection still carries its terms, and is listed in their `pages`.
-A term page's `item` and a `paginate` page's `pager.items` over a taxonomy hold these term maps; like `taxonomies`, they are read-only, so a script copies one to change it, as in `let t = taxonomies.tags; t.sort(|a, b| b.count - a.count);`.
-Includes and a collection's `where` don't see `taxonomies`; a page passes an include what it needs, a term's `t.pages.pages` rather than its `t.pages`, as for a collection.
+A term page's `item` and a `paginate` page's `pager.items` over a taxonomy hold these term maps; like `taxonomies`, they are read-only, so a script copies one to change it, as in `let t = taxonomies.tags; t.sort(|a, b| b.count - a.count);`, and copies a term's `pages` into an array with `.pages` to change those, as in `let p = item.pages.pages; p[0].title = "New";`.
+Includes and a collection's `where` don't see `taxonomies`; a page passes an include what it needs.
+A collection can be passed to an include, as `collections.<name>` or a term's `pages`, inside a map or not, and arrives as its array of pages.
 A term's `pages` are built only when some script names `taxonomies` or a `generate` or `paginate` file reads a taxonomy, so a site that reads only `page.terms` parses no page twice.
 `serve` renders a page again when its `page.terms` changes without an edit to the page, as when the term file moves or becomes a draft or another page changes a term's name.
 `serve` renders a page that reads `taxonomies`, a term page, and a `paginate` page over a taxonomy again whenever a term's name, slug, URL, count or pages, or one of those pages' items, changed.
@@ -40,6 +41,7 @@ A term's `pages` are built only when some script names `taxonomies` or a `genera
 
 ### Changed scripting
 
+Writing through a collection's index, as in `collections.blog[0].title = "New"`, or to its `pages`, is an error saying how to copy the pages first; a write through the index into a copy used to change nothing.
 `terms` is no longer a free-form extra front matter field (breaking): a page or `_dir.toml` that sets `terms` now gets an error naming the field; rename it.
 `page` and every collection item now have a `terms` key on every site, `#{}` on a site with no taxonomies, so `page.keys()` and a page or item printed whole include it.
 Every page's scope now has the constant `taxonomies`, on every site, so a script that assigns to a variable of that name without declaring it gets the read-only error.
