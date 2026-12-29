@@ -472,6 +472,9 @@ pub(crate) struct TermHashes {
     terms: BTreeMap<String, BTreeMap<String, Option<u64>>>,
     /// By taxonomy, one hash of its terms in order.
     pub taxonomies: BTreeMap<String, Option<u64>>,
+    /// By source, the [`carried_hash`] of each page whose item was made afresh to work these out, for the snapshot
+    /// to take rather than make the item again.
+    pub fresh: HashMap<PathBuf, Option<u64>>,
 }
 
 impl TermHashes {

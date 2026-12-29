@@ -29,7 +29,9 @@ pub(crate) struct Snapshot {
     pub data: BTreeMap<String, Option<u64>>,
     /// The entries of the site's page index.
     pub index: KeptEntries,
-    /// Each taxonomy whose terms are read, with the hash of its terms, as [`TermHashes`] gives it.
+    /// Each taxonomy whose terms are read, with the hash of its terms, as [`TermHashes`] gives it. Left out of the
+    /// cache when empty, so a site that reads no terms writes the cache it always did.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub taxonomies: BTreeMap<String, Option<u64>>,
 }
 
@@ -40,7 +42,8 @@ pub(crate) struct SnapPage {
     /// `collections`; `None` otherwise.
     pub item: Option<BTreeMap<String, Option<u64>>>,
     /// The hash of the page's item, when it is in the build and carries a term of a taxonomy whose terms are read,
-    /// as [`super::changes::carried_hash`] gives it; `None` otherwise.
+    /// as [`super::changes::carried_hash`] gives it; `None` otherwise, and then left out of the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried: Option<u64>,
 }
 
@@ -67,20 +70,27 @@ impl Snapshot {
         recompute: Option<&BTreeSet<PageKey>>,
     ) -> Snapshot {
         let index = site.page_index(drafts);
+        let recompute = recompute.map(|r| (r, None));
         Self::next(site, code_files, drafts, prev.cloned(), recompute, &index).0
     }
 
     /// [`Snapshot::of`], taking `prev` to update in place and `index`, the site's page index, with the hashes of the
     /// terms. Only the pages in `recompute` are looked at: every page that is new, gone or whose own files or terms
-    /// changed is in it, so the others' entries stand.
+    /// changed is in it, so the others' entries stand. It comes with the terms the plan worked out from `prev` and
+    /// those pages when some taxonomy's terms are read, which are this snapshot's, with the item hashes they took.
     pub fn next(
         site: &Site,
         code_files: BTreeSet<PathBuf>,
         drafts: bool,
         prev: Option<Snapshot>,
-        recompute: Option<&BTreeSet<PageKey>>,
+        recompute: Option<(&BTreeSet<PageKey>, Option<TermHashes>)>,
         index: &PageIndex,
     ) -> (Snapshot, TermHashes) {
+        let (recompute, planned) = match recompute {
+            Some((pages, terms)) => (Some(pages), terms),
+            None => (None, None),
+        };
+        let fresh = planned.as_ref().map(|t| &t.fresh);
         let entry = |page: &Page| {
             let (member, carries) = if site.items_read.any() {
                 (
@@ -90,13 +100,18 @@ impl Snapshot {
             } else {
                 (false, false)
             };
-            // One item serves both, as a page that carries terms may be a member too.
-            let fields = (member || carries)
+            // The plan already hashed the item of a page that carries terms; otherwise one item serves both, as a
+            // page that carries terms may be a member too.
+            let planned = fresh.and_then(|f| f.get(&page.source)).filter(|_| carries);
+            let fields = (member || (carries && planned.is_none()))
                 .then(|| item_fields(site, page, drafts))
                 .flatten();
             SnapPage {
                 draft_excluded: page.draft_excluded,
-                carried: fields.as_ref().filter(|_| carries).and_then(item_hash),
+                carried: match planned {
+                    Some(hash) => *hash,
+                    None => fields.as_ref().filter(|_| carries).and_then(item_hash),
+                },
                 item: fields.filter(|_| member),
             }
         };
@@ -124,10 +139,19 @@ impl Snapshot {
                 .map(|page| (page.key().owned(), entry(page)))
                 .collect(),
         };
-        let terms = if site.items_read.taxonomies.is_empty() {
-            TermHashes::default()
-        } else {
-            TermHashes::of(site, drafts, |page| pages.get(page.key().view())?.carried)
+        let terms = match planned {
+            Some(terms) => {
+                #[cfg(test)]
+                assert_eq!(
+                    terms.taxonomies,
+                    TermHashes::of(site, drafts, |page| pages.get(page.key().view())?.carried)
+                        .taxonomies,
+                    "the plan's terms are the snapshot's"
+                );
+                terms
+            }
+            None if site.items_read.taxonomies.is_empty() => TermHashes::default(),
+            None => TermHashes::of(site, drafts, |page| pages.get(page.key().view())?.carried),
         };
         let snapshot = Snapshot {
             config: config_print(&site.config),

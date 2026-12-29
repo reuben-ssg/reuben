@@ -476,8 +476,11 @@ impl Incremental {
         let mut outputs = None;
         let previous = previous.and_then(|mut p| {
             outputs = p.outputs.take();
+            // A snapshot with no hash for a taxonomy whose terms are read, as a cache written without them has, can't
+            // tell which terms changed.
             let same = p.snapshot.config == config_hash
                 && p.snapshot.items_read == site.items_read
+                && p.snapshot.taxonomies.len() == site.items_read.taxonomies.len()
                 && p.snapshot.collections == defs_print(&site.collections)
                 && p.snapshot.code_files == code_files;
             same.then_some(p)
@@ -505,7 +508,7 @@ impl Incremental {
             );
         }
         let index = Arc::new(site.page_index(self.render.drafts));
-        let plan = match &previous {
+        let mut plan = match &previous {
             Some(state) => {
                 // The pages the load read, after the look, are looked at again, as one of their files may have
                 // changed since: every page when it took none, and otherwise the ones it wasn't offered or refused.
@@ -630,13 +633,14 @@ impl Incremental {
             None => (None, HashMap::new(), HashMap::new(), HashMap::new()),
         };
         let snapshot_was_kept = prev_snapshot.is_some();
+        let planned = plan.terms.take();
         let recompute = (!plan.all).then_some(&plan.candidates);
         let (snapshot, terms) = Snapshot::next(
             &site,
             code_files,
             self.render.drafts,
             prev_snapshot,
-            recompute,
+            recompute.map(|r| (r, planned)),
             &index,
         );
         let mut staged = Vec::new();
@@ -925,15 +929,22 @@ impl Incremental {
             }
         };
         // Every term of a taxonomy whose terms are read, from the items of the pages that carry it, which only a
-        // candidate's can have changed, as only a candidate's snapshot entry can differ.
+        // candidate's can have changed, as only a candidate's snapshot entry can differ. Each candidate's item is
+        // made once, here, and the snapshot takes its hash.
         let terms = (!site.items_read.taxonomies.is_empty()).then(|| {
-            changes::TermHashes::of(site, drafts, |page| {
-                if candidates.contains(page.key().view()) {
-                    changes::carried_hash(site, page, drafts)
-                } else {
-                    state.snapshot.pages.get(page.key().view())?.carried
-                }
-            })
+            let fresh: HashMap<PathBuf, Option<u64>> = site
+                .pages
+                .iter()
+                .filter(|p| site.items_read.carried(p) && candidates.contains(p.key().view()))
+                .map(|p| (p.source.clone(), changes::carried_hash(site, p, drafts)))
+                .collect();
+            let mut terms =
+                changes::TermHashes::of(site, drafts, |page| match fresh.get(&page.source) {
+                    Some(hash) => *hash,
+                    None => state.snapshot.pages.get(page.key().view())?.carried,
+                });
+            terms.fresh = fresh;
+            terms
         });
         let prev_terms = &state.snapshot.taxonomies;
         let any_taxonomy_changed = terms.as_ref().is_some_and(|t| t.any_changed(prev_terms));
@@ -1010,6 +1021,7 @@ impl Incremental {
             dirty,
             pager_pending,
             candidates,
+            terms,
         }
     }
 
@@ -1392,6 +1404,8 @@ struct Plan {
     /// Pages whose own files or `page.terms` changed, that are new or gone, or whose draft state changed: the only
     /// pages whose snapshot entry can differ.
     candidates: BTreeSet<PageKey>,
+    /// The terms as this load has them, when some taxonomy's terms are read and the plan isn't to render everything.
+    terms: Option<changes::TermHashes>,
 }
 
 impl Plan {
@@ -1401,6 +1415,7 @@ impl Plan {
             dirty: HashSet::new(),
             pager_pending: HashSet::new(),
             candidates: BTreeSet::new(),
+            terms: None,
         }
     }
 }
@@ -1689,6 +1704,40 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A cache written before snapshots kept the terms' hashes reads with none of them; a rebuild then renders
+    /// everything rather than trust hashes it doesn't have.
+    #[test]
+    fn a_snapshot_without_the_terms_hashes_renders_everything() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "reuben.toml", "title = \"T\"\n[taxonomies.tags]\n");
+        write(
+            root,
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [x]\n---\nA.\n",
+        );
+        write(root, "content/blog/b.md", "---\ntitle: B\n---\nB.\n");
+        write(
+            root,
+            "content/tags/term.md",
+            "---\ntitle: T\ngenerate: {from: taxonomies.tags, address: /tags/:slug/}\n---\n{{ item.count }}\n",
+        );
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        assert_eq!(session.rebuild(&BTreeSet::new()).stats.rendered, 3);
+        assert_eq!(session.rebuild(&BTreeSet::new()).stats.rendered, 0);
+        let snapshot = &mut session.state.as_mut().unwrap().snapshot;
+        snapshot.taxonomies.clear();
+        for page in snapshot.pages.values_mut() {
+            page.carried = None;
+        }
+        assert_eq!(session.rebuild(&BTreeSet::new()).stats.rendered, 3);
+        assert_eq!(session.rebuild(&BTreeSet::new()).stats.rendered, 0);
     }
 
     #[test]
