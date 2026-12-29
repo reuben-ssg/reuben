@@ -216,6 +216,11 @@ impl Term {
 }
 
 impl Taxonomies {
+    /// Each taxonomy, by name, in name order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Taxonomy)> {
+        self.list.iter().map(|(name, t)| (name.as_str(), t))
+    }
+
     /// The warnings for a build with or without `drafts`, in a fixed order.
     pub(crate) fn warnings(&self, drafts: bool) -> impl Iterator<Item = &str> {
         self.warnings

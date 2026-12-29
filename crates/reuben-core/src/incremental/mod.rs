@@ -61,9 +61,6 @@ struct PageNode {
     /// The hash of the `page.terms` the page rendered with, which other pages and the term files decide; `None` on a
     /// site with no taxonomies.
     terms: Option<u64>,
-    /// The hash of the terms the render built, which `taxonomies`, a term page's `item` and a paginated page's
-    /// `pager.items` over a taxonomy come from; `None` when they couldn't be hashed.
-    taxonomies: Option<u64>,
 }
 
 /// What a rebuild did.
@@ -632,11 +629,21 @@ impl Incremental {
             ),
             None => (None, HashMap::new(), HashMap::new(), HashMap::new()),
         };
+        let snapshot_was_kept = prev_snapshot.is_some();
+        let recompute = (!plan.all).then_some(&plan.candidates);
+        let (snapshot, terms) = Snapshot::next(
+            &site,
+            code_files,
+            self.render.drafts,
+            prev_snapshot,
+            recompute,
+            &index,
+        );
         let mut staged = Vec::new();
         // Whether every file a node names is one a node named before, so no print or parse can have lost its last
         // user: no page joined or left the build, and every page that rendered names the files it named last time.
-        let mut same_files = prev_snapshot.is_some();
-        for (key, node, rendered, written) in self.record(&site, done, started, pool) {
+        let mut same_files = snapshot_was_kept;
+        for (key, node, rendered, written) in self.record(&site, &terms, done, started, pool) {
             match rendered {
                 Some(r) => results.insert(key.clone(), r),
                 None => results.remove(&key),
@@ -668,7 +675,6 @@ impl Incremental {
                 item_hash: None,
                 pager: None,
                 terms: None,
-                taxonomies: None,
             };
             let key = page.key();
             let same = nodes
@@ -707,15 +713,6 @@ impl Incremental {
             self.prints.retain(&keep);
             self.parsed.files.retain(|f, _| keep.contains(f.as_path()));
         }
-        let recompute = (!plan.all).then_some(&plan.candidates);
-        let snapshot = Snapshot::next(
-            &site,
-            code_files,
-            self.render.drafts,
-            prev_snapshot,
-            recompute,
-            &index,
-        );
         let unbuilt = unbuilt_after(&site, &built, last_unbuilt, started);
         let config = site.config.clone();
         let mut pages = std::mem::take(&mut site.pages);
@@ -927,11 +924,30 @@ impl Incremental {
                 prev.item.as_ref().and_then(changes::item_hash)
             }
         };
+        // Every term of a taxonomy whose terms are read, from the items of the pages that carry it, which only a
+        // candidate's can have changed, as only a candidate's snapshot entry can differ.
+        let terms = (!site.items_read.taxonomies.is_empty()).then(|| {
+            changes::TermHashes::of(site, drafts, |page| {
+                if candidates.contains(page.key().view()) {
+                    changes::carried_hash(site, page, drafts)
+                } else {
+                    state.snapshot.pages.get(page.key().view())?.carried
+                }
+            })
+        });
+        let prev_terms = &state.snapshot.taxonomies;
+        let any_taxonomy_changed = terms.as_ref().is_some_and(|t| t.any_changed(prev_terms));
+        let taxonomy_changed =
+            |name: &str| terms.as_ref().is_none_or(|t| t.changed(prev_terms, name));
+        let term_hash =
+            |taxonomy: &str, slug: &str| terms.as_ref().and_then(|t| t.term(taxonomy, slug));
         // A paginated file's page renders again when its `pager` changes. A list of data has its items at load, so
         // its pager is compared now, when the data changed, which alone can change it; a list of a collection has
         // them only once the render builds the collections, so a page whose collection may have changed waits for
         // that, unless something else renders it anyway. Any change to an item, to membership or to which fields
         // items have may move the list, as may a draft that left or joined the build, which makes its item come or go.
+        // A list of a taxonomy's terms, too, is built by the render, so a page of one waits when a term of that
+        // taxonomy may have changed.
         let collections_changed = items.membership || items.presence || !items.fields.is_empty();
         // A page with no node is a candidate, so every page left has one.
         let renders: Vec<(bool, bool)> = pool.install(|| {
@@ -955,8 +971,15 @@ impl Incremental {
                         || (page.instance.is_some()
                             && changes::hash_changed(
                                 node.item_hash,
-                                changes::instance_hash(page, reads.item_key, drafts, member_hash),
+                                changes::instance_hash(
+                                    page,
+                                    reads.item_key,
+                                    drafts,
+                                    member_hash,
+                                    term_hash,
+                                ),
                             ))
+                        || (reads.taxonomies && any_taxonomy_changed)
                         || node.deps.files.iter().any(|f| changed(f))
                         || (node.deps.by_url && urls_changed)
                         || reads.data.touches(data.iter())
@@ -964,11 +987,12 @@ impl Incremental {
                             && (items.membership
                                 || reads.fields.touches(items.fields.iter())
                                 || (reads.presence && items.presence)));
-                    // The terms a load gathers, and the items of their pages, can change with any page, so a list of
-                    // them is compared with the terms the render builds, every time.
                     let pending = !render
-                        && ((collections_changed && matches!(pager, Some(Source::Collection(_))))
-                            || matches!(pager, Some(Source::Taxonomy(_))));
+                        && match pager {
+                            Some(Source::Collection(_)) => collections_changed,
+                            Some(Source::Taxonomy(name)) => taxonomy_changed(name),
+                            _ => false,
+                        };
                     (render, pending)
                 })
                 .collect()
@@ -989,12 +1013,13 @@ impl Incremental {
         }
     }
 
-    /// Analyses each page that rendered and builds its node. A page written to the stage comes with its output path
-    /// and the hash of its HTML.
+    /// Analyses each page that rendered and builds its node, `terms` being the terms as the render had them. A page
+    /// written to the stage comes with its output path and the hash of its HTML.
     #[allow(clippy::type_complexity)]
     fn record(
         &mut self,
         site: &Site,
+        terms: &changes::TermHashes,
         done: Vec<Done>,
         started: std::time::SystemTime,
         pool: &Pool,
@@ -1053,8 +1078,11 @@ impl Incremental {
                         .staged
                         .filter(|_| !collided)
                         .map(|hash| (page.route.file.clone(), hash));
-                    let item_hash =
-                        changes::instance_hash(page, reads.item_key, drafts, |source| {
+                    let item_hash = changes::instance_hash(
+                        page,
+                        reads.item_key,
+                        drafts,
+                        |source| {
                             let member = pages.get(&PageKeyRef {
                                 source,
                                 instance: None,
@@ -1062,7 +1090,9 @@ impl Incremental {
                             changes::item_hashes(site, member, drafts)
                                 .as_ref()
                                 .and_then(changes::item_hash)
-                        });
+                        },
+                        |taxonomy, slug| terms.term(taxonomy, slug),
+                    );
                     let node = PageNode {
                         own: own_files(site, page),
                         draft_excluded: page.draft_excluded,
@@ -1073,7 +1103,6 @@ impl Incremental {
                         item_hash,
                         pager: d.pager,
                         terms: terms_hash(page, drafts),
-                        taxonomies: d.taxonomies,
                     };
                     (d.key, node, result, written)
                 })
@@ -1095,20 +1124,6 @@ fn staged_html(staged: &HashMap<PageKey, (PathBuf, u64)>) -> HashMap<&PageKey, O
             (key, html)
         })
         .collect()
-}
-
-/// Whether `page` can read the terms a render builds: through `taxonomies`, as a term page through its `item`, or as
-/// one of a paginated file's pages over a taxonomy through `pager.items`.
-fn reads_terms(page: &Page, reads: &Reads) -> bool {
-    reads.taxonomies
-        || page
-            .instance
-            .as_deref()
-            .is_some_and(|i| matches!(i.item, crate::site::InstanceItem::Term { .. }))
-        || page
-            .pager
-            .as_ref()
-            .is_some_and(|p| matches!(p.set.spec.from, Source::Taxonomy(_)))
 }
 
 /// The hash of `page.terms` on `page` in a build with or without `drafts`; `None` on a site with no taxonomies.
@@ -1371,11 +1386,11 @@ fn code_files(site: &Site) -> BTreeSet<PathBuf> {
 struct Plan {
     all: bool,
     dirty: HashSet<PageKey>,
-    /// Pages of a paginated file over a collection that may have changed, and nothing else to render them: each is
-    /// reused only if the `pager` the render works out for it hashes as it did.
+    /// Pages of a paginated file over a collection or a taxonomy that may have changed, and nothing else to render
+    /// them: each is reused only if the `pager` the render works out for it hashes as it did.
     pager_pending: HashSet<PageKey>,
-    /// Pages whose own files changed, that are new or gone, or whose draft state changed: the only pages whose
-    /// snapshot entry can differ.
+    /// Pages whose own files or `page.terms` changed, that are new or gone, or whose draft state changed: the only
+    /// pages whose snapshot entry can differ.
     candidates: BTreeSet<PageKey>,
 }
 
@@ -1407,7 +1422,6 @@ impl Reuse for Reuser<'_> {
         assets: &AssetMap,
         ids_now: bool,
         pager: &dyn Fn() -> Option<PagerHash>,
-        taxonomies: Option<u64>,
     ) -> Option<Rendered> {
         let key = page.key();
         if self.plan.all
@@ -1422,12 +1436,6 @@ impl Reuse for Reuser<'_> {
         }
         if self.plan.pager_pending.contains(key.view())
             && PagerHash::changed(node.pager, pager(), node.reads.pager_total)
-        {
-            return None;
-        }
-        // Any term, its URL, its count or one of its pages' items may have changed with any page; terms that can't be
-        // hashed count as changed.
-        if reads_terms(page, &node.reads) && (taxonomies.is_none() || node.taxonomies != taxonomies)
         {
             return None;
         }

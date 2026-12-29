@@ -581,15 +581,13 @@ pub(crate) struct Rendered {
 pub(crate) trait Reuse: Sync {
     /// The stored result of `page`, if it can stand for a fresh render. `assets` is the map the page would render
     /// with, `ids_now` whether its ids would be collected now because another file may replace its output,
-    /// `pager` works out the hash of the `pager` the page would see, if it is one of a paginated file's pages, and
-    /// `taxonomies` is the hash of the terms the render built, `None` when they can't be hashed.
+    /// and `pager` works out the hash of the `pager` the page would see, if it is one of a paginated file's pages.
     fn reuse(
         &self,
         page: &Page,
         assets: &AssetMap,
         ids_now: bool,
         pager: &dyn Fn() -> Option<PagerHash>,
-        taxonomies: Option<u64>,
     ) -> Option<Rendered>;
 }
 
@@ -605,9 +603,6 @@ pub(crate) struct Done {
     pub staged: Option<u64>,
     /// For one of a paginated file's pages, the hash of the `pager` it saw.
     pub pager: Option<PagerHash>,
-    /// The hash of the terms the render built, every taxonomy's whose terms are read; `None` when they can't be
-    /// hashed.
-    pub taxonomies: Option<u64>,
 }
 
 /// A render that reuses what it can, and collects what it rendered.
@@ -1481,9 +1476,6 @@ impl Site {
             &self.config,
             opts.drafts,
         );
-        // What a rebuild compares to tell whether a page that reads the terms can be reused.
-        let taxonomies_hash =
-            session.and_then(|_| crate::incremental::changes::map_hash(&taxonomies));
 
         let index = session
             .and_then(|s| s.index.clone())
@@ -1573,13 +1565,9 @@ impl Site {
                 let mut results: Vec<Option<(Result<Rendered, Failed>, bool)>> = batch
                     .iter()
                     .map(|p| {
-                        let reused = session.reuse.reuse(
-                            p,
-                            assets,
-                            ids_now(p),
-                            &|| pager_hash(p),
-                            taxonomies_hash,
-                        )?;
+                        let reused = session
+                            .reuse
+                            .reuse(p, assets, ids_now(p), &|| pager_hash(p))?;
                         Some((stage_one(p, reused, None).map(|(done, _)| done), true))
                     })
                     .collect();
@@ -1610,7 +1598,6 @@ impl Site {
                         ids_now: ids_now(page),
                         staged: result.as_ref().ok().and_then(|(_, hash)| *hash),
                         pager,
-                        taxonomies: taxonomies_hash,
                     });
                     results[i] = Some((result.map(|(done, _)| done), false));
                 }
@@ -5272,7 +5259,6 @@ mod tests {
             _: &AssetMap,
             _: bool,
             _: &dyn Fn() -> Option<PagerHash>,
-            _: Option<u64>,
         ) -> Option<Rendered> {
             self.0.get(page.key().view()).cloned()
         }
@@ -5388,7 +5374,7 @@ mod tests {
         let index = site.pages.iter().find(|p| p.rel == Path::new("index.md"));
         let index = index.unwrap();
         let reused = stored
-            .reuse(index, &AssetMap::new(false, "/"), false, &|| None, None)
+            .reuse(index, &AssetMap::new(false, "/"), false, &|| None)
             .unwrap();
         let kept = &stored.0[index.key().view()];
         assert!(Arc::ptr_eq(&reused.html, &kept.html));

@@ -37,7 +37,8 @@ Includes and a collection's `where` don't see `taxonomies`; a page passes an inc
 A collection can be passed to an include, as `collections.<name>` or a term's `pages`, inside a map or not, and arrives as its array of pages.
 A term's `pages` are built only when some script names `taxonomies` or a `generate` or `paginate` file reads a taxonomy, so a site that reads only `page.terms` parses no page twice.
 `serve` renders a page again when its `page.terms` changes without an edit to the page, as when the term file moves or becomes a draft or another page changes a term's name.
-`serve` renders a page that reads `taxonomies`, a term page, and a `paginate` page over a taxonomy again whenever a term's name, slug, URL, count or pages, or one of those pages' items, changed.
+`serve` renders a term page again only when its term's name, slug, URL or count, or the item of a page that carries the term, changed, a `paginate` page over a taxonomy only when its `pager` changed, and a page that reads `taxonomies` when any term changed.
+So adding a tag to one post renders that post, the term pages that list it, the pages that read `taxonomies`, the pages of a `paginate` list of terms whose items changed, and the collection pages that show the post's terms, and no other post.
 `reuben explain` lists `page.terms` as set by Reuben, and the `missing-field` check knows it.
 
 ### Changed scripting

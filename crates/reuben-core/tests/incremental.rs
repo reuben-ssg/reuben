@@ -3291,16 +3291,17 @@ fn only_pages_that_read_the_terms_render_for_a_carrier_and_none_for_a_page_witho
         h.edit("content/blog/d.md", "D.", "D, edited.");
         assert_eq!(h.rebuild().rendered, 1, "drafts {drafts}");
         // `f.md` is in no collection, so the blog index, which reads `collections`, doesn't render; the tags index,
-        // both pages of terms and every term page do, as the terms changed.
+        // which reads `taxonomies`, the page for `web`, which lists `f.md`, and the page of terms showing `web` do,
+        // and no other term page.
         h.edit("content/blog/archived/f.md", "title: F", "title: Foxtrot");
-        let terms = if drafts { 4 } else { 3 };
-        assert_eq!(h.rebuild().rendered, 1 + 1 + 2 + terms, "drafts {drafts}");
+        assert_eq!(h.rebuild().rendered, 4, "drafts {drafts}");
         assert!(h.built("tags/web/index.html").unwrap().contains("Foxtrot"));
-        // A member's title is read by the blog index as well.
+        // A member's title is read by the blog index as well, and `a.md` carries `rust` and `web`, which are on both
+        // pages of terms without drafts and on the second alone with them.
         h.edit("content/blog/a.md", "title: A", "title: Alpha");
         assert_eq!(
             h.rebuild().rendered,
-            1 + 1 + 1 + 2 + terms,
+            1 + 1 + 1 + 2 + if drafts { 1 } else { 2 },
             "drafts {drafts}"
         );
     }
@@ -3336,5 +3337,316 @@ fn a_term_passed_to_an_include_shows_a_carriers_new_title_as_a_clean_build_does(
         assert!(h.built("tags/index.html").unwrap().contains("Alpha"));
         h.edit("content/blog/d.md", "D.", "D, edited.");
         assert_eq!(h.rebuild().rendered, 1, "drafts {drafts}");
+    }
+}
+
+/// Posts and a note tagged in their front matter, one post a draft and one with no tags, a folder that tags its page
+/// through its `_dir.toml`, a page per tag listing its pages newest first, an index of every tag that reads
+/// `taxonomies`, the tags split two to a page, a blog index listing each post's term URLs, and every other page
+/// showing its own terms. No page at the root carries terms, as no root page can.
+///
+/// Without drafts the terms are `cpp`, `guide`, `rust` and `web`, and 13 pages are built; with them, the draft `c.md`
+/// adds `go` and a third page of terms, 16 pages.
+fn term_site() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "reuben.toml",
+            "title = \"T\"\n[taxonomies.tags]\nsort = \"-date\"\n[taxonomies.tags.slugs]\n\"C++\" = \"cpp\"\n",
+        ),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ndate: 2026-01-01\ntags: [Rust, Web, rust]\n---\nA.\n",
+        ),
+        (
+            "content/blog/b.md",
+            "---\ntitle: B\ndate: 2026-02-01\ntags: [rust, \"C++\"]\n---\nB.\n",
+        ),
+        (
+            "content/blog/c.md",
+            "---\ntitle: C\ndate: 2026-03-01\ndraft: true\ntags: [Rust, \" Go \"]\n---\nC.\n",
+        ),
+        (
+            "content/blog/d.md",
+            "---\ntitle: D\ndate: 2026-04-01\n---\nD.\n",
+        ),
+        (
+            "content/blog/index.md",
+            "---\ntitle: Blog\n---\n{{ collections.blog.pages.map(|p| `${p.title}:${p.terms.tags.map(|t| t.url)}`) }}\n",
+        ),
+        (
+            "content/notes/about.md",
+            "---\ntitle: About\ntags: [Web]\n---\nAbout.\n",
+        ),
+        ("content/guide/_dir.toml", "tags = [\"guide\"]\n"),
+        ("content/guide/one.md", "---\ntitle: One\n---\nOne.\n"),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\nlayout: tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\nTerm.\n",
+        ),
+        (
+            "content/tags/index.md",
+            "---\ntitle: Tags\n---\n{{ taxonomies.tags.map(|t| `${t.name}:${t.count}:${t.url}`) }}\n",
+        ),
+        (
+            "content/tags/all.md",
+            "---\ntitle: All\npaginate: {from: taxonomies.tags, size: 2}\n---\n{{ pager.items.map(|t| t.slug) }}\n",
+        ),
+        (
+            "layouts/tag.html",
+            "<h1>{{ page.title }}</h1>{{ item.pages.map(|p| p.title) }} {{ item.count }}",
+        ),
+        (
+            "layouts/default.html",
+            "{{ page.terms.tags.map(|t| t.name + \"=\" + t.url) }}\n{{ content }}",
+        ),
+    ]
+}
+
+/// Rebuilds, checking against a clean build and a warm start, and asserts how many pages rendered: `plain` in a
+/// build without drafts, `with_drafts` in one with them.
+#[track_caller]
+fn renders(h: &mut Harness, plain: usize, with_drafts: usize) {
+    let want = if h.drafts { with_drafts } else { plain };
+    assert_eq!(h.rebuild().rendered, want, "drafts {}", h.drafts);
+}
+
+#[test]
+fn a_term_added_to_a_post_renders_the_post_its_term_pages_and_the_readers_alone() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        assert_eq!(h.pages(), if drafts { 16 } else { 13 });
+        // `b.md`, the page for `go`, the term pages listing `b.md`, whose item now lists `go`, the index of tags, the
+        // blog index and every page of terms, as `go` shifts them; without drafts `go` and the third page of terms are
+        // new, and with them they leave the drafts, as a published page now carries `go`.
+        h.edit(
+            "content/blog/b.md",
+            "tags: [rust, \"C++\"]",
+            "tags: [rust, \"C++\", go]",
+        );
+        renders(&mut h, 9, 9);
+        let go = h.built("tags/go/index.html").unwrap();
+        assert!(go.contains("<h1>Go</h1>"), "{go}");
+        assert_eq!(
+            go.contains(&format!("{} 2", list(&["C", "B"]))),
+            drafts,
+            "{go}"
+        );
+        // A post without terms renders alone.
+        h.edit("content/blog/d.md", "D.", "D, edited.");
+        renders(&mut h, 1, 1);
+    }
+}
+
+/// A list of titles as a layout shows it: one after another.
+fn list(titles: &[&str]) -> String {
+    titles.concat()
+}
+
+#[test]
+fn a_term_removed_from_a_note_renders_the_note_its_term_page_and_the_readers_alone() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        // `about.md`, the page for `web`, the index of tags, the page of terms that shows `web`, and the blog index,
+        // which reads the `terms` of a collection's items, as `about.md`'s item does.
+        h.edit("content/notes/about.md", "\ntags: [Web]", "");
+        renders(&mut h, 5, 5);
+        let web = h.built("tags/web/index.html").unwrap();
+        assert!(web.contains(&format!("{} 1", list(&["A"]))), "{web}");
+        h.edit(
+            "content/notes/about.md",
+            "title: About",
+            "title: About\ntags: [Web]",
+        );
+        renders(&mut h, 5, 5);
+    }
+}
+
+#[test]
+fn a_terms_last_page_going_breaks_links_to_its_page_and_coming_back_heals_them() {
+    const BROKEN_CPP: &str = "links to `/tags/cpp/`, which isn't built";
+    for drafts in [false, true] {
+        let mut files = term_site();
+        files.push((
+            "content/notes/links.md",
+            "---\ntitle: Links\n---\nSee [C++](/tags/cpp/).\n",
+        ));
+        let mut h = Harness::with(&files, drafts);
+        assert!(!h.clean_text().contains(BROKEN_CPP));
+        // `b.md`, the page for `rust`, which lists it, the index of tags, the blog index and the pages of terms that
+        // shift; the page linking to `/tags/cpp/` is checked again without rendering.
+        h.edit("content/blog/b.md", ", \"C++\"]", "]");
+        renders(&mut h, 6, 6);
+        assert!(h.built("tags/cpp/index.html").is_none());
+        assert!(h.clean_text().contains(BROKEN_CPP));
+        // Back, with its page and the pages of terms that shift back.
+        h.edit("content/blog/b.md", "tags: [rust]", "tags: [rust, \"C++\"]");
+        renders(&mut h, 7, 8);
+        assert!(h.built("tags/cpp/index.html").is_some());
+        assert!(!h.clean_text().contains(BROKEN_CPP));
+    }
+}
+
+#[test]
+fn two_spellings_meeting_and_parting_warn_and_rename_the_term_as_a_clean_build_does() {
+    const MERGED: &str = "tags term \"web\" is written 2 ways";
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        assert!(!h.clean_text().contains(MERGED));
+        // `Web` on `a.md` and `web` on `about.md` tie, and `Web` is first in code point order: the name stays, so
+        // only `about.md`, whose item changed, and what lists it render.
+        h.edit("content/notes/about.md", "[Web]", "[web]");
+        renders(&mut h, 4, 4);
+        assert!(h.clean_text().contains(MERGED));
+        assert!(
+            h.built("tags/web/index.html")
+                .unwrap()
+                .contains("<h1>Web</h1>")
+        );
+        // `web` now has the most pages, and names the term on every page that carries it, edited or not.
+        h.edit(
+            "content/blog/d.md",
+            "date: 2026-04-01",
+            "date: 2026-04-01\ntags: [web]",
+        );
+        renders(&mut h, 8, 9);
+        assert!(
+            h.built("tags/web/index.html")
+                .unwrap()
+                .contains("<h1>web</h1>")
+        );
+        let a = h.built("blog/a/index.html").unwrap();
+        assert!(a.contains("web=/tags/web/"), "{a}");
+        // Parted again: the warning goes and the name comes back.
+        h.edit("content/notes/about.md", "[web]", "[Web]");
+        h.edit("content/blog/d.md", "\ntags: [web]", "");
+        renders(&mut h, 8, 9);
+        assert!(!h.clean_text().contains(MERGED));
+        assert!(
+            h.built("tags/web/index.html")
+                .unwrap()
+                .contains("<h1>Web</h1>")
+        );
+    }
+}
+
+#[test]
+fn a_slugs_entry_added_renders_everything_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        h.edit(
+            "reuben.toml",
+            "\"C++\" = \"cpp\"\n",
+            "\"C++\" = \"cpp\"\nGo = \"golang\"\n",
+        );
+        let pages = h.pages();
+        renders(&mut h, pages, pages);
+        assert_eq!(h.built("tags/golang/index.html").is_some(), drafts);
+    }
+}
+
+#[test]
+fn a_draft_carrying_a_term_renders_only_what_a_build_of_it_shows() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        // A term only the draft carries is in a build with drafts alone, so without them nothing renders; with
+        // them, `c.md`, the new page for `zig`, the term pages listing `c.md`, the index of tags, the blog index and
+        // every page of terms, as `zig` is the last.
+        h.edit("content/blog/c.md", "\" Go \"]", "\" Go \", Zig]");
+        renders(&mut h, 0, 9);
+        assert_eq!(h.built("tags/zig/index.html").is_some(), drafts);
+        h.edit("content/blog/c.md", "\" Go \", Zig]", "\" Go \"]");
+        renders(&mut h, 0, 8);
+        // A draft's spelling counts toward a term's name in either build: `rust` on `b.md` and `c.md` now outnumbers
+        // `Rust` on `a.md`, so the page for `rust`, every page that carries the term, the term pages and pages of
+        // terms that list those pages, the index of tags and the blog index render, `c.md` and `go` only with drafts.
+        h.edit("content/blog/c.md", "[Rust,", "[rust,");
+        renders(&mut h, 9, 12);
+        assert!(
+            h.built("tags/rust/index.html")
+                .unwrap()
+                .contains("<h1>rust</h1>")
+        );
+        assert!(
+            h.built("blog/a/index.html")
+                .unwrap()
+                .contains("rust=/tags/rust/")
+        );
+        h.edit("content/blog/c.md", "[rust,", "[Rust,");
+        renders(&mut h, 9, 12);
+        assert!(
+            h.built("tags/rust/index.html")
+                .unwrap()
+                .contains("<h1>Rust</h1>")
+        );
+    }
+}
+
+#[test]
+fn a_date_that_reorders_a_term_renders_its_page_and_not_the_other_terms() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        let before = if drafts {
+            ["C", "B", "A"].as_slice()
+        } else {
+            &["B", "A"]
+        };
+        assert!(
+            h.built("tags/rust/index.html")
+                .unwrap()
+                .contains(&list(before))
+        );
+        // `b.md`, the pages for `rust` (its order) and `cpp` (its one page's item), the index of tags and the two pages
+        // of terms that list them; `guide` and `web` don't, nor does the blog index, which reads no `date`.
+        h.edit("content/blog/b.md", "date: 2026-02-01", "date: 2025-12-01");
+        renders(&mut h, 6, 6);
+        let after = if drafts {
+            ["C", "A", "B"].as_slice()
+        } else {
+            &["A", "B"]
+        };
+        assert!(
+            h.built("tags/rust/index.html")
+                .unwrap()
+                .contains(&list(after))
+        );
+    }
+}
+
+#[test]
+fn a_carriers_body_edit_renders_the_term_pages_that_list_it_as_a_clean_build_does() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        // A term page's `item.pages` hold each page's summary, so `a.md`'s term pages, the index of tags and the
+        // pages of terms that show `rust` or `web` render, though none of them reads it, and the blog index doesn't.
+        h.edit("content/blog/a.md", "A.", "A, edited.");
+        renders(&mut h, 5, 6);
+    }
+}
+
+#[test]
+fn the_term_file_moving_or_going_renders_every_page_showing_a_terms_url() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&term_site(), drafts);
+        // Every page but `d.md`, which carries no terms and lists none.
+        h.edit("content/tags/term.md", "/tags/:slug/", "/topics/:slug/");
+        let pages = h.pages();
+        renders(&mut h, pages - 1, pages - 1);
+        assert!(h.built("topics/rust/index.html").is_some());
+        assert!(
+            h.built("blog/b/index.html")
+                .unwrap()
+                .contains("Rust=/topics/rust/C++=/topics/cpp/")
+        );
+        // Without the term file there are no term pages, and every URL is empty.
+        h.remove("content/tags/term.md");
+        let pages = h.pages();
+        assert_eq!(pages, if drafts { 11 } else { 9 });
+        renders(&mut h, pages - 1, pages - 1);
+        assert!(h.built("topics/rust/index.html").is_none());
+        assert!(
+            h.built("blog/b/index.html")
+                .unwrap()
+                .contains("Rust=C++=\n")
+        );
     }
 }

@@ -275,20 +275,6 @@ pub fn value_hash(v: &Dynamic) -> Option<u64> {
     feed(v, &mut hasher).then(|| hasher.digest())
 }
 
-/// [`value_hash`] of a map, without making it a value first.
-pub(crate) fn map_hash(map: &Map) -> Option<u64> {
-    let mut hasher = Xxh3Default::new();
-    hasher.update(&[7]);
-    hasher.update(&(map.len() as u64).to_le_bytes());
-    for (key, value) in map.iter() {
-        feed_str(key, &mut hasher);
-        if !feed(value, &mut hasher) {
-            return None;
-        }
-    }
-    Some(hasher.digest())
-}
-
 /// Adds `v` to `hasher`; false when `v` holds a type [`same`] doesn't know.
 fn feed(v: &Dynamic, hasher: &mut Xxh3Default) -> bool {
     if v.is_unit() {
@@ -391,7 +377,29 @@ pub(crate) fn item_hashes(
     page: &Page,
     drafts: bool,
 ) -> Option<BTreeMap<String, Option<u64>>> {
-    if !(site.items_read.reads_member(page) && (drafts || !page.draft_excluded)) {
+    if !site.items_read.reads_member(page) {
+        return None;
+    }
+    item_fields(site, page, drafts)
+}
+
+/// The [`item_hash`] of the item `page` has in `site` as a page that carries a term whose pages are read, or `None`
+/// when it carries none, isn't in the build, or its item can't be made or hashed.
+pub(crate) fn carried_hash(site: &Site, page: &Page, drafts: bool) -> Option<u64> {
+    if !site.items_read.carried(page) {
+        return None;
+    }
+    item_fields(site, page, drafts).as_ref().and_then(item_hash)
+}
+
+/// The hash of each field of `page`'s item, whatever reads it, or `None` when it isn't in the build or its item
+/// can't be made.
+pub(crate) fn item_fields(
+    site: &Site,
+    page: &Page,
+    drafts: bool,
+) -> Option<BTreeMap<String, Option<u64>>> {
+    if !(drafts || !page.draft_excluded) {
         return None;
     }
     let pre = site.pre_block(page);
@@ -417,24 +425,26 @@ pub(crate) fn item_hash(fields: &BTreeMap<String, Option<u64>>) -> Option<u64> {
 /// The hash of everything a generated page takes from its item rather than from its file: the item, which also gives
 /// its slug, title, date and address, the name of its folder's collection, and its `item_key` when `item_key` is
 /// read, since an insert before an array item shifts its key but not its value. `member` gives a collection member's
-/// [`item_hash`] by source. `None` for a page with no item, or one whose item can't be hashed, which counts as
-/// changed every time.
+/// [`item_hash`] by source, and `term` a term's hash by taxonomy and slug, as [`TermHashes::term`] gives it. `None`
+/// for a page with no item, or one whose item can't be hashed, which counts as changed every time.
 pub(crate) fn instance_hash(
     page: &Page,
     item_key: bool,
     drafts: bool,
     member: impl FnOnce(&Path) -> Option<u64>,
+    term: impl FnOnce(&str, &str) -> Option<u64>,
 ) -> Option<u64> {
     let instance = page.instance.as_deref()?;
     let item = match &instance.item {
         InstanceItem::Data(value) => value_hash(value)?,
         InstanceItem::Member(source) => member(source)?,
-        // A term page takes its slug and, through `generate.title` and `generate.date`, its title and date from its
-        // term; the rest is its file's.
+        // A term page's `item` is its term, and it takes its slug and, through `generate.title` and `generate.date`,
+        // its title and date from the term too; the rest is its file's.
         InstanceItem::Term { taxonomy, slug } => {
             let mut hasher = Xxh3Default::new();
             feed_str(taxonomy, &mut hasher);
             feed_str(slug, &mut hasher);
+            hasher.update(&term(taxonomy, slug)?.to_le_bytes());
             feed_str(&page.front_matter.title, &mut hasher);
             feed_str(
                 page.front_matter.date.as_deref().unwrap_or_default(),
@@ -451,6 +461,95 @@ pub(crate) fn instance_hash(
         hasher.update(&value_hash(&instance.key)?.to_le_bytes());
     }
     Some(hasher.digest())
+}
+
+/// The hash of each term of each taxonomy whose terms are read, as scripts see it in one build, and of each such
+/// taxonomy's whole list, for telling which term pages, and which pages that read `taxonomies` or list a taxonomy's
+/// terms, can see a change.
+#[derive(Debug, Default)]
+pub(crate) struct TermHashes {
+    /// By taxonomy and slug, the terms some page in the build carries.
+    terms: BTreeMap<String, BTreeMap<String, Option<u64>>>,
+    /// By taxonomy, one hash of its terms in order.
+    pub taxonomies: BTreeMap<String, Option<u64>>,
+}
+
+impl TermHashes {
+    /// The terms of every taxonomy `site` reads the terms of, in a build with or without `drafts`. `item` gives the
+    /// [`carried_hash`] of a page that carries a term.
+    ///
+    /// A term is what [`crate::taxonomy::Taxonomies::build`] makes of it, a page's `item` or one of the terms in
+    /// `taxonomies`: its name, slug, URL and count, and the items of the pages in the build that carry it. Its
+    /// `pages` are those items in the taxonomy's `sort` order, which a page's item decides alone, the page's
+    /// `path` breaking ties; so hashing them in page order tells every change to that list, a change of order
+    /// included, apart from a change to the `sort` itself, which is in the config and renders every page.
+    pub(crate) fn of(site: &Site, drafts: bool, item: impl Fn(&Page) -> Option<u64>) -> Self {
+        let mut out = Self::default();
+        for (name, taxonomy) in site
+            .taxonomies
+            .iter()
+            .filter(|(name, _)| site.items_read.taxonomies.contains(*name))
+        {
+            let mut whole = Xxh3Default::new();
+            let mut hashed = true;
+            let mut terms = BTreeMap::new();
+            for term in &taxonomy.terms {
+                let carriers: Vec<&Page> = term
+                    .carriers
+                    .iter()
+                    .filter(|c| drafts || !c.draft)
+                    .map(|c| &site.pages[c.page])
+                    .collect();
+                if carriers.is_empty() {
+                    continue;
+                }
+                let hash = (|| {
+                    let mut hasher = Xxh3Default::new();
+                    feed_str(&term.name, &mut hasher);
+                    feed_str(&term.slug, &mut hasher);
+                    feed_str(term.url(drafts), &mut hasher);
+                    hasher.update(&(carriers.len() as u64).to_le_bytes());
+                    for page in carriers {
+                        let source = page.source.as_os_str().as_encoded_bytes();
+                        hasher.update(&(source.len() as u64).to_le_bytes());
+                        hasher.update(source);
+                        hasher.update(&item(page)?.to_le_bytes());
+                    }
+                    Some(hasher.digest())
+                })();
+                feed_str(&term.slug, &mut whole);
+                match hash {
+                    Some(hash) => whole.update(&hash.to_le_bytes()),
+                    None => hashed = false,
+                }
+                terms.insert(term.slug.clone(), hash);
+            }
+            out.taxonomies
+                .insert(name.to_string(), hashed.then(|| whole.digest()));
+            out.terms.insert(name.to_string(), terms);
+        }
+        out
+    }
+
+    /// The hash of the term of `taxonomy` whose slug is `slug`, `None` when no page in the build carries it or it
+    /// can't be hashed.
+    pub(crate) fn term(&self, taxonomy: &str, slug: &str) -> Option<u64> {
+        *self.terms.get(taxonomy)?.get(slug)?
+    }
+
+    /// Whether the list of `taxonomy`'s terms may differ from the one `prev` hashed.
+    pub(crate) fn changed(&self, prev: &BTreeMap<String, Option<u64>>, taxonomy: &str) -> bool {
+        hash_changed(
+            prev.get(taxonomy).copied().flatten(),
+            self.taxonomies.get(taxonomy).copied().flatten(),
+        )
+    }
+
+    /// Whether any taxonomy's list of terms may differ from the ones `prev` hashed.
+    pub(crate) fn any_changed(&self, prev: &BTreeMap<String, Option<u64>>) -> bool {
+        prev.len() != self.taxonomies.len()
+            || self.taxonomies.keys().any(|name| self.changed(prev, name))
+    }
 }
 
 /// What the `pager` of one of a paginated file's pages held as it rendered, for telling whether it would hold the same

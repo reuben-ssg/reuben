@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::changes::{item_hashes, value_hash};
+use super::changes::{TermHashes, item_fields, item_hash, value_hash};
 use crate::config::Config;
 use crate::links::{KeptEntries, PageIndex};
 use crate::site::{Page, PageKey, PageKeyRef, Site};
@@ -29,6 +29,8 @@ pub(crate) struct Snapshot {
     pub data: BTreeMap<String, Option<u64>>,
     /// The entries of the site's page index.
     pub index: KeptEntries,
+    /// Each taxonomy whose terms are read, with the hash of its terms, as [`TermHashes`] gives it.
+    pub taxonomies: BTreeMap<String, Option<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,9 @@ pub(crate) struct SnapPage {
     /// The page's collection item, field to value hash, when it is a member of the build and some script reads
     /// `collections`; `None` otherwise.
     pub item: Option<BTreeMap<String, Option<u64>>>,
+    /// The hash of the page's item, when it is in the build and carries a term of a taxonomy whose terms are read,
+    /// as [`super::changes::carried_hash`] gives it; `None` otherwise.
+    pub carried: Option<u64>,
 }
 
 /// A hash of the config. Everything in it is ordered, so two loads of one file agree.
@@ -51,42 +56,53 @@ pub(crate) fn defs_print(defs: &crate::collections::Defs) -> u64 {
 
 impl Snapshot {
     /// The snapshot of `site`, whose code files are `code_files`. Pages outside `recompute` keep their entry from
-    /// `old`; `recompute == None` (or no `old`) computes every page. An item takes a parse of the page, so this is
+    /// `prev`; `recompute == None` (or no `prev`) computes every page. An item takes a parse of the page, so this is
     /// what an unchanged page saves.
     #[cfg(test)]
     pub fn of(
         site: &Site,
         code_files: BTreeSet<PathBuf>,
         drafts: bool,
-        old: Option<&Snapshot>,
+        prev: Option<&Snapshot>,
         recompute: Option<&BTreeSet<PageKey>>,
     ) -> Snapshot {
         let index = site.page_index(drafts);
-        Self::next(site, code_files, drafts, old.cloned(), recompute, &index)
+        Self::next(site, code_files, drafts, prev.cloned(), recompute, &index).0
     }
 
-    /// [`Snapshot::of`], taking `old` to update in place and `index`, the site's page index. Only the pages in
-    /// `recompute` are looked at: every page that is new, gone or whose own files changed is in it, so the others'
-    /// entries stand.
+    /// [`Snapshot::of`], taking `prev` to update in place and `index`, the site's page index, with the hashes of the
+    /// terms. Only the pages in `recompute` are looked at: every page that is new, gone or whose own files or terms
+    /// changed is in it, so the others' entries stand.
     pub fn next(
         site: &Site,
         code_files: BTreeSet<PathBuf>,
         drafts: bool,
-        old: Option<Snapshot>,
+        prev: Option<Snapshot>,
         recompute: Option<&BTreeSet<PageKey>>,
         index: &PageIndex,
-    ) -> Snapshot {
-        let entry = |page: &Page| SnapPage {
-            draft_excluded: page.draft_excluded,
-            item: if site.items_read.any() {
-                item_hashes(site, page, drafts)
+    ) -> (Snapshot, TermHashes) {
+        let entry = |page: &Page| {
+            let (member, carries) = if site.items_read.any() {
+                (
+                    site.items_read.reads_member(page),
+                    site.items_read.carried(page),
+                )
             } else {
-                None
-            },
+                (false, false)
+            };
+            // One item serves both, as a page that carries terms may be a member too.
+            let fields = (member || carries)
+                .then(|| item_fields(site, page, drafts))
+                .flatten();
+            SnapPage {
+                draft_excluded: page.draft_excluded,
+                carried: fields.as_ref().filter(|_| carries).and_then(item_hash),
+                item: fields.filter(|_| member),
+            }
         };
-        let pages = match old.zip(recompute) {
-            Some((old, recompute)) => {
-                let mut pages = old.pages;
+        let pages = match prev.zip(recompute) {
+            Some((prev, recompute)) => {
+                let mut pages = prev.pages;
                 let mut gone: BTreeSet<PageKeyRef<'_>> =
                     recompute.iter().map(PageKey::borrowed).collect();
                 for page in site.pages.iter().filter(|p| p.generator.is_none()) {
@@ -108,7 +124,12 @@ impl Snapshot {
                 .map(|page| (page.key().owned(), entry(page)))
                 .collect(),
         };
-        Snapshot {
+        let terms = if site.items_read.taxonomies.is_empty() {
+            TermHashes::default()
+        } else {
+            TermHashes::of(site, drafts, |page| pages.get(page.key().view())?.carried)
+        };
+        let snapshot = Snapshot {
             config: config_print(&site.config),
             items_read: site.items_read.clone(),
             collections: defs_print(&site.collections),
@@ -121,7 +142,9 @@ impl Snapshot {
                 .map(|(k, v)| (k.to_string(), value_hash(v)))
                 .collect(),
             index: index.kept_entries(),
-        }
+            taxonomies: terms.taxonomies.clone(),
+        };
+        (snapshot, terms)
     }
 }
 
@@ -187,9 +210,9 @@ mod tests {
         write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
         let site = Site::load(root).unwrap();
         let fresh = Snapshot::of(&site, code_files(&site), false, None, None);
-        // An old snapshot that no load could give, so a kept entry can't pass for a recomputed one.
-        let mut old = fresh.clone();
-        for page in old.pages.values_mut() {
+        // A previous snapshot that no load could give, so a kept entry can't pass for a recomputed one.
+        let mut prev = fresh.clone();
+        for page in prev.pages.values_mut() {
             page.draft_excluded = true;
         }
         let (a, b) = (
@@ -201,10 +224,10 @@ mod tests {
             &site,
             code_files(&site),
             false,
-            Some(&old),
+            Some(&prev),
             Some(&recompute),
         );
-        assert_eq!(next.pages[&a], old.pages[&a]);
+        assert_eq!(next.pages[&a], prev.pages[&a]);
         assert_eq!(next.pages[&b], fresh.pages[&b]);
     }
 
@@ -223,7 +246,7 @@ mod tests {
         write(root, "content/b.md", "---\ntitle: B\n---\nB\n");
         write(root, "content/c.md", "---\ntitle: C\n---\nC\n");
         let site = Site::load(root).unwrap();
-        let old = Snapshot::of(&site, code_files(&site), false, None, None);
+        let prev = Snapshot::of(&site, code_files(&site), false, None, None);
         write(root, "content/b.md", "---\ntitle: B2\n---\nB\n");
         std::fs::remove_file(root.join("content/c.md")).unwrap();
         write(root, "content/d.md", "---\ntitle: D\ndraft: true\n---\nD\n");
@@ -236,13 +259,13 @@ mod tests {
             &site,
             code_files(&site),
             false,
-            Some(&old),
+            Some(&prev),
             Some(&recompute),
         );
         assert_eq!(
             next,
             Snapshot::of(&site, code_files(&site), false, None, None)
         );
-        assert_ne!(next, old);
+        assert_ne!(next, prev);
     }
 }
