@@ -23,6 +23,9 @@ pub struct DirDefaults {
     folders: BTreeMap<PathBuf, FolderFile>,
     /// Folders whose `_dir.toml` failed to load, so their pages are missing defaults.
     broken: BTreeSet<PathBuf>,
+    /// The values of each `_dir.toml` that failed to load but reads as TOML, as (file, values), in walk order, which
+    /// no page inherits but whose own fields are still checked.
+    unloaded: Vec<(PathBuf, Map<String, Value>)>,
 }
 
 #[derive(Debug)]
@@ -75,6 +78,7 @@ pub(crate) fn from_files<'a>(
 ) -> (DirDefaults, Vec<Error>) {
     let mut folders = BTreeMap::new();
     let mut broken = BTreeSet::new();
+    let mut unloaded = Vec::new();
     let mut errors = Vec::new();
     for path in files {
         if path.file_name().is_none_or(|n| n != FILE_NAME) {
@@ -89,13 +93,19 @@ pub(crate) fn from_files<'a>(
             Ok(file) => {
                 folders.insert(dir, file);
             }
-            Err(mut found) => {
+            Err((mut found, value)) => {
                 broken.insert(dir);
                 errors.append(&mut found);
+                unloaded.extend(value.map(|v| (path.to_path_buf(), v)));
             }
         }
     }
-    (DirDefaults { folders, broken }, errors)
+    let dirs = DirDefaults {
+        folders,
+        broken,
+        unloaded,
+    };
+    (dirs, errors)
 }
 
 /// True when `rel_dir` or a folder above it is one of the `broken` folders (see [`DirDefaults::broken`]).
@@ -103,10 +113,18 @@ pub(crate) fn under_broken(broken: &BTreeSet<PathBuf>, rel_dir: &Path) -> bool {
     rel_dir.ancestors().any(|dir| broken.contains(dir))
 }
 
-fn read_folder_file(path: &Path) -> Result<FolderFile, Vec<Error>> {
-    let text = fs::read_to_string(path).map_err(|e| vec![Error::new(path, e)])?;
-    let table: toml::Table = toml::from_str(&text)
-        .map_err(|e| vec![Error::new(path, ErrorKind::Config(e.to_string()))])?;
+/// Why a `_dir.toml` failed to load: its errors and, when it reads as TOML, its values.
+type Unloaded = (Vec<Error>, Option<Map<String, Value>>);
+
+/// The file's defaults, or why it failed to load.
+fn read_folder_file(path: &Path) -> Result<FolderFile, Unloaded> {
+    let text = fs::read_to_string(path).map_err(|e| (vec![Error::new(path, e)], None))?;
+    let table: toml::Table = toml::from_str(&text).map_err(|e| {
+        (
+            vec![Error::new(path, ErrorKind::Config(e.to_string()))],
+            None,
+        )
+    })?;
     let Value::Object(value) = toml_to_json(toml::Value::Table(table)) else {
         unreachable!("a TOML table converts to a JSON object");
     };
@@ -170,7 +188,7 @@ fn read_folder_file(path: &Path) -> Result<FolderFile, Vec<Error>> {
         fail(ErrorKind::Config(problem));
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err((errors, Some(value)));
     }
     Ok(FolderFile {
         value,
@@ -281,11 +299,19 @@ impl DirDefaults {
                 })
                 .collect(),
             broken: self.broken.iter().map(|dir| rekey(dir)).collect(),
+            unloaded: self.unloaded.clone(),
         }
     }
 
     pub(crate) fn broken(&self) -> &BTreeSet<PathBuf> {
         &self.broken
+    }
+
+    /// Each `_dir.toml` that failed to load but reads as TOML, as (file, values), in walk order.
+    pub(crate) fn unloaded(&self) -> impl Iterator<Item = (&Path, &Map<String, Value>)> {
+        self.unloaded
+            .iter()
+            .map(|(file, value)| (file.as_path(), value))
     }
 
     /// True when `rel_dir` or a folder above it has a `_dir.toml` that failed to load.

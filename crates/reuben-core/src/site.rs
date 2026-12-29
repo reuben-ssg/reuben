@@ -1086,6 +1086,16 @@ impl Site {
         // Gathered from the pages as loaded, before any `generate` or `paginate` file makes pages, which carry none.
         let mut taxonomies = crate::taxonomy::Taxonomies::default();
         if !config.taxonomies.is_empty() {
+            // A `_dir.toml` that failed to load gives no page its fields, so its own are checked on it.
+            for (file, value) in dirs.unloaded() {
+                failed_fields.extend(config.taxonomies.keys().filter_map(|name| {
+                    Some(crate::taxonomy::FailedField {
+                        name: name.clone(),
+                        value: value.get(name)?.clone(),
+                        set_by: file.to_path_buf(),
+                    })
+                }));
+            }
             let (gathered, mut taxonomy_errors) =
                 crate::taxonomy::gather(root, &pages, &failed_fields, &config);
             taxonomies = gathered;

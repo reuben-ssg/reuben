@@ -2127,3 +2127,35 @@ fn a_term_no_page_carries_any_more_leaves_no_page_and_no_redirect() {
         ["links to `/tags/rust/`, which isn't built"]
     );
 }
+
+/// A `_dir.toml` that fails to load gives its pages none of its defaults, so its own taxonomy fields are checked on
+/// it, beside its other errors, once however many pages are under it, and each entry's problem too.
+#[test]
+fn a_broken_dir_toml_reports_its_own_taxonomy_fields() {
+    let tmp = site_of(&[
+        ("reuben.toml", "[taxonomies.tags]\n[taxonomies.topics]\n"),
+        (
+            "content/notes/_dir.toml",
+            "terms = 1\ntags = \"x\"\ntopics = [\"ok\", true]\nslug = \"a b\"\n",
+        ),
+        ("content/notes/n.md", "---\ntitle: N\n---\nn\n"),
+        ("content/notes/m.md", "---\naddress: /:nope/\n---\nm\n"),
+        ("content/notes/deep/o.md", "---\ntitle: O\n---\no\n"),
+    ]);
+    let all = errors(&tmp);
+    // Only the `_dir.toml`'s own: the page that fails to load under it doesn't report the field again.
+    assert_eq!(all.len(), 4, "{all:#?}");
+    let errors = on(&all, "content/notes/_dir.toml");
+    assert_eq!(errors.len(), 4, "{all:#?}");
+    for words in [
+        "`terms`",
+        "`slug`",
+        "`tags` must be a list, even of one term; write it as `[\"x\"]`",
+        "`topics`: entry 2 is true or false, not text or a number",
+    ] {
+        assert!(
+            errors.iter().any(|e| e.contains(words)),
+            "{words}: {all:#?}"
+        );
+    }
+}
