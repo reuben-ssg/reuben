@@ -8,27 +8,61 @@ use rhai::{Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext}
 type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
 
 /// A collection's pages in its sort order and its folder tree.
+/// The pages are an array of their own, or, for a term's pages, positions in an array of items that every term of a
+/// build shares, so a page with several terms has one item, not one per term.
 #[derive(Clone)]
 pub struct Collection {
-    pages: Arc<Array>,
+    items: Arc<Array>,
+    at: Option<Arc<[u32]>>,
     tree: Arc<Map>,
 }
 
 impl Collection {
     pub fn new(pages: Array, tree: Map) -> Self {
         Self {
-            pages: Arc::new(pages),
+            items: Arc::new(pages),
+            at: None,
             tree: Arc::new(tree),
         }
     }
 
+    /// The items of `items` at `at`, in that order, with no tree.
+    pub(crate) fn of(items: Arc<Array>, at: Vec<u32>) -> Self {
+        Self {
+            items,
+            at: Some(at.into()),
+            tree: Arc::default(),
+        }
+    }
+
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        self.len()
+    }
+
+    /// How many pages.
+    pub(crate) fn len(&self) -> usize {
+        self.at.as_ref().map_or(self.items.len(), |at| at.len())
+    }
+
+    /// The page at `i`, in the collection's sort order.
+    pub(crate) fn get(&self, i: usize) -> Option<&Dynamic> {
+        match &self.at {
+            None => self.items.get(i),
+            Some(at) => at.get(i).and_then(|&j| self.items.get(j as usize)),
+        }
     }
 
     /// The items, in the collection's sort order.
-    pub(crate) fn pages(&self) -> &Array {
-        &self.pages
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Dynamic> {
+        (0..self.len()).filter_map(|i| self.get(i))
+    }
+
+    /// The items as an array of their own.
+    pub(crate) fn to_array(&self) -> Array {
+        match &self.at {
+            None => self.items.as_ref().clone(),
+            Some(_) => self.iter().cloned().collect(),
+        }
     }
 
     /// The folder tree.
@@ -42,7 +76,7 @@ impl IntoIterator for Collection {
     type IntoIter = std::vec::IntoIter<Dynamic>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.pages.as_ref().clone().into_iter()
+        self.to_array().into_iter()
     }
 }
 
@@ -113,6 +147,23 @@ pub fn sort_array(items: &mut Array, key: &str) {
     });
 }
 
+/// Sorts positions in `items` as [`sort_array`] sorts the items at them.
+pub(crate) fn sort_at(items: &Array, at: &mut [u32], key: &str) {
+    let path_of = |m: Option<&Map>| {
+        m.and_then(|m| m.get("path"))
+            .and_then(|p| p.clone().into_string().ok())
+            .unwrap_or_default()
+    };
+    at.sort_by(|&a, &b| {
+        let (a, b) = (
+            items[a as usize].read_lock::<Map>(),
+            items[b as usize].read_lock::<Map>(),
+        );
+        let (a, b) = (a.as_deref(), b.as_deref());
+        compare(key, a, &path_of(a), b, &path_of(b))
+    });
+}
+
 pub fn sorted(items: &Array, key: &str) -> Array {
     let mut out = items.clone();
     sort_array(&mut out, key);
@@ -125,17 +176,18 @@ pub(crate) const READ_ONLY: &str = "a collection's pages are read-only: copy the
 pub fn register(engine: &mut Engine) {
     engine
         .register_type_with_name::<Collection>("Collection")
-        .register_get("pages", |c: &mut Collection| c.pages.as_ref().clone())
+        .register_get("pages", |c: &mut Collection| c.to_array())
         .register_get("tree", |c: &mut Collection| c.tree.as_ref().clone())
-        .register_fn("len", |c: &mut Collection| c.pages.len() as i64)
+        .register_fn("len", |c: &mut Collection| c.len() as i64)
         .register_fn("sort_by", |c: &mut Collection, key: &str| {
-            sorted(&c.pages, key)
+            let mut out = c.to_array();
+            sort_array(&mut out, key);
+            out
         })
         .register_fn(
             "map",
             |ctx: NativeCallContext, c: &mut Collection, f: FnPtr| -> RhaiResult<Array> {
-                c.pages
-                    .iter()
+                c.iter()
                     .map(|item| f.call_within_context::<Dynamic>(&ctx, (item.clone(),)))
                     .collect()
             },
@@ -144,7 +196,7 @@ pub fn register(engine: &mut Engine) {
             "filter",
             |ctx: NativeCallContext, c: &mut Collection, f: FnPtr| -> RhaiResult<Array> {
                 let mut out = Array::new();
-                for item in c.pages.iter() {
+                for item in c.iter() {
                     let keep = f.call_within_context::<Dynamic>(&ctx, (item.clone(),))?;
                     let keep = keep.as_bool().map_err(|t| {
                         format!("filter: the function must return true or false, not {t}")
@@ -159,14 +211,14 @@ pub fn register(engine: &mut Engine) {
         .register_indexer_get(|c: &mut Collection, index: i64| -> RhaiResult<Dynamic> {
             usize::try_from(index)
                 .ok()
-                .and_then(|i| c.pages.get(i))
+                .and_then(|i| c.get(i))
                 // A copy, so a write into the item changes nothing; a setter for the index would make Rhai write the
                 // item back after every method call on it, reads included.
                 .cloned()
                 .ok_or_else(|| {
                     format!(
                         "index {index} is out of range for a collection of {}",
-                        c.pages.len()
+                        c.len()
                     )
                     .into()
                 })

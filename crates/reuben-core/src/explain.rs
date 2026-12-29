@@ -196,7 +196,7 @@ impl Site {
         );
         let taxonomies = self.taxonomies.build(
             &self.pages,
-            &items,
+            |page| items.item(&page.source).cloned(),
             &self.items_read.taxonomies,
             &self.config,
             drafts,

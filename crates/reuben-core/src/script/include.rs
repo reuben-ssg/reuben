@@ -1174,7 +1174,7 @@ fn check_args(engine: &Engine, name: &str, args: &mut Map) -> Result<(), String>
             return Some(Dynamic::from_map(nested.map().clone()));
         }
         if let Some(collection) = value.read_lock::<Collection>() {
-            let pages = Dynamic::from_array(collection.pages().clone());
+            let pages = Dynamic::from_array(collection.to_array());
             return Some(plain(&pages).unwrap_or(pages));
         }
         if let Some(map) = value.read_lock::<Map>() {

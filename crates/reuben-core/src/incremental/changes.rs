@@ -252,9 +252,8 @@ pub fn same(a: &Dynamic, b: &Dynamic) -> bool {
         return same_map(&x, &y);
     }
     if let (Some(x), Some(y)) = (a.read_lock::<Collection>(), b.read_lock::<Collection>()) {
-        let (xs, ys) = (x.pages(), y.pages());
-        return xs.len() == ys.len()
-            && xs.iter().zip(ys.iter()).all(|(x, y)| same(x, y))
+        return x.len() == y.len()
+            && x.iter().zip(y.iter()).all(|(x, y)| same(x, y))
             && same_map(x.tree(), y.tree());
     }
     false
@@ -312,9 +311,8 @@ fn feed(v: &Dynamic, hasher: &mut Xxh3Default) -> bool {
     } else if let Some(collection) = v.read_lock::<Collection>() {
         // A term's pages, its items and its tree.
         hasher.update(&[8]);
-        let pages = collection.pages();
-        hasher.update(&(pages.len() as u64).to_le_bytes());
-        if !pages.iter().all(|item| feed(item, hasher)) {
+        hasher.update(&(collection.len() as u64).to_le_bytes());
+        if !collection.iter().all(|item| feed(item, hasher)) {
             return false;
         }
         let tree = collection.tree();
@@ -780,6 +778,31 @@ mod tests {
         for other in &cases[at + 2..] {
             assert_ne!(value_hash(&cases[at]), value_hash(other), "{other:?}");
         }
+        // A term's pages are positions in an array every term shares: what counts is the items at them, not the
+        // positions or the array, which another build lays out differently.
+        let shared = |titles: &[&str], at: Vec<u32>| {
+            let items = std::sync::Arc::new(titles.iter().map(|t| item(t)).collect());
+            Dynamic::from(Collection::of(items, at))
+        };
+        let plain = Dynamic::from(Collection::new(vec![item("A"), item("B")], Map::new()));
+        let terms = [
+            shared(&["X", "A", "B"], vec![1, 2]),
+            shared(&["B", "A"], vec![1, 0]),
+            shared(&["A", "B"], vec![0, 1]),
+        ];
+        for term in &terms {
+            assert!(same(&plain, term), "{term:?}");
+            assert_eq!(value_hash(&plain), value_hash(term));
+        }
+        assert_ne!(
+            value_hash(&plain),
+            value_hash(&shared(&["A", "B"], vec![1, 0]))
+        );
+        assert_ne!(
+            value_hash(&plain),
+            value_hash(&shared(&["A", "B", "C"], vec![0, 2]))
+        );
+        let cases: Vec<Dynamic> = cases.into_iter().chain(terms).chain([plain]).collect();
         for a in &cases {
             for b in &cases {
                 assert_eq!(same(a, b), value_hash(a) == value_hash(b), "{a:?} vs {b:?}");

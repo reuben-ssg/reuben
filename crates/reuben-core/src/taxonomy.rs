@@ -341,13 +341,19 @@ impl Taxonomies {
             .keys()
             .map(|name| (name.as_str().into(), Dynamic::from_array(Array::new())))
             .collect();
-        let mut carried: BTreeMap<usize, ([Map; 2], Vec<Box<str>>)> = BTreeMap::new();
+        // Each page's two maps, its taxonomies' names, and whether the maps differ, as when a term's page is a draft.
+        type Carried = ([Map; 2], Vec<Box<str>>, bool);
+        let mut carried: BTreeMap<usize, Carried> = BTreeMap::new();
         for (name, taxonomy) in &self.list {
             for (page, terms) in &taxonomy.pages {
-                let (maps, names) = carried
+                let (maps, names, differ) = carried
                     .entry(*page)
-                    .or_insert_with(|| ([none.clone(), none.clone()], Vec::new()));
+                    .or_insert_with(|| ([none.clone(), none.clone()], Vec::new(), false));
                 names.push(name.as_str().into());
+                *differ |= terms.iter().any(|&t| {
+                    let term = &taxonomy.terms[t];
+                    term.url(false) != term.url(true)
+                });
                 for (map, drafts) in maps.iter_mut().zip([false, true]) {
                     let list: Array = terms
                         .iter()
@@ -357,10 +363,10 @@ impl Taxonomies {
                 }
             }
         }
-        let shared = Arc::new(PageTerms::new([none.clone(), none], Box::default()));
+        let shared = Arc::new(PageTerms::new([none.clone(), none], false, Box::default()));
         for (i, page) in pages.iter_mut().enumerate() {
             page.terms = Some(match carried.remove(&i) {
-                Some((maps, names)) => Arc::new(PageTerms::new(maps, names.into())),
+                Some((maps, names, differ)) => Arc::new(PageTerms::new(maps, differ, names.into())),
                 None => Arc::clone(&shared),
             });
         }
@@ -389,12 +395,28 @@ impl Taxonomies {
     pub(crate) fn build(
         &self,
         pages: &[Page],
-        items: &crate::collections::Built,
+        mut item: impl FnMut(&Page) -> Option<Map>,
         read: &BTreeSet<String>,
         config: &Config,
         drafts: bool,
     ) -> Map {
         let mut out = Map::new();
+        // Every carrier's item once, which every term it carries lists by its position here.
+        let mut shared = Array::new();
+        // By source, as items are: the pages of a paginated file share one.
+        let mut position: HashMap<&Path, Option<u32>> = HashMap::new();
+        for (_, taxonomy) in self.list.iter().filter(|(name, _)| read.contains(*name)) {
+            for term in &taxonomy.terms {
+                for carrier in term.carriers.iter().filter(|c| drafts || !c.draft) {
+                    let source = pages[carrier.page].source.as_path();
+                    position.entry(source).or_insert_with(|| {
+                        shared.push(Dynamic::from_map(item(&pages[carrier.page])?));
+                        u32::try_from(shared.len() - 1).ok()
+                    });
+                }
+            }
+        }
+        let shared = Arc::new(shared);
         for (name, taxonomy) in self.list.iter().filter(|(name, _)| read.contains(*name)) {
             let sort = config
                 .taxonomies
@@ -415,12 +437,16 @@ impl Taxonomies {
                     }
                     // A page whose item can't be made is reported on its own account, which fails the build, so a
                     // build that writes pages lists every page `count` counts.
-                    let mut listed: Array = carriers
+                    let mut listed: Vec<u32> = carriers
                         .iter()
-                        .filter_map(|c| items.item(&pages[c.page].source))
-                        .map(|item| Dynamic::from_map(item.clone()))
+                        .filter_map(|c| {
+                            position
+                                .get(pages[c.page].source.as_path())
+                                .copied()
+                                .flatten()
+                        })
                         .collect();
-                    crate::script::collection::sort_array(&mut listed, sort);
+                    crate::script::collection::sort_at(&shared, &mut listed, sort);
                     let mut map = Map::new();
                     map.insert("name".into(), term.name.as_str().into());
                     map.insert("slug".into(), term.slug.as_str().into());
@@ -430,8 +456,9 @@ impl Taxonomies {
                         Dynamic::from_int(crate::paginate::int(carriers.len())),
                     );
                     // A collection, as `collections.<name>` is, so copying a term copies a pointer to its pages,
-                    // not the pages: every thread's `taxonomies` and every term page's `item` share them.
-                    let pages = crate::script::collection::Collection::new(listed, Map::new());
+                    // not the pages: every thread's `taxonomies` and every term page's `item` share them, and every
+                    // term shares each item.
+                    let pages = crate::script::collection::Collection::of(shared.clone(), listed);
                     map.insert("pages".into(), Dynamic::from(pages));
                     Some(Dynamic::from_map(map))
                 })
@@ -462,18 +489,25 @@ pub(crate) fn term_in(built: &Map, taxonomy: &str, slug: &str) -> Option<Dynamic
 /// that only a build with drafts has, each with its hash, for the incremental build to tell when it changed.
 #[derive(Debug)]
 pub(crate) struct PageTerms {
-    values: [Dynamic; 2],
+    /// The value without drafts, and with them when that differs.
+    values: (Dynamic, Option<Dynamic>),
     hashes: [u64; 2],
     /// The taxonomies the page carries terms of, by name.
     carries: Box<[Box<str>]>,
 }
 
 impl PageTerms {
-    fn new(maps: [Map; 2], carries: Box<[Box<str>]>) -> Self {
-        let values = maps.map(Dynamic::from_map);
+    /// `maps` without and with drafts, which `differ` says aren't the same.
+    fn new(maps: [Map; 2], differ: bool, carries: Box<[Box<str>]>) -> Self {
+        let [plain, drafts] = maps;
+        let values = (
+            Dynamic::from_map(plain),
+            differ.then(|| Dynamic::from_map(drafts)),
+        );
         // Maps, lists and text, which always hash.
-        let hashes =
-            [0, 1].map(|i| crate::incremental::changes::value_hash(&values[i]).unwrap_or_default());
+        let hash = |v: &Dynamic| crate::incremental::changes::value_hash(v).unwrap_or_default();
+        let first = hash(&values.0);
+        let hashes = [first, values.1.as_ref().map_or(first, hash)];
         Self {
             values,
             hashes,
@@ -488,7 +522,10 @@ impl PageTerms {
 
     /// The value in a build with or without `drafts`.
     pub(crate) fn value(&self, drafts: bool) -> &Dynamic {
-        &self.values[usize::from(drafts)]
+        match &self.values {
+            (_, Some(with)) if drafts => with,
+            (without, _) => without,
+        }
     }
 
     /// The hash of [`PageTerms::value`].

@@ -1459,7 +1459,7 @@ impl Site {
         errors.append(&mut collision_errors);
         let redirects = redirects::written(redirects);
         // Without a script that names `collections` nothing reads the items, so only their errors are worked out.
-        let (collections, items) = if self.items_read.any() {
+        let (collections, mut items) = if self.items_read.any() {
             let prev = session
                 .and_then(|s| {
                     s.collections
@@ -1482,9 +1482,17 @@ impl Site {
             errors.extend(collections::check(&pages, &self.collections));
             (rhai::Map::new(), collections::Built::default())
         };
+        // A carrier's item is read again only as a member of a collection whose items are read, or by the next render
+        // of a session, so the terms take the others rather than copy them.
         let taxonomies = self.taxonomies.build(
             &self.pages,
-            &items,
+            |page| {
+                if session.is_some() || self.items_read.reads_member(page) {
+                    items.item(&page.source).cloned()
+                } else {
+                    items.take(&page.source)
+                }
+            },
             &self.items_read.taxonomies,
             &self.config,
             opts.drafts,
@@ -3104,9 +3112,13 @@ impl Site {
             collections::Built::default(),
             false,
         );
-        let taxonomies =
-            self.taxonomies
-                .build(&self.pages, &items, &read.taxonomies, &self.config, false);
+        let taxonomies = self.taxonomies.build(
+            &self.pages,
+            |page| items.item(&page.source).cloned(),
+            &read.taxonomies,
+            &self.config,
+            false,
+        );
         let index = Arc::new(self.page_index(false));
         let scopes = page::SiteScopes {
             site: &self.site_map,

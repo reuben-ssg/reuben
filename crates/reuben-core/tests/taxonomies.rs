@@ -2211,3 +2211,18 @@ fn a_pageless_dir_toml_uses_no_slugs_entry_and_writes_no_spelling() {
         }
     }
 }
+
+#[test]
+fn a_member_that_carries_terms_keeps_its_item_for_its_own_generated_page() {
+    let tmp = listing();
+    with_blog(&tmp);
+    tmp.child("content/cards/card.md")
+        .write_str("---\ntitle: T\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n  title: title\n---\ncard={{ item.title }}:{{ item.tags.len() }}\n")
+        .unwrap();
+    for jobs in [Some(1), Some(4)] {
+        build_with(&tmp, false, jobs).unwrap_or_else(|f| panic!("{:#?}", f.errors));
+        let card = output(&tmp, "cards/a/index.html").unwrap();
+        assert!(card.contains("card=A:3"), "{card}");
+        assert_eq!(term_line(&tmp, "rust"), "pages=AB count=2", "{jobs:?}");
+    }
+}

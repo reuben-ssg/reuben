@@ -73,6 +73,8 @@ Nor does it refuse one for a `generate` file's error the site already has that n
 `mv::MoveProblem` gains `LostTermPage`, a `generate` file over a taxonomy that would no longer make the pages at `prev` of the `terms`, by name, that no page would carry after the move (breaking for exhaustive matches).
 `collections::build` takes `drafts`, the build's drafts mode, which decides the term URLs in each item's `terms` (breaking).
 `page::SiteScopes` gains `taxonomies`, a `script::PageTaxonomies`, so struct literals no longer compile (breaking).
+`testsite::Features` gains `taxonomies`, how many tags and how many categories the test site's pages carry, so struct literals no longer compile (breaking).
+`testsite::term_pages` is new: how many pages the test site adds for terms.
 
 ## 0.8.1 (2026-12-28)
 

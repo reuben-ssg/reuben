@@ -887,6 +887,11 @@ impl Built {
     pub fn item(&self, source: &Path) -> Option<&Map> {
         self.items.get(source).map(|(_, map)| map)
     }
+
+    /// The item built for the page at `source`, taken out, when nothing else will read it.
+    pub(crate) fn take(&mut self, source: &Path) -> Option<Map> {
+        self.items.remove(source).map(|(_, map)| map)
+    }
 }
 
 impl std::fmt::Debug for Built {

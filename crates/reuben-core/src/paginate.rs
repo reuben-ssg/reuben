@@ -176,13 +176,15 @@ impl PagerRef {
                 let Some(collection) = collection else {
                     return f(0, &mut std::iter::empty());
                 };
-                let list = collection.pages();
+                let list = &*collection;
                 let own = set.own_item(list, path, drafts);
                 let (range, skip) = window(list.len(), own, start, size);
                 let len = range.len() - usize::from(skip.is_some_and(|s| range.contains(&s)));
                 f(
                     len,
-                    &mut range.filter(|&i| Some(i) != skip).map(|i| &list[i]),
+                    &mut range
+                        .filter(|&i| Some(i) != skip)
+                        .filter_map(|i| list.get(i)),
                 )
             }
             // The terms some page in the build carries, as many as the count at load.
@@ -217,7 +219,7 @@ impl PagerSet {
     /// found first is checked before it is used again, and the list searched afresh if it no longer holds the item.
     /// That the item isn't in the list is trusted without a search: whether the file is a member is fixed when the
     /// set is made at load, and the set doesn't outlive that load.
-    fn own_item(&self, list: &Array, path: &str, drafts: bool) -> Option<usize> {
+    fn own_item(&self, list: &Collection, path: &str, drafts: bool) -> Option<usize> {
         let search = || list.iter().position(|item| is_at(item, path));
         let cell = &self.own_item[usize::from(drafts)];
         match cell.get() {
