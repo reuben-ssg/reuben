@@ -3267,7 +3267,8 @@ fn moved_site_errors(
         page.source = root.join(&m.dest);
         page.rel = m.dest.components().skip(1).collect();
         page.front_matter = r.front_matter.clone();
-        page.front_matter_print = Default::default();
+        // The early parse keeps a print of the front matter it was made beside; a copy starts without one.
+        page.pre_block = page.pre_block.as_deref().map(|p| Arc::new(p.clone()));
         page.front_matter_sources = Arc::new(r.sources.clone());
         page.generator = r.generator.clone();
         page.paginate = r.paginate.clone();

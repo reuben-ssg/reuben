@@ -115,9 +115,6 @@ pub struct Page {
     /// that carries no terms; `None` on a site that declares no taxonomy, where `page.terms` is `#{}`. Scripts get a
     /// copy of it, read-only as `page` is, never the value itself.
     pub(crate) terms: Option<Arc<crate::taxonomy::PageTerms>>,
-    /// The print of `front_matter`, for the page's collection item, worked out once: a later load that takes the page
-    /// rather than read it again takes its own files as they were, and so its front matter.
-    pub(crate) front_matter_print: crate::collections::PrintCache,
 }
 
 /// A page's place among the numbered pages its file is split into.
@@ -1523,7 +1520,8 @@ impl Site {
                             std::mem::take(list.get_mut(at)?).try_cast::<rhai::Map>()
                         });
                         debug_assert!(found.is_some(), "the last render's terms hold the item");
-                        found
+                        // A release build makes the item again, which is always right.
+                        found.or_else(|| collections::item_for(page, &self.config, opts.drafts))
                     },
                     &self.items_read.taxonomies,
                     &self.config,
@@ -4231,7 +4229,6 @@ fn load_page_from(
         paginate,
         pager: None,
         terms: None,
-        front_matter_print: Default::default(),
     })
 }
 
@@ -5199,7 +5196,6 @@ mod tests {
             paginate: None,
             pager: None,
             terms: None,
-            front_matter_print: Default::default(),
         }
     }
 

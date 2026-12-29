@@ -841,6 +841,11 @@ impl ItemsRead {
     }
 }
 
+/// How many times the items a session's terms held were copied rather than moved into the next terms, for tests.
+#[cfg(test)]
+pub(crate) static TERM_ITEMS_COPIED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The source of every page an item was built for, for tests that count them.
 #[cfg(test)]
 pub(crate) static ITEMS_BUILT: std::sync::Mutex<Vec<std::path::PathBuf>> =
@@ -903,7 +908,11 @@ impl KeptTerms {
     /// nothing else holds rather than copied.
     pub(crate) fn into_items(self) -> (Array, HashMap<PathBuf, u32>) {
         drop(self.terms);
-        let items = Arc::try_unwrap(self.items).unwrap_or_else(|shared| shared.as_ref().clone());
+        let items = Arc::try_unwrap(self.items).unwrap_or_else(|shared| {
+            #[cfg(test)]
+            TERM_ITEMS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            shared.as_ref().clone()
+        });
         (items, self.at)
     }
 }
@@ -993,12 +1002,15 @@ impl std::fmt::Debug for PrintCache {
 }
 
 /// The print of everything [`page_map`] reads to make `page`'s item in a build with or without `drafts`, and the
-/// item's `summary`. The front matter's, the toc's and the summary's prints are kept with them, so a page a load takes
-/// from the last one, and the early parse it keeps, aren't printed again.
+/// item's `summary`. The front matter's, the toc's and the summary's prints are kept with the page's early parse, so a
+/// page a load takes from the last one, which keeps its parse, isn't printed again.
 fn item_print(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> u128 {
-    let front_matter = page
-        .front_matter_print
-        .get_or(|| print_of(format_args!("{:?}", page.front_matter)));
+    let print_front_matter = || print_of(format_args!("{:?}", page.front_matter));
+    let front_matter = if page.instance.is_none() && page.pager.is_none() {
+        early.front_matter_print.get_or(print_front_matter)
+    } else {
+        print_front_matter()
+    };
     let early = early
         .print
         .get_or(|| print_of(format_args!("{:?}", (&early.toc, &early.summary))));
@@ -1016,6 +1028,20 @@ fn item_print(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> u
             early,
         )
     ))
+}
+
+/// `page`'s item made afresh from `early`, its early parse, with its `summary`.
+fn fresh_item(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> Result<Map, Error> {
+    #[cfg(test)]
+    ITEMS_BUILT.lock().unwrap().push(page.source.clone());
+    let mut map = page_map(page, config, &early.toc, drafts)?;
+    map.insert("summary".into(), early.summary.clone().into());
+    Ok(map)
+}
+
+/// `page`'s item made afresh, as a build that reads items makes it, `None` when it can't be made.
+pub(crate) fn item_for(page: &Page, config: &Config, drafts: bool) -> Option<Map> {
+    fresh_item(page, config, &page.pre_block(config.markdown.math), drafts).ok()
 }
 
 /// [`build_with`], taking from `prev` each item and each collection whose print is unchanged. The collections and
@@ -1070,13 +1096,8 @@ pub(crate) fn build_reusing<'p>(
                 in_terms.insert(page.source.as_path(), print);
                 return (print, None);
             }
-            #[cfg(test)]
-            ITEMS_BUILT.lock().unwrap().push(page.source.clone());
-            match page_map(page, config, &early.toc, drafts) {
-                Ok(mut map) => {
-                    map.insert("summary".into(), early.summary.clone().into());
-                    (print, Some(map))
-                }
+            match fresh_item(page, config, &early, drafts) {
+                Ok(map) => (print, Some(map)),
                 Err(e) => {
                     errors.push(e);
                     (print, None)
@@ -1380,7 +1401,6 @@ mod tests {
             paginate: None,
             pager: None,
             terms: None,
-            front_matter_print: Default::default(),
         }
     }
 

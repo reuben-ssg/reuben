@@ -1804,6 +1804,72 @@ mod tests {
         built
     }
 
+    /// The terms take each carrier's item that no read collection lists, and give it to the next terms built: an
+    /// edit builds the edited page's item alone and moves every other into the new terms rather than copying it.
+    #[test]
+    fn a_carriers_edit_builds_its_item_alone_and_moves_the_others_into_the_terms() {
+        let tmp = assert_fs::TempDir::new().unwrap();
+        let root = tmp.path();
+        write(root, "reuben.toml", "title = \"T\"\n[taxonomies.tags]\n");
+        for (name, tags) in [("a", "[x, y]"), ("b", "[y]"), ("c", "[x]")] {
+            write(
+                root,
+                &format!("content/blog/{name}.md"),
+                &format!("---\ntitle: {name}\ntags: {tags}\n---\n{name} first.\n\n{name} rest.\n"),
+            );
+        }
+        write(
+            root,
+            "content/tags/term.md",
+            "---\ntitle: T\ngenerate: {from: taxonomies.tags, address: /tags/:slug/}\n---\n{{ item.pages.map(|p| p.title + \"=\" + p.summary) }}\n",
+        );
+        let render = RenderOptions {
+            drafts: false,
+            jobs: None,
+        };
+        let copied =
+            || crate::collections::TERM_ITEMS_COPIED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut session = Incremental::new(root, LoadOptions::default(), render);
+        assert_eq!(items_rebuilt(&mut session, root, &[], "the first build"), 3);
+        // A title edit changes the terms, which are built again from `b.md`'s new item and the others'.
+        write(
+            root,
+            "content/blog/b.md",
+            "---\ntitle: bee\ntags: [y]\n---\nb first.\n\nb rest.\n",
+        );
+        let before = copied();
+        assert_eq!(
+            items_rebuilt(&mut session, root, &["content/blog/b.md"], "a title edit"),
+            1
+        );
+        assert_eq!(copied(), before, "the items were copied into the new terms");
+        // An edit past the summary leaves every item and the terms as they were.
+        write(
+            root,
+            "content/blog/a.md",
+            "---\ntitle: a\ntags: [x, y]\n---\na first.\n\na rest, edited.\n",
+        );
+        assert_eq!(
+            items_rebuilt(&mut session, root, &["content/blog/a.md"], "a body edit"),
+            0
+        );
+        write(
+            root,
+            "content/blog/c.md",
+            "---\ntitle: sea\ntags: [x]\n---\nc first.\n\nc rest.\n",
+        );
+        assert_eq!(
+            items_rebuilt(
+                &mut session,
+                root,
+                &["content/blog/c.md"],
+                "a second title edit"
+            ),
+            1
+        );
+        assert_eq!(copied(), before, "the items were copied into the new terms");
+    }
+
     #[test]
     fn a_rebuild_builds_collection_items_only_for_pages_that_changed() {
         let tmp = assert_fs::TempDir::new().unwrap();

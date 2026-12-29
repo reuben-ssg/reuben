@@ -207,6 +207,11 @@ pub struct PreBlock {
     pub(crate) code_ranges: Box<[Range<usize>]>,
     /// The print of `toc` and `summary`, for the page's collection item, worked out once.
     pub(crate) print: crate::collections::PrintCache,
+    /// The print of the front matter of the page the parse was made for, worked out once, so only on a site that
+    /// reads items. A later load that takes the page rather than read it again takes its own files as they were, and
+    /// so its front matter, with this parse. The pages a `generate` or `paginate` file makes share their file's parse
+    /// with front matter of their own, so theirs is never kept here.
+    pub(crate) front_matter_print: crate::collections::PrintCache,
 }
 
 /// From one parse of the body. A body whose blocks can't be extracted has neither a toc nor a summary beyond its
@@ -239,6 +244,7 @@ pub(crate) fn pre_block(page: &Page, math: bool) -> PreBlock {
         },
         code_ranges,
         print: Default::default(),
+        front_matter_print: Default::default(),
     }
 }
 
