@@ -4023,10 +4023,10 @@ fn an_error_beside_a_moved_folder_of_a_name_with_a_space_isnt_new() {
         ("reuben.toml", "[taxonomies.tags]\n"),
         ("content/index.md", &fm("")),
         ("content/notes/a.md", &page("")),
-        ("content/notes old/_dir.toml", "tags = \"Web\"\n"),
-        ("content/notes old/b.md", &page("")),
-        ("content/notes old/c.md", &page("address: /same/")),
-        ("content/notes old/d.md", &page("address: /same/")),
+        ("content/notes 2/_dir.toml", "tags = \"Web\"\n"),
+        ("content/notes 2/b.md", &page("")),
+        ("content/notes 2/c.md", &page("address: /same/")),
+        ("content/notes 2/d.md", &page("address: /same/")),
         ("content/blog/e.md", &page("tags: [x]")),
         ("content/tags/term.md", TERM_FILE),
     ]);
@@ -4068,5 +4068,28 @@ fn a_term_file_named_in_the_other_ones_error_is_named_at_its_new_path() {
         kinds.iter().all(|k| k == "LoadError"),
         "{kinds:?}: {after:?}"
     );
+    assert_eq!(after, Vec::<String>::new());
+}
+
+/// A `generate` file's error naming a collection member by its path under `content/`, as an item whose slug another
+/// member has does, names a moved member at its new path, so the error the site has already isn't new.
+#[test]
+fn a_member_named_in_a_slug_error_is_named_at_its_new_path() {
+    let card = "---\ntitle: Card\ngenerate:\n  from: collections.blog\n  address: /cards/:slug/\n  slug: handle\n---\ncard\n";
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/blog/a.md", &page("handle: same")),
+        ("content/blog/b.md", &page("handle: same")),
+        ("content/cards/card.md", card),
+    ]);
+    let site = Site::load(&root).unwrap();
+    let shown: Vec<String> = site.load_errors.iter().map(|e| e.to_string()).collect();
+    assert!(
+        shown
+            .iter()
+            .any(|e| e.contains("same slug as item `blog/a.md`")),
+        "{shown:?}"
+    );
+    let (_, after) = after_the_move(&root, "content/blog/a.md", "content/blog/a2.md");
     assert_eq!(after, Vec::<String>::new());
 }

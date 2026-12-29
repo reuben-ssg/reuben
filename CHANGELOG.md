@@ -61,7 +61,8 @@ Every build warns about each `slugs` entry that no page uses.
 A page's bad `generate` or `paginate` table and a bad `address`, `slug`, `aliases` or `prev_address` are now reported beside a bad `a11y` table or `modules` entry in the same page, where only the `a11y` or `modules` error was reported.
 `scripts` in a page's front matter is now reported beside the page's other errors, such as a missing `title`, where it hid them.
 A `_dir.toml` now reports every problem in it in one run, as a `slug` beside a bad `address`, `prev_address` and `scripts` reports all four, where only the first was reported, and an error in its `prev_address` pattern names `prev_address`.
-`reuben mv` no longer refuses a move for an error the site already has on a file or folder whose name starts with the moved one's, such as `content/notes2` or `content/notes old` beside a moved `content/notes`, or `content/a.md.md` beside a moved `content/a.md`, which it reported again as an error after the move.
+`reuben mv` no longer refuses a move for an error the site already has on a file or folder whose name starts with the moved one's, such as `content/notes2` or `content/notes 2` beside a moved `content/notes`, or `content/a.md.md` beside a moved `content/a.md`, which it reported again as an error after the move.
+Nor does it refuse one for a `generate` file's error the site already has that names a moved collection member by its path under `content/`, as an item with the same slug as `blog/a.md` does.
 
 ### Library API
 

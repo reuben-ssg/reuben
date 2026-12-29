@@ -3668,7 +3668,8 @@ fn derived_after(
 }
 
 /// Every file a move renames, by the exact paths an error's message names it by, which are files, never folders: the
-/// source of each page it names, under the root, and the other `generate` file over a taxonomy, under the site.
+/// source of each page it names, under the root; the other `generate` file over a taxonomy, under the site; and a
+/// collection member a `generate` file's error names, under `content/` and in backticks.
 struct MovedPaths {
     list: Vec<MovedPath>,
 }
@@ -3677,7 +3678,7 @@ struct MovedPath {
     from: String,
     to: String,
     /// The paths of the entries beside the file whose names run on from its own, such as `a.md2` beside `a.md` or
-    /// `notes old` beside `notes`, written as `from` is, which a mention of `from` mustn't be the start of.
+    /// `notes 2` beside `notes`, written as `from` is, which a mention of `from` mustn't be the start of.
     longer: Vec<String>,
     /// Written under the site, as `content/a.md`, so never right after a separator.
     under_site: bool,
@@ -3687,6 +3688,8 @@ impl MovedPaths {
     /// Each file `renames` moves, the files under a moved folder included, as it is now and as it will be.
     fn new(root: &Path, renames: &[(PathBuf, PathBuf)]) -> Self {
         let mut list = Vec::new();
+        // The names in each folder a moved file is in, read once however many of its files move.
+        let mut listed: HashMap<PathBuf, Vec<String>> = HashMap::new();
         for (from, dest) in renames {
             let source = root.join(from);
             let inside: Vec<PathBuf> = if source.is_dir() {
@@ -3709,11 +3712,16 @@ impl MovedPaths {
                     continue;
                 };
                 let name = name.to_string_lossy();
-                let beside: Vec<PathBuf> = fs::read_dir(root.join(parent))
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Result::ok)
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                let names = listed.entry(parent.to_path_buf()).or_insert_with(|| {
+                    fs::read_dir(root.join(parent))
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                });
+                let beside: Vec<PathBuf> = names
+                    .iter()
                     .filter(|n| n.len() > name.len() && n.starts_with(&*name))
                     .map(|n| parent.join(n))
                     .collect();
@@ -3730,6 +3738,19 @@ impl MovedPaths {
                     longer: beside.iter().map(|p| slashed(p)).collect(),
                     under_site: true,
                 });
+                // Quoted on both sides, so it can't be the start or the tail of another path.
+                let in_content = |p: &Path| {
+                    let rel = p.strip_prefix("content").ok()?;
+                    Some(format!("`{}`", slashed(rel)))
+                };
+                if let (Some(from), Some(to)) = (in_content(&prev), in_content(&new)) {
+                    list.push(MovedPath {
+                        from,
+                        to,
+                        longer: Vec::new(),
+                        under_site: false,
+                    });
+                }
             }
         }
         MovedPaths { list }
@@ -4222,7 +4243,7 @@ mod tests {
         for file in [
             "content/notes/a.md",
             "content/notes/a.md2",
-            "content/notes old/a.md",
+            "content/notes 2/a.md",
             "content/x/c.md",
             "content/b.md",
             "content/b.md2",
@@ -4260,10 +4281,19 @@ mod tests {
             ),
             (at("content/notes/a.md2"), at("content/n2/a.md2")),
             (at("content/b.md2"), at("content/b.md2")),
-            (at("content/notes old/a.md"), at("content/notes old/a.md")),
             (
-                "content/b.md and content/notes old/a.md".to_string(),
-                "content/c.md and content/notes old/a.md".to_string(),
+                "item `notes/a.md` of `collections.notes`".to_string(),
+                "item `n2/a.md` of `collections.notes`".to_string(),
+            ),
+            (
+                "`x/notes/a.md`, `notes/a.md2` and `b.md`".to_string(),
+                "`x/notes/a.md`, `n2/a.md2` and `c.md`".to_string(),
+            ),
+            ("`b.md.md`".to_string(), "`b.md.md`".to_string()),
+            (at("content/notes 2/a.md"), at("content/notes 2/a.md")),
+            (
+                "content/b.md and content/notes 2/a.md".to_string(),
+                "content/c.md and content/notes 2/a.md".to_string(),
             ),
             (
                 "elsewhere/content/b.md".to_string(),
