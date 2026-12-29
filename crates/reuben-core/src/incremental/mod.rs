@@ -1827,8 +1827,14 @@ mod tests {
             drafts: false,
             jobs: None,
         };
-        let copied =
-            || crate::collections::TERM_ITEMS_COPIED.load(std::sync::atomic::Ordering::Relaxed);
+        let copied = || {
+            crate::collections::TERM_ITEMS_COPIED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.starts_with(root))
+                .count()
+        };
         let mut session = Incremental::new(root, LoadOptions::default(), render);
         assert_eq!(items_rebuilt(&mut session, root, &[], "the first build"), 3);
         // A title edit changes the terms, which are built again from `b.md`'s new item and the others'.

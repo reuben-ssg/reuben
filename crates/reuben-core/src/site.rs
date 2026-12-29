@@ -1521,7 +1521,11 @@ impl Site {
                         });
                         debug_assert!(found.is_some(), "the last render's terms hold the item");
                         // A release build makes the item again, which is always right.
-                        found.or_else(|| collections::item_for(page, &self.config, opts.drafts))
+                        found.or_else(|| {
+                            collections::item_for(page, &self.config, opts.drafts)
+                                .map_err(|e| errors.push(e))
+                                .ok()
+                        })
                     },
                     &self.items_read.taxonomies,
                     &self.config,

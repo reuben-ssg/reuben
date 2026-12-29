@@ -209,8 +209,8 @@ pub struct PreBlock {
     pub(crate) print: crate::collections::PrintCache,
     /// The print of the front matter of the page the parse was made for, worked out once, so only on a site that
     /// reads items. A later load that takes the page rather than read it again takes its own files as they were, and
-    /// so its front matter, with this parse. The pages a `generate` or `paginate` file makes share their file's parse
-    /// with front matter of their own, so theirs is never kept here.
+    /// so its front matter, with this parse. The pages a `generate` file makes and the pages a `paginate` file makes
+    /// after its first share their file's parse, so theirs is never kept here.
     pub(crate) front_matter_print: crate::collections::PrintCache,
 }
 

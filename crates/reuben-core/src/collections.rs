@@ -841,10 +841,11 @@ impl ItemsRead {
     }
 }
 
-/// How many times the items a session's terms held were copied rather than moved into the next terms, for tests.
+/// The source of every item a session's terms held that was copied rather than moved into the next terms, for tests
+/// that count them.
 #[cfg(test)]
-pub(crate) static TERM_ITEMS_COPIED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static TERM_ITEMS_COPIED: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// The source of every page an item was built for, for tests that count them.
 #[cfg(test)]
@@ -910,7 +911,10 @@ impl KeptTerms {
         drop(self.terms);
         let items = Arc::try_unwrap(self.items).unwrap_or_else(|shared| {
             #[cfg(test)]
-            TERM_ITEMS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TERM_ITEMS_COPIED
+                .lock()
+                .unwrap()
+                .extend(self.at.keys().cloned());
             shared.as_ref().clone()
         });
         (items, self.at)
@@ -1006,11 +1010,12 @@ impl std::fmt::Debug for PrintCache {
 /// page a load takes from the last one, which keeps its parse, isn't printed again.
 fn item_print(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> u128 {
     let print_front_matter = || print_of(format_args!("{:?}", page.front_matter));
-    let front_matter = if page.instance.is_none() && page.pager.is_none() {
-        early.front_matter_print.get_or(print_front_matter)
-    } else {
-        print_front_matter()
-    };
+    let front_matter =
+        if page.instance.is_none() && page.pager.as_ref().is_none_or(|p| p.number.get() == 1) {
+            early.front_matter_print.get_or(print_front_matter)
+        } else {
+            print_front_matter()
+        };
     let early = early
         .print
         .get_or(|| print_of(format_args!("{:?}", (&early.toc, &early.summary))));
@@ -1039,9 +1044,9 @@ fn fresh_item(page: &Page, config: &Config, early: &PreBlock, drafts: bool) -> R
     Ok(map)
 }
 
-/// `page`'s item made afresh, as a build that reads items makes it, `None` when it can't be made.
-pub(crate) fn item_for(page: &Page, config: &Config, drafts: bool) -> Option<Map> {
-    fresh_item(page, config, &page.pre_block(config.markdown.math), drafts).ok()
+/// `page`'s item made afresh, as a build that reads items makes it, or why it can't be made.
+pub(crate) fn item_for(page: &Page, config: &Config, drafts: bool) -> Result<Map, Error> {
+    fresh_item(page, config, &page.pre_block(config.markdown.math), drafts)
 }
 
 /// [`build_with`], taking from `prev` each item and each collection whose print is unchanged. The collections and
