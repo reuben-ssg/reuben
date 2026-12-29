@@ -144,14 +144,18 @@ impl Snapshot {
                 #[cfg(test)]
                 assert_eq!(
                     terms.taxonomies,
-                    TermHashes::of(site, drafts, |page| pages.get(page.key().view())?.carried)
-                        .taxonomies,
+                    TermHashes::of(site, drafts, |_, page| pages
+                        .get(page.key().view())?
+                        .carried)
+                    .taxonomies,
                     "the plan's terms are the snapshot's"
                 );
                 terms
             }
             None if site.items_read.taxonomies.is_empty() => TermHashes::default(),
-            None => TermHashes::of(site, drafts, |page| pages.get(page.key().view())?.carried),
+            None => TermHashes::of(site, drafts, |_, page| {
+                pages.get(page.key().view())?.carried
+            }),
         };
         let snapshot = Snapshot {
             config: config_print(&site.config),

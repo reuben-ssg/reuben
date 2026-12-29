@@ -477,18 +477,22 @@ pub(crate) struct TermHashes {
 
 impl TermHashes {
     /// The terms of every taxonomy `site` reads the terms of, in a build with or without `drafts`. `item` gives the
-    /// [`carried_hash`] of a page that carries a term.
+    /// [`carried_hash`] of a page that carries a term, by its index in `site`'s pages and the page.
     ///
     /// A term is what [`crate::taxonomy::Taxonomies::build`] makes of it, a page's `item` or one of the terms in
     /// `taxonomies`: its name, slug, URL and count, and the items of the pages in the build that carry it. Its
     /// `pages` are those items in the taxonomy's `sort` order, which a page's item decides alone, the page's
     /// `path` breaking ties; so hashing them in page order tells every change to that list, a change of order
     /// included, apart from a change to the `sort` itself, which is in the config and renders every page.
-    pub(crate) fn of(site: &Site, drafts: bool, item: impl Fn(&Page) -> Option<u64>) -> Self {
+    pub(crate) fn of(
+        site: &Site,
+        drafts: bool,
+        item: impl Fn(usize, &Page) -> Option<u64>,
+    ) -> Self {
         let mut out = Self::default();
         // By page index, each carrier's hash, asked for once however many terms it carries.
         let mut hashes: Vec<Option<Option<u64>>> = vec![None; site.pages.len()];
-        let mut item = |at: usize| *hashes[at].get_or_insert_with(|| item(&site.pages[at]));
+        let mut item = |at: usize| *hashes[at].get_or_insert_with(|| item(at, &site.pages[at]));
         for (name, taxonomy) in site
             .taxonomies
             .iter()

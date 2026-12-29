@@ -840,35 +840,36 @@ impl Incremental {
         let changed_files = looked.keep(&mut self.prints);
         let changed = |path: &Path| changed_files.contains(path);
         // Pages whose own files changed, that are new, or whose draft state changed. Only their items can differ.
-        // Each page comes with its node and whether the last snapshot has it.
-        let firsts: Vec<(Option<&PageNode>, bool, bool)> = pool.install(|| {
-            site.pages
-                .par_iter()
-                .map(|page| {
-                    let node = state.nodes.get(page.key().view());
-                    // A generator never renders and has no snapshot entry; a change to its own files reaches the
-                    // pages it makes through theirs.
-                    if page.generator.is_some() {
-                        return (node, false, false);
-                    }
-                    // A page's terms come from its own files, but their names and URLs from other pages, so a page
-                    // whose `page.terms` changed is one whose item may differ.
-                    let own_changed = match node {
-                        Some(node) => {
-                            !own_files_are(site, page, &node.own)
-                                || node.draft_excluded != page.draft_excluded
-                                || node.own.iter().any(|f| changed(f))
-                                || node.terms != terms_hash(page, drafts)
+        // Each page comes with its node and its entry in the last snapshot.
+        let firsts: Vec<(Option<&PageNode>, bool, Option<&snapshot::SnapPage>)> =
+            pool.install(|| {
+                site.pages
+                    .par_iter()
+                    .map(|page| {
+                        let node = state.nodes.get(page.key().view());
+                        // A generator never renders and has no snapshot entry; a change to its own files reaches the
+                        // pages it makes through theirs.
+                        if page.generator.is_some() {
+                            return (node, false, None);
                         }
-                        None => true,
-                    };
-                    let prev = state.snapshot.pages.get(page.key().view());
-                    let prev_differs =
-                        prev.is_none_or(|prev| prev.draft_excluded != page.draft_excluded);
-                    (node, own_changed || prev_differs, prev.is_some())
-                })
-                .collect()
-        });
+                        // A page's terms come from its own files, but their names and URLs from other pages, so a page
+                        // whose `page.terms` changed is one whose item may differ.
+                        let own_changed = match node {
+                            Some(node) => {
+                                !own_files_are(site, page, &node.own)
+                                    || node.draft_excluded != page.draft_excluded
+                                    || node.own.iter().any(|f| changed(f))
+                                    || node.terms != terms_hash(page, drafts)
+                            }
+                            None => true,
+                        };
+                        let prev = state.snapshot.pages.get(page.key().view());
+                        let prev_differs =
+                            prev.is_none_or(|prev| prev.draft_excluded != page.draft_excluded);
+                        (node, own_changed || prev_differs, prev)
+                    })
+                    .collect()
+            });
         let mut dirty = HashSet::new();
         let mut candidates = BTreeSet::new();
         for (page, (_, candidate, _)) in site.pages.iter().zip(&firsts) {
@@ -879,7 +880,7 @@ impl Incremental {
         }
         // Pages are distinct, so when as many have a snapshot entry as there are entries, none is gone. A page that
         // became a generator is gone, as generators have no entry.
-        let known = firsts.iter().filter(|(_, _, known)| *known).count();
+        let known = firsts.iter().filter(|(_, _, prev)| prev.is_some()).count();
         if known != state.snapshot.pages.len() {
             let new_keys: HashSet<PageKeyRef<'_>> = site
                 .pages
@@ -932,16 +933,19 @@ impl Incremental {
         // candidate's can have changed, as only a candidate's snapshot entry can differ. Each candidate's item is
         // made once, here, and the snapshot takes its hash.
         let terms = (!site.items_read.taxonomies.is_empty()).then(|| {
+            // A page of the site is a candidate when `firsts` says so, and has the snapshot entry `firsts` found for
+            // its key in this rebuild, so neither is looked up again by key.
             let fresh: HashMap<PathBuf, Option<u64>> = site
                 .pages
                 .iter()
-                .filter(|p| site.items_read.carried(p) && candidates.contains(p.key().view()))
-                .map(|p| (p.source.clone(), changes::carried_hash(site, p, drafts)))
+                .zip(&firsts)
+                .filter(|(p, (_, candidate, _))| *candidate && site.items_read.carried(p))
+                .map(|(p, _)| (p.source.clone(), changes::carried_hash(site, p, drafts)))
                 .collect();
             let mut terms =
-                changes::TermHashes::of(site, drafts, |page| match fresh.get(&page.source) {
+                changes::TermHashes::of(site, drafts, |at, page| match fresh.get(&page.source) {
                     Some(hash) => *hash,
-                    None => state.snapshot.pages.get(page.key().view())?.carried,
+                    None => firsts[at].2?.carried,
                 });
             terms.fresh = fresh;
             terms

@@ -3833,3 +3833,16 @@ fn drafting_the_folder_index_over_carriers_shows_on_their_term_pages_as_a_clean_
         assert!(y.contains("A=false") && y.contains("B=false"), "{y}");
     }
 }
+
+#[test]
+fn a_page_added_ahead_of_the_carriers_renders_alone() {
+    for drafts in [false, true] {
+        let mut h = Harness::with(&summaries_site(), drafts);
+        // Every carrier's place among the pages moves, but no term changes.
+        h.write("content/blog/0.md", "---\ntitle: Zero\n---\nZero.\n");
+        renders(&mut h, 1, 1);
+        h.edit("content/blog/b.md", "Rest of B.", "Rest of B, edited.");
+        h.remove("content/blog/0.md");
+        renders(&mut h, 1, 1);
+    }
+}
