@@ -363,7 +363,11 @@ impl Taxonomies {
 
     /// Whether each page of the load, by its index before any `generate` or `paginate` file made pages, carries a
     /// term of one of the taxonomies in `read`.
+    /// Empty when no taxonomy is read, as on a site that declares none.
     pub(crate) fn carried_at_load(&self, read: &BTreeSet<String>, pages: usize) -> Vec<bool> {
+        if read.is_empty() {
+            return Vec::new();
+        }
         let mut carried = vec![false; pages];
         for (_, taxonomy) in self.list.iter().filter(|(name, _)| read.contains(*name)) {
             for (page, _) in &taxonomy.pages {
@@ -404,7 +408,8 @@ impl Taxonomies {
                     if carriers.is_empty() {
                         return None;
                     }
-                    // A page whose item can't be made is reported on its own account.
+                    // A page whose item can't be made is reported on its own account, which fails the build, so a
+                    // build that writes pages lists every page `count` counts.
                     let mut listed: Array = carriers
                         .iter()
                         .filter_map(|c| items.item(&pages[c.page].source))
@@ -419,7 +424,10 @@ impl Taxonomies {
                         "count".into(),
                         Dynamic::from_int(crate::paginate::int(carriers.len())),
                     );
-                    map.insert("pages".into(), listed.into());
+                    // A collection, as `collections.<name>` is, so copying a term copies a pointer to its pages,
+                    // not the pages: every thread's `taxonomies` and every term page's `item` share them.
+                    let pages = crate::script::collection::Collection::new(listed, Map::new());
+                    map.insert("pages".into(), Dynamic::from(pages));
                     Some(Dynamic::from_map(map))
                 })
                 .collect();

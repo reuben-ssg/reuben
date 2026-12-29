@@ -30,6 +30,11 @@ impl Collection {
     pub(crate) fn pages(&self) -> &Array {
         &self.pages
     }
+
+    /// The folder tree.
+    pub(crate) fn tree(&self) -> &Map {
+        &self.tree
+    }
 }
 
 impl IntoIterator for Collection {

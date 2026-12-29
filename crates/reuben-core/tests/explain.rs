@@ -1703,3 +1703,53 @@ fn a_pages_terms_are_computed() {
         "{tags:?}"
     );
 }
+
+/// Posts tagged `X`, a page per tag and an index of tags split one to a page.
+fn term_site() -> TempDir {
+    site(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        (
+            "content/blog/a.md",
+            "---\ntitle: A\ntags: [X, Y]\n---\nBody.\n",
+        ),
+        (
+            "content/tags/term.md",
+            "---\ntitle: Tag\ngenerate: {from: taxonomies.tags, address: /tags/:slug/, title: name}\n---\n{{ item.count }}\n",
+        ),
+        (
+            "content/tags/all.md",
+            "---\ntitle: All\npaginate: {from: taxonomies.tags, size: 1}\n---\n{{ pager.items.len() }}\n",
+        ),
+    ])
+}
+
+#[test]
+fn a_term_pages_item_is_its_term() {
+    let tmp = term_site();
+    let ex = explain(&tmp, "/tags/x/");
+    let item = entry(&ex, "item");
+    // `name`, `slug`, `url`, `count` and `pages`, too long to show whole.
+    assert_eq!(item.value, "#{5 keys}");
+    assert_eq!(item.source, item_source(&tmp, "taxonomies.tags", "content"));
+    assert_eq!(entry(&ex, "item_key").value, "\"x\"");
+    assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+}
+
+#[test]
+fn a_page_paginated_over_a_taxonomy_shows_its_terms_in_its_pager() {
+    let tmp = term_site();
+    for (url, slug) in [("/tags/all/", "x"), ("/tags/all/page/2/", "y")] {
+        let ex = explain(&tmp, url);
+        let pager = entry(&ex, "pager");
+        assert_eq!(
+            pager.source,
+            Source::Pager {
+                from: "taxonomies.tags".into()
+            }
+        );
+        assert_eq!(pager.value, "#{10 keys}");
+        let page = entry(&ex, "page.url");
+        assert!(page.value.contains("/tags/all/"), "{slug}: {}", page.value);
+        assert!(ex.errors.is_empty(), "{:?}", ex.errors);
+    }
+}

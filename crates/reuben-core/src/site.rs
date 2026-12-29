@@ -1131,8 +1131,8 @@ impl Site {
         // loses one that this load wouldn't give it.
         if items_read.any() || outcome.reused > 0 {
             let math = config.markdown.math;
-            pages.par_iter_mut().zip(carried).for_each(|(p, carried)| {
-                if !(items_read.reads(p) || carried) {
+            pages.par_iter_mut().enumerate().for_each(|(i, p)| {
+                if !(items_read.reads(p) || carried.get(i).copied().unwrap_or(false)) {
                     p.pre_block = None;
                 } else if p.pre_block.is_none() {
                     p.pre_block = Some(Arc::new(page::pre_block(p, math)));

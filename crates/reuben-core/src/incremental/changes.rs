@@ -12,6 +12,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::page;
 use crate::paginate;
+use crate::script::collection::Collection;
 use crate::site::{InstanceItem, Page, PageKey, PageKeyRef, PagerRef, Site};
 
 use super::snapshot::Snapshot;
@@ -250,6 +251,12 @@ pub fn same(a: &Dynamic, b: &Dynamic) -> bool {
         };
         return same_map(&x, &y);
     }
+    if let (Some(x), Some(y)) = (a.read_lock::<Collection>(), b.read_lock::<Collection>()) {
+        let (xs, ys) = (x.pages(), y.pages());
+        return xs.len() == ys.len()
+            && xs.iter().zip(ys.iter()).all(|(x, y)| same(x, y))
+            && same_map(x.tree(), y.tree());
+    }
     false
 }
 
@@ -316,6 +323,22 @@ fn feed(v: &Dynamic, hasher: &mut Xxh3Default) -> bool {
                 return false;
             }
         }
+    } else if let Some(collection) = v.read_lock::<Collection>() {
+        // A term's pages, its items and its tree.
+        hasher.update(&[8]);
+        let pages = collection.pages();
+        hasher.update(&(pages.len() as u64).to_le_bytes());
+        if !pages.iter().all(|item| feed(item, hasher)) {
+            return false;
+        }
+        let tree = collection.tree();
+        hasher.update(&(tree.len() as u64).to_le_bytes());
+        for (key, value) in tree.iter() {
+            feed_str(key, hasher);
+            if !feed(value, hasher) {
+                return false;
+            }
+        }
     } else {
         return false;
     }
@@ -368,7 +391,7 @@ pub(crate) fn item_hashes(
     page: &Page,
     drafts: bool,
 ) -> Option<BTreeMap<String, Option<u64>>> {
-    if !(site.items_read.reads(page) && (drafts || !page.draft_excluded)) {
+    if !(site.items_read.reads_member(page) && (drafts || !page.draft_excluded)) {
         return None;
     }
     let pre = site.pre_block(page);

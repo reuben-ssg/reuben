@@ -3267,3 +3267,41 @@ fn a_carrier_added_and_removed_rebuilds_the_lists_as_a_clean_build_does() {
         h.rebuild();
     }
 }
+
+#[test]
+fn only_pages_that_read_the_terms_render_for_a_carrier_and_none_for_a_page_without_terms() {
+    for drafts in [false, true] {
+        let mut files = term_lists_site();
+        files[0] = (
+            "reuben.toml",
+            "title = \"T\"\n[taxonomies.tags]\n[collections.blog]\nexclude = [\"blog/archived\"]\n",
+        );
+        files.extend([
+            (
+                "content/blog/archived/f.md",
+                "---\ntitle: F\ntags: [Web]\n---\nF.\n",
+            ),
+            (
+                "content/blog/index.md",
+                "---\ntitle: Blog\n---\n{{ collections.blog.pages.map(|p| p.title) }}\n",
+            ),
+        ]);
+        let mut h = Harness::with(&files, drafts);
+        // `d.md` carries no terms, so no term changes and nothing that reads them renders.
+        h.edit("content/blog/d.md", "D.", "D, edited.");
+        assert_eq!(h.rebuild().rendered, 1, "drafts {drafts}");
+        // `f.md` is in no collection, so the blog index, which reads `collections`, doesn't render; the tags index,
+        // both pages of terms and every term page do, as the terms changed.
+        h.edit("content/blog/archived/f.md", "title: F", "title: Foxtrot");
+        let terms = if drafts { 4 } else { 3 };
+        assert_eq!(h.rebuild().rendered, 1 + 1 + 2 + terms, "drafts {drafts}");
+        assert!(h.built("tags/web/index.html").unwrap().contains("Foxtrot"));
+        // A member's title is read by the blog index as well.
+        h.edit("content/blog/a.md", "title: A", "title: Alpha");
+        assert_eq!(
+            h.rebuild().rendered,
+            1 + 1 + 1 + 2 + terms,
+            "drafts {drafts}"
+        );
+    }
+}

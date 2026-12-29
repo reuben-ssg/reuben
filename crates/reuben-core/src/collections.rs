@@ -808,12 +808,17 @@ impl ItemsRead {
     /// Whether `page`'s item is read: as a member of a collection whose items are read, or as a page that carries
     /// a term of a taxonomy whose terms are read.
     pub(crate) fn reads(&self, page: &Page) -> bool {
-        let member = match &self.collections {
+        self.reads_member(page) || self.carried(page)
+    }
+
+    /// Whether `page`'s item is read as a member of a collection whose items are read, which is all that what a page
+    /// reads of `collections` depends on.
+    pub(crate) fn reads_member(&self, page: &Page) -> bool {
+        match &self.collections {
             CollectionsRead::None => false,
             CollectionsRead::Of(keys) => page.memberships.keys.iter().any(|k| keys.contains(k)),
             CollectionsRead::All => is_member(page),
-        };
-        member || self.carried(page)
+        }
     }
 
     /// Whether `page` carries a term of a taxonomy whose terms are read.

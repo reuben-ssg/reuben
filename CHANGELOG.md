@@ -28,11 +28,11 @@ Every declared taxonomy is a key on every page, `[]` where the page carries none
 Collection items carry `terms` too, so an index lists each post's terms with links.
 A collection's `where` doesn't see `terms`: one that reads `page.terms` is an error saying to read the taxonomy field as written, such as `page.tags`.
 `page.tags` and every other taxonomy field stay as written.
-Blocks, sidecars, folder scripts and layouts see `taxonomies`, a read-only map from each declared taxonomy's name to its terms in slug order, each `#{ name, slug, url, count, pages }`, where `count` is how many pages in the build carry the term and `pages` lists them as `collections.<name>.pages` lists a page, `summary` and `terms` included, in the taxonomy's `sort` order, else by path; `taxonomies` is `#{}` on a site with none.
+Blocks, sidecars, folder scripts and layouts see `taxonomies`, a read-only map from each declared taxonomy's name to its terms in slug order, each `#{ name, slug, url, count, pages }`, where `count` is how many pages in the build carry the term and `pages` lists them, each as `collections.<name>.pages` lists a page, `summary` and `terms` included, in the taxonomy's `sort` order, else by path; `pages` is a collection, as `collections.<name>` is, with `len`, indexing, `for`, `map`, `filter`, `sort_by` and `.pages` for an array of the items; `taxonomies` is `#{}` on a site with none.
 A term's `count` and `pages` follow the build's drafts mode, and a term that only drafts carry is in `taxonomies` only with `--drafts`.
 A page in a collection folder that `exclude` or `where` leaves out of every collection still carries its terms, and is listed in their `pages`.
 A term page's `item` and a `paginate` page's `pager.items` over a taxonomy hold these term maps; like `taxonomies`, they are read-only, so a script copies one to change it, as in `let t = taxonomies.tags; t.sort(|a, b| b.count - a.count);`.
-Includes and a collection's `where` don't see `taxonomies`; a page passes an include what it needs.
+Includes and a collection's `where` don't see `taxonomies`; a page passes an include what it needs, a term's `t.pages.pages` rather than its `t.pages`, as for a collection.
 A term's `pages` are built only when some script names `taxonomies` or a `generate` or `paginate` file reads a taxonomy, so a site that reads only `page.terms` parses no page twice.
 `serve` renders a page again when its `page.terms` changes without an edit to the page, as when the term file moves or becomes a draft or another page changes a term's name.
 `serve` renders a page that reads `taxonomies`, a term page, and a `paginate` page over a taxonomy again whenever a term's name, slug, URL, count or pages, or one of those pages' items, changed.
