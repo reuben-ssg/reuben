@@ -3364,28 +3364,19 @@ fn moved_site_errors(
     };
     // The current site's errors, with each moved path written as it will be, so one it has already isn't new; its
     // taxonomy errors among them, as gathering the moved site's terms finds them again.
-    let mut renamed_paths: Vec<(String, String)> = renames
-        .iter()
-        .map(|(f, d)| {
-            (
-                root.join(f).display().to_string(),
-                root.join(d).display().to_string(),
-            )
-        })
-        .collect();
-    renamed_paths.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
-    // The error's own path by whole components, and each path its message names only where it ends, so a folder
-    // `notes` never matches `notes2`.
+    let moved_paths = MovedPaths::new(root, renames);
+    // The error's own path by whole components, and each file its message names by its exact path.
     let as_after = |e: &Error| {
         let mut e = e.clone();
         if let Ok(rel) = e.path.strip_prefix(root) {
             e.path = root.join(renamed(renames, rel));
         }
-        let mut text = e.to_string();
-        for (f, d) in &renamed_paths {
-            text = replace_paths(&text, f, d);
+        let message = e.kind.to_string();
+        let text = e.to_string();
+        match text.strip_suffix(&message) {
+            Some(head) => format!("{head}{}", moved_paths.apply(&message)),
+            None => text,
         }
-        text
     };
     let before: HashSet<String> = errors(site)
         .iter()
@@ -3676,29 +3667,111 @@ fn derived_after(
     }
 }
 
-/// Where `path` (relative to the root) is after `renames`, each of which carries what's under it.
-/// `text` with each mention of the path `from` that ends where a path component does replaced by `to`: one followed
-/// by a separator, by the end, or by a character no name in a message runs on with, such as a space or a backtick.
-/// A `.` ends it only before a space or the end, so `notes` matches `notes.` but not `notes.md`.
-fn replace_paths(text: &str, from: &str, to: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(from) {
-        let after = &rest[at + from.len()..];
-        let mut next = after.chars();
-        let ends = match next.next() {
-            None => true,
-            Some('.') => next.next().is_none_or(char::is_whitespace),
-            Some(c) => !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+')),
-        };
-        out.push_str(&rest[..at]);
-        out.push_str(if ends { to } else { from });
-        rest = after;
-    }
-    out.push_str(rest);
-    out
+/// Every file a move renames, by the exact paths an error's message names it by, which are files, never folders: the
+/// source of each page it names, under the root, and the other `generate` file over a taxonomy, under the site.
+struct MovedPaths {
+    list: Vec<MovedPath>,
 }
 
+struct MovedPath {
+    from: String,
+    to: String,
+    /// The paths of the entries beside the file whose names run on from its own, such as `a.md2` beside `a.md` or
+    /// `notes old` beside `notes`, written as `from` is, which a mention of `from` mustn't be the start of.
+    longer: Vec<String>,
+    /// Written under the site, as `content/a.md`, so never right after a separator.
+    under_site: bool,
+}
+
+impl MovedPaths {
+    /// Each file `renames` moves, the files under a moved folder included, as it is now and as it will be.
+    fn new(root: &Path, renames: &[(PathBuf, PathBuf)]) -> Self {
+        let mut list = Vec::new();
+        for (from, dest) in renames {
+            let source = root.join(from);
+            let inside: Vec<PathBuf> = if source.is_dir() {
+                walkdir::WalkDir::new(&source)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|e| !e.file_type().is_dir())
+                    .filter_map(|e| Some(e.path().strip_prefix(&source).ok()?.to_path_buf()))
+                    .collect()
+            } else {
+                vec![PathBuf::new()]
+            };
+            for rest in inside {
+                // Joining an empty path would add a separator.
+                let (prev, new) = match rest.as_os_str().is_empty() {
+                    true => (from.clone(), dest.clone()),
+                    false => (from.join(&rest), dest.join(&rest)),
+                };
+                let (Some(parent), Some(name)) = (prev.parent(), prev.file_name()) else {
+                    continue;
+                };
+                let name = name.to_string_lossy();
+                let beside: Vec<PathBuf> = fs::read_dir(root.join(parent))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.len() > name.len() && n.starts_with(&*name))
+                    .map(|n| parent.join(n))
+                    .collect();
+                let absolute = |p: &Path| root.join(p).display().to_string();
+                list.push(MovedPath {
+                    from: absolute(&prev),
+                    to: absolute(&new),
+                    longer: beside.iter().map(|p| absolute(p)).collect(),
+                    under_site: false,
+                });
+                list.push(MovedPath {
+                    from: slashed(&prev),
+                    to: slashed(&new),
+                    longer: beside.iter().map(|p| slashed(p)).collect(),
+                    under_site: true,
+                });
+            }
+        }
+        MovedPaths { list }
+    }
+
+    /// `text` with each exact mention of a moved file written as it will be, in one pass from the left, the longest
+    /// path that matches at a place winning, so no path written is read again. A mention that is the start of a
+    /// longer name beside the file, or, for a path under the site, that follows a separator, isn't one.
+    fn apply(&self, text: &str) -> String {
+        if !self.list.iter().any(|p| text.contains(&p.from)) {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        while let Some(c) = text[at..].chars().next() {
+            let rest = &text[at..];
+            let after_separator = text[..at].ends_with(['/', '\\']);
+            let found = self
+                .list
+                .iter()
+                .filter(|p| {
+                    rest.starts_with(&p.from)
+                        && !p.longer.iter().any(|l| rest.starts_with(l.as_str()))
+                        && !(p.under_site && after_separator)
+                })
+                .max_by_key(|p| p.from.len());
+            match found {
+                Some(p) => {
+                    out.push_str(&p.to);
+                    at += p.from.len();
+                }
+                None => {
+                    out.push(c);
+                    at += c.len_utf8();
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Where `path` (relative to the root) is after `renames`, each of which carries what's under it.
 fn renamed(renames: &[(PathBuf, PathBuf)], path: &Path) -> PathBuf {
     for (from, dest) in renames {
         match path.strip_prefix(from) {
@@ -4140,6 +4213,66 @@ mod tests {
     use super::*;
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
+
+    /// A moved file is named again only by its exact path, wherever it ends in a message, never a longer name beside
+    /// it, and nothing a rename writes is read again.
+    #[test]
+    fn moved_files_are_named_by_their_exact_paths() {
+        let tmp = TempDir::new().unwrap();
+        for file in [
+            "content/notes/a.md",
+            "content/notes/a.md2",
+            "content/notes old/a.md",
+            "content/x/c.md",
+            "content/b.md",
+            "content/b.md2",
+            "content/c.md",
+        ] {
+            tmp.child(file).write_str("x").unwrap();
+        }
+        let root = tmp.path();
+        let renames = [
+            (PathBuf::from("content/notes"), PathBuf::from("content/n2")),
+            (PathBuf::from("content/x"), PathBuf::from("content/x b")),
+            (PathBuf::from("content/b.md"), PathBuf::from("content/c.md")),
+            (PathBuf::from("content/c.md"), PathBuf::from("content/d.md")),
+        ];
+        let moved = MovedPaths::new(root, &renames);
+        let at = |p: &str| root.join(p).display().to_string();
+        for (text, want) in [
+            (
+                format!("see {}.)", at("content/notes/a.md")),
+                format!("see {}.)", at("content/n2/a.md")),
+            ),
+            (
+                format!(
+                    "`{}`, '{}': \"{}\"",
+                    at("content/notes/a.md"),
+                    at("content/x/c.md"),
+                    at("content/b.md")
+                ),
+                format!(
+                    "`{}`, '{}': \"{}\"",
+                    at("content/n2/a.md"),
+                    at("content/x b/c.md"),
+                    at("content/c.md")
+                ),
+            ),
+            (at("content/notes/a.md2"), at("content/n2/a.md2")),
+            (at("content/b.md2"), at("content/b.md2")),
+            (at("content/notes old/a.md"), at("content/notes old/a.md")),
+            (
+                "content/b.md and content/notes old/a.md".to_string(),
+                "content/c.md and content/notes old/a.md".to_string(),
+            ),
+            (
+                "elsewhere/content/b.md".to_string(),
+                "elsewhere/content/b.md".to_string(),
+            ),
+        ] {
+            assert_eq!(moved.apply(&text), want, "{text:?}");
+        }
+    }
 
     /// The fix for patterns `mv` can't write reads as a list of steps, whatever their number.
     #[test]

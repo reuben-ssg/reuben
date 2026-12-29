@@ -3987,3 +3987,86 @@ fn an_error_beside_a_moved_folder_of_a_longer_name_isnt_new() {
         "{shown:?}"
     );
 }
+
+/// The problems moving `from` to `to` in the site at `root` finds, which a site with an error already has refuse for
+/// alone, and the texts of any that come after the move.
+fn after_the_move(root: &Path, from: &str, to: &str) -> (Vec<String>, Vec<String>) {
+    let site = Site::load(root).unwrap();
+    let moved = plan(&site, &request(from, to));
+    let shown: Vec<String> = moved.problems.iter().map(|p| p.to_string()).collect();
+    let after = shown
+        .iter()
+        .filter(|s| s.contains("after the move"))
+        .cloned()
+        .collect();
+    (names(&moved.problems), after)
+}
+
+/// A clash the site has between two pages in a moved folder is the site's own at the folder's new name, even when
+/// that name runs on from the previous one, as `x b` does from `x`.
+#[test]
+fn an_error_in_a_folder_moved_to_a_longer_name_isnt_new() {
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/x/c.md", &page("address: /same/")),
+        ("content/x/d.md", &page("address: /same/")),
+    ]);
+    let (_, after) = after_the_move(&root, "content/x", "content/x b");
+    assert_eq!(after, Vec::<String>::new());
+}
+
+/// An error the site has in a folder whose name is the moved folder's and more, here after a space, isn't the moved
+/// folder's, so it isn't new.
+#[test]
+fn an_error_beside_a_moved_folder_of_a_name_with_a_space_isnt_new() {
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/notes/a.md", &page("")),
+        ("content/notes old/_dir.toml", "tags = \"Web\"\n"),
+        ("content/notes old/b.md", &page("")),
+        ("content/notes old/c.md", &page("address: /same/")),
+        ("content/notes old/d.md", &page("address: /same/")),
+        ("content/blog/e.md", &page("tags: [x]")),
+        ("content/tags/term.md", TERM_FILE),
+    ]);
+    let (kinds, after) = after_the_move(&root, "content/notes", "content/n2");
+    assert_eq!(kinds, ["LoadError"], "{after:?}");
+    assert_eq!(after, Vec::<String>::new());
+}
+
+/// A file whose name is the moved file's and more, such as `a.md.md` beside `a.md`, keeps its path in an error the
+/// site has, so the error isn't new.
+#[test]
+fn an_error_naming_a_file_whose_name_runs_on_from_the_moved_ones_isnt_new() {
+    let (_outer, root) = site_in(&[
+        ("content/index.md", &fm("")),
+        ("content/a.md", &page("")),
+        ("content/a.md.md", &page("address: /same/")),
+        ("content/0.md", &page("address: /same/")),
+    ]);
+    let (_, after) = after_the_move(&root, "content/a.md", "content/b.md");
+    assert_eq!(after, Vec::<String>::new());
+}
+
+/// Two `generate` files over one taxonomy are each an error naming the other by its path under the site, so moving
+/// one names it at its new path and the error isn't new.
+#[test]
+fn a_term_file_named_in_the_other_ones_error_is_named_at_its_new_path() {
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/blog/e.md", &page("tags: [x]")),
+        ("content/tags/term.md", TERM_FILE),
+        (
+            "content/labels/term.md",
+            "---\ntitle: Tag\ngenerate:\n  from: taxonomies.tags\n  address: /labels/:slug/\n---\ntag\n",
+        ),
+    ]);
+    let (kinds, after) = after_the_move(&root, "content/labels/term.md", "content/labels/each.md");
+    assert!(
+        kinds.iter().all(|k| k == "LoadError"),
+        "{kinds:?}: {after:?}"
+    );
+    assert_eq!(after, Vec::<String>::new());
+}
