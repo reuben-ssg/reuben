@@ -3295,7 +3295,14 @@ fn moved_site_errors(
             let (taxonomies, errors) =
                 crate::taxonomy::gather(root, &after.pages, &[], &after.config);
             after.taxonomies = taxonomies;
-            made_errors.extend(errors.into_iter().map(|e| (e, None)));
+            // A moved page's fields name the `_dir.toml` that sets them where it is now, so each error names the file
+            // where it will be, as the site's own errors are written to compare with them.
+            made_errors.extend(errors.into_iter().map(|mut e| {
+                if let Ok(rel) = e.path.strip_prefix(root) {
+                    e.path = root.join(renamed(renames, rel));
+                }
+                (e, None)
+            }));
         }
         let pages = std::mem::take(&mut after.pages);
         after.pages = crate::generate::expand_all_marked(

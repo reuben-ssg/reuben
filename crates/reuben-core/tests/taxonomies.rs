@@ -2159,3 +2159,25 @@ fn a_broken_dir_toml_reports_its_own_taxonomy_fields() {
         );
     }
 }
+
+/// A `_dir.toml`'s own taxonomy fields are checked whether or not it loads and whether or not any page is under it,
+/// so fixing its other errors never hides one.
+#[test]
+fn a_dir_tomls_taxonomy_fields_are_checked_with_no_page_under_it() {
+    for (text, count) in [("tags = \"x\"\n", 1), ("tags = \"x\"\nterms = 1\n", 2)] {
+        let tmp = site_of(&[
+            ("reuben.toml", "[taxonomies.tags]\n"),
+            ("content/index.md", "---\ntitle: Home\n---\nhi\n"),
+            ("content/notes/_dir.toml", text),
+        ]);
+        let all = errors(&tmp);
+        assert_eq!(all.len(), count, "{text:?}: {all:#?}");
+        assert!(
+            all.contains(
+                &"content/notes/_dir.toml: `tags` must be a list, even of one term; write it as `[\"x\"]`"
+                    .to_string()
+            ),
+            "{text:?}: {all:#?}"
+        );
+    }
+}

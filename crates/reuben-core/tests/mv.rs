@@ -3788,12 +3788,10 @@ fn moving_a_terms_only_page_out_of_its_folder_loses_the_term_page() {
     );
 }
 
-/// A move that gives a page a bad taxonomy field, here from a `_dir.toml` in its new folder that the page inherits
-/// in place of its folder's, is reported.
+/// A bad taxonomy field in a `_dir.toml` with no page under it is the site's error already, so a move that gives it a
+/// page refuses for that error alone and doesn't repeat it as one the move makes.
 #[test]
-fn a_bad_taxonomy_field_a_move_gives_a_page_is_reported() {
-    let term =
-        "---\ntitle: Tag\ngenerate:\n  from: taxonomies.tags\n  address: /tags/:slug/\n---\ntag\n";
+fn a_bad_taxonomy_field_a_move_gives_a_page_is_the_sites_already() {
     let (_outer, root) = site_in(&[
         ("reuben.toml", "[taxonomies.tags]\n"),
         ("content/index.md", &fm("")),
@@ -3801,13 +3799,13 @@ fn a_bad_taxonomy_field_a_move_gives_a_page_is_reported() {
         ("content/blog/a.md", &page("")),
         ("content/blog/b.md", &page("")),
         ("content/notes/_dir.toml", "tags = \"Web\"\n"),
-        ("content/tags/term.md", term),
+        ("content/tags/term.md", TERM_FILE),
     ]);
     let site = Site::load(&root).unwrap();
-    assert!(site.load_errors.is_empty(), "{:?}", site.load_errors);
+    assert_eq!(site.load_errors.len(), 1, "{:?}", site.load_errors);
     let plan = plan(&site, &request("content/blog/a.md", "content/notes/a.md"));
     let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
-    assert_eq!(names(&plan.problems), ["WouldCollide"], "{shown:?}");
+    assert_eq!(names(&plan.problems), ["LoadError"], "{shown:?}");
     assert!(
         shown[0].ends_with(
             "content/notes/_dir.toml: `tags` must be a list, even of one term; write it as `[\"Web\"]`"
@@ -3930,4 +3928,26 @@ fn a_lost_term_is_named_as_written() {
     };
     assert_eq!(terms, &["C++", "Only"]);
     assert_eq!(prev, &["/tags/c/", "/tags/only/"]);
+}
+
+/// A taxonomy error on a `_dir.toml` in a moved folder is the one the site has already, at the folder's new place,
+/// so it isn't new.
+#[test]
+fn a_taxonomy_error_in_a_moved_folder_isnt_new() {
+    let gen_file = "---\ntitle: G\ngenerate: { from: data.things, address: /things/:slug/, slug: slug }\n---\nhi\n";
+    let (_outer, root) = site_in(&[
+        ("reuben.toml", "[taxonomies.tags]\n"),
+        ("content/index.md", &fm("")),
+        ("content/a/gen.md", gen_file),
+        ("data/things.json", r#"[{"slug":"one"}]"#),
+        ("content/blog/a.md", &page("tags: [x]")),
+        ("content/notes/_dir.toml", "tags = \"Web\"\n"),
+        ("content/notes/n.md", &page("")),
+        ("content/tags/term.md", TERM_FILE),
+    ]);
+    let site = Site::load(&root).unwrap();
+    assert_eq!(site.load_errors.len(), 1, "{:?}", site.load_errors);
+    let plan = plan(&site, &request("content/notes", "content/notes2"));
+    let shown: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+    assert_eq!(names(&plan.problems), ["LoadError"], "{shown:?}");
 }

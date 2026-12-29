@@ -497,12 +497,13 @@ impl PageTerms {
     }
 }
 
-/// A taxonomy field of a page that failed to load, checked as a loaded page's is, though the page carries nothing.
+/// A taxonomy field of a page that failed to load or of a `_dir.toml`, checked as a loaded page's is, though it gives
+/// no page terms.
 #[derive(Debug)]
 pub(crate) struct FailedField {
     pub name: String,
     pub value: Value,
-    /// The page, or the `_dir.toml` the page inherits the field from.
+    /// The page, or the `_dir.toml` that sets the field.
     pub set_by: PathBuf,
 }
 
