@@ -2033,9 +2033,17 @@ impl Site {
                 && pager.set.split(opts.drafts).pages > NonZeroU32::MIN
             {
                 // An item's page, whose redirects come from `generate.prev_address`, counts towards its file's one
-                // warning; a file's pages are next to each other.
+                // warning when it has a numbered page in the build, which an address that can't be read for it leaves
+                // it without; a file's pages are next to each other.
                 if p.instance.is_some() {
+                    let numbered = pager
+                        .fields(opts.drafts)
+                        .urls
+                        .iter()
+                        .skip(1)
+                        .any(|u| !u.is_empty());
                     match unnumbered.last_mut() {
+                        _ if !numbered => {}
                         Some((source, items)) if *source == p.source.as_path() => *items += 1,
                         _ => unnumbered.push((p.source.as_path(), 1)),
                     }

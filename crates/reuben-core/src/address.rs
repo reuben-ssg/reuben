@@ -383,12 +383,13 @@ impl Pattern {
     }
 }
 
+/// Why a date token can't be read, for a page without a `date`.
+pub(crate) const NO_DATE: &str = "the address uses a date token but the page has no `date`";
+
 fn expand_token(token: Token, facts: &Facts) -> Result<String, String> {
     Ok(match token {
         Token::Year | Token::Month | Token::Day => {
-            let raw = facts
-                .date
-                .ok_or("the address uses a date token but the page has no `date`")?;
+            let raw = facts.date.ok_or(NO_DATE)?;
             let d =
                 civil_date(raw).ok_or_else(|| format!("can't read `date` \"{raw}\" as a date"))?;
             match token {

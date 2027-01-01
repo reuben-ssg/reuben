@@ -540,7 +540,7 @@ fn a_paired_paginate_address_places_each_items_numbered_pages() {
 fn a_paginate_address_an_item_cant_fill_is_one_error_naming_the_first_item() {
     let file = author_file("", "  address: /authors/:year/:slug/page/:number/\n");
     let tmp = site_from(&authors_with(&file, AUTHORS));
-    let reason = "the address uses a date token but the page has no `date`";
+    let reason = "the item's page has no `date` (set `generate.date`)";
     assert_eq!(
         errors(&tmp),
         [format!(
@@ -918,4 +918,48 @@ fn every_page_of_an_item_sees_its_item_and_collection() {
     ] {
         assert_eq!(line(&tmp, rel), format!("Ann|ann|authors|{n}"));
     }
+}
+
+#[test]
+fn a_title_an_address_cant_use_points_to_generate_title() {
+    let data = "[ann]\nname = \"🦀\"\nbooks = [\"A1\", \"A2\", \"A3\"]\n";
+    let file = author_file("", "  address: /authors/:title/p/:number/\n");
+    let tmp = site_from(&authors_with(&file, data));
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/authors/author.md: `paginate.address` `/authors/:title/p/:number/` can't be read for item \"ann\": the item's page has the title \"🦀\", which slugifies to nothing, so `:title` has no value (set `generate.title` to a field that gives one)"
+        ]
+    );
+}
+
+#[test]
+fn no_redirect_warning_for_items_whose_numbered_pages_the_address_cant_place() {
+    // Only Ann has pages 2 onwards, and the address can't place them, so she has none to leave unredirected.
+    let file = author_file(
+        "  prev_address: /people/:slug/\n",
+        "  address: /authors/:year/:slug/page/:number/\n",
+    );
+    let tmp = site_from(&authors_with(&file, AUTHORS));
+    let failure = build(&tmp).expect_err("the address can't be read for Ann");
+    assert_eq!(failure.errors.len(), 1, "{:#?}", failure.errors);
+    assert!(failure.warnings.is_empty(), "{:#?}", failure.warnings);
+    // With Bob given a date-free address too, still none; and one placed item still counts alone.
+    let both = "[ann]\nname = \"Ann\"\nbooks = [\"A1\", \"A2\", \"A3\"]\n[bob]\nname = \"Bob\"\nbooks = [\"B1\", \"B2\", \"B3\"]\n";
+    let file = author_file(
+        "  prev_address: /people/:slug/\n",
+        "  address: /authors/:slug/p/:number/\n",
+    )
+    .replace(
+        "/authors/:slug/p/:number/",
+        "/authors/:slug/:title/p/:number/",
+    );
+    let tmp = site_from(&authors_with(&file, &both.replace("\"Bob\"", "\"🦀\"")));
+    let failure = build(&tmp).expect_err("the address can't be read for Bob");
+    assert_eq!(
+        failure.warnings,
+        [
+            "content/authors/author.md has `generate.prev_address` and its own `paginate.address`, so only each item's first page gets a redirect; the numbered pages of 1 item get none"
+        ]
+    );
 }

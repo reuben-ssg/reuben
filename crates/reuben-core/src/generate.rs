@@ -222,6 +222,7 @@ pub(crate) fn expand(
         let numbered = crate::paginate::expand_item(&page, list, paginate, config);
         page.pager = Some(numbered.first);
         if let Some(why) = numbered.unreadable {
+            let why = item_reason(why, &page);
             unreadable.push((page.slug.clone(), why));
         }
         errors.extend(numbered.errors.into_iter().map(|e| (e, None)));
@@ -239,6 +240,22 @@ pub(crate) fn expand(
         errors.push((e, None));
     }
     (out, errors)
+}
+
+/// Why `paginate.address` can't be read for an item's page, `why` as the address gives it, said so that it points to
+/// the fix: an item's page has a date or a title from `generate.date` or `generate.title`.
+fn item_reason(why: String, page: &Page) -> String {
+    if why == crate::address::NO_DATE {
+        return "the item's page has no `date` (set `generate.date`)".to_string();
+    }
+    let title = &page.front_matter.title;
+    if why.starts_with("the title ") && crate::address::slugify(title).is_empty() {
+        return format!(
+            "the item's page has the title \"{title}\", which slugifies to nothing, so `:title` has no value (set \
+             `generate.title` to a field that gives one)"
+        );
+    }
+    why
 }
 
 /// One item of a `generate` or `paginate` source.
