@@ -1001,6 +1001,35 @@ mod tests {
         assert_eq!(order, [None, page(2), page(10)]);
     }
 
+    /// The numbered pages of an item are told apart from it and from each other, and kept after it in number order,
+    /// before the next item.
+    #[test]
+    fn sort_keeps_an_items_numbered_pages_after_it() {
+        let item = |slug: &str| Some(InstanceId::Item(slug.into()));
+        let page = |slug: &str, n: u32| {
+            Some(InstanceId::ItemPage(
+                slug.into(),
+                std::num::NonZeroU32::new(n).unwrap(),
+            ))
+        };
+        let mut all = vec![
+            finding(page("a", 10), 1),
+            finding(item("b"), 1),
+            finding(page("a", 2), 1),
+            finding(item("a"), 1),
+            finding(page("a", 2), 1),
+            finding(None, 1),
+        ];
+        sort(&mut all);
+        let order: Vec<_> = all.iter().map(|f| f.instance.as_deref().cloned()).collect();
+        assert_eq!(
+            order,
+            [None, item("a"), page("a", 2), page("a", 10), item("b")]
+        );
+        let shown: Vec<_> = all.iter().map(|f| f.page().to_string()).collect();
+        assert_eq!(shown[2], "m.md (item \"a\", page 2)");
+    }
+
     /// A build keeps a finding for every problem on every page, and `serve` keeps them between rebuilds, so the
     /// fields most findings leave empty, the item and the include, each cost a pointer rather than their contents.
     #[test]

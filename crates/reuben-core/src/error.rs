@@ -20,8 +20,8 @@ pub struct Error {
 }
 
 /// What tells a page apart from the others built from its source, as it follows the source's path in a message:
-/// ` (item "alice")` for a page built from one item of data, ` (page 2)` for a numbered page, or nothing for a file's
-/// own page.
+/// ` (item "alice")` for a page built from one item of data, ` (page 2)` for a numbered page, ` (item "rust", page 2)`
+/// for a numbered page of an item, or nothing for a file's own page.
 #[derive(Debug, Clone, Copy)]
 pub struct Item<'a>(pub Option<InstanceRef<'a>>);
 
@@ -43,6 +43,7 @@ impl std::fmt::Display for Item<'_> {
             // Quoted as written, not escaped, so the slug reads as the item names it.
             Some(InstanceRef::Item(slug)) => write!(f, " (item \"{slug}\")"),
             Some(InstanceRef::Page(n)) => write!(f, " (page {n})"),
+            Some(InstanceRef::ItemPage(slug, n)) => write!(f, " (item \"{slug}\", page {n})"),
             None => Ok(()),
         }
     }
@@ -365,6 +366,57 @@ mod tests {
                 "m.md: config: A",
                 "m.md (page 2): config: A",
                 "m.md (page 10): config: A"
+            ]
+        );
+    }
+
+    fn on_item_page(slug: &str, n: u32, kind: ErrorKind) -> Error {
+        Error {
+            instance: Some(Box::new(InstanceId::ItemPage(
+                slug.into(),
+                std::num::NonZeroU32::new(n).unwrap(),
+            ))),
+            ..Error::new("content/tags/term.md", kind)
+        }
+    }
+
+    #[test]
+    fn a_numbered_page_of_an_item_is_shown_with_its_item_and_number() {
+        let e = on_item_page("rust", 2, ErrorKind::Config("A".into()));
+        assert_eq!(
+            e.to_string(),
+            "content/tags/term.md (item \"rust\", page 2): config: A"
+        );
+    }
+
+    /// Each item's pages sort together, after the item's own and in number order.
+    #[test]
+    fn sort_keeps_an_items_numbered_pages_beside_it() {
+        let kind = || ErrorKind::Config("A".into());
+        let item = |slug: &str| Error {
+            instance: Some(Box::new(InstanceId::Item(slug.into()))),
+            ..Error::new("content/tags/term.md", kind())
+        };
+        let mut errors = vec![
+            on_item_page("rust", 10, kind()),
+            item("rusty"),
+            on_item_page("go", 2, kind()),
+            item("rust"),
+            on_item_page("rust", 2, kind()),
+            item("go"),
+            on_item_page("rust", 2, kind()),
+        ];
+        Error::sort(&mut errors);
+        let messages: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "content/tags/term.md (item \"go\"): config: A",
+                "content/tags/term.md (item \"go\", page 2): config: A",
+                "content/tags/term.md (item \"rust\"): config: A",
+                "content/tags/term.md (item \"rust\", page 2): config: A",
+                "content/tags/term.md (item \"rust\", page 10): config: A",
+                "content/tags/term.md (item \"rusty\"): config: A",
             ]
         );
     }

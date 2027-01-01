@@ -763,6 +763,41 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_page_of_an_item_is_named_with_its_item_and_number() {
+        let page = |slug: &str, n: u32| PageKey {
+            source: "/site/content/tags/term.md".into(),
+            instance: Some(InstanceId::ItemPage(
+                slug.into(),
+                std::num::NonZeroU32::new(n).unwrap(),
+            )),
+        };
+        let err = Error::new(
+            "/site/layouts/tag.html",
+            ErrorKind::Script(Box::new(ScriptError {
+                message: "boom".into(),
+                location: None,
+                stack: vec![],
+                pages: vec![page("rust", 2)],
+            })),
+        );
+        assert_eq!(
+            render(&err, None, Path::new("/site"))
+                .lines()
+                .last()
+                .unwrap(),
+            "  = while rendering content/tags/term.md (item \"rust\", page 2)"
+        );
+        let own = Error {
+            instance: Some(Box::new(page("rust", 2).instance.unwrap())),
+            ..Error::new("/site/content/tags/term.md", ErrorKind::Config("x".into()))
+        };
+        assert_eq!(
+            render(&own, None, Path::new("/site")),
+            "error: content/tags/term.md (item \"rust\", page 2): config: x\n"
+        );
+    }
+
+    #[test]
     fn many_pages_are_counted_after_the_first_three() {
         assert_eq!(
             rendered_pages(&names(1000)[..]),

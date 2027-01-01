@@ -178,24 +178,28 @@ pub struct PageKey {
 
 /// What tells one of several pages built from a source apart from the others.
 ///
-/// Derived order: a source's pages are either all items or all numbered, so how the two compare never matters, and
-/// numbered pages sort by number, page 2 before page 10.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
+/// Ordered by slug, then number, so each item's pages sort together: an item's own page, its numbered pages from 2
+/// in number order, then the next item. A numbered page of a file that isn't generated sorts as one with no slug, by
+/// number, page 2 before page 10. A source's pages are either all items or all numbered, so how those two compare
+/// never matters, but two instances compare equal only when they are equal, so the order agrees with `Eq` and `Hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum InstanceId {
     /// A page built from one item of data, by the item's slug.
     Item(Box<str>),
     /// A numbered page of a file split into several, from 2: page 1 is the file's own page.
     Page(NonZeroU32),
+    /// A numbered page of a page built from one item, by the item's slug and the page's number, from 2: page 1 is
+    /// the item's own page, an [`InstanceId::Item`].
+    ItemPage(Box<str>, NonZeroU32),
 }
 
 /// An [`InstanceId`] borrowed from a page or a key. It compares and hashes as the owned form does, so maps keyed by
 /// [`PageKey`] can be looked up with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InstanceRef<'a> {
     Item(&'a str),
     Page(NonZeroU32),
+    ItemPage(&'a str, NonZeroU32),
 }
 
 impl InstanceId {
@@ -203,16 +207,52 @@ impl InstanceId {
         match self {
             Self::Item(slug) => InstanceRef::Item(slug),
             Self::Page(n) => InstanceRef::Page(*n),
+            Self::ItemPage(slug, n) => InstanceRef::ItemPage(slug, *n),
         }
     }
 }
 
-impl InstanceRef<'_> {
+impl<'a> InstanceRef<'a> {
     pub fn owned(self) -> InstanceId {
         match self {
             Self::Item(slug) => InstanceId::Item(slug.into()),
             Self::Page(n) => InstanceId::Page(n),
+            Self::ItemPage(slug, n) => InstanceId::ItemPage(slug.into(), n),
         }
+    }
+
+    /// What the order compares, in turn: the slug (none for a numbered page of a file), the number (1 for an item's
+    /// own page), and which variant it is, which tells apart values that agree on both.
+    fn order(self) -> (&'a str, NonZeroU32, u8) {
+        match self {
+            Self::Item(slug) => (slug, NonZeroU32::MIN, 0),
+            Self::ItemPage(slug, n) => (slug, n, 1),
+            Self::Page(n) => ("", n, 2),
+        }
+    }
+}
+
+impl Ord for InstanceRef<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order().cmp(&other.order())
+    }
+}
+
+impl PartialOrd for InstanceRef<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for InstanceId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.borrowed().cmp(&other.borrowed())
+    }
+}
+
+impl PartialOrd for InstanceId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -414,10 +454,13 @@ pub(crate) struct LoadOutcome {
 }
 
 impl Page {
-    /// The page's identity among the built pages: its item's slug, else its number when it isn't its file's first
-    /// page, else nothing.
+    /// The page's identity among the built pages: its item's slug, with its number when it isn't its item's first
+    /// page, else its number when it isn't its file's first page, else nothing.
     pub fn key(&self) -> PageKeyRef<'_> {
         let instance = match (&self.instance, &self.pager) {
+            (Some(i), Some(pager)) if pager.number.get() > 1 => {
+                Some(InstanceRef::ItemPage(&i.slug, pager.number))
+            }
             (Some(i), _) => Some(InstanceRef::Item(&i.slug)),
             (None, Some(pager)) if pager.number.get() > 1 => Some(InstanceRef::Page(pager.number)),
             (None, _) => None,
@@ -5422,6 +5465,183 @@ mod tests {
         let set: HashSet<PageKey> = owned.into_iter().collect();
         assert!(keys.iter().all(|k| set.contains(k.view())));
         assert_eq!(second.key().to_string(), "/s/static/side.css (page 2)");
+    }
+
+    fn n(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).unwrap()
+    }
+
+    fn item_page(slug: &str, number: u32) -> InstanceId {
+        InstanceId::ItemPage(slug.into(), n(number))
+    }
+
+    fn item_id(slug: &str) -> InstanceId {
+        InstanceId::Item(slug.into())
+    }
+
+    /// Every kind of instance, with `ItemPage(s, 1)`, which no page is given, and slugs a prefix of another's and
+    /// empty, where an order on anything but the whole value would tie.
+    fn every_kind_of_instance() -> Vec<InstanceId> {
+        vec![
+            item_id(""),
+            item_id("go"),
+            item_id("rust"),
+            item_id("rusty"),
+            item_page("", 1),
+            item_page("", 2),
+            item_page("go", 1),
+            item_page("go", 2),
+            item_page("go", 10),
+            item_page("rust", 1),
+            item_page("rust", 2),
+            item_page("rust", 3),
+            item_page("rusty", 2),
+            InstanceId::Page(n(1)),
+            InstanceId::Page(n(2)),
+            InstanceId::Page(n(10)),
+        ]
+    }
+
+    /// An item's numbered pages follow it and come before the next item, in number order, so `Site::pages` keeps
+    /// each item's pages together.
+    #[test]
+    fn an_items_numbered_pages_sort_after_it_and_before_the_next_item() {
+        let mut ids = vec![
+            item_page("rust", 3),
+            item_id("rusty"),
+            item_id("go"),
+            item_page("rust", 2),
+            item_id("rust"),
+            item_page("go", 10),
+            item_page("go", 2),
+        ];
+        let want = vec![
+            item_id("go"),
+            item_page("go", 2),
+            item_page("go", 10),
+            item_id("rust"),
+            item_page("rust", 2),
+            item_page("rust", 3),
+            item_id("rusty"),
+        ];
+        let mut refs: Vec<InstanceRef<'_>> = ids.iter().map(InstanceId::borrowed).collect();
+        refs.sort();
+        assert!(
+            refs.iter()
+                .copied()
+                .eq(want.iter().map(InstanceId::borrowed))
+        );
+        ids.sort();
+        assert_eq!(ids, want);
+        assert!(InstanceId::Page(n(2)) < InstanceId::Page(n(10)));
+        assert!(InstanceRef::Page(n(2)) < InstanceRef::Page(n(10)));
+    }
+
+    /// The owned and borrowed forms order alike, and two instances compare equal exactly when they are equal, so
+    /// `Ord` agrees with `Eq` and `Hash` for every pair, `Item(s)` and `ItemPage(s, 1)` included.
+    #[test]
+    fn instances_order_as_they_compare_equal_in_both_forms() {
+        use std::cmp::Ordering;
+        let all = every_kind_of_instance();
+        assert_ne!(item_id("x"), item_page("x", 1));
+        assert_ne!(item_id("x").cmp(&item_page("x", 1)), Ordering::Equal);
+        assert_ne!(item_id("").cmp(&InstanceId::Page(n(1))), Ordering::Equal);
+        for a in &all {
+            for b in &all {
+                let (ra, rb) = (a.borrowed(), b.borrowed());
+                assert_eq!(a.cmp(b), ra.cmp(&rb), "{a:?} against {b:?}");
+                assert_eq!(a.partial_cmp(b), Some(a.cmp(b)), "{a:?} against {b:?}");
+                assert_eq!(
+                    ra.partial_cmp(&rb),
+                    Some(ra.cmp(&rb)),
+                    "{a:?} against {b:?}"
+                );
+                assert_eq!(a.cmp(b) == Ordering::Equal, a == b, "{a:?} against {b:?}");
+                assert_eq!(
+                    ra.cmp(&rb) == Ordering::Equal,
+                    ra == rb,
+                    "{a:?} against {b:?}"
+                );
+                assert_eq!(a.cmp(b), b.cmp(a).reverse(), "{a:?} against {b:?}");
+                assert_eq!(ra.owned(), *a);
+                for c in &all {
+                    if a < b && b < c {
+                        assert!(a < c, "{a:?}, {b:?}, {c:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A map keyed by `PageKey` finds every key, item pages included, by the borrowed form, as a `BTreeMap` and as
+    /// a `HashMap`.
+    #[test]
+    fn maps_keyed_by_page_find_item_pages_by_the_borrowed_key() {
+        let keys: Vec<PageKey> = every_kind_of_instance()
+            .into_iter()
+            .map(|instance| PageKey {
+                source: "/s/content/tags/term.md".into(),
+                instance: Some(instance),
+            })
+            .chain([PageKey::new("/s/content/tags/term.md")])
+            .collect();
+        let tree: BTreeMap<PageKey, usize> = keys
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
+        let hash: HashMap<PageKey, usize> = keys
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
+        assert_eq!(tree.len(), keys.len());
+        assert_eq!(hash.len(), keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            let borrowed = key.borrowed();
+            assert_eq!(tree.get(borrowed.view()), Some(&i), "{key:?}");
+            assert_eq!(hash.get(borrowed.view()), Some(&i), "{key:?}");
+        }
+        let missing = PageKeyRef {
+            source: Path::new("/s/content/tags/term.md"),
+            instance: Some(InstanceRef::ItemPage("rust", n(4))),
+        };
+        assert_eq!(tree.get(missing.view()), None);
+        assert_eq!(hash.get(missing.view()), None);
+    }
+
+    /// A page of an item keys as the item on its first page and as its numbered page after, shown as such.
+    #[test]
+    fn a_numbered_page_of_an_item_keys_by_its_slug_and_number() {
+        let page = |number: u32| {
+            let mut page = static_template(None);
+            page.instance = Some(Arc::new(Instance {
+                slug: "rust".into(),
+                item: InstanceItem::Data("rust".into()),
+                key: "rust".into(),
+                collection: "".into(),
+                collection_drafts_only: false,
+            }));
+            page.pager = Some(PagerRef {
+                set: crate::paginate::PagerSet::empty(),
+                number: n(number),
+            });
+            page
+        };
+        let (first, second) = (page(1), page(2));
+        assert_eq!(first.key().instance, Some(InstanceRef::Item("rust")));
+        assert_eq!(
+            second.key().instance,
+            Some(InstanceRef::ItemPage("rust", n(2)))
+        );
+        assert!(first.is_derived() && second.is_derived());
+        assert!(first.key() < second.key());
+        assert_eq!(
+            second.key().to_string(),
+            "/s/static/side.css (item \"rust\", page 2)"
+        );
     }
 
     #[test]

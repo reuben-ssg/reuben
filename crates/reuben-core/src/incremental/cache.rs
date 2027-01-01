@@ -399,3 +399,80 @@ pub(crate) mod local_links {
         Ok(links.into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU32;
+
+    use crate::site::{InstanceId, PageKey};
+
+    /// Keys as a cache saved before numbered pages of an item had keys holds them: a file's own page, an item and
+    /// a numbered page, as pairs with a value.
+    const PREV_KEYS: &str = r#"[[{"source":"content/about.md","instance":null},0],[{"source":"content/team/member.md","instance":{"Item":"alice"}},1],[{"source":"content/blog/index.md","instance":{"Page":2}},2]]"#;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Keyed(#[serde(with = "super::pairs")] BTreeMap<PageKey, u32>);
+
+    fn prev_keys() -> BTreeMap<PageKey, u32> {
+        BTreeMap::from([
+            (PageKey::new("content/about.md"), 0),
+            (
+                PageKey {
+                    source: "content/team/member.md".into(),
+                    instance: Some(InstanceId::Item("alice".into())),
+                },
+                1,
+            ),
+            (
+                PageKey {
+                    source: "content/blog/index.md".into(),
+                    instance: Some(InstanceId::Page(NonZeroU32::new(2).unwrap())),
+                },
+                2,
+            ),
+        ])
+    }
+
+    /// A cache from before still parses, and keys of the kinds it had are written as they were, so a site with no
+    /// numbered pages of an item saves the cache it did.
+    #[test]
+    fn keys_saved_before_numbered_item_pages_parse_and_are_written_alike() {
+        let Keyed(read) = serde_json::from_str(PREV_KEYS).unwrap();
+        assert_eq!(read, prev_keys());
+        let mut written: Vec<(PageKey, u32)> = prev_keys().into_iter().collect();
+        written.sort_by_key(|(_, v)| *v);
+        assert_eq!(serde_json::to_string(&written).unwrap(), PREV_KEYS);
+    }
+
+    /// A numbered page of an item is written as its slug and number, and read back to the same key.
+    #[test]
+    fn a_numbered_page_of_an_item_is_saved_and_read_back() {
+        let mut keys = prev_keys();
+        let key = PageKey {
+            source: "content/tags/term.md".into(),
+            instance: Some(InstanceId::ItemPage(
+                "rust".into(),
+                NonZeroU32::new(2).unwrap(),
+            )),
+        };
+        keys.insert(key.clone(), 3);
+        keys.insert(
+            PageKey {
+                source: "content/tags/term.md".into(),
+                instance: Some(InstanceId::Item("rust".into())),
+            },
+            4,
+        );
+        let json = serde_json::to_string(&Keyed(keys.clone())).unwrap();
+        assert!(
+            json.contains(
+                r#"{"source":"content/tags/term.md","instance":{"ItemPage":["rust",2]}}"#
+            ),
+            "{json}"
+        );
+        let Keyed(read) = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, keys);
+        assert_eq!(read.get(&key), Some(&3));
+    }
+}
