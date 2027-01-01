@@ -4,6 +4,7 @@
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
 use reuben_core::error::{Error, Item};
+use reuben_core::mv::{MoveProblem, MoveRequest, plan};
 use reuben_core::site::{BuildOptions, BuildReport, Failure, Site};
 
 fn site_of(files: &[(&str, &str)]) -> TempDir {
@@ -49,8 +50,8 @@ fn paired(from: &str, address: &str, paginate_from: &str, more: &str) -> String 
     ))
 }
 
-/// The refusal a valid pairing still gets.
-const REFUSED: &str = "`paginate` and `generate` can't both be set: a `generate` file has no page of its own to split";
+/// The refusal a pairing over a taxonomy still gets.
+const REFUSED_TERMS: &str = "`paginate` can't be set beside `generate.from` `taxonomies.tags` in this build of Reuben; split a term's pages with a later one";
 
 /// Authors with books, and two tagged posts carrying `go` and `rust`.
 fn base() -> Vec<(&'static str, String)> {
@@ -218,23 +219,28 @@ fn an_html_page_one_is_fine_beside_a_paginate_address_of_its_own() {
             "  address: /i/:slug/page/:number/",
         ),
     )]);
-    assert_eq!(errors(&tmp), [format!("content/i.md: {REFUSED}")]);
+    build(&tmp).unwrap();
+    assert!(tmp.path().join("dist/i/ann.html").is_file());
+    assert!(tmp.path().join("dist/i/ann/page/2/index.html").is_file());
 }
 
 #[test]
-fn a_valid_pairing_gets_only_the_refusal() {
-    for (from, address, item) in [
-        ("taxonomies.tags", "/tags/:slug/", "item.pages"),
-        ("data.authors", "/authors/:slug/", "item.books"),
-        ("data.authors", "/authors/:slug/", "item.links.books"),
-    ] {
-        let tmp = site_with(&[("content/x/list.md", paired(from, address, item, ""))]);
-        assert_eq!(
-            errors(&tmp),
-            [format!("content/x/list.md: {REFUSED}")],
-            "{from} with {item}"
-        );
+fn a_pairing_over_data_builds_and_one_over_a_taxonomy_gets_only_the_refusal() {
+    for item in ["item.books", "item.links.books"] {
+        let tmp = site_with(&[(
+            "content/x/list.md",
+            paired("data.authors", "/authors/:slug/", item, ""),
+        )]);
+        build(&tmp).unwrap_or_else(|e| panic!("{item}: {:#?}", e.errors));
     }
+    let tmp = site_with(&[(
+        "content/x/list.md",
+        paired("taxonomies.tags", "/tags/:slug/", "item.pages", ""),
+    )]);
+    assert_eq!(
+        errors(&tmp),
+        [format!("content/x/list.md: {REFUSED_TERMS}")]
+    );
 }
 
 #[test]
@@ -379,9 +385,537 @@ fn a_paginate_address_that_does_not_type_still_counts_as_set() {
     )]);
     assert_eq!(
         errors(&tmp),
+        ["content/i.md: `paginate`: invalid type: integer `5`, expected a string"]
+    );
+}
+
+// ----- each data item's numbered pages -----
+
+const AUTHOR_LAYOUT: &str = "<h1>{{ page.title }}</h1><ul>{{ pager.items.reduce(|s, b| s + b + \",\", \"\") }}</ul> \
+    {{ item_key }} {{ pager.number }}/{{ pager.count }} {{ pager.prev }} {{ pager.next }}|{{ item.name }}|{{ page.url }}\n{{ content }}";
+
+const AUTHORS: &str = "[ann]\nname = \"Ann\"\nbooks = [\"A1\", \"A2\", \"A3\", \"A4\", \"A5\"]\n\
+    [bob]\nname = \"Bob\"\nbooks = [\"B1\"]\n\
+    [cy]\nname = \"Cy\"\nbooks = { y = \"Y\", x = \"X\" }\n\
+    [dee]\nname = \"Dee\"\nbooks = []\n";
+
+/// The author file, with `generate_more` as extra lines in its `generate` table and `paginate_more` in its
+/// `paginate` table.
+fn author_file(generate_more: &str, paginate_more: &str) -> String {
+    format!(
+        "---\ntitle: Author\nlayout: author\ngenerate:\n  from: data.authors\n  address: /authors/:slug/\n  title: name\n{generate_more}paginate:\n  from: item.books\n  size: 2\n{paginate_more}---\nBody.\n"
+    )
+}
+
+/// Four authors, one with five books, one with one, one with a map of two and one with none, and a file pairing
+/// `generate` over them with `paginate` over each one's books.
+fn authors() -> Vec<(String, String)> {
+    authors_with(&author_file("", ""), AUTHORS)
+}
+
+fn authors_with(file: &str, data: &str) -> Vec<(String, String)> {
+    vec![
+        ("reuben.toml".into(), "title = \"T\"\n".into()),
+        ("data/authors.toml".into(), data.into()),
+        ("content/authors/author.md".into(), file.into()),
+        ("layouts/author.html".into(), AUTHOR_LAYOUT.into()),
+    ]
+}
+
+fn site_from(files: &[(String, String)]) -> TempDir {
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    site_of(&files)
+}
+
+fn read(tmp: &TempDir, rel: &str) -> String {
+    std::fs::read_to_string(tmp.path().join("dist").join(rel))
+        .unwrap_or_else(|e| panic!("dist/{rel}: {e}"))
+}
+
+/// The first line of the page at `rel`, which the author layout fills.
+fn line(tmp: &TempDir, rel: &str) -> String {
+    read(tmp, rel)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn each_data_item_splits_its_list_into_numbered_pages() {
+    let tmp = site_from(&authors());
+    let report = build(&tmp).unwrap();
+    assert_eq!(
+        line(&tmp, "authors/ann/index.html"),
+        "<h1>Ann</h1><ul>A1,A2,</ul> ann 1/3  /authors/ann/page/2/|Ann|/authors/ann/"
+    );
+    assert_eq!(
+        line(&tmp, "authors/ann/page/2/index.html"),
+        "<h1>Ann</h1><ul>A3,A4,</ul> ann 2/3 /authors/ann/ /authors/ann/page/3/|Ann|/authors/ann/page/2/"
+    );
+    assert_eq!(
+        line(&tmp, "authors/ann/page/3/index.html"),
+        "<h1>Ann</h1><ul>A5,</ul> ann 3/3 /authors/ann/page/2/ |Ann|/authors/ann/page/3/"
+    );
+    assert_eq!(
+        line(&tmp, "authors/bob/index.html"),
+        "<h1>Bob</h1><ul>B1,</ul> bob 1/1  |Bob|/authors/bob/"
+    );
+    // A map is read as its values, in key order.
+    assert_eq!(
+        line(&tmp, "authors/cy/index.html"),
+        "<h1>Cy</h1><ul>X,Y,</ul> cy 1/1  |Cy|/authors/cy/"
+    );
+    assert_eq!(
+        line(&tmp, "authors/dee/index.html"),
+        "<h1>Dee</h1><ul></ul> dee 1/1  |Dee|/authors/dee/"
+    );
+    assert!(!tmp.path().join("dist/authors/bob/page").exists());
+    assert_eq!(report.pages_written, 6);
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+}
+
+#[test]
+fn each_items_pages_follow_it_in_number_order() {
+    let tmp = site_from(&authors());
+    let site = Site::load(tmp.path()).unwrap();
+    let keys: Vec<String> = site
+        .pages
+        .iter()
+        .filter(|p| p.is_derived())
+        .map(|p| format!("{:?}", p.key().instance.unwrap()))
+        .collect();
+    assert_eq!(
+        keys,
         [
-            format!("content/i.md: {REFUSED}"),
-            "content/i.md: `paginate`: invalid type: integer `5`, expected a string".to_string(),
+            "Item(\"ann\")",
+            "ItemPage(\"ann\", 2)",
+            "ItemPage(\"ann\", 3)",
+            "Item(\"bob\")",
+            "Item(\"cy\")",
+            "Item(\"dee\")",
         ]
     );
+}
+
+#[test]
+fn a_paired_paginate_address_places_each_items_numbered_pages() {
+    let tmp = site_from(&authors_with(
+        &author_file("", "  address: /authors/:slug/p/:number/\n"),
+        AUTHORS,
+    ));
+    build(&tmp).unwrap();
+    assert!(
+        line(&tmp, "authors/ann/p/2/index.html")
+            .contains(" ann 2/3 /authors/ann/ /authors/ann/p/3/|")
+    );
+    assert!(line(&tmp, "authors/ann/p/3/index.html").contains("<ul>A5,</ul>"));
+    // `:title` reads each item's title.
+    let tmp = site_from(&authors_with(
+        &author_file("", "  address: /authors/:title/p/:number/\n"),
+        AUTHORS,
+    ));
+    build(&tmp).unwrap();
+    assert!(line(&tmp, "authors/ann/p/2/index.html").contains("<ul>A3,A4,</ul>"));
+    // Without trailing slashes, numbered pages follow page 1's form.
+    let mut files = authors_with(
+        &author_file("", "").replace("/authors/:slug/", "/authors/:slug"),
+        AUTHORS,
+    );
+    files[0].1 = "title = \"T\"\ntrailing_slash = false\n".into();
+    let tmp = site_from(&files);
+    build(&tmp).unwrap();
+    assert!(
+        line(&tmp, "authors/ann/page/2.html")
+            .contains(" ann 2/3 /authors/ann /authors/ann/page/3|"),
+        "{}",
+        line(&tmp, "authors/ann/page/2.html")
+    );
+}
+
+#[test]
+fn a_paginate_address_an_item_cant_fill_is_one_error_naming_the_first_item() {
+    let file = author_file("", "  address: /authors/:year/:slug/page/:number/\n");
+    let tmp = site_from(&authors_with(&file, AUTHORS));
+    let reason = "the address uses a date token but the page has no `date`";
+    assert_eq!(
+        errors(&tmp),
+        [format!(
+            "content/authors/author.md: `paginate.address` `/authors/:year/:slug/page/:number/` can't be read for item \"ann\": {reason}"
+        )]
+    );
+    let bob = AUTHORS.replace("books = [\"B1\"]", "books = [\"B1\", \"B2\", \"B3\"]");
+    let tmp = site_from(&authors_with(&file, &bob));
+    assert_eq!(
+        errors(&tmp),
+        [format!(
+            "content/authors/author.md: `paginate.address` `/authors/:year/:slug/page/:number/` can't be read for 2 items, the first \"ann\": {reason}"
+        )]
+    );
+    // The items it fails for keep their page 1, and the others are as they were.
+    let site = Site::load(tmp.path()).unwrap();
+    let keys: Vec<String> = site
+        .pages
+        .iter()
+        .filter(|p| p.is_derived())
+        .map(|p| format!("{:?}", p.key().instance.unwrap()))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "Item(\"ann\")",
+            "Item(\"bob\")",
+            "Item(\"cy\")",
+            "Item(\"dee\")"
+        ]
+    );
+}
+
+#[test]
+fn every_items_bad_list_is_reported_in_one_run() {
+    let data = format!(
+        "{AUTHORS}[eve]\nname = \"Eve\"\n[fay]\nname = \"Fay\"\nbooks = \"x\"\n[gil]\nname = \"Gil\"\nbooks = 3\n"
+    );
+    let tmp = site_from(&authors_with(&author_file("", ""), &data));
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/authors/author.md (item \"eve\"): the item has no field `books`, which `paginate.from` names",
+            "content/authors/author.md (item \"fay\"): the item's `books` is text, but `paginate.from` takes a list (an array, or a map read as its values)",
+            "content/authors/author.md (item \"gil\"): the item's `books` is a number, but `paginate.from` takes a list (an array, or a map read as its values)",
+        ]
+    );
+    // None of them builds a page, and the others build theirs.
+    let site = Site::load(tmp.path()).unwrap();
+    let made: Vec<&str> = site
+        .pages
+        .iter()
+        .filter(|p| p.is_derived())
+        .map(|p| p.slug.as_str())
+        .collect();
+    assert_eq!(made, ["ann", "ann", "ann", "bob", "cy", "dee"]);
+
+    // An item that isn't a map, from an array source.
+    let mut files = authors();
+    files.push(("data/names.toml".into(), "names = [\"x\"]\n".into()));
+    files.push((
+        "content/names/name.md".into(),
+        "---\ntitle: N\ngenerate:\n  from: data.names.names\n  address: /names/:slug/\npaginate:\n  from: item.books\n  size: 2\n---\nn\n".into(),
+    ));
+    let tmp = site_from(&files);
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/names/name.md (item \"x\"): the item is text, not a map, so it has no field `books` for `paginate.from`"
+        ]
+    );
+}
+
+#[test]
+fn a_dotted_path_names_where_it_stops() {
+    let data = "[ann]\nname = \"Ann\"\nlinks = { books = [\"A1\", \"A2\", \"A3\"] }\n\
+        [bob]\nname = \"Bob\"\nlinks = { films = [] }\n\
+        [cy]\nname = \"Cy\"\n\
+        [dee]\nname = \"Dee\"\nlinks = \"x\"\n\
+        [eve]\nname = \"Eve\"\nlinks = { books = \"x\" }\n";
+    let file = author_file("", "").replace("item.books", "item.links.books");
+    let tmp = site_from(&authors_with(&file, data));
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/authors/author.md (item \"bob\"): the item has no `links.books`, as its `links` has no key `books`, which `paginate.from` names",
+            "content/authors/author.md (item \"cy\"): the item has no `links.books`, as it has no field `links`, which `paginate.from` names",
+            "content/authors/author.md (item \"dee\"): the item's `links` is text, not a map, so it has no key `books` for `paginate.from`",
+            "content/authors/author.md (item \"eve\"): the item's `links.books` is text, but `paginate.from` takes a list (an array, or a map read as its values)",
+        ]
+    );
+    // Ann's list is read down the path.
+    let tmp = site_from(&authors_with(
+        &file,
+        "[ann]\nname = \"Ann\"\nlinks = { books = [\"A1\", \"A2\", \"A3\"] }\n",
+    ));
+    build(&tmp).unwrap();
+    assert!(line(&tmp, "authors/ann/page/2/index.html").contains("<ul>A3,</ul>"));
+}
+
+#[test]
+fn an_items_list_error_is_reported_beside_its_other_problems() {
+    // An item without a slug is marked by where it is, and its list's problem is reported with it.
+    let data = "list = [{ name = \"ann\", books = [] }, { books = [] }, { name = \"cy\" }]\n";
+    let file = "---\ntitle: A\ngenerate:\n  from: data.authors.list\n  address: /authors/:slug/\n  slug: name\n  title: nope\npaginate:\n  from: item.books\n  size: 2\n---\nBody.\n";
+    let tmp = site_from(&authors_with(file, data));
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/authors/author.md (item \"ann\"): the item has no field `nope`, which `generate.title` names",
+            "content/authors/author.md (item \"cy\"): the item has no field `books`, which `paginate.from` names",
+            "content/authors/author.md (item \"cy\"): the item has no field `nope`, which `generate.title` names",
+            "content/authors/author.md: item [1] of `data.authors.list`: it has no field `name`, which `generate.slug` names",
+            "content/authors/author.md: item [1] of `data.authors.list`: the item has no field `nope`, which `generate.title` names",
+        ]
+    );
+}
+
+#[test]
+fn a_numbered_address_another_page_has_is_a_collision_naming_the_numbered_page() {
+    let mut files = authors();
+    files.push((
+        "content/authors/ann/page/2.md".into(),
+        "---\ntitle: Taken\n---\nx\n".into(),
+    ));
+    let tmp = site_from(&files);
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("content/authors/author.md (item \"ann\", page 2)")
+            && errors[0].contains("content/authors/ann/page/2.md"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn generate_prev_address_redirects_each_items_numbered_pages() {
+    let file = author_file("  prev_address: /people/:slug/\n", "");
+    let tmp = site_from(&authors_with(&file, AUTHORS));
+    let report = build(&tmp).unwrap();
+    assert!(report.warnings.is_empty(), "{:#?}", report.warnings);
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/people/ann/ /authors/ann/ 301\n\
+         /people/ann/page/2/ /authors/ann/page/2/ 301\n\
+         /people/ann/page/3/ /authors/ann/page/3/ 301\n\
+         /people/bob/ /authors/bob/ 301\n\
+         /people/cy/ /authors/cy/ 301\n\
+         /people/dee/ /authors/dee/ 301\n"
+    );
+    // Without trailing slashes.
+    let file_no_slash = author_file("  prev_address: /people/:slug\n", "")
+        .replace("/authors/:slug/", "/authors/:slug");
+    let mut files = authors_with(&file_no_slash, AUTHORS);
+    files[0].1 = "title = \"T\"\ntrailing_slash = false\n".into();
+    let tmp = site_from(&files);
+    build(&tmp).unwrap();
+    let redirects = read(&tmp, "_redirects");
+    assert!(
+        redirects.contains("/people/ann/page/2 /authors/ann/page/2 301\n"),
+        "{redirects}"
+    );
+    // Two patterns give both sets.
+    let file = author_file("  prev_address: [/people/:slug/, /writers/:slug/]\n", "");
+    let tmp = site_from(&authors_with(&file, AUTHORS));
+    build(&tmp).unwrap();
+    let redirects = read(&tmp, "_redirects");
+    for from in ["/people/ann/page/3/", "/writers/ann/page/3/"] {
+        assert!(
+            redirects.contains(&format!("{from} /authors/ann/page/3/ 301\n")),
+            "{redirects}"
+        );
+    }
+}
+
+#[test]
+fn a_numbered_redirect_onto_another_page_is_the_redirect_clash() {
+    let file = author_file("  prev_address: /people/:slug/\n", "");
+    let mut files = authors_with(&file, AUTHORS);
+    files.push((
+        "content/people/ann/page/2.md".into(),
+        "---\ntitle: Taken\n---\nx\n".into(),
+    ));
+    let tmp = site_from(&files);
+    let errors = errors(&tmp);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0].contains("content/authors/author.md (item \"ann\", page 2)"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn a_paginate_address_of_its_own_beside_prev_address_warns_once_for_the_file() {
+    let file = author_file(
+        "  prev_address: /people/:slug/\n",
+        "  address: /authors/:slug/p/:number/\n",
+    );
+    let tmp = site_from(&authors_with(&file, AUTHORS));
+    let report = build(&tmp).unwrap();
+    assert_eq!(
+        read(&tmp, "_redirects"),
+        "/people/ann/ /authors/ann/ 301\n\
+         /people/bob/ /authors/bob/ 301\n\
+         /people/cy/ /authors/cy/ 301\n\
+         /people/dee/ /authors/dee/ 301\n"
+    );
+    assert_eq!(
+        report.warnings,
+        [
+            "content/authors/author.md has `generate.prev_address` and its own `paginate.address`, so only each item's first page gets a redirect; the numbered pages of 1 item get none"
+        ]
+    );
+    let bob = AUTHORS.replace("books = [\"B1\"]", "books = [\"B1\", \"B2\", \"B3\"]");
+    let tmp = site_from(&authors_with(&file, &bob));
+    assert_eq!(
+        build(&tmp).unwrap().warnings,
+        [
+            "content/authors/author.md has `generate.prev_address` and its own `paginate.address`, so only each item's first page gets a redirect; the numbered pages of 2 items get none"
+        ]
+    );
+    // With no item split into pages, or no previous address, there is nothing to say.
+    let one = "[ann]\nname = \"Ann\"\nbooks = [\"A1\"]\n";
+    let tmp = site_from(&authors_with(&file, one));
+    assert!(build(&tmp).unwrap().warnings.is_empty());
+    let tmp = site_from(&authors_with(
+        &author_file("", "  address: /authors/:slug/p/:number/\n"),
+        AUTHORS,
+    ));
+    assert!(build(&tmp).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn aliases_and_a_files_own_prev_address_stay_errors_on_a_paired_file() {
+    let file = author_file("", "").replace(
+        "layout: author\n",
+        "layout: author\naliases: [/x/]\nprev_address: /y/\n",
+    );
+    let tmp = site_from(&authors_with(&file, AUTHORS));
+    assert_eq!(
+        errors(&tmp),
+        [
+            "content/authors/author.md: `aliases` redirect to the file's own page, which a `generate` file doesn't have",
+            "content/authors/author.md: `prev_address` redirects to the file's own page, which a `generate` file doesn't have; set `generate.prev_address` for the pages it makes",
+        ]
+    );
+}
+
+#[test]
+fn a_draft_pairing_file_makes_every_page_a_draft() {
+    let file = author_file("", "").replace("layout: author\n", "layout: author\ndraft: true\n");
+    let tmp = site_from(&authors_with(&file, AUTHORS));
+    let report = build(&tmp).unwrap();
+    assert_eq!(report.pages_written, 0);
+    let report = Site::load(tmp.path())
+        .unwrap()
+        .build(&BuildOptions {
+            drafts: true,
+            out: tmp.path().join("dist"),
+            jobs: None,
+        })
+        .unwrap();
+    assert_eq!(report.pages_written, 6);
+    assert!(
+        tmp.path()
+            .join("dist/authors/ann/page/3/index.html")
+            .is_file()
+    );
+}
+
+// ----- `explain` and `mv` -----
+
+#[test]
+fn explain_lists_every_page_of_a_paired_file_and_explains_a_numbered_one() {
+    let tmp = site_from(&authors());
+    let site = Site::load(tmp.path()).unwrap();
+    let ex = site.explain("content/authors/author.md").unwrap();
+    let made = ex.made.expect("the file's pages");
+    let urls: Vec<&str> = made.pages.iter().map(|p| p.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        [
+            "/authors/ann/",
+            "/authors/ann/page/2/",
+            "/authors/ann/page/3/",
+            "/authors/bob/",
+            "/authors/cy/",
+            "/authors/dee/",
+        ]
+    );
+    assert_eq!(made.items, Some(4));
+    let ex = site.explain("/authors/ann/page/3/").unwrap();
+    assert_eq!(ex.url, "/authors/ann/page/3/");
+    let names: Vec<&str> = ex.entries.iter().map(|e| e.name.as_str()).collect();
+    for name in ["item", "item_key", "pager"] {
+        assert!(names.contains(&name), "no {name} in {names:?}");
+    }
+    let key = ex.entries.iter().find(|e| e.name == "item_key").unwrap();
+    assert_eq!(key.value, "\"ann\"");
+}
+
+fn request(from: &str, to: &str) -> MoveRequest {
+    MoveRequest {
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+const PAIRED_MOVE: &str = "`content/authors/author.md` pairs `generate` with `paginate`, which `mv` can't move yet; move it by hand, adding its previous address pattern to `generate.prev_address`";
+
+#[test]
+fn mv_refuses_a_paired_file_and_a_folder_holding_one() {
+    let mut files = authors();
+    files.push((
+        "content/authors/index.md".into(),
+        "---\ntitle: Authors\n---\nAll.\n".into(),
+    ));
+    let tmp = site_from(&files);
+    let site = Site::load(tmp.path()).unwrap();
+    for (from, to) in [
+        ("content/authors/author.md", "content/people/author.md"),
+        ("content/authors", "content/people"),
+    ] {
+        let plan = plan(&site, &request(from, to));
+        let problems: Vec<String> = plan.problems.iter().map(|p| p.to_string()).collect();
+        assert_eq!(problems, [PAIRED_MOVE], "{from}");
+        assert!(
+            matches!(&plan.problems[0], MoveProblem::Paired { file } if file == std::path::Path::new("content/authors/author.md")),
+            "{from}"
+        );
+    }
+}
+
+#[test]
+fn mv_moves_another_page_of_a_paired_site_as_before() {
+    let mut files = authors();
+    files.push((
+        "content/about.md".into(),
+        "---\ntitle: About\n---\n[Ann](/authors/ann/page/2/)\n".into(),
+    ));
+    files.push((
+        "content/index.md".into(),
+        "---\ntitle: Home\n---\n[About](about.md)\n".into(),
+    ));
+    let tmp = site_from(&files);
+    let site = Site::load(tmp.path()).unwrap();
+    let plan = plan(&site, &request("content/about.md", "content/info.md"));
+    assert!(plan.problems.is_empty(), "{:#?}", plan.problems);
+    assert_eq!(plan.renames.len(), 1);
+    assert!(
+        plan.notes
+            .iter()
+            .all(|n| !n.text.contains("/authors/ann/page/2/")),
+        "{:#?}",
+        plan.notes
+    );
+}
+
+#[test]
+fn every_page_of_an_item_sees_its_item_and_collection() {
+    let mut files = authors();
+    files.push((
+        "content/authors/index.md".into(),
+        "---\ntitle: Authors\n---\nAll.\n".into(),
+    ));
+    files[3].1 =
+        "{{ item.name }}|{{ item_key }}|{{ page.collection }}|{{ pager.number }}\n{{ content }}"
+            .into();
+    let tmp = site_from(&files);
+    build(&tmp).unwrap();
+    for (n, rel) in [
+        (1, "authors/ann/index.html"),
+        (2, "authors/ann/page/2/index.html"),
+        (3, "authors/ann/page/3/index.html"),
+    ] {
+        assert_eq!(line(&tmp, rel), format!("Ann|ann|authors|{n}"));
+    }
 }

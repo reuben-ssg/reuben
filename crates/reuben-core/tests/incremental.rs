@@ -3846,3 +3846,135 @@ fn a_page_added_ahead_of_the_carriers_renders_alone() {
         renders(&mut h, 1, 1);
     }
 }
+
+// ----- a `generate` file paired with `paginate` over each data item's list -----
+
+const AUTHOR_FILE: &str = "---\ntitle: Author\nlayout: author\ngenerate:\n  from: data.authors\n  address: /authors/:slug/\n  title: name\npaginate:\n  from: item.books\n  size: 2\n---\nBody.\n";
+
+fn authors_site() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("reuben.toml", "title = \"T\"\n"),
+        (
+            "data/authors.toml",
+            "[ann]\nname = \"Ann\"\nbooks = [\"A1\", \"A2\", \"A3\", \"A4\", \"A5\"]\n[bob]\nname = \"Bob\"\nbooks = [\"B1\"]\n[cy]\nname = \"Cy\"\nbooks = { x = \"X\", y = \"Y\" }\n[dee]\nname = \"Dee\"\nbooks = []\n",
+        ),
+        ("content/authors/author.md", AUTHOR_FILE),
+        (
+            "layouts/author.html",
+            "<h1>{{ page.title }}</h1>{{ pager.items }} {{ pager.number }}/{{ pager.count }} {{ pager.next }}\n{{ content }}",
+        ),
+        ("content/index.md", "---\ntitle: Home\n---\nHome.\n"),
+    ]
+}
+
+#[test]
+fn an_items_list_edited_renders_that_items_pages_as_a_clean_build_does() {
+    for drafts in [true, false] {
+        items_list_edited(drafts);
+    }
+}
+
+fn items_list_edited(drafts: bool) {
+    let mut h = Harness::with(&authors_site(), drafts);
+    // Home, Ann's three pages, Bob's, Cy's and Dee's.
+    assert_eq!(h.pages(), 7);
+    h.edit(
+        "data/authors.toml",
+        "books = [\"B1\"]",
+        "books = [\"B1\", \"B2\", \"B3\"]",
+    );
+    assert_eq!(h.rebuild().rendered, 2, "Bob's page and his new page 2");
+    let bob = h.built("authors/bob/page/2/index.html").unwrap();
+    assert!(
+        bob.starts_with("<h1>Bob</h1>") && bob.contains("B3") && bob.contains(" 2/2 \n"),
+        "{bob}"
+    );
+    // A book on Ann's page 2: every page of hers renders, as each takes her whole item.
+    h.edit("data/authors.toml", "\"A3\"", "\"A3x\"");
+    assert_eq!(h.rebuild().rendered, 3);
+    assert!(
+        h.built("authors/ann/page/2/index.html")
+            .unwrap()
+            .contains("A3x")
+    );
+    h.edit(
+        "data/authors.toml",
+        "books = [\"A1\", \"A2\", \"A3x\", \"A4\", \"A5\"]",
+        "books = [\"A1\", \"A2\"]",
+    );
+    assert_eq!(h.rebuild().rendered, 1, "Ann's page alone, her others gone");
+    assert!(h.built("authors/ann/page/2/index.html").is_none());
+    h.edit("data/authors.toml", "name = \"Cy\"", "name = \"Cyd\"");
+    assert_eq!(h.rebuild().rendered, 1);
+    // A list that is no list any more: the item builds no page, and the build fails as a clean one does.
+    h.edit("data/authors.toml", "books = []", "books = 3");
+    h.rebuild();
+    h.edit(
+        "data/authors.toml",
+        "books = 3",
+        "books = [\"D1\", \"D2\", \"D3\"]",
+    );
+    h.rebuild();
+    assert!(h.built("authors/dee/page/2/index.html").is_some());
+}
+
+#[test]
+fn a_paired_files_own_edits_render_its_pages_as_a_clean_build_does() {
+    for drafts in [true, false] {
+        paired_files_own_edits(drafts);
+    }
+}
+
+fn paired_files_own_edits(drafts: bool) {
+    let mut h = Harness::with(&authors_site(), drafts);
+    h.edit("content/authors/author.md", "size: 2", "size: 1");
+    // Ann's five pages, Bob's one, Cy's two and Dee's one.
+    assert_eq!(h.rebuild().rendered, 9);
+    h.edit(
+        "content/authors/author.md",
+        "size: 1",
+        "size: 1\n  address: /authors/:slug/p/:number/",
+    );
+    h.rebuild();
+    assert!(h.built("authors/ann/p/5/index.html").is_some());
+    h.edit(
+        "content/authors/author.md",
+        "  title: name",
+        "  title: name\n  prev_address: /people/:slug/",
+    );
+    h.rebuild();
+    h.edit(
+        "content/authors/author.md",
+        "\n  address: /authors/:slug/p/:number/",
+        "",
+    );
+    h.rebuild();
+    assert!(
+        h.built("_redirects")
+            .unwrap()
+            .contains("/people/ann/page/5/ /authors/ann/page/5/ 301\n")
+    );
+    h.edit(
+        "content/authors/author.md",
+        "layout: author",
+        "layout: author\ndraft: true",
+    );
+    h.rebuild();
+    h.edit("content/authors/author.md", "\ndraft: true", "");
+    h.rebuild();
+    // A file that pairs no more makes one page per item.
+    h.edit(
+        "content/authors/author.md",
+        "paginate:\n  from: item.books\n  size: 1\n",
+        "",
+    );
+    h.rebuild();
+    assert!(h.built("authors/ann/page/2/index.html").is_none());
+    h.edit(
+        "content/authors/author.md",
+        "---\nBody.",
+        "paginate:\n  from: item.books\n  size: 2\n---\nBody.",
+    );
+    h.rebuild();
+    assert!(h.built("authors/ann/page/3/index.html").is_some());
+}

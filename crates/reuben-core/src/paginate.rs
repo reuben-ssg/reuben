@@ -21,12 +21,13 @@ use crate::script::collection::Collection;
 use crate::site::{InstanceId, Page, PageRedirects, PagerRef, check_file_names, same_file};
 use crate::taxonomy::Taxonomies;
 
-/// What every page of one paginated file shares: its list and how it splits, in a build with drafts and one without.
+/// What every page of one paginated file, or of one item of a file that pairs `generate` with `paginate`, shares: its
+/// list and how it splits, in a build with drafts and one without.
 #[derive(Debug)]
 pub(crate) struct PagerSet {
     pub spec: Arc<PaginateSpec>,
-    /// A data source's items, each as `generate` would give `item`; empty for a collection, whose items are built
-    /// with the collections at render.
+    /// A data source's items, each as `generate` would give `item`, or an item's own list; empty for a collection,
+    /// whose items are built with the collections at render.
     pub items: Box<[Dynamic]>,
     /// Every page's URL, page 1's first, as a build with drafts has them; a build without drafts has the first
     /// `published.pages`.
@@ -35,8 +36,8 @@ pub(crate) struct PagerSet {
     pub published: Split,
     /// The split in a build with drafts, which has at least as many items and pages.
     pub drafts: Split,
-    /// Whether the file itself is hidden from builds without drafts, which its numbered pages may be as well only
-    /// because a draft member gives them items.
+    /// Whether the file itself, or the item's page, is hidden from builds without drafts, which its numbered pages
+    /// may be as well only because a draft member gives them items.
     pub draft_excluded: bool,
     /// Where a collection source's built list holds the file's own item, in a build without drafts and one with
     /// them, found by the first page that renders so the others needn't search the list. A set lives for one load,
@@ -161,7 +162,8 @@ impl PagerRef {
         let size = set.spec.size.get() as usize;
         let start = (self.number.get() as usize - 1).saturating_mul(size);
         match &set.spec.from {
-            Source::Data(_) => {
+            // An item's own list is read at load, as a data source's is.
+            Source::Data(_) | Source::Item(_) => {
                 let items = set.items.get(start..).unwrap_or_default();
                 let items = &items[..size.min(items.len())];
                 f(items.len(), &mut items.iter())
@@ -200,8 +202,6 @@ impl PagerRef {
                 let items = &items[..size.min(items.len())];
                 f(items.len(), &mut items.iter())
             }
-            // The load refuses a `paginate` table beside `generate`, the one place `item.` may be named.
-            Source::Item(_) => f(0, &mut std::iter::empty()),
         }
     }
 }
@@ -278,12 +278,7 @@ pub(crate) fn expand(
 ) -> Option<(PagerRef, Vec<Page>, Vec<Error>)> {
     let spec = page.paginate.as_ref()?;
     let mut errors = Vec::new();
-    let fail = |number: Option<NonZeroU32>, message: String| Error {
-        instance: number
-            .filter(|n| n.get() > 1)
-            .map(|n| Box::new(InstanceId::Page(n))),
-        ..Error::new(&page.source, ErrorKind::Paginate(message))
-    };
+    let fail = |message: String| Error::new(&page.source, ErrorKind::Paginate(message));
     // A source that names nothing is reported, and one whose data failed to load reports itself; either way the file
     // still has its own page, with no items.
     let (items, published, all) = match &spec.from {
@@ -299,7 +294,7 @@ pub(crate) fn expand(
                     .collect();
             });
             if let Err(message) = found {
-                errors.push(fail(None, message));
+                errors.push(fail(message));
             }
             let count = values.len();
             (values.into_boxed_slice(), count, count)
@@ -313,7 +308,7 @@ pub(crate) fn expand(
                 (Box::default(), published, all)
             }
             Err(message) => {
-                errors.push(fail(None, message));
+                errors.push(fail(message));
                 (Box::default(), 0, 0)
             }
         },
@@ -327,16 +322,87 @@ pub(crate) fn expand(
                 (Box::default(), published, terms.len())
             }
             Err(message) => {
-                errors.push(fail(None, message));
+                errors.push(fail(message));
                 (Box::default(), 0, 0)
             }
         },
-        // The load refuses a `paginate` table beside `generate`, the one place `item.` may be named.
+        // The load refuses `item.` without `generate`, and `generate` expands a file that has both.
         Source::Item(_) => (Box::default(), 0, 0),
     };
     let published = Split::of(published, spec.size);
     let drafts = Split::of(all, spec.size);
+    let split = Splits {
+        items,
+        published,
+        drafts,
+    };
+    let made = numbered_pages(page, spec, split, config, InstanceId::Page);
+    errors.extend(made.errors);
+    if let Some(e) = made.unreadable {
+        let written = spec.address.as_deref().unwrap_or_default();
+        errors.push(fail(format!("`paginate.address` `{written}`: {e}")));
+    }
+    Some((made.first, made.pages, errors))
+}
 
+/// What pages 2 onwards of one item's page take from its list: the items, each as `item` would give it, and how they
+/// split.
+struct Splits {
+    items: Box<[Dynamic]>,
+    published: Split,
+    drafts: Split,
+}
+
+/// Page 1's pager and pages 2 onwards of a file's own page or an item's, with the problems with their addresses.
+pub(crate) struct Numbered {
+    pub first: PagerRef,
+    pub pages: Vec<Page>,
+    /// A problem with a numbered page's address, on that page.
+    pub errors: Vec<Error>,
+    /// Why `paginate.address` can't be read for the page, which then has no numbered pages: the same for every page,
+    /// so reported once, by the caller, which names the pattern.
+    pub unreadable: Option<String>,
+}
+
+/// The pages of an item's page `page` of a file that pairs `generate` with `paginate`, the split of `items`, its
+/// list: page 1 keeps its item, which each numbered page shares.
+pub(crate) fn expand_item(
+    page: &Page,
+    items: Box<[Dynamic]>,
+    spec: &Arc<PaginateSpec>,
+    config: &Config,
+) -> Numbered {
+    let split = Split::of(items.len(), spec.size);
+    let slug: Box<str> = page.slug.as_str().into();
+    numbered_pages(
+        page,
+        spec,
+        Splits {
+            items,
+            published: split,
+            drafts: split,
+        },
+        config,
+        |n| InstanceId::ItemPage(slug.clone(), n),
+    )
+}
+
+/// Pages 2 onwards of `page`, in number order, at the addresses `spec` gives, with page 1's pager: each numbered page
+/// is named by `instance` of its number in its errors.
+fn numbered_pages(
+    page: &Page,
+    spec: &Arc<PaginateSpec>,
+    split: Splits,
+    config: &Config,
+    instance: impl Fn(NonZeroU32) -> InstanceId,
+) -> Numbered {
+    let Splits {
+        items,
+        published,
+        drafts,
+    } = split;
+    let mut errors = Vec::new();
+    let mut unreadable = None;
     let pattern = spec.address.as_deref().map(Pattern::parse_paged);
     let written = spec.address.as_deref().unwrap_or_default();
     let stem = page.rel.file_stem().unwrap_or_default().to_string_lossy();
@@ -355,11 +421,7 @@ pub(crate) fn expand(
                 categories: None,
                 number: Some(number),
             };
-            Some(
-                pattern
-                    .expand(&facts)
-                    .map_err(|e| format!("`paginate.address` `{written}`: {e}")),
-            )
+            Some(pattern.expand(&facts))
         }
         None => default_url(&page.route.url, number, config.trailing_slash).map(Ok),
     };
@@ -367,11 +429,11 @@ pub(crate) fn expand(
     urls.push(page.route.url.clone());
     let mut routes: Vec<(NonZeroU32, Route)> = Vec::new();
     // Only `:number` differs between the pages, and it always expands, so a pattern that fails on page 2 fails on
-    // every page: it is one error on the file, and there are no numbered pages.
+    // every page: it is one problem, and there are no numbered pages.
     let second = NonZeroU32::MIN.saturating_add(1);
     let expands = match (drafts.pages > NonZeroU32::MIN).then(|| address_of(second)) {
-        Some(Some(Err(message))) => {
-            errors.push(fail(None, message));
+        Some(Some(Err(e))) => {
+            unreadable = Some(e);
             false
         }
         _ => true,
@@ -395,7 +457,10 @@ pub(crate) fn expand(
                     "" => format!("page {n} at `{address}`: {e}"),
                     written => format!("`paginate.address` `{written}`: {e}"),
                 };
-                errors.push(fail(Some(number), message));
+                errors.push(Error {
+                    instance: Some(Box::new(instance(number))),
+                    ..Error::new(&page.source, ErrorKind::Paginate(message))
+                });
             }
         }
     }
@@ -410,7 +475,7 @@ pub(crate) fn expand(
         own_item: Default::default(),
         urls_value: Default::default(),
     });
-    let made = routes
+    let pages = routes
         .into_iter()
         .map(|(number, route)| {
             let redirects = spec
@@ -425,7 +490,12 @@ pub(crate) fn expand(
         set,
         number: NonZeroU32::MIN,
     };
-    Some((first, made, errors))
+    Numbered {
+        first,
+        pages,
+        errors,
+        unreadable,
+    }
 }
 
 /// Page `number`'s redirects under the default address: from each alias of page 1, and from its previous address, the
@@ -460,9 +530,9 @@ fn numbered_redirects(
     })
 }
 
-/// Page `number` of `page`'s file: a copy of `page` at `route`, sharing its parts, with `redirects` of its own. It
-/// shows the collections `page` is in without being an item of any, and a page past those a build without drafts has
-/// is a draft.
+/// Page `number` of `page`'s file, or of its item: a copy of `page` at `route`, sharing its parts and its item, with
+/// `redirects` of its own. It shows the collections `page` is in without being an item of any, and a page past those a
+/// build without drafts has is a draft.
 fn numbered(
     page: &Page,
     set: &Arc<PagerSet>,
@@ -493,7 +563,8 @@ fn numbered(
         modules: page.modules.clone(),
         // Only a file's own page is reused by a later load, which makes the numbered pages again.
         own_modules: None,
-        instance: None,
+        // An item's numbered pages share its item, so `item` and `item_key` are in scope on each.
+        instance: page.instance.clone(),
         generator: None,
         paginate: None,
         pager: Some(PagerRef {

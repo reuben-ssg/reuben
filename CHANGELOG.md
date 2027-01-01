@@ -40,6 +40,13 @@ A term's `pages` are built only when some script names `taxonomies` or a `genera
 `serve` renders a term page again only when its term's name, slug, URL or count, or the item of a page that carries the term, changed, a `paginate` page over a taxonomy only when its `pager` changed, and a page that reads `taxonomies` when any term changed.
 So adding a tag to one post renders that post, the term pages that list it, the pages that read `taxonomies`, the pages of a `paginate` list of terms whose items changed, and the collection pages that show the post's terms, and no other post.
 `reuben explain` lists `page.terms` as set by Reuben, and the `missing-field` check knows it.
+`generate` and `paginate` can be set on one file over a `data.` source: `paginate.from: item.<key>` names a list in each item, and each item builds its page at `generate.address` and pages 2 onwards by `paginate`'s rules read from that page, so an author file with `paginate: { from: item.books, size: 10 }` builds `/authors/ann/`, `/authors/ann/page/2/` and so on.
+An item's field must be a list (an array, or a map read as its values); an empty list builds the item's page with no items, and an item without the field, or with another type, is an error naming the item and builds no pages.
+A paired `paginate.address` must hold `:number` and one of `:slug`, `:title`, `:year`, `:month` or `:day`, so each item's pages have their own addresses; without one, an item page whose address ends in `.html` is an error.
+`item.<key>` anywhere but a `paginate` table beside `generate`, a paired `paginate.from` of another form, and a paired file over `collections.` are each an error naming the file, all reported in one run.
+`item`, `item_key` and `page.collection` are the item's on every one of its pages, and a numbered page is named in errors as `content/authors/author.md (item "ann", page 2)`.
+On a paired file under the default pagination address, each `generate.prev_address` pattern also redirects the item's numbered pages, so `prev_address: /people/:slug/` redirects `/people/ann/page/2/` to `/authors/ann/page/2/`.
+A paired file with `generate.prev_address` and a `paginate.address` of its own redirects only each item's first page, and every build warns once for the file, saying how many items' numbered pages get no redirect.
 
 ### Changed scripting
 

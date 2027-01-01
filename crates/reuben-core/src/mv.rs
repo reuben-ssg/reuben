@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -291,6 +292,14 @@ pub enum MoveProblem {
         terms: Vec<String>,
         prev: Vec<String>,
     },
+    /// A file that pairs `generate` with `paginate`, which the move would take elsewhere: `mv` doesn't yet work out
+    /// where each item's numbered pages go, so it moves no such file.
+    #[error(
+        "`{}` pairs `generate` with `paginate`, which `mv` can't move yet; move it by hand, adding its previous \
+         address pattern to `generate.prev_address`",
+        slashed(file)
+    )]
+    Paired { file: PathBuf },
 }
 
 /// Why `mv` can't keep a page's address when it moves a file that makes pages, or a file another file's pages
@@ -439,6 +448,21 @@ pub fn moved(site: &Site, req: &MoveRequest) -> (Vec<Moved>, Vec<MoveProblem>) {
             .map(MoveProblem::LoadError),
     );
     (out, problems)
+}
+
+/// Each file the move would take that pairs `generate` with `paginate`, relative to the root, in the site's order.
+fn paired_files(site: &Site, req: &MoveRequest) -> Vec<PathBuf> {
+    let Some((_, from)) = top_of(&req.from) else {
+        return Vec::new();
+    };
+    let root = site.root.as_path();
+    site.pages
+        .iter()
+        .filter(|p| p.generator.is_some() && p.paginate.is_some())
+        .map(|p| p.source.strip_prefix(root).unwrap_or(&p.source))
+        .filter(|rel| rel.starts_with(&from))
+        .map(Path::to_path_buf)
+        .collect()
 }
 
 /// Whether `e`, one of the site's load errors, came from making the pages of a `generate` or `paginate` file that
@@ -1898,6 +1922,18 @@ pub fn link_edits(
 /// Works out the whole move: what is renamed, every link edit, the aliases moved pages get, what the moved site's
 /// checks would reject, and notes. Nothing on disk changes.
 pub fn plan(site: &Site, req: &MoveRequest) -> MovePlan {
+    // Where a paired file's numbered pages go isn't worked out yet, so such a move is refused before anything else
+    // about it is.
+    let paired = paired_files(site, req);
+    if !paired.is_empty() {
+        return MovePlan {
+            problems: paired
+                .into_iter()
+                .map(|file| MoveProblem::Paired { file })
+                .collect(),
+            ..MovePlan::default()
+        };
+    }
     let (moved, mut problems) = moved(site, req);
     // A fixed name that's also taken is one problem, not two.
     let fixed: Vec<PathBuf> = problems
@@ -3501,7 +3537,8 @@ fn derived_after(
                 .flat_map(|r| r.aliases.iter().chain(&r.prev))
                 .map(|a| &**a)
                 .collect();
-            if let Some(pager) = page.pager.as_ref().filter(|_| page.instance.is_none()) {
+            // A numbered page, a file's own or an item's, follows its page 1.
+            if let Some(pager) = page.pager.as_ref().filter(|p| p.number > NonZeroU32::MIN) {
                 // A numbered page the list no longer fills isn't a problem, as removing an item would leave it, but
                 // the redirects to it go with it.
                 if !redirects.is_empty() {

@@ -270,3 +270,48 @@ fn explain_lists_the_numbered_pages_of_a_paginated_file() {
         "{out}"
     );
 }
+
+#[test]
+fn explain_lists_every_page_of_a_file_pairing_generate_with_paginate() {
+    let tmp = site(&[
+        (
+            "data/authors.toml",
+            "[ann]\nbooks = [\"A1\", \"A2\", \"A3\"]\n\n[bob]\nbooks = []\n",
+        ),
+        (
+            "content/authors/author.md",
+            "---\ntitle: T\ngenerate:\n  from: data.authors\n  address: /authors/:slug/\npaginate:\n  from: item.books\n  size: 2\n---\nauthor\n",
+        ),
+    ]);
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "authors/author.md", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    for url in ["/authors/ann/", "/authors/ann/page/2/", "/authors/bob/"] {
+        assert!(
+            out.lines().any(|l| l.ends_with(&format!("  {url}"))),
+            "{url}: {out}"
+        );
+    }
+    let out = stdout_of(
+        reuben()
+            .args(["explain", "/authors/ann/page/2/", "--root"])
+            .arg(tmp.path())
+            .assert()
+            .success(),
+    );
+    assert!(
+        out.starts_with("content/authors/author.md (/authors/ann/page/2/)\n"),
+        "{out}"
+    );
+    for name in ["item", "item_key", "pager"] {
+        assert!(
+            out.lines()
+                .any(|l| l.split_whitespace().next() == Some(name)),
+            "{name}: {out}"
+        );
+    }
+}

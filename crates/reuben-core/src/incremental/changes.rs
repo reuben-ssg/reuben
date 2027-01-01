@@ -859,7 +859,7 @@ mod tests {
     }
 
     /// A pager hashed in place hashes the same bytes as the `pager` value its page sees, on every page, for a list of
-    /// data and of a collection, with and without drafts.
+    /// data, of a collection and of each data item, with and without drafts.
     #[test]
     fn a_pager_hashes_as_its_value_does() {
         let dir = TempDir::new().unwrap();
@@ -886,6 +886,14 @@ mod tests {
                 &format!("---\ntitle: P{n}\ndraft: {}\n---\n", n == 3),
             );
         }
+        write(
+            "data/authors.toml",
+            "[ann]\nbooks = [{ t = 1 }, \"two\", 3.5]\n[bob]\nbooks = { b = 2, a = [1] }\n",
+        );
+        write(
+            "content/authors/author.md",
+            "---\ntitle: A\ngenerate:\n  from: data.authors\n  address: /authors/:slug/\npaginate:\n  from: item.books\n  size: 2\n---\n",
+        );
         let site = Site::load(dir.path()).unwrap();
         // The file's own item first, which the first page steps over.
         let mut blog: rhai::Array =
@@ -901,7 +909,7 @@ mod tests {
         let paged: Vec<&Page> = site.pages.iter().filter(|p| p.pager.is_some()).collect();
         assert_eq!(
             paged.len(),
-            3 + 3,
+            3 + 3 + 3,
             "{:?}",
             site.pages.iter().map(|p| p.key()).collect::<Vec<_>>()
         );

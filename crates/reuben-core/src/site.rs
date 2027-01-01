@@ -2003,6 +2003,9 @@ impl Site {
             let source = source.to_string_lossy().replace('\\', "/");
             format!("{source}{}", Item(p.key().instance))
         };
+        // Each file that pairs `generate` with `paginate` under a `paginate.address` of its own, with how many of its
+        // items have numbered pages that get no redirect, as only each item's page 1 has an address to redirect from.
+        let mut unnumbered: Vec<(&Path, usize)> = Vec::new();
         for p in &pages {
             let Some(r) = p.redirects.as_deref() else {
                 continue;
@@ -2029,11 +2032,20 @@ impl Site {
                 && pager.set.spec.address.is_some()
                 && pager.set.split(opts.drafts).pages > NonZeroU32::MIN
             {
-                warnings.push(format!(
-                    "{} has {redirected} and its own `paginate.address`, so only page 1 gets a redirect; \
-                     pages 2 onwards get none",
-                    name(p),
-                ));
+                // An item's page, whose redirects come from `generate.prev_address`, counts towards its file's one
+                // warning; a file's pages are next to each other.
+                if p.instance.is_some() {
+                    match unnumbered.last_mut() {
+                        Some((source, items)) if *source == p.source.as_path() => *items += 1,
+                        _ => unnumbered.push((p.source.as_path(), 1)),
+                    }
+                } else {
+                    warnings.push(format!(
+                        "{} has {redirected} and its own `paginate.address`, so only page 1 gets a redirect; \
+                         pages 2 onwards get none",
+                        name(p),
+                    ));
+                }
             }
             // An alias or previous address that is the page's own file only as macOS or Windows reads it gets no
             // redirect: its page would replace the page there, and a rule could send the page to itself on a host
@@ -2061,6 +2073,18 @@ impl Site {
                     p.route.url,
                 ));
             }
+        }
+        for (source, items) in unnumbered {
+            let source = source.strip_prefix(&self.root).unwrap_or(source);
+            let items = match items {
+                1 => "1 item".to_string(),
+                n => format!("{n} items"),
+            };
+            warnings.push(format!(
+                "{} has `generate.prev_address` and its own `paginate.address`, so only each item's first page gets \
+                 a redirect; the numbered pages of {items} get none",
+                source.to_string_lossy().replace('\\', "/"),
+            ));
         }
         // A redirect from a dated page's 0.6 address resolves its warning; the files are gathered only when some
         // page is dated.
@@ -4835,10 +4859,10 @@ fn check_paginate(
         .as_ref()
         .map(|s| s.from.clone())
         .or_else(|| source_in(Some(table)));
-    // The problems of a file with both tables; a pair with none of them is still refused, as no item's list is split yet,
-    // and so is one whose `generate.from` doesn't parse, which `generate` reports.
+    // The problems of a file with both tables; a pair over a taxonomy with none of them is still refused, as a term's
+    // list is split only by a later build of Reuben.
     let mut pairing = Vec::new();
-    let mut generate_from_item = false;
+    let mut over_taxonomy = None;
     match (generate, &from) {
         (None, Some(from @ frontmatter::Source::Item(_))) => errors.push(fail(format!(
             "`paginate.from` `{from}` names a list in each item of `generate.from`, so it needs `generate` on the same file"
@@ -4859,8 +4883,7 @@ fn check_paginate(
                 Some(source @ frontmatter::Source::Collection(_)) => pairing.push(fail(format!(
                     "`paginate` can't be set beside `generate.from` `{source}`: a member's lists are its front matter, read only as it renders; pair it with a `data.` or `taxonomies.` source"
                 ))),
-                // `generate` reports it, and the pair can't be made.
-                Some(frontmatter::Source::Item(_)) => generate_from_item = true,
+                Some(source @ frontmatter::Source::Taxonomy(_)) => over_taxonomy = Some(source),
                 _ => {}
             }
         }
@@ -4902,18 +4925,16 @@ fn check_paginate(
         )));
     }
     let deferred = term_field(generate, table).is_some();
-    // The refusal goes to a pair with none of the problems above and a `paginate.from` of `item.`, whatever else is
-    // wrong with the file, a `generate.from` that doesn't parse included.
-    if paired
+    // The refusal goes to a pair over a taxonomy with none of the problems above and a `paginate.from` of `item.`,
+    // whatever else is wrong with the file.
+    if let Some(source) = over_taxonomy
         && pairing.is_empty()
-        && !generate_from_item
         && !deferred
         && matches!(from, Some(frontmatter::Source::Item(_)))
     {
-        errors.push(fail(
-            "`paginate` and `generate` can't both be set: a `generate` file has no page of its own to split"
-                .to_string(),
-        ));
+        errors.push(fail(format!(
+            "`paginate` can't be set beside `generate.from` `{source}` in this build of Reuben; split a term's pages with a later one"
+        )));
     }
     errors.append(&mut pairing);
     spec.filter(|_| errors.is_empty() && !deferred)

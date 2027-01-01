@@ -21,10 +21,11 @@ use crate::site::{
 };
 use crate::taxonomy::{Taxonomies, Term};
 
-/// `pages` with the pages each `generate` file among them makes right after it, in slug order, and the numbered
-/// pages of each `paginate` file right after its own page, in number order, which gets its pager; every problem with
-/// a source, an item or an address is added to `errors`. Every file is expanded from the pages as loaded, so neither
-/// kind sees the pages the other makes.
+/// `pages` with the pages each `generate` file among them makes right after it, in slug order, each item's numbered
+/// pages right after its page when the file pairs `generate` with `paginate`, and the numbered pages of each `paginate`
+/// file right after its own page, in number order, which gets its pager; every problem with a source, an item or an
+/// address is added to `errors`. Every file is expanded from the pages as loaded, so neither kind sees the pages the
+/// other makes.
 pub(crate) fn expand_all(
     pages: Vec<Page>,
     data: &SiteData,
@@ -78,8 +79,10 @@ pub(crate) fn expand_all_marked(
         .enumerate()
         .filter(|(_, p)| p.generator.is_some() || p.paginate.is_some())
         .map(|(at, page)| {
-            if let Some((pager, pages, errors)) =
-                crate::paginate::expand(page, data, &pages, defs, config, taxonomies)
+            // A file that pairs `generate` with `paginate` makes its items' pages, which `paginate` splits.
+            if page.generator.is_none()
+                && let Some((pager, pages, errors)) =
+                    crate::paginate::expand(page, data, &pages, defs, config, taxonomies)
             {
                 return Expanded {
                     at,
@@ -129,10 +132,11 @@ struct Expanded {
     errors: Vec<MarkedError>,
 }
 
-/// The pages `generator` makes, one per item of its source, and every problem with the source or an item, marked. `pages`
-/// are the site's loaded pages, which a collection source takes its members from, drafts included: a draft member's
-/// page is a draft too, so the render decides whether it is built, as for any page. A term whose pages are all drafts
-/// makes a draft page in the same way.
+/// The pages `generator` makes, one per item of its source, each followed by its numbered pages when `generator` pairs
+/// `generate` with `paginate`, and every problem with the source or an item, marked. `pages` are the site's loaded
+/// pages, which a collection source takes its members from, drafts included: a draft member's page is a draft too, so
+/// the render decides whether it is built, as for any page. A term whose pages are all drafts makes a draft page in the
+/// same way.
 pub(crate) fn expand(
     generator: &Page,
     data: &SiteData,
@@ -164,6 +168,14 @@ pub(crate) fn expand(
         .collect();
     let (folder_collection, collection_drafts_only) =
         crate::collections::public_name_if_built(&generator.rel, pages, defs, config);
+    // A `paginate` table beside `generate` names a list in each item, which splits the item's page into pages.
+    let paired = generator
+        .paginate
+        .as_ref()
+        .and_then(|paginate| match &paginate.from {
+            Source::Item(keys) => Some((paginate, &**keys)),
+            _ => None,
+        });
     let mut expansion = Expansion {
         generator,
         spec,
@@ -172,6 +184,7 @@ pub(crate) fn expand(
         config,
         collection: folder_collection.into(),
         collection_drafts_only,
+        list_keys: paired.map(|(_, keys)| keys),
         made: Vec::new(),
         errors: Vec::new(),
         slugs: HashMap::new(),
@@ -193,10 +206,39 @@ pub(crate) fn expand(
         expansion.errors.push((expansion.fail(None, message), None));
     }
     let Expansion {
-        mut made, errors, ..
+        mut made,
+        mut errors,
+        ..
     } = expansion;
-    made.sort_by(|a, b| a.slug.cmp(&b.slug));
-    (made, errors)
+    made.sort_by(|a, b| a.0.slug.cmp(&b.0.slug));
+    let Some((paginate, _)) = paired else {
+        return (made.into_iter().map(|(page, _)| page).collect(), errors);
+    };
+    // Each item's page is followed by its numbered pages. A `paginate.address` that can't be read for an item fails
+    // the same way on each of its pages, and much the same on each item, so it is one error on the file.
+    let mut out = Vec::with_capacity(made.len());
+    let mut unreadable: Vec<(String, String)> = Vec::new();
+    for (mut page, list) in made {
+        let numbered = crate::paginate::expand_item(&page, list, paginate, config);
+        page.pager = Some(numbered.first);
+        if let Some(why) = numbered.unreadable {
+            unreadable.push((page.slug.clone(), why));
+        }
+        errors.extend(numbered.errors.into_iter().map(|e| (e, None)));
+        out.push(page);
+        out.extend(numbered.pages);
+    }
+    if let Some((first, why)) = unreadable.first() {
+        let written = paginate.address.as_deref().unwrap_or_default();
+        let items = match unreadable.len() {
+            1 => format!("item \"{first}\""),
+            n => format!("{n} items, the first \"{first}\""),
+        };
+        let message = format!("`paginate.address` `{written}` can't be read for {items}: {why}");
+        let e = Error::new(&generator.source, ErrorKind::Paginate(message));
+        errors.push((e, None));
+    }
+    (out, errors)
 }
 
 /// One item of a `generate` or `paginate` source.
@@ -223,6 +265,9 @@ impl Item<'_> {
     }
 }
 
+/// How an error on an item is made from its message, by the table it is about: `generate` or `paginate`.
+type Kind = fn(String) -> ErrorKind;
+
 /// A named field of an item.
 enum Field {
     Value(Dynamic),
@@ -241,7 +286,10 @@ struct Expansion<'g> {
     /// The generated pages' `page.collection`, and whether its collection exists only through drafts.
     collection: Arc<str>,
     collection_drafts_only: bool,
-    made: Vec<Page>,
+    /// The path `paginate.from: item.<key>` names in each item, when the file pairs `generate` with `paginate`.
+    list_keys: Option<&'g [Box<str>]>,
+    /// Each page made, with its item's list when the file is paired.
+    made: Vec<(Page, Box<[Dynamic]>)>,
     errors: Vec<MarkedError>,
     /// Each slug made so far, with the item that has it.
     slugs: HashMap<String, String>,
@@ -250,9 +298,14 @@ struct Expansion<'g> {
 impl Expansion<'_> {
     /// An error on the generator, or on the page of the item with `slug`.
     fn fail(&self, slug: Option<&str>, message: String) -> Error {
+        self.fail_in(ErrorKind::Generate, slug, message)
+    }
+
+    /// [`Expansion::fail`] for the table whose error `kind` makes.
+    fn fail_in(&self, kind: Kind, slug: Option<&str>, message: String) -> Error {
         Error {
             instance: slug.map(|slug| Box::new(InstanceId::Item(slug.into()))),
-            ..Error::new(&self.generator.source, ErrorKind::Generate(message))
+            ..Error::new(&self.generator.source, kind(message))
         }
     }
 
@@ -331,36 +384,54 @@ impl Expansion<'_> {
         };
         let slug = slug.and_then(|s| check_slug(&s).map(|()| s));
 
-        let mut problems = Vec::new();
+        // Each problem with the table whose error it is.
+        let mut problems: Vec<(Kind, String)> = Vec::new();
+        let list = self.list_keys.map(|keys| match item {
+            Item::Entry(_, value) | Item::Indexed(_, value) => item_list(value, keys),
+            // The load refuses a pairing over a collection, and over a taxonomy for now.
+            Item::Member(_) | Item::Term(..) => Ok(Box::default()),
+        });
+        let list = match list {
+            Some(Ok(list)) => Some(list),
+            Some(Err(message)) => {
+                problems.push((ErrorKind::Paginate, message));
+                None
+            }
+            None => Some(Box::default()),
+        };
         let title = match &spec.title {
             None => Some(self.generator.front_matter.title.clone()),
             Some(name) => match field(name) {
                 Field::Value(v) => match text(&v) {
                     Some(title) if title.trim().is_empty() => {
-                        problems.push(format!(
-                            "the item's `{name}` is empty text, but each page needs a title"
+                        problems.push((
+                            ErrorKind::Generate,
+                            format!(
+                                "the item's `{name}` is empty text, but each page needs a title"
+                            ),
                         ));
                         None
                     }
                     Some(title) => Some(title),
                     None => {
-                        problems.push(format!(
+                        problems.push((ErrorKind::Generate, format!(
                             "the item's `{name}` is {}, but `generate.title` takes text or a number",
                             kind(&v)
-                        ));
+                        )));
                         None
                     }
                 },
                 Field::Missing => {
-                    problems.push(format!(
-                        "the item has no field `{name}`, which `generate.title` names"
+                    problems.push((
+                        ErrorKind::Generate,
+                        format!("the item has no field `{name}`, which `generate.title` names"),
                     ));
                     None
                 }
                 Field::NotAMap(what) => {
-                    problems.push(format!(
+                    problems.push((ErrorKind::Generate, format!(
                         "the item is {what}, not a map, so it has no field `{name}` for `generate.title`"
-                    ));
+                    )));
                     None
                 }
             },
@@ -373,29 +444,30 @@ impl Expansion<'_> {
                     if civil_date(&written).is_some() {
                         Some(Some(written))
                     } else {
-                        problems.push(format!(
+                        problems.push((ErrorKind::Generate, format!(
                             "can't read the item's `{name}` \"{written}\" as a date for `generate.date`"
-                        ));
+                        )));
                         None
                     }
                 }
                 Field::Value(v) => {
-                    problems.push(format!(
+                    problems.push((ErrorKind::Generate, format!(
                         "the item's `{name}` is {}, but `generate.date` takes a date written as text",
                         kind(&v)
-                    ));
+                    )));
                     None
                 }
                 Field::Missing => {
-                    problems.push(format!(
-                        "the item has no field `{name}`, which `generate.date` names"
+                    problems.push((
+                        ErrorKind::Generate,
+                        format!("the item has no field `{name}`, which `generate.date` names"),
                     ));
                     None
                 }
                 Field::NotAMap(what) => {
-                    problems.push(format!(
+                    problems.push((ErrorKind::Generate, format!(
                         "the item is {what}, not a map, so it has no field `{name}` for `generate.date`"
-                    ));
+                    )));
                     None
                 }
             },
@@ -411,8 +483,9 @@ impl Expansion<'_> {
                     Item::Member(page) => UnmadeItem::Member(page.source.clone()),
                     Item::Term(_, term) => UnmadeItem::Key(term.slug.as_str().into()),
                 };
-                for message in std::iter::once(message).chain(problems) {
-                    let e = self.fail(None, unnamed(message));
+                let slug_problem = (ErrorKind::Generate as Kind, message);
+                for (kind, message) in std::iter::once(slug_problem).chain(problems) {
+                    let e = self.fail_in(kind, None, unnamed(message));
                     self.errors.push((e, Some(unmade.clone())));
                 }
                 return;
@@ -422,16 +495,17 @@ impl Expansion<'_> {
         if let Some(prev) = self.slugs.get(&slug) {
             let message =
                 format!("it has the same slug as item {prev}; each item needs a slug of its own");
-            for message in std::iter::once(message).chain(problems) {
-                let e = self.fail(Some(&slug), unnamed(message));
+            let same = (ErrorKind::Generate as Kind, message);
+            for (kind, message) in std::iter::once(same).chain(problems) {
+                let e = self.fail_in(kind, Some(&slug), unnamed(message));
                 self.errors.push((e, None));
             }
             return;
         }
         self.slugs.insert(slug.clone(), item.label());
-        let (Some(title), Some(date)) = (title, date) else {
-            for message in problems {
-                let e = self.fail(Some(&slug), message);
+        let (Some(title), Some(date), Some(list)) = (title, date, list) else {
+            for (kind, message) in problems {
+                let e = self.fail_in(kind, Some(&slug), message);
                 self.errors.push((e, None));
             }
             return;
@@ -489,40 +563,43 @@ impl Expansion<'_> {
         let mut front_matter = generator.front_matter.clone();
         front_matter.title = title;
         front_matter.date = date;
-        self.made.push(Page {
-            kind: generator.kind,
-            from_static: generator.from_static,
-            source: generator.source.clone(),
-            front_matter,
-            body: Arc::clone(&generator.body),
-            body_line: generator.body_line,
-            rel: generator.rel.clone(),
-            sidecar: generator.sidecar.clone(),
-            scripts: Arc::clone(&generator.scripts),
-            route,
-            instance: Some(Arc::new(Instance {
-                slug: slug.as_str().into(),
-                item: value,
-                key,
-                collection: Arc::clone(&self.collection),
-                collection_drafts_only: self.collection_drafts_only,
-            })),
-            slug,
-            dated: false,
-            redirects,
-            front_matter_sources: Arc::clone(&generator.front_matter_sources),
-            draft_excluded: generator.draft_excluded || draft,
-            memberships: Default::default(),
-            rules: generator.rules,
-            pre_block: generator.pre_block.clone(),
-            modules: generator.modules.clone(),
-            // Only a file's own page is reused by a later load, and the generator stands for its pages there.
-            own_modules: None,
-            generator: None,
-            paginate: None,
-            pager: None,
-            terms: None,
-        });
+        self.made.push((
+            Page {
+                kind: generator.kind,
+                from_static: generator.from_static,
+                source: generator.source.clone(),
+                front_matter,
+                body: Arc::clone(&generator.body),
+                body_line: generator.body_line,
+                rel: generator.rel.clone(),
+                sidecar: generator.sidecar.clone(),
+                scripts: Arc::clone(&generator.scripts),
+                route,
+                instance: Some(Arc::new(Instance {
+                    slug: slug.as_str().into(),
+                    item: value,
+                    key,
+                    collection: Arc::clone(&self.collection),
+                    collection_drafts_only: self.collection_drafts_only,
+                })),
+                slug,
+                dated: false,
+                redirects,
+                front_matter_sources: Arc::clone(&generator.front_matter_sources),
+                draft_excluded: generator.draft_excluded || draft,
+                memberships: Default::default(),
+                rules: generator.rules,
+                pre_block: generator.pre_block.clone(),
+                modules: generator.modules.clone(),
+                // Only a file's own page is reused by a later load, and the generator stands for its pages there.
+                own_modules: None,
+                generator: None,
+                paginate: None,
+                pager: None,
+                terms: None,
+            },
+            list,
+        ));
     }
 }
 
@@ -680,6 +757,71 @@ pub(crate) fn collection<'p>(
             rest.join(", ")
         ),
     })
+}
+
+/// The list at `keys` in the data item `value`, which `paginate.from: item.<key>[.<key>…]` names: an array's items
+/// in order, or a map's values in its keys' order, as a list in `data` is read. A value from a data file that failed
+/// to load is an empty list, as that file's own error explains it.
+fn item_list(value: &Dynamic, keys: &[Box<str>]) -> Result<Box<[Dynamic]>, String> {
+    list_at(value, keys, 0)
+}
+
+/// [`item_list`] from `value`, the value at the first `depth` of `keys`.
+fn list_at(value: &Dynamic, keys: &[Box<str>], depth: usize) -> Result<Box<[Dynamic]>, String> {
+    if value.is::<FailedData>() {
+        return Ok(Box::default());
+    }
+    let path = |to: usize| keys[..to].join(".");
+    if depth == keys.len() {
+        if let Some(map) = value.is_map().then(|| value.read_lock::<Map>()).flatten() {
+            return Ok(map.values().cloned().collect());
+        }
+        if let Some(array) = value
+            .is_array()
+            .then(|| value.read_lock::<Array>())
+            .flatten()
+        {
+            return Ok(array.iter().cloned().collect());
+        }
+        return Err(format!(
+            "the item's `{}` is {}, but `paginate.from` takes a list (an array, or a map read as its values)",
+            path(depth),
+            kind(value)
+        ));
+    }
+    let Some(map) = value.is_map().then(|| value.read_lock::<Map>()).flatten() else {
+        return Err(match depth {
+            0 => format!(
+                "the item is {}, not a map, so it has no field `{}` for `paginate.from`",
+                kind(value),
+                keys[0]
+            ),
+            _ => format!(
+                "the item's `{}` is {}, not a map, so it has no key `{}` for `paginate.from`",
+                path(depth),
+                kind(value),
+                keys[depth]
+            ),
+        });
+    };
+    match map.get(&*keys[depth]) {
+        Some(next) => list_at(next, keys, depth + 1),
+        None if keys.len() == 1 => Err(format!(
+            "the item has no field `{}`, which `paginate.from` names",
+            keys[0]
+        )),
+        None if depth == 0 => Err(format!(
+            "the item has no `{}`, as it has no field `{}`, which `paginate.from` names",
+            path(keys.len()),
+            keys[0]
+        )),
+        None => Err(format!(
+            "the item has no `{}`, as its `{}` has no key `{}`, which `paginate.from` names",
+            path(keys.len()),
+            path(depth),
+            keys[depth]
+        )),
+    }
 }
 
 /// An item's value as text, when it is text or a number.
