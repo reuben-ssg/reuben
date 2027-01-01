@@ -186,6 +186,8 @@ pub(crate) fn expand(
             let items: Vec<Item> = terms.iter().map(|t| Item::Term(name, t)).collect();
             expansion.add_all(&items);
         }),
+        // The load refuses `item.` in `generate.from`, so no file reaches here with one.
+        Source::Item(_) => Ok(()),
     };
     if let Err(message) = found {
         expansion.errors.push((expansion.fail(None, message), None));

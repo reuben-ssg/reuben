@@ -397,6 +397,8 @@ impl Site {
                 count
             }
             Source::Taxonomy(name) => self.taxonomies.terms(name).map_or(0, <[_]>::len),
+            // The load refuses `item.` in `generate.from`, so no file makes pages from one.
+            Source::Item(_) => 0,
             // The load expands each file from the pages as loaded, so the pages other files make are no members.
             Source::Collection(name) => {
                 crate::generate::collection(name, &self.pages, &self.collections).map_or(
@@ -628,6 +630,8 @@ impl Site {
                 _,
                 crate::frontmatter::Source::Collection(_) | crate::frontmatter::Source::Taxonomy(_),
             ) => self.root.join("content"),
+            // The load refuses `item.` in `generate.from`, so no page has an item from one.
+            (_, crate::frontmatter::Source::Item(_)) => return None,
         };
         Some((spec.from.to_string(), file))
     }

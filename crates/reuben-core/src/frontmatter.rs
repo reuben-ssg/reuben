@@ -182,16 +182,21 @@ pub enum Source {
     Collection(Box<str>),
     /// A declared taxonomy's terms, by the taxonomy's name.
     Taxonomy(Box<str>),
+    /// A list in each item of the same file's `generate` source, by its keys from the item down: `item.links.books`
+    /// is `["links", "books"]`. Only a `paginate` table beside `generate` may name one.
+    Item(Box<[Box<str>]>),
 }
 
 impl std::fmt::Display for Source {
-    /// As written: `data.shop.products`, `collections.blog` or `taxonomies.tags`.
+    /// As written: `data.shop.products`, `collections.blog`, `taxonomies.tags` or `item.pages`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = |f: &mut std::fmt::Formatter<'_>, root: &str, keys: &[Box<str>]| {
+            f.write_str(root)?;
+            keys.iter().try_for_each(|k| write!(f, ".{k}"))
+        };
         match self {
-            Self::Data(keys) => {
-                f.write_str("data")?;
-                keys.iter().try_for_each(|k| write!(f, ".{k}"))
-            }
+            Self::Data(keys) => path(f, "data", keys),
+            Self::Item(keys) => path(f, "item", keys),
             Self::Collection(name) => write!(f, "collections.{name}"),
             Self::Taxonomy(name) => write!(f, "taxonomies.{name}"),
         }
@@ -214,13 +219,16 @@ impl TryFrom<String> for Source {
             ("data", keys) if !keys.is_empty() && keys.iter().all(|k| name(k)) => {
                 Some(Self::Data(keys.iter().map(|k| Box::from(*k)).collect()))
             }
+            ("item", keys) if !keys.is_empty() && keys.iter().all(|k| name(k)) => {
+                Some(Self::Item(keys.iter().map(|k| Box::from(*k)).collect()))
+            }
             ("collections", [one]) if name(one) => Some(Self::Collection(Box::from(*one))),
             ("taxonomies", [one]) if name(one) => Some(Self::Taxonomy(Box::from(*one))),
             _ => None,
         };
         source.ok_or_else(|| {
             format!(
-                "`from` names a list as `data.<key>[.<key>…]`, `collections.<name>` or `taxonomies.<name>`, each key and name made of letters, digits, `_` and `-`, not `{written}`"
+                "`from` names a list as `data.<key>[.<key>…]`, `collections.<name>`, `taxonomies.<name>` or, in a `paginate` table beside `generate`, `item.<key>[.<key>…]`, each key and name made of letters, digits, `_` and `-`, not `{written}`"
             )
         })
     }
@@ -754,7 +762,30 @@ mod raw_tests {
             assert_eq!(
                 e,
                 [format!(
-                    "`generate`: `from` names a list as `data.<key>[.<key>…]`, `collections.<name>` or `taxonomies.<name>`, each key and name made of letters, digits, `_` and `-`, not `{from}`"
+                    "`generate`: `from` names a list as `data.<key>[.<key>…]`, `collections.<name>`, `taxonomies.<name>` or, in a `paginate` table beside `generate`, `item.<key>[.<key>…]`, each key and name made of letters, digits, `_` and `-`, not `{from}`"
+                )],
+                "{from}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_may_be_a_path_in_each_item() {
+        let read = read_paginate(&json!({"from": "item.pages", "size": 2})).unwrap();
+        assert_eq!(read.from, Source::Item(vec!["pages".into()].into()));
+        assert_eq!(read.from.to_string(), "item.pages");
+        let read = read_paginate(&json!({"from": "item.links.books", "size": 2})).unwrap();
+        assert_eq!(
+            read.from,
+            Source::Item(vec!["links".into(), "books".into()].into())
+        );
+        assert_eq!(read.from.to_string(), "item.links.books");
+        for from in ["item.", "item", "item.my key", "item.a..b", "items.pages"] {
+            let e = read_paginate(&json!({"from": from, "size": 2})).unwrap_err();
+            assert_eq!(
+                e,
+                [format!(
+                    "`paginate`: `from` names a list as `data.<key>[.<key>…]`, `collections.<name>`, `taxonomies.<name>` or, in a `paginate` table beside `generate`, `item.<key>[.<key>…]`, each key and name made of letters, digits, `_` and `-`, not `{from}`"
                 )],
                 "{from}"
             );

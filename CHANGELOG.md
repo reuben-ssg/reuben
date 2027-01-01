@@ -75,6 +75,7 @@ Nor does it refuse one for a `generate` file's error the site already has that n
 `page::SiteScopes` gains `taxonomies`, a `script::PageTaxonomies`, so struct literals no longer compile (breaking).
 `testsite::Features` gains `taxonomies`, how many tags and how many categories the test site's pages carry, so struct literals no longer compile (breaking).
 `testsite::term_pages` is new: how many pages the test site adds for terms.
+`frontmatter::Source` gains `Item`, for `paginate.from: item.<key>`, so exhaustive matches no longer compile (breaking).
 
 ## 0.8.1 (2026-12-28)
 

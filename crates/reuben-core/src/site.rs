@@ -906,6 +906,7 @@ impl Site {
         let mut asset_rels = Vec::new();
         let mut failed_markdown = Vec::new();
         let mut failed_fields = Vec::new();
+        let mut term_fields = Vec::new();
         let to_load: Vec<(PathBuf, PathBuf)> = walked
             .into_iter()
             .filter(|(_, rel)| content_walk_loads(rel))
@@ -976,6 +977,7 @@ impl Site {
                         failed_markdown.push((rel.clone(), f.generator));
                     }
                     failed_fields.extend(f.fields);
+                    term_fields.extend(f.term_field);
                     errors.extend(f.errors);
                     // The broken `_dir.toml` is already reported, and without its defaults a page would only add
                     // misleading errors (a missing title, say). Problems in the file itself are its own.
@@ -1055,6 +1057,7 @@ impl Site {
                     Ok(None) => static_files.push(rel),
                     Err(f) => {
                         failed_fields.extend(f.fields);
+                        term_fields.extend(f.term_field);
                         errors.extend(f.errors);
                     }
                 }
@@ -1103,6 +1106,9 @@ impl Site {
                 crate::taxonomy::gather(root, &pages, &failed_fields, &config);
             taxonomies = gathered;
             errors.append(&mut taxonomy_errors);
+        }
+        for field in term_fields {
+            errors.extend(field.errors(&taxonomies));
         }
 
         // Collection items carry each member's summary and toc before blocks run, which takes a parse of its own.
@@ -3618,6 +3624,9 @@ struct LoadFailure {
     generator: bool,
     /// The page's taxonomy fields, checked beside its other problems.
     fields: Vec<crate::taxonomy::FailedField>,
+    /// A path the file's `paginate` names in each term that isn't a term's list, reported once the terms are known.
+    /// Boxed, as a failure is returned by value and few files have one.
+    term_field: Option<Box<TermField>>,
 }
 
 impl From<Error> for LoadFailure {
@@ -3627,6 +3636,7 @@ impl From<Error> for LoadFailure {
             from_defaults: Vec::new(),
             generator: false,
             fields: Vec::new(),
+            term_field: None,
         }
     }
 }
@@ -4189,6 +4199,7 @@ fn load_page_from(
                 from_defaults,
                 generator,
                 fields: taxonomy_fields(path, rel_dir, &raw.value, dirs, routing),
+                term_field: TermField::of(path, &raw.value).map(Box::new),
             });
         }
     };
@@ -4288,10 +4299,14 @@ pub(crate) fn route_page(
     let generate = own
         .get("generate")
         .map(|table| check_generator(kind, path, rel, own, table));
-    let has_generate = own.contains_key("generate");
     let paginate = own
         .get("paginate")
-        .map(|table| check_paginate(kind, path, rel, has_generate, table));
+        .map(|table| check_paginate(kind, path, rel, own.get("generate"), table));
+    // Reported once the terms it fails on are known, and the file makes no pages meanwhile.
+    let term_field = own
+        .get("paginate")
+        .and_then(|table| term_field(own.get("generate"), table))
+        .is_some();
     // Whether the `paginate` table of a page that may have one leaves pages 2 onwards to follow page 1, read from the
     // table as written so a table that doesn't type still has it checked.
     let follows_page_one = matches!(kind, PageKind::Markdown)
@@ -4349,7 +4364,7 @@ pub(crate) fn route_page(
             }
             (placed, None)
         }
-        Some(Some(spec)) if table_errors.is_empty() => {
+        Some(Some(spec)) if table_errors.is_empty() && !term_field => {
             let placed = place_generator(path, rel, &mut front_matter, &mut sources);
             (placed, Some(Arc::new(spec)))
         }
@@ -4679,6 +4694,11 @@ fn check_generator(
     // Read from the table as written, so a table that doesn't type has these checked too.
     let text = |key: &str| table.get(key).and_then(serde_json::Value::as_str);
     let from = text("from").and_then(|f| frontmatter::Source::try_from(f.to_string()).ok());
+    if let Some(from @ frontmatter::Source::Item(_)) = &from {
+        errors.push(fail(format!(
+            "`generate.from` can't be `{from}`: `item.<key>` names a list in each item, for a `paginate` table beside `generate`"
+        )));
+    }
     if let Some(frontmatter::Source::Taxonomy(name)) = &from {
         if table.get("slug").is_some() {
             errors.push(fail(format!(
@@ -4736,15 +4756,17 @@ fn check_generator(
     spec.filter(|_| errors.is_empty()).ok_or(errors)
 }
 
-/// Checks a file whose own front matter has a `paginate` table, `table` as written: the file's own page is page 1,
-/// so it must be a Markdown page that can be numbered, and `generate`, set too, is an error. Every problem with the file
-/// and the table is returned, from the file's own front matter alone, as for [`check_generator`]. Whether pages 2
-/// onwards have an address needs page 1's, which [`check_paged_url`] checks once the page is placed.
+/// Checks a file whose own front matter has a `paginate` table, `table` as written, beside its own `generate` table as
+/// written, if it has one. The file's own page is page 1, so it must be a Markdown page that can be numbered; beside
+/// `generate`, each item's page is page 1 instead, and `paginate` splits a list in each item. Every problem with the
+/// file and the tables is returned, from the file's own front matter alone, as for [`check_generator`], so a `generate`
+/// table that doesn't type still has its `from` and `address` read. Whether pages 2 onwards of a file without
+/// `generate` have an address needs page 1's, which [`check_paged_url`] checks once the page is placed.
 fn check_paginate(
     kind: PageKind,
     path: &Path,
     rel: &Path,
-    generate: bool,
+    generate: Option<&serde_json::Value>,
     table: &serde_json::Value,
 ) -> Result<PaginateSpec, Vec<Error>> {
     let fail = |message: String| Error::new(path, ErrorKind::Paginate(message));
@@ -4758,12 +4780,6 @@ fn check_paginate(
             "`404.md` is the one not-found page, so it can't set `paginate`".to_string(),
         ));
     }
-    if generate {
-        errors.push(fail(
-            "`paginate` and `generate` can't both be set: a `generate` file has no page of its own to split"
-                .to_string(),
-        ));
-    }
     let spec = match frontmatter::read_paginate(table) {
         Ok(spec) => Some(spec),
         Err(e) => {
@@ -4771,6 +4787,41 @@ fn check_paginate(
             None
         }
     };
+    // Read from the tables as written, so a table that doesn't type has these checked too.
+    let from = spec
+        .as_ref()
+        .map(|s| s.from.clone())
+        .or_else(|| source_in(Some(table)));
+    // The problems of a file with both tables; a pair with none of them is still refused, as no item's list is split yet.
+    let mut pairing = Vec::new();
+    let mut generate_from_item = false;
+    match (generate, &from) {
+        (None, Some(from @ frontmatter::Source::Item(_))) => errors.push(fail(format!(
+            "`paginate.from` `{from}` names a list in each item of `generate.from`, so it needs `generate` on the same file"
+        ))),
+        (None, _) => {}
+        (Some(generate), from) => {
+            if let Some(
+                from @ (frontmatter::Source::Data(_)
+                | frontmatter::Source::Collection(_)
+                | frontmatter::Source::Taxonomy(_)),
+            ) = from
+            {
+                pairing.push(fail(format!(
+                    "beside `generate`, `paginate.from` must be `item.<key>`, a list in each item; `{from}` would split the same list on every item's page"
+                )));
+            }
+            match source_in(Some(generate)) {
+                Some(source @ frontmatter::Source::Collection(_)) => pairing.push(fail(format!(
+                    "`paginate` can't be set beside `generate.from` `{source}`: a member's lists are its front matter, read only as it renders; pair it with a `data.` or `taxonomies.` source"
+                ))),
+                // `generate` reports it, and the pair can't be made.
+                Some(frontmatter::Source::Item(_)) => generate_from_item = true,
+                _ => {}
+            }
+        }
+    }
+    let paired = generate.is_some();
     // A table that doesn't type still has its address checked, so each of its problems is reported in one run.
     let address = match &spec {
         Some(spec) => spec.address.as_deref(),
@@ -4781,14 +4832,113 @@ fn check_paginate(
             Ok(pattern) if pattern.uses_categories() => errors.push(fail(format!(
                 "`paginate.address` `{written}` can't use `:categories`"
             ))),
-            Ok(pattern) if !pattern.uses_number() => errors.push(fail(format!(
-                "`paginate.address` `{written}` has no `:number`, so every numbered page would share it"
-            ))),
-            Ok(_) => {}
+            Ok(pattern) => {
+                if !pattern.uses_number() {
+                    pairing.push(fail(format!(
+                        "`paginate.address` `{written}` has no `:number`, so every numbered page would share it"
+                    )));
+                }
+                if paired && !pattern.reads_item() {
+                    pairing.push(fail(format!(
+                        "`paginate.address` `{written}` has none of `:slug`, `:title`, `:year`, `:month` or `:day`, so every item's numbered pages would share it"
+                    )));
+                }
+            }
             Err(e) => errors.push(fail(format!("`paginate.address`: {e}"))),
         }
+    } else if let Some(written) = generate
+        .and_then(|g| g.get("address"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|a| a.ends_with(".html"))
+    {
+        // Every item's page 1 is at an address from this one pattern, so each would end so.
+        pairing.push(fail(format!(
+            "each item's page is at `generate.address` `{written}`, which ends in `.html` and can't be followed by pages 2 onwards, so set `paginate.address` for them"
+        )));
     }
-    spec.filter(|_| errors.is_empty()).ok_or(errors)
+    let deferred = term_field(generate, table).is_some();
+    // Only a pair with nothing else wrong with it gets the refusal; a `from` that doesn't parse is reported alone.
+    if paired
+        && pairing.is_empty()
+        && !generate_from_item
+        && !deferred
+        && matches!(from, Some(frontmatter::Source::Item(_)))
+    {
+        errors.push(fail(
+            "`paginate` and `generate` can't both be set: a `generate` file has no page of its own to split"
+                .to_string(),
+        ));
+    }
+    errors.append(&mut pairing);
+    spec.filter(|_| errors.is_empty() && !deferred)
+        .ok_or(errors)
+}
+
+/// The `from` of a `generate` or `paginate` table as written, when it names a list.
+fn source_in(table: Option<&serde_json::Value>) -> Option<frontmatter::Source> {
+    let from = table?.get("from")?.as_str()?;
+    frontmatter::Source::try_from(from.to_string()).ok()
+}
+
+/// A file pairing `generate` over a taxonomy with a `paginate.from` that names a path other than a term's `pages`:
+/// the taxonomy's name and the path, read from the tables as written. It fails on every term alike, so the load
+/// reports it once on the file, naming the terms, once they are gathered.
+fn term_field(
+    generate: Option<&serde_json::Value>,
+    paginate: &serde_json::Value,
+) -> Option<(Box<str>, frontmatter::Source)> {
+    let frontmatter::Source::Taxonomy(taxonomy) = source_in(generate)? else {
+        return None;
+    };
+    match source_in(Some(paginate))? {
+        frontmatter::Source::Item(keys) if *keys != [Box::from("pages")] => {
+            Some((taxonomy, frontmatter::Source::Item(keys)))
+        }
+        _ => None,
+    }
+}
+
+/// A file [`term_field`] found, with its path.
+struct TermField {
+    path: PathBuf,
+    taxonomy: Box<str>,
+    from: frontmatter::Source,
+}
+
+impl TermField {
+    /// The file's own front matter `own`'s, if it has one.
+    fn of(path: &Path, own: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        let (taxonomy, from) = term_field(own.get("generate"), own.get("paginate")?)?;
+        Some(Self {
+            path: path.to_path_buf(),
+            taxonomy,
+            from,
+        })
+    }
+
+    /// The error on the file, naming the terms of `taxonomies` it fails on, by slug; a taxonomy that isn't declared
+    /// is a second error, as the file makes no pages to find it by.
+    fn errors(self, taxonomies: &crate::taxonomy::Taxonomies) -> Vec<Error> {
+        let fail = |kind| Error::new(&self.path, kind);
+        let (terms, undeclared) = match taxonomies.terms(&self.taxonomy) {
+            Ok(terms) => (terms, None),
+            Err(message) => (&[][..], Some(fail(ErrorKind::Generate(message)))),
+        };
+        let quoted: Vec<String> = terms.iter().map(|t| format!("\"{}\"", t.slug)).collect();
+        let on = match quoted.as_slice() {
+            [] => String::new(),
+            [one] => format!(" fails on the term {one}"),
+            [rest @ .., last] => format!(" fails on the terms {} and {last}", rest.join(", ")),
+        };
+        let message = format!(
+            "`paginate.from` `{}`{on}: a term's one list is `pages`, so use `item.pages`",
+            self.from
+        );
+        undeclared
+            .into_iter()
+            .chain([fail(ErrorKind::Paginate(message))])
+            .collect()
+    }
 }
 
 /// Pages 2 onwards, which no `paginate.address` places, follow page 1's URL, which a URL ending in `.html` can't be

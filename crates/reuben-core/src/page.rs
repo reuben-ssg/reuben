@@ -165,7 +165,7 @@ pub(crate) fn pager_hash(page: &Page, lists: Lists<'_>, drafts: bool) -> Option<
     // Only a collection source looks for the file's own item by its path.
     let path = match &pager.set.spec.from {
         Source::Collection(_) => content_path(page),
-        Source::Data(_) | Source::Taxonomy(_) => String::new(),
+        Source::Data(_) | Source::Taxonomy(_) | Source::Item(_) => String::new(),
     };
     Some(PagerHash::of_pager(pager, &path, lists, drafts))
 }

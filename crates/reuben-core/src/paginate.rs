@@ -200,6 +200,8 @@ impl PagerRef {
                 let items = &items[..size.min(items.len())];
                 f(items.len(), &mut items.iter())
             }
+            // The load refuses a `paginate` table beside `generate`, the one place `item.` may be named.
+            Source::Item(_) => f(0, &mut std::iter::empty()),
         }
     }
 }
@@ -329,6 +331,8 @@ pub(crate) fn expand(
                 (Box::default(), 0, 0)
             }
         },
+        // The load refuses a `paginate` table beside `generate`, the one place `item.` may be named.
+        Source::Item(_) => (Box::default(), 0, 0),
     };
     let published = Split::of(published, spec.size);
     let drafts = Split::of(all, spec.size);

@@ -750,7 +750,8 @@ impl ItemsRead {
                 .filter_map(|from| match from {
                     crate::frontmatter::Source::Collection(name) => Some(&**name),
                     crate::frontmatter::Source::Data(_)
-                    | crate::frontmatter::Source::Taxonomy(_) => None,
+                    | crate::frontmatter::Source::Taxonomy(_)
+                    | crate::frontmatter::Source::Item(_) => None,
                 })
                 .collect();
             // A source takes the first collection of its name, but members of a later one only gain an item.
@@ -772,7 +773,8 @@ impl ItemsRead {
                 .filter_map(|from| match from {
                     crate::frontmatter::Source::Taxonomy(name) => Some(&**name),
                     crate::frontmatter::Source::Data(_)
-                    | crate::frontmatter::Source::Collection(_) => None,
+                    | crate::frontmatter::Source::Collection(_)
+                    | crate::frontmatter::Source::Item(_) => None,
                 })
                 .filter(|name| config.taxonomies.contains_key(*name))
                 .map(str::to_string)
