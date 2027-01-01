@@ -4792,7 +4792,8 @@ fn check_paginate(
         .as_ref()
         .map(|s| s.from.clone())
         .or_else(|| source_in(Some(table)));
-    // The problems of a file with both tables; a pair with none of them is still refused, as no item's list is split yet.
+    // The problems of a file with both tables; a pair with none of them is still refused, as no item's list is split yet,
+    // and so is one whose `generate.from` doesn't parse, which `generate` reports.
     let mut pairing = Vec::new();
     let mut generate_from_item = false;
     match (generate, &from) {
@@ -4846,10 +4847,11 @@ fn check_paginate(
             }
             Err(e) => errors.push(fail(format!("`paginate.address`: {e}"))),
         }
-    } else if let Some(written) = generate
-        .and_then(|g| g.get("address"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|a| a.ends_with(".html"))
+    } else if table.get("address").is_none_or(serde_json::Value::is_null)
+        && let Some(written) = generate
+            .and_then(|g| g.get("address"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|a| a.ends_with(".html"))
     {
         // Every item's page 1 is at an address from this one pattern, so each would end so.
         pairing.push(fail(format!(
@@ -4857,7 +4859,8 @@ fn check_paginate(
         )));
     }
     let deferred = term_field(generate, table).is_some();
-    // Only a pair with nothing else wrong with it gets the refusal; a `from` that doesn't parse is reported alone.
+    // The refusal goes to a pair with none of the problems above and a `paginate.from` of `item.`, whatever else is
+    // wrong with the file, a `generate.from` that doesn't parse included.
     if paired
         && pairing.is_empty()
         && !generate_from_item

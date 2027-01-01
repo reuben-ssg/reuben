@@ -245,7 +245,7 @@ fn a_term_field_other_than_pages_names_every_term_it_fails_on() {
             paired("taxonomies.tags", "/tags/:slug/", from, ""),
         )
     };
-    // A draft's term is a term at load, as its address and title are the same in both drafts modes.
+    // A term only a draft carries is listed too, in a build without drafts as in one with them.
     let tmp = site_with(&[
         term("item.pages.first"),
         (
@@ -362,6 +362,26 @@ fn an_item_path_of_one_key_is_refused_outside_a_pair_beside_the_tables_other_err
             "content/c.md: `paginate`: `size` must be a whole number of at least 1, not `0`",
             "content/c.md: beside `generate`, `paginate.from` must be `item.<key>`, a list in each item; `data.list` would split the same list on every item's page",
             "content/d.md: `generate.from` can't be `item.books`: `item.<key>` names a list in each item, for a `paginate` table beside `generate`",
+        ]
+    );
+}
+
+#[test]
+fn a_paginate_address_that_does_not_type_still_counts_as_set() {
+    let tmp = site_with(&[(
+        "content/i.md",
+        paired(
+            "data.authors",
+            "/i/:slug.html",
+            "item.books",
+            "  address: 5",
+        ),
+    )]);
+    assert_eq!(
+        errors(&tmp),
+        [
+            format!("content/i.md: {REFUSED}"),
+            "content/i.md: `paginate`: invalid type: integer `5`, expected a string".to_string(),
         ]
     );
 }
