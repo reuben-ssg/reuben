@@ -76,7 +76,7 @@ Nor does it refuse one for a `generate` file's error the site already has that n
 `testsite::Features` gains `taxonomies`, how many tags and how many categories the test site's pages carry, so struct literals no longer compile (breaking).
 `testsite::term_pages` is new: how many pages the test site adds for terms.
 `frontmatter::Source` gains `Item`, for `paginate.from: item.<key>`, so exhaustive matches no longer compile (breaking).
-`site::InstanceId` and `site::InstanceRef` gain `ItemPage`, a numbered page of a generated page, by the item's slug and the page's number from 2, and order by slug, then number, so exhaustive matches no longer compile (breaking).
+`site::InstanceId` and `site::InstanceRef` gain `ItemPage`, a numbered page of a generated page, by the item's slug and the page's number from 2, and order by slug, then number, so exhaustive matches no longer compile (breaking), and `InstanceId::Page(n)` now sorts before an `Item` with a non-empty slug, which matters only when sorting bare ids from different sources.
 
 ## 0.8.1 (2026-12-28)
 

@@ -5573,6 +5573,21 @@ mod tests {
         }
     }
 
+    /// Each instance hashes the same in both forms, so a map of bare ids can be looked up with borrowed ones, and
+    /// the two enums must keep their variants in the same order.
+    #[test]
+    fn instances_hash_alike_in_both_forms() {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        for id in every_kind_of_instance() {
+            assert_eq!(
+                hasher.hash_one(&id),
+                hasher.hash_one(id.borrowed()),
+                "{id:?}"
+            );
+        }
+    }
+
     /// A map keyed by `PageKey` finds every key, item pages included, by the borrowed form, as a `BTreeMap` and as
     /// a `HashMap`.
     #[test]
